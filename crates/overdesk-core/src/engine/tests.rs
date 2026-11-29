@@ -26,12 +26,9 @@ fn mv(dx: i32, dy: i32, x: i32, y: i32) -> Event {
     Event::LocalMove { dx, dy, x, y }
 }
 
-/// `from` hands focus to `peer`, entering at (`x`, `y`) with motion sequence `seq`.
-fn focus(from: PeerId, peer: PeerId, x: i32, y: i32, seq: u32) -> Event {
-    Event::Peer {
-        from,
-        msg: Control::Focus { peer, x, y, seq },
-    }
+/// The peer hands focus to `peer`, entering at (`x`, `y`) with motion sequence `seq`.
+fn focus(peer: PeerId, x: i32, y: i32, seq: u32) -> Event {
+    Event::Peer(Control::Focus { peer, x, y, seq })
 }
 
 /// A local button press or release.
@@ -46,15 +43,15 @@ fn engine(me: PeerId) -> Engine {
         author: MAC,
         screens: vec![ds(MAC, 0, 1440, 900), ds(PC, 1440, 1920, 1080)],
     };
-    Engine::new(me, &desk, BTreeMap::from([(MAC, Os::MacOs), (PC, Os::Windows)])).unwrap()
+    let (mac, pc) = ((MAC, Os::MacOs), (PC, Os::Windows));
+    let (me, peer) = if me == MAC { (mac, pc) } else { (pc, mac) };
+    Engine::new(me, peer, &desk).unwrap()
 }
 
-fn focus_of(actions: &[Action]) -> Option<(PeerId, PeerId, i32, i32)> {
+/// Who the first focus message in `actions` says holds focus, and where.
+fn focus_of(actions: &[Action]) -> Option<(PeerId, i32, i32)> {
     actions.iter().find_map(|a| match a {
-        Action::Send {
-            to,
-            msg: Control::Focus { peer, x, y, .. },
-        } => Some((*to, *peer, *x, *y)),
+        Action::Send(Control::Focus { peer, x, y, .. }) => Some((*peer, *x, *y)),
         _ => None,
     })
 }
@@ -69,19 +66,35 @@ fn driving() -> Engine {
 
 fn driven(now: u64) -> Engine {
     let mut e = engine(PC);
-    e.handle(focus(MAC, PC, 0, 450, 10), now);
+    e.handle(focus(PC, 0, 450, 10), now);
     assert_eq!(e.mode(), Mode::Driven(MAC));
     e
 }
 
 #[test]
-fn rejects_desk_without_this_device() {
+fn rejects_a_desk_that_is_not_this_device_and_its_peer() {
     let desk = Desk {
         version: 1,
         author: MAC,
         screens: vec![],
     };
-    assert!(Engine::new(MAC, &desk, BTreeMap::new()).is_none());
+    let new = |d: &Desk| Engine::new((MAC, Os::MacOs), (PC, Os::Windows), d).err();
+    assert_eq!(new(&desk), Some(LayoutError::NotThisPair));
+    let ok = vec![ds(MAC, 0, 10, 10), ds(PC, 10, 10, 10)];
+    let with = |screens| Desk {
+        screens,
+        ..desk.clone()
+    };
+    assert_eq!(new(&with(ok.clone())), None);
+    assert_eq!(new(&with(vec![ok[0].clone()])), Some(LayoutError::NotThisPair));
+    assert_eq!(
+        new(&with(vec![ok[0].clone(), ds(OTHER, 10, 10, 10)])),
+        Some(LayoutError::NotThisPair)
+    );
+    assert_eq!(
+        new(&with(vec![ok[0].clone(), ds(PC, 5, 10, 10)])),
+        Some(LayoutError::Overlap)
+    );
 }
 
 #[test]
@@ -95,96 +108,8 @@ fn local_motion_inside_screen_does_nothing() {
 fn pushing_past_the_edge_starts_driving_the_neighbour() {
     let mut e = engine(MAC);
     let a = e.handle(mv(5, 0, 1439, 450), 0);
-    assert_eq!(focus_of(&a), Some((PC, PC, 4, 540)), "450 of 900 maps to 540 of 1080");
+    assert_eq!(focus_of(&a), Some((PC, 4, 540)), "450 of 900 maps to 540 of 1080");
     assert!(a.contains(&Action::Swallow(true)));
-}
-
-/// The two-screen Desk with a third screen (`OTHER`) to the left of the Mac.
-fn desk3(with_pc: bool) -> Desk {
-    let mut screens = vec![ds(OTHER, -500, 500, 900), ds(MAC, 0, 1440, 900)];
-    if with_pc {
-        screens.push(ds(PC, 1440, 1920, 1080));
-    }
-    Desk {
-        version: 2,
-        author: MAC,
-        screens,
-    }
-}
-
-fn os3() -> BTreeMap<PeerId, Os> {
-    BTreeMap::from([(MAC, Os::MacOs), (PC, Os::Windows), (OTHER, Os::Linux)])
-}
-
-#[test]
-fn set_desk_keeps_a_drag_in_progress_on_this_ds() {
-    let mut e = engine(MAC);
-    e.handle(btn(Button::Left, true), 0);
-    assert_eq!(e.set_desk(&desk3(true), os3()), Ok(vec![]));
-    let push = |dx, x| Event::LocalMove { dx, dy: 0, x, y: 450 };
-    assert_eq!(e.handle(push(5, 1439), 1), vec![], "no crossing while dragging");
-    assert_eq!(e.handle(push(-5, 0), 2), vec![], "nor on the new left edge");
-    assert_eq!(e.mode(), Mode::Local);
-    e.handle(btn(Button::Left, false), 3);
-    e.handle(push(-5, 0), 4);
-    assert_eq!(e.mode(), Mode::Driving(OTHER), "the new layout is live once released");
-}
-
-#[test]
-fn set_desk_keeps_driving_a_peer_that_stays() {
-    let mut e = driving();
-    e.handle(Event::LocalKey { code: 4, pressed: true }, 1);
-    assert_eq!(e.set_desk(&desk3(true), os3()), Ok(vec![]));
-    assert_eq!(e.mode(), Mode::Driving(PC));
-    let out = e.handle(Event::Escape, 2);
-    assert!(out.iter().any(|a| matches!(
-        a,
-        Action::Send {
-            to: PC,
-            msg: Control::Key { pressed: false, .. }
-        }
-    )));
-    assert_eq!(e.mode(), Mode::Local);
-}
-
-#[test]
-fn set_desk_treats_a_removed_peer_like_peer_lost() {
-    let mut e = driving();
-    e.handle(Event::LocalKey { code: 4, pressed: true }, 1);
-    let out = e.set_desk(&desk3(false), os3()).unwrap();
-    assert_eq!(e.mode(), Mode::Local);
-    assert!(out.contains(&Action::Swallow(false)));
-    assert!(
-        out.contains(&Action::InjectMove { x: 720, y: 450 }),
-        "cursor returns mid-screen"
-    );
-    // Nothing is left to release.
-    assert_eq!(e.handle(Event::Escape, 3), vec![]);
-    // Driven by a removed peer: released like a lost driver.
-    let mut d = driven(0);
-    let mac_only = Desk {
-        screens: vec![desk3(true).screens[2].clone()],
-        ..desk3(true)
-    };
-    let out = d.set_desk(&mac_only, BTreeMap::from([(PC, Os::Windows)])).unwrap();
-    assert_eq!(d.mode(), Mode::Local);
-    assert_eq!(out.first(), Some(&Action::ReleaseAll));
-}
-
-#[test]
-fn set_desk_rejects_a_bad_desk_and_changes_nothing() {
-    let mut e = driving();
-    let no_me = Desk {
-        screens: desk3(true).screens[..1].to_vec(),
-        ..desk3(true)
-    };
-    assert_eq!(e.set_desk(&no_me, os3()), Err(LayoutError::Unplaced));
-    let empty = Desk {
-        screens: vec![],
-        ..desk3(true)
-    };
-    assert_eq!(e.set_desk(&empty, os3()), Err(LayoutError::Empty));
-    assert_eq!(e.mode(), Mode::Driving(PC));
 }
 
 #[test]
@@ -201,7 +126,7 @@ fn driving_sends_motion_with_rising_seq_and_input_to_the_peer() {
     let a = e.handle(mv(10, 1, 1439, 450), 1);
     let b = e.handle(mv(10, 1, 1439, 450), 2);
     let seq = |v: &[Action]| match v {
-        [Action::SendMotion { to: PC, motion }] => (motion.seq, motion.x, motion.y),
+        [Action::SendMotion(motion)] => (motion.seq, motion.x, motion.y),
         other => panic!("{other:?}"),
     };
     let (s1, x1, y1) = seq(&a);
@@ -216,27 +141,21 @@ fn driving_sends_motion_with_rising_seq_and_input_to_the_peer() {
             },
             3
         ),
-        vec![Action::Send {
-            to: PC,
-            msg: Control::Key {
-                code: 0xE3,
-                pressed: true
-            }
-        }],
+        vec![Action::Send(Control::Key {
+            code: 0xE3,
+            pressed: true
+        })],
         "sender never remaps; the receiver does, exactly once"
     );
     let click = e.handle(btn(Button::Left, true), 4);
     assert_eq!(
         click,
-        vec![Action::Send {
-            to: PC,
-            msg: Control::Button {
-                button: Button::Left,
-                pressed: true,
-                x: 24,
-                y: 542
-            }
-        }]
+        vec![Action::Send(Control::Button {
+            button: Button::Left,
+            pressed: true,
+            x: 24,
+            y: 542
+        })]
     );
 }
 
@@ -251,14 +170,11 @@ fn crossing_back_releases_remote_keys_and_returns_input() {
         1,
     );
     let a = e.handle(mv(-20, 0, 1439, 450), 2);
-    assert!(a.contains(&Action::Send {
-        to: PC,
-        msg: Control::Key {
-            code: 0xE1,
-            pressed: false
-        }
-    }));
-    assert_eq!(focus_of(&a).map(|f| f.1), Some(MAC), "PC is told focus left it");
+    assert!(a.contains(&Action::Send(Control::Key {
+        code: 0xE1,
+        pressed: false
+    })));
+    assert_eq!(focus_of(&a).map(|f| f.0), Some(MAC), "PC is told focus left it");
     assert!(a.contains(&Action::Swallow(false)));
     assert_eq!(e.mode(), Mode::Local);
 }
@@ -277,7 +193,7 @@ fn leaving_and_arriving_on_an_l_shaped_screen_use_the_real_monitors() {
     // A peer entering at the top-left hole lands on the laptop panel.
     let mut e = engine(MAC);
     e.set_monitors(vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
-    let a = e.handle(focus(PC, MAC, 0, 0, 0), 3);
+    let a = e.handle(focus(MAC, 0, 0, 0), 3);
     assert_eq!(a, vec![Action::InjectMove { x: 0, y: 100 }]);
 }
 
@@ -293,13 +209,10 @@ fn escape_and_peer_loss_both_end_driving_safely() {
     );
     let a = e.handle(Event::Escape, 2);
     assert!(a.contains(&Action::Swallow(false)));
-    assert!(a.contains(&Action::Send {
-        to: PC,
-        msg: Control::Key {
-            code: 0x04,
-            pressed: false
-        }
-    }));
+    assert!(a.contains(&Action::Send(Control::Key {
+        code: 0x04,
+        pressed: false
+    })));
     assert_eq!(e.mode(), Mode::Local);
 
     assert!(
@@ -308,14 +221,14 @@ fn escape_and_peer_loss_both_end_driving_safely() {
     );
 
     let mut e = driving();
-    assert!(e.handle(Event::PeerLost(PC), 1).contains(&Action::Swallow(false)));
+    assert!(e.handle(Event::PeerLost, 1).contains(&Action::Swallow(false)));
     assert_eq!(e.mode(), Mode::Local);
 }
 
 #[test]
 fn peer_taking_over_ends_our_driving() {
     let mut e = driving();
-    let a = e.handle(focus(PC, PC, 5, 5, 0), 500);
+    let a = e.handle(focus(PC, 5, 5, 0), 500);
     assert!(a.contains(&Action::Swallow(false)));
     assert_eq!(e.mode(), Mode::Local);
 }
@@ -323,16 +236,13 @@ fn peer_taking_over_ends_our_driving() {
 #[test]
 fn driven_device_types_valid_key_text_only() {
     let mut e = engine(PC);
-    e.handle(focus(MAC, PC, 0, 450, 10), 0);
+    e.handle(focus(PC, 0, 450, 10), 0);
     let mut text = |t: &str| {
         e.handle(
-            Event::Peer {
-                from: MAC,
-                msg: Control::KeyText {
-                    code: 4,
-                    text: t.into(),
-                },
-            },
+            Event::Peer(Control::KeyText {
+                code: 4,
+                text: t.into(),
+            }),
             1,
         )
     };
@@ -345,38 +255,29 @@ fn driven_device_types_valid_key_text_only() {
 }
 
 #[test]
-fn key_text_from_a_non_driver_or_while_local_types_nothing() {
-    const THIRD: PeerId = PeerId([9; 16]);
-    let key_text = |from| Event::Peer {
-        from,
-        msg: Control::KeyText {
+fn key_text_while_local_types_nothing() {
+    let key_text = || {
+        Event::Peer(Control::KeyText {
             code: 4,
             text: "a".into(),
-        },
+        })
     };
     let mut e = engine(PC);
-    assert!(e.handle(key_text(MAC), 0).is_empty(), "Local: nobody is driving");
-    e.handle(focus(MAC, PC, 0, 450, 10), 1);
-    assert!(e.handle(key_text(THIRD), 2).is_empty(), "a peer that is not the driver");
-    assert_eq!(
-        e.handle(key_text(MAC), 3),
-        vec![Action::InjectText { text: "a".into() }]
-    );
+    assert!(e.handle(key_text(), 0).is_empty(), "Local: nobody is driving");
+    e.handle(focus(PC, 0, 450, 10), 1);
+    assert_eq!(e.handle(key_text(), 3), vec![Action::InjectText { text: "a".into() }]);
 }
 
 #[test]
 fn driven_device_injects_with_one_remap() {
     let mut e = engine(PC);
-    let a = e.handle(focus(MAC, PC, 0, 450, 10), 0);
+    let a = e.handle(focus(PC, 0, 450, 10), 0);
     assert_eq!(a, vec![Action::InjectMove { x: 0, y: 450 }]);
     let k = e.handle(
-        Event::Peer {
-            from: MAC,
-            msg: Control::Key {
-                code: 0xE3,
-                pressed: true,
-            },
-        },
+        Event::Peer(Control::Key {
+            code: 0xE3,
+            pressed: true,
+        }),
         1,
     );
     assert_eq!(
@@ -388,15 +289,12 @@ fn driven_device_injects_with_one_remap() {
         "Mac Cmd lands as Ctrl on Windows"
     );
     let b = e.handle(
-        Event::Peer {
-            from: MAC,
-            msg: Control::Button {
-                button: Button::Left,
-                pressed: true,
-                x: 30,
-                y: 40,
-            },
-        },
+        Event::Peer(Control::Button {
+            button: Button::Left,
+            pressed: true,
+            x: 30,
+            y: 40,
+        }),
         2,
     );
     assert_eq!(
@@ -414,49 +312,20 @@ fn driven_device_injects_with_one_remap() {
 #[test]
 fn driven_motion_honours_the_focus_period() {
     let mut e = driven(0);
-    let m = |seq| Event::PeerMotion {
-        from: MAC,
-        motion: Motion { seq, x: 7, y: 8 },
-    };
+    let m = |seq| Event::PeerMotion(Motion { seq, x: 7, y: 8 });
     assert_eq!(e.handle(m(9), 1), vec![], "from before this focus period");
     assert_eq!(e.handle(m(10), 1), vec![Action::InjectMove { x: 7, y: 8 }]);
     assert_eq!(e.handle(m(10), 1), vec![], "duplicate");
 }
 
 #[test]
-fn input_from_a_peer_that_is_not_driving_us_is_ignored() {
-    let mut e = driven(0);
-    assert_eq!(
-        e.handle(
-            Event::Peer {
-                from: OTHER,
-                msg: Control::Key { code: 4, pressed: true }
-            },
-            1
-        ),
-        vec![]
-    );
+fn peer_input_is_ignored_unless_it_is_driving_us() {
     let mut idle = engine(PC);
     assert_eq!(
-        idle.handle(
-            Event::Peer {
-                from: MAC,
-                msg: Control::Key { code: 4, pressed: true }
-            },
-            1
-        ),
+        idle.handle(Event::Peer(Control::Key { code: 4, pressed: true }), 1),
         vec![]
     );
-    assert_eq!(
-        idle.handle(
-            Event::PeerMotion {
-                from: MAC,
-                motion: Motion { seq: 1, x: 1, y: 1 }
-            },
-            1
-        ),
-        vec![]
-    );
+    assert_eq!(idle.handle(Event::PeerMotion(Motion { seq: 1, x: 1, y: 1 }), 1), vec![]);
 }
 
 #[test]
@@ -470,11 +339,7 @@ fn touching_the_driven_device_takes_over_after_the_hold() {
     assert_eq!(e.handle(mv(1, 0, 5, 5), 400), vec![], "jitter");
     let a = e.handle(mv(4, 0, 5, 5), 400);
     assert!(a.contains(&Action::ReleaseAll));
-    assert_eq!(
-        focus_of(&a),
-        Some((MAC, PC, 5, 5)),
-        "the Mac learns the cursor is here now"
-    );
+    assert_eq!(focus_of(&a), Some((PC, 5, 5)), "the Mac learns the cursor is here now");
     assert_eq!(e.mode(), Mode::Local);
 }
 
@@ -503,12 +368,12 @@ fn a_button_that_takes_over_keeps_the_drag_guard_until_released() {
 #[test]
 fn driven_ends_cleanly_when_the_driver_leaves_or_vanishes() {
     let mut e = driven(0);
-    let a = e.handle(focus(MAC, MAC, 1439, 450, 11), 5);
+    let a = e.handle(focus(MAC, 1439, 450, 11), 5);
     assert_eq!(a, vec![Action::ReleaseAll]);
     assert_eq!(e.mode(), Mode::Local);
 
     let mut e = driven(0);
-    assert_eq!(e.handle(Event::PeerLost(MAC), 5), vec![Action::ReleaseAll]);
+    assert_eq!(e.handle(Event::PeerLost, 5), vec![Action::ReleaseAll]);
     assert_eq!(e.mode(), Mode::Local);
 }
 
@@ -524,22 +389,16 @@ fn gestures_are_sent_when_driving_and_injected_when_driven() {
     );
     assert_eq!(
         sent,
-        vec![Action::Send {
-            to: PC,
-            msg: Control::Gesture {
-                gesture: g,
-                phase: Phase::Changed
-            }
-        }]
+        vec![Action::Send(Control::Gesture {
+            gesture: g,
+            phase: Phase::Changed
+        })]
     );
     let got = driven(0).handle(
-        Event::Peer {
-            from: MAC,
-            msg: Control::Gesture {
-                gesture: g,
-                phase: Phase::Began,
-            },
-        },
+        Event::Peer(Control::Gesture {
+            gesture: g,
+            phase: Phase::Began,
+        }),
         1,
     );
     assert_eq!(
@@ -572,79 +431,26 @@ fn crossing_back_announces_the_snapped_point_it_injects() {
     assert_eq!(e.mode(), Mode::Driving(PC));
     e.handle(mv(0, 400, 0, 0), 1);
     let out = e.handle(mv(-5, 0, 0, 0), 2);
-    let (_, who, x, y) = focus_of(&out).expect("focus broadcast");
+    let (who, x, y) = focus_of(&out).expect("focus message");
     assert_eq!(who, MAC);
     assert!(out.contains(&Action::InjectMove { x, y }), "{out:?}");
     assert!(y <= 99, "snapped onto the monitor, not {y}");
 }
 
 #[test]
-fn a_screen_whose_device_is_unknown_is_not_driven() {
-    let d = Desk {
-        version: 1,
-        author: MAC,
-        screens: vec![ds(MAC, 0, 100, 100), ds(PC, 100, 100, 100)],
-    };
-    let mut e = Engine::new(MAC, &d, BTreeMap::from([(MAC, Os::MacOs)])).unwrap();
-    let out = e.handle(mv(5, 0, 99, 50), 0);
-    assert_eq!((e.mode(), out), (Mode::Local, vec![]));
-    // Still local afterwards: the cursor was not left parked on the unknown screen.
-    assert!(e.handle(mv(1, 0, 50, 50), 1).is_empty());
-}
-
-#[test]
-fn resizing_own_screen_resets_default_monitors_but_not_unrelated_edits() {
-    let mut e = engine(MAC);
-    let os = BTreeMap::from([(MAC, Os::MacOs), (PC, Os::Windows)]);
-    // Mac grows to 2000x1000: a stale 1440x900 monitor would make the new area a hole.
-    let big = Desk {
-        version: 2,
-        author: MAC,
-        screens: vec![ds(MAC, 0, 2000, 1000), ds(PC, 2000, 1920, 1080)],
-    };
-    e.set_desk(&big, os.clone()).unwrap();
-    let out = e.handle(focus(PC, MAC, 1900, 950, 0), 0);
-    assert_eq!(out, vec![Action::InjectMove { x: 1900, y: 950 }]);
-    // Custom monitors survive a same-size edit but not a resize.
-    e.handle(focus(PC, PC, 0, 0, 1), 1);
-    let mut e = engine(MAC);
-    e.set_monitors(mac_top_strip());
-    let same = Desk {
-        version: 2,
-        author: MAC,
-        screens: vec![ds(MAC, 0, 1440, 900), ds(PC, 1440, 1000, 1000)],
-    };
-    e.set_desk(&same, os.clone()).unwrap();
-    assert_eq!(e.monitors, mac_top_strip());
-    e.set_desk(&big, os).unwrap();
-    assert_eq!(e.monitors, vec![r(0, 0, 2000, 1000)]);
-}
-
-#[test]
-fn duplicate_peer_desk_is_refused_with_a_reason() {
-    let s = |name: &str, x| DeskScreen {
-        peer: MAC,
-        name: name.into(),
-        x,
-        y: 0,
-        w: 10,
-        h: 10,
-    };
-    let d = Desk {
-        version: 1,
-        author: MAC,
-        screens: vec![s("a", 0), s("b", 10)],
-    };
-    assert_eq!(
-        Engine::try_new(MAC, &d, BTreeMap::new()).err(),
-        Some(LayoutError::DuplicatePeer("b".into()))
-    );
-    assert!(Engine::new(MAC, &d, BTreeMap::new()).is_none());
-    let mut e = engine(MAC);
-    assert_eq!(
-        e.set_desk(&d, BTreeMap::new()).err(),
-        Some(LayoutError::DuplicatePeer("b".into()))
-    );
+fn focus_on_a_device_that_is_neither_of_us_is_never_taken_as_ours() {
+    // Local: ignored. Driving: we stop driving (focus left us), and are not driven.
+    let mut e = engine(PC);
+    assert_eq!(e.handle(focus(OTHER, 0, 0, 1), 0), vec![]);
+    assert_eq!(e.mode(), Mode::Local);
+    let mut e = driving();
+    let a = e.handle(focus(OTHER, 0, 0, 1), 1);
+    assert!(a.contains(&Action::Swallow(false)));
+    assert_eq!(e.mode(), Mode::Local);
+    // Driven: the driver moved focus elsewhere.
+    let mut e = driven(0);
+    assert_eq!(e.handle(focus(OTHER, 0, 0, 1), 1), vec![Action::ReleaseAll]);
+    assert_eq!(e.mode(), Mode::Local);
 }
 
 #[test]

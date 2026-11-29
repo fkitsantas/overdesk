@@ -3,19 +3,17 @@
 //! (local capture, peer messages, connection loss) and performs the actions it returns.
 //!
 //! ```text
-//!  Local ──cursor crosses an edge──▶ Driving(P) ──crosses back / Escape / P lost / P takes over──▶ Local
-//!  Local ──Focus{me} from S──▶ Driven(S) ──user touches this device / S moves away / S lost──▶ Local
+//!  Local ──cursor crosses an edge──▶ Driving ──crosses back / Escape / peer lost / peer takes over──▶ Local
+//!  Local ──Focus{me} from the peer──▶ Driven ──user touches this device / peer moves away / peer lost──▶ Local
 //! ```
-//! Exiting Driving always releases keys held on P and stops swallowing. Exiting Driven
-//! always releases everything injected here.
-
-use std::collections::BTreeMap;
+//! Exiting Driving always releases keys held on the peer and stops swallowing. Exiting Driven
+//! always releases everything injected here. The engine knows this computer and one peer.
 
 use std::collections::BTreeSet;
 
 use overdesk_proto::{Button, Control, Desk, Gesture, Motion, Os, PeerId, Phase, ScrollUnit, SeqGate};
 
-use crate::{LayoutError, Move, Rect, Switcher, desk_layout, exit_push, remap_key, snap_to_monitors};
+use crate::{LayoutError, Move, Rect, Switcher, desk_pair, exit_push, remap_key, snap_to_monitors};
 
 /// After the source of input changes, it holds for this long, so two people bumping
 /// two mice don't fight over the cursor.
@@ -71,41 +69,21 @@ pub enum Event {
     },
     /// The failsafe chord: input is already back locally; tidy up the rest.
     Escape,
-    /// A control-lane message from an authenticated peer.
-    Peer {
-        /// Authenticated sender.
-        from: PeerId,
-        /// The decoded message.
-        msg: Control,
-    },
-    /// A motion-lane datagram from an authenticated peer.
-    PeerMotion {
-        /// Authenticated sender.
-        from: PeerId,
-        /// The decoded datagram.
-        motion: Motion,
-    },
-    /// The connection to this peer closed or timed out.
-    PeerLost(PeerId),
+    /// A control-lane message from the authenticated peer.
+    Peer(Control),
+    /// A motion-lane datagram from the authenticated peer.
+    PeerMotion(Motion),
+    /// The connection to the peer closed or timed out.
+    PeerLost,
 }
 
 /// Side effect the daemon must perform, in order, after [`Engine::handle`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Send a message to `to` on the control lane.
-    Send {
-        /// Recipient peer.
-        to: PeerId,
-        /// Message to send.
-        msg: Control,
-    },
-    /// Send a datagram to `to` on the motion lane.
-    SendMotion {
-        /// Recipient peer.
-        to: PeerId,
-        /// Datagram to send.
-        motion: Motion,
-    },
+    /// Send a message to the peer on the control lane.
+    Send(Control),
+    /// Send a datagram to the peer on the motion lane.
+    SendMotion(Motion),
     /// Consume local input instead of delivering it to local apps.
     Swallow(bool),
     /// Inject at `x`, `y` local to this device's screen.
@@ -168,25 +146,23 @@ pub enum Mode {
     Driven(PeerId),
 }
 
-/// The per-device cursor handoff state machine. Pure and I/O-free: time arrives as
-/// `now_ms` and side effects leave as [`Action`]s.
+/// The cursor handoff state machine between this device and its one peer. Pure and
+/// I/O-free: time arrives as `now_ms` and side effects leave as [`Action`]s. It exists for
+/// the length of one session, so the peer is always known.
 pub struct Engine {
     /// This device's identity.
     me: PeerId,
-    /// Operating system of every device on the Desk, this one included.
-    os: BTreeMap<PeerId, Os>,
-    /// Owner of each screen, indexed like the layout's screens.
-    screens: Vec<PeerId>,
-    /// Cursor position on the shared Desk layout.
+    /// The peer's identity.
+    peer: PeerId,
+    /// Operating system of this device.
+    my_os: Os,
+    /// Operating system of the peer.
+    peer_os: Os,
+    /// Cursor position across this device's screen and the peer's.
     switcher: Switcher,
-    /// Index of this device's own screen in the layout, cached by `try_new`/`set_desk`.
-    my: usize,
     /// This device's real monitors, local to its screen; the screen itself until
     /// [`Engine::set_monitors`] says it has holes.
     monitors: Vec<Rect>,
-    /// Whether `monitors` came from [`Engine::set_monitors`] rather than the default
-    /// whole-screen rectangle.
-    custom_monitors: bool,
     /// Current handoff role.
     mode: Mode,
     /// Keys and buttons we pressed on the peer we drive.
@@ -205,31 +181,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// `os` maps every device on the Desk (including this one) to its OS.
-    /// `None` if the Desk is invalid or this device has no screen on it; see
-    /// [`Engine::try_new`] for the reason.
-    pub fn new(me: PeerId, desk: &Desk, os: BTreeMap<PeerId, Os>) -> Option<Self> {
-        Self::try_new(me, desk, os).ok()
-    }
-
-    /// Like [`Engine::new`], but says why the Desk was refused.
+    /// An engine for `me` and its `peer`, each with its OS, on the Desk's two screens.
     ///
     /// # Errors
-    /// A [`LayoutError`] if the Desk is invalid (including two screens for one peer), or
-    /// [`LayoutError::Unplaced`] if this device has no screen on it.
-    pub fn try_new(me: PeerId, desk: &Desk, os: BTreeMap<PeerId, Os>) -> Result<Self, LayoutError> {
-        let layout = desk_layout(desk)?;
-        let screens: Vec<PeerId> = desk.screens.iter().map(|s| s.peer).collect();
-        let start = screens.iter().position(|p| *p == me).ok_or(LayoutError::Unplaced)?;
-        let r = layout.screens()[start].rect;
+    /// A [`LayoutError`] if `desk` is not exactly one screen for `me` and one for `peer`, or the
+    /// screens are unusable (no size, out of range, overlapping).
+    pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk) -> Result<Self, LayoutError> {
+        let (mine, theirs) = desk_pair(desk, me.0, peer.0)?;
         Ok(Self {
-            me,
-            os,
-            my: start,
-            monitors: vec![Rect::whole(r.w, r.h)],
-            custom_monitors: false,
-            switcher: Switcher::new(layout, start).ok_or(LayoutError::Unplaced)?,
-            screens,
+            me: me.0,
+            peer: peer.0,
+            my_os: me.1,
+            peer_os: peer.1,
+            monitors: vec![Rect::whole(mine.w, mine.h)],
+            switcher: Switcher::new(mine, theirs)?,
             mode: Mode::Local,
             sent_keys: BTreeSet::new(),
             sent_buttons: Vec::new(),
@@ -243,79 +208,14 @@ impl Engine {
     /// Tells the engine this device's monitors (rectangles local to its screen) when they
     /// do not fill it, so the cursor can leave from, and arrive on, a real monitor; see
     /// [`exit_push`]. An empty list keeps the screen as one monitor.
-    ///
-    /// Call order: the monitors describe the screen as sized now. [`Engine::set_desk`]
-    /// resets them to the whole (new) screen when it resizes this device's screen, so call
-    /// `set_monitors` again after such a `set_desk`.
     pub fn set_monitors(&mut self, monitors: Vec<Rect>) {
         if !monitors.is_empty() {
             self.monitors = monitors;
-            self.custom_monitors = true;
         }
-    }
-
-    /// Swaps the layout and OS map in place, keeping held local buttons and keys,
-    /// monitors, the sequence state and the mode, so a drag in progress still cannot
-    /// cross an edge. Returns the actions to perform (empty when nothing visible changed).
-    ///
-    /// * The cursor keeps its screen (by owner) and local position, clamped onto the new
-    ///   screen; on this device's own screen it is also snapped to the monitors, and an
-    ///   [`Action::InjectMove`] is returned if that moved it.
-    /// * If this device's screen changed size, the monitors revert to the whole new screen
-    ///   (see [`Engine::set_monitors`]); otherwise they are kept.
-    /// * `Driving(p)` / `Driven(p)` stay as they are while `p` still has a screen. If `p`
-    ///   was removed, it is handled exactly as `PeerLost(p)` (release, un-swallow, back to
-    ///   `Local`), and the cursor returns to the middle of this device's screen.
-    ///
-    /// # Errors
-    /// An invalid Desk, or one without a screen for this device, leaves the engine untouched.
-    pub fn set_desk(&mut self, desk: &Desk, os: BTreeMap<PeerId, Os>) -> Result<Vec<Action>, LayoutError> {
-        let layout = desk_layout(desk)?;
-        let screens: Vec<PeerId> = desk.screens.iter().map(|s| s.peer).collect();
-        let me = screens
-            .iter()
-            .position(|p| *p == self.me)
-            .ok_or(LayoutError::Unplaced)?;
-        let (old_rect, new_rect) = (
-            self.switcher.layout().screens()[self.my].rect,
-            layout.screens()[me].rect,
-        );
-        let mut out = match self.mode {
-            Mode::Driving(p) | Mode::Driven(p) if !screens.contains(&p) => self.handle(Event::PeerLost(p), 0),
-            _ => vec![],
-        };
-        let (old, x, y) = self.switcher.local();
-        let owner = self.screens[old];
-        self.switcher = Switcher::new(layout, me).expect("index checked above");
-        self.screens = screens;
-        self.my = me;
-        self.os = os;
-        if (old_rect.w, old_rect.h) != (new_rect.w, new_rect.h) {
-            // The old monitors describe a box that no longer exists.
-            self.monitors = vec![Rect::whole(new_rect.w, new_rect.h)];
-            self.custom_monitors = false;
-        }
-        if owner != self.me {
-            match self.screens.iter().position(|p| *p == owner) {
-                Some(i) if matches!(self.mode, Mode::Driving(_)) => self.switcher.set_local(i, x, y),
-                _ => {
-                    // Back on this screen after its driven peer vanished: mid-screen, as when crossing back.
-                    let (x, y) = self.center_snap();
-                    out.push(Action::InjectMove { x, y });
-                }
-            }
-        } else {
-            let moved = self.place(x, y);
-            if moved != (Action::InjectMove { x, y }) {
-                out.push(moved);
-            }
-        }
-        Ok(out)
     }
 
     /// This device's monitors as the engine uses them: rectangles local to its screen, the whole
-    /// screen until [`Engine::set_monitors`] says otherwise. They change with `set_desk` when it
-    /// resizes this device's screen.
+    /// screen until [`Engine::set_monitors`] says otherwise.
     pub fn monitors(&self) -> &[Rect] {
         &self.monitors
     }
@@ -345,47 +245,35 @@ impl Engine {
         }
         match self.mode {
             Mode::Local => self.local(event, now_ms, out),
-            Mode::Driving(peer) => self.driving(peer, event, now_ms, out),
-            Mode::Driven(peer) => self.driven(peer, event, now_ms, out),
+            Mode::Driving(_) => self.driving(event, now_ms, out),
+            Mode::Driven(_) => self.driven(event, now_ms, out),
         }
     }
 
-    /// Every other device on the Desk.
-    fn others(&self) -> impl Iterator<Item = PeerId> + '_ {
-        self.os.keys().copied().filter(move |p| *p != self.me)
-    }
-
-    /// Tells every other device where the cursor is now. Motion of this focus period
-    /// starts at the current seq.
-    fn broadcast_focus(&self, peer: PeerId, x: i32, y: i32, out: &mut Vec<Action>) {
-        let msg = Control::Focus {
-            peer,
+    /// Tells the peer where the cursor is now, and who holds focus (`focus`: this device or,
+    /// when handing it over, the peer). Motion of this focus period starts at the current seq.
+    fn send_focus(&self, focus: PeerId, x: i32, y: i32, out: &mut Vec<Action>) {
+        out.push(Action::Send(Control::Focus {
+            peer: focus,
             x,
             y,
             seq: self.seq,
-        };
-        out.extend(self.others().map(|to| Action::Send { to, msg: msg.clone() }));
+        }));
     }
 
-    /// Releases everything we hold down on `peer`.
-    fn release_sent(&mut self, peer: PeerId, out: &mut Vec<Action>) {
+    /// Releases everything we hold down on the peer.
+    fn release_sent(&mut self, out: &mut Vec<Action>) {
         for code in std::mem::take(&mut self.sent_keys) {
-            out.push(Action::Send {
-                to: peer,
-                msg: Control::Key { code, pressed: false },
-            });
+            out.push(Action::Send(Control::Key { code, pressed: false }));
         }
-        let (_, x, y) = self.switcher.local();
+        let (x, y) = self.switcher.local();
         for button in std::mem::take(&mut self.sent_buttons) {
-            out.push(Action::Send {
-                to: peer,
-                msg: Control::Button {
-                    button,
-                    pressed: false,
-                    x,
-                    y,
-                },
-            });
+            out.push(Action::Send(Control::Button {
+                button,
+                pressed: false,
+                x,
+                y,
+            }));
         }
     }
 
@@ -397,12 +285,11 @@ impl Engine {
         }
     }
 
-    /// Becomes driven by `from`, starting a new focus period at motion sequence `seq`,
+    /// Becomes driven by the peer, starting a new focus period at motion sequence `seq`,
     /// and moves the local cursor to the entry point (`x`, `y`).
-    fn enter_driven(&mut self, from: PeerId, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
-        self.mode = Mode::Driven(from);
+    fn enter_driven(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
+        self.mode = Mode::Driven(self.peer);
         self.mode_since_ms = now_ms;
-        // A fresh gate per driver, so a previous driver's sequence numbers cannot interfere.
         self.gate = SeqGate::default();
         self.gate.start_at(seq);
         out.push(self.place(x, y));
@@ -418,163 +305,130 @@ impl Engine {
     /// exactly where the cursor landed.
     fn snap_place(&mut self, x: i32, y: i32) -> (i32, i32) {
         let (x, y) = snap_to_monitors(&self.monitors, x, y);
-        self.switcher.set_local(self.my, x, y);
+        self.switcher.set_mine(x, y);
         (x, y)
     }
 
     /// Puts the local cursor mid-screen, snapped onto a monitor, and returns that point.
     fn center_snap(&mut self) -> (i32, i32) {
-        let r = self.switcher.layout().screens()[self.my].rect;
+        let r = self.switcher.mine();
         self.snap_place((r.w / 2) as i32, (r.h / 2) as i32)
     }
 
     /// Handles `event` in [`Mode::Local`]: watches for the cursor leaving this screen and
-    /// for a peer handing focus to this device.
+    /// for the peer handing focus to this device.
     fn local(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         match event {
             Event::LocalMove { dx, dy, x, y } => {
-                let me = self.my;
-                self.switcher.set_local(me, x, y);
-                // A local drag must not carry the cursor onto another device.
+                self.switcher.set_mine(x, y);
+                // A local drag must not carry the cursor onto the peer.
                 if !self.local_buttons.is_empty() {
                     return;
                 }
                 // The OS cursor stops at a monitor edge; only a push off an edge with no
-                // monitor beyond it can carry the cursor onto a neighbour.
-                let r = self.switcher.layout().screens()[me].rect;
+                // monitor beyond it can carry the cursor onto the peer.
+                let r = self.switcher.mine();
                 let (push_x, push_y) = exit_push(&self.monitors, (r.w, r.h), (x, y), (dx, dy));
                 if (push_x, push_y) == (0, 0) {
                     return;
                 }
-                if let Move::Switched { to, x: nx, y: ny, .. } = self.switcher.move_by(push_x, push_y) {
-                    let peer = self.screens[to];
-                    if self.os.contains_key(&peer) {
-                        self.mode = Mode::Driving(peer);
-                        self.mode_since_ms = now_ms;
-                        self.broadcast_focus(peer, nx, ny, out);
-                        out.push(Action::Swallow(true));
-                    } else {
-                        // A screen whose device we know nothing about is like an offline
-                        // one: stay here instead of swallowing input into nothing.
-                        self.switcher.set_local(me, x, y);
-                    }
+                if let Move::Switched { x, y } = self.switcher.move_by(push_x, push_y) {
+                    self.mode = Mode::Driving(self.peer);
+                    self.mode_since_ms = now_ms;
+                    self.send_focus(self.peer, x, y, out);
+                    out.push(Action::Swallow(true));
                 }
             }
             Event::LocalButton { button, pressed } => Self::toggle(&mut self.local_buttons, button, pressed),
-            Event::Peer {
-                from,
-                msg: Control::Focus { peer, x, y, seq },
-            } if peer == self.me => self.enter_driven(from, x, y, seq, now_ms, out),
+            Event::Peer(Control::Focus { peer, x, y, seq }) if peer == self.me => {
+                self.enter_driven(x, y, seq, now_ms, out);
+            }
             _ => {}
         }
     }
 
-    /// Ends driving `peer`: releases what we hold there and returns local input to local apps.
-    fn leave_driving(&mut self, peer: PeerId, out: &mut Vec<Action>) {
-        self.release_sent(peer, out);
+    /// Ends driving the peer: releases what we hold there and returns local input to local apps.
+    fn leave_driving(&mut self, out: &mut Vec<Action>) {
+        self.release_sent(out);
         out.push(Action::Swallow(false));
         self.mode = Mode::Local;
     }
 
-    /// Handles `event` in [`Mode::Driving`]: forwards local input to `peer` and moves
-    /// focus when the dead-reckoned cursor crosses onto another screen.
-    fn driving(&mut self, peer: PeerId, event: Event, now_ms: u64, out: &mut Vec<Action>) {
+    /// Handles `event` in [`Mode::Driving`]: forwards local input to the peer and takes focus
+    /// back when the dead-reckoned cursor crosses onto this device's screen.
+    fn driving(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         match event {
-            Event::LocalMove { dx, dy, .. } => self.driving_move(peer, dx, dy, now_ms, out),
-            Event::LocalKey { code, pressed } => self.driving_key(peer, code, pressed, out),
-            Event::LocalButton { button, pressed } => self.driving_button(peer, button, pressed, out),
+            Event::LocalMove { dx, dy, .. } => self.driving_move(dx, dy, out),
+            Event::LocalKey { code, pressed } => self.driving_key(code, pressed, out),
+            Event::LocalButton { button, pressed } => self.driving_button(button, pressed, out),
             Event::LocalScroll { dx, dy, unit, phase } => {
-                out.push(Self::to_peer(peer, Control::Scroll { dx, dy, unit, phase }))
+                out.push(Action::Send(Control::Scroll { dx, dy, unit, phase }));
             }
-            Event::LocalGesture { gesture, phase } => {
-                out.push(Self::to_peer(peer, Control::Gesture { gesture, phase }))
-            }
-            Event::Escape => self.driving_escape(peer, out),
-            Event::PeerLost(lost) if lost == peer => self.driving_peer_lost(out),
-            // Another device became the source: our hand left the mouse.
-            Event::Peer {
-                from,
-                msg: Control::Focus { peer: focus, x, y, seq },
-            } => {
-                self.leave_driving(peer, out);
+            Event::LocalGesture { gesture, phase } => out.push(Action::Send(Control::Gesture { gesture, phase })),
+            Event::Escape => self.driving_escape(out),
+            Event::PeerLost => self.driving_peer_lost(out),
+            // The peer became the source: our hand left the mouse.
+            Event::Peer(Control::Focus { peer: focus, x, y, seq }) => {
+                self.leave_driving(out);
                 if focus == self.me {
-                    self.enter_driven(from, x, y, seq, now_ms, out);
+                    self.enter_driven(x, y, seq, now_ms, out);
                 }
             }
             _ => {}
         }
     }
 
-    /// `msg` for the peer being driven.
-    fn to_peer(peer: PeerId, msg: Control) -> Action {
-        Action::Send { to: peer, msg }
-    }
-
-    /// Local motion while driving `peer`: dead-reckons the cursor on the peer's screen and
-    /// either sends the motion, or moves focus when it crosses onto another screen.
-    fn driving_move(&mut self, peer: PeerId, dx: i32, dy: i32, now_ms: u64, out: &mut Vec<Action>) {
+    /// Local motion while driving the peer: dead-reckons the cursor on the peer's screen and
+    /// either sends the motion, or takes focus back when it crosses onto this screen.
+    fn driving_move(&mut self, dx: i32, dy: i32, out: &mut Vec<Action>) {
         // Local cursor is frozen while swallowed: dead-reckon on the peer's screen.
         let held = !self.sent_buttons.is_empty();
-        let before = self.switcher.local();
+        let before = self.switcher;
         match self.switcher.move_by(dx, dy) {
             Move::Switched { .. } if held => {
                 // No screen changes mid-drag: undo and stay on the edge.
-                self.switcher.set_local(before.0, before.1, before.2);
+                self.switcher = before;
             }
-            Move::Switched { to, x, y, .. } if self.screens[to] == self.me => {
-                self.leave_driving(peer, out);
+            Move::Switched { x, y } => {
+                self.leave_driving(out);
                 // Announce the point the cursor really lands on, snapped once.
                 let (x, y) = self.snap_place(x, y);
-                self.broadcast_focus(self.me, x, y, out);
+                self.send_focus(self.me, x, y, out);
                 out.push(Action::InjectMove { x, y });
             }
-            Move::Switched { to, .. } if !self.os.contains_key(&self.screens[to]) => {
-                // Offline-like screen: stay on the edge rather than drive nobody.
-                self.switcher.set_local(before.0, before.1, before.2);
-            }
-            Move::Switched { to, x, y, .. } => {
-                self.release_sent(peer, out);
-                let next = self.screens[to];
-                self.mode = Mode::Driving(next);
-                self.mode_since_ms = now_ms;
-                self.broadcast_focus(next, x, y, out);
-            }
-            Move::Within { x, y, .. } => {
-                out.push(Action::SendMotion {
-                    to: peer,
-                    motion: Motion { seq: self.seq, x, y },
-                });
+            Move::Within { x, y } => {
+                out.push(Action::SendMotion(Motion { seq: self.seq, x, y }));
                 self.seq = self.seq.wrapping_add(1);
             }
         }
     }
 
-    /// A local key edge while driving `peer`: remembered so it can be released, and sent.
-    fn driving_key(&mut self, peer: PeerId, code: u32, pressed: bool, out: &mut Vec<Action>) {
+    /// A local key edge while driving the peer: remembered so it can be released, and sent.
+    fn driving_key(&mut self, code: u32, pressed: bool, out: &mut Vec<Action>) {
         if pressed {
             self.sent_keys.insert(code);
         } else {
             self.sent_keys.remove(&code);
         }
-        out.push(Self::to_peer(peer, Control::Key { code, pressed }));
+        out.push(Action::Send(Control::Key { code, pressed }));
     }
 
-    /// A local button edge while driving `peer`: remembered so it can be released, and sent
+    /// A local button edge while driving the peer: remembered so it can be released, and sent
     /// with the dead-reckoned position.
-    fn driving_button(&mut self, peer: PeerId, button: Button, pressed: bool, out: &mut Vec<Action>) {
+    fn driving_button(&mut self, button: Button, pressed: bool, out: &mut Vec<Action>) {
         Self::toggle(&mut self.sent_buttons, button, pressed);
-        let (_, x, y) = self.switcher.local();
-        out.push(Self::to_peer(peer, Control::Button { button, pressed, x, y }));
+        let (x, y) = self.switcher.local();
+        out.push(Action::Send(Control::Button { button, pressed, x, y }));
     }
 
-    /// The escape chord while driving `peer`: input comes home.
-    fn driving_escape(&mut self, peer: PeerId, out: &mut Vec<Action>) {
-        self.leave_driving(peer, out);
+    /// The escape chord while driving the peer: input comes home.
+    fn driving_escape(&mut self, out: &mut Vec<Action>) {
+        self.leave_driving(out);
         // Mid-screen, not wherever the hidden cursor drifted: next to the edge a
         // small push would cross straight back.
         let (x, y) = self.center_snap();
         out.push(Action::InjectMove { x, y });
-        self.broadcast_focus(self.me, x, y, out);
+        self.send_focus(self.me, x, y, out);
     }
 
     /// The peer being driven is gone: nobody is left to send key-ups to, so just forget them.
@@ -585,36 +439,33 @@ impl Engine {
         self.mode = Mode::Local;
     }
 
-    /// Handles `event` in [`Mode::Driven`]: injects input from `driver` only, and lets
-    /// local input take focus back once the takeover hold has passed.
-    fn driven(&mut self, driver: PeerId, event: Event, now_ms: u64, out: &mut Vec<Action>) {
+    /// Handles `event` in [`Mode::Driven`]: injects the peer's input, and lets local input
+    /// take focus back once the takeover hold has passed.
+    fn driven(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         // Saturating: a clock that steps backwards must not underflow.
         let held = now_ms.saturating_sub(self.mode_since_ms) < TAKEOVER_HOLD_MS;
-        // Local input wins: release everything injected and tell every peer focus is here.
+        // Local input wins: release everything injected and tell the peer focus is here.
         let takeover = |me: &mut Self, x: i32, y: i32, out: &mut Vec<Action>| {
             me.mode = Mode::Local;
-            me.switcher.set_local(me.my, x, y);
+            me.switcher.set_mine(x, y);
             out.push(Action::ReleaseAll);
-            me.broadcast_focus(me.me, x, y, out);
+            me.send_focus(me.me, x, y, out);
         };
         match event {
-            Event::Peer { from, msg } if from == driver => match msg {
+            Event::Peer(msg) => match msg {
                 Control::Focus { peer, x, y, seq } if peer == self.me => {
                     self.gate.start_at(seq);
                     out.push(self.place(x, y));
                 }
-                // The driver moved focus elsewhere; this device is no longer the target.
+                // The peer moved focus elsewhere; this device is no longer the target.
                 Control::Focus { .. } => {
                     self.mode = Mode::Local;
                     out.push(Action::ReleaseAll);
                 }
                 Control::Key { code, pressed } => {
-                    // Only the receiver remaps, so a key is translated exactly once. An
-                    // unknown OS falls back to Linux, which follows the PC convention.
-                    let from_os = self.os.get(&from).copied().unwrap_or(Os::Linux);
-                    let to_os = self.os.get(&self.me).copied().unwrap_or(Os::Linux);
+                    // Only the receiver remaps, so a key is translated exactly once.
                     out.push(Action::InjectKey {
-                        code: remap_key(code, from_os, to_os),
+                        code: remap_key(code, self.peer_os, self.my_os),
                         pressed,
                     });
                 }
@@ -630,10 +481,10 @@ impl Engine {
                 Control::Gesture { gesture, phase } => out.push(Action::InjectGesture { gesture, phase }),
                 _ => {}
             },
-            Event::PeerMotion { from, motion } if from == driver && self.gate.accept(motion.seq) => {
+            Event::PeerMotion(motion) if self.gate.accept(motion.seq) => {
                 out.push(self.place(motion.x, motion.y));
             }
-            Event::PeerLost(lost) if lost == driver => {
+            Event::PeerLost => {
                 self.mode = Mode::Local;
                 out.push(Action::ReleaseAll);
             }
@@ -646,7 +497,7 @@ impl Engine {
             Event::LocalKey { pressed: true, .. } | Event::LocalButton { pressed: true, .. } | Event::Escape
                 if !held || event == Event::Escape =>
             {
-                let (_, x, y) = self.switcher.local();
+                let (x, y) = self.switcher.local();
                 takeover(self, x, y, out);
             }
             _ => {}

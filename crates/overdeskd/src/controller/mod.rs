@@ -143,8 +143,7 @@ struct Supervisor<P> {
     node: Arc<Node>,
     /// State shared with the session tasks.
     shared: Arc<Shared<P>>,
-    // shortcut: one session at a time (Free tier: 2 devices); Pro runs one per peer.
-    /// The running attempt or session; a finished handle counts as idle (it ended on its own).
+    /// The running attempt or session (one at a time); a finished handle counts as idle (it ended on its own).
     active: Option<JoinHandle<()>>,
     /// Set by a local Disconnect; only a manual Connect lifts it.
     suppressed: bool,
@@ -210,7 +209,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
             Command::Connect { .. } => {}
-            // Arranging more than two screens is Pro; with one peer there is nothing to place.
+            // With one peer there is nothing to place: the dialer chose the side when it connected.
             Command::Place { .. } | Command::AcceptFiles { .. } | Command::SubmitPin(_) => {}
             Command::AnswerCode(matches) => {
                 shared.window.answer(None, matches);

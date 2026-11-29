@@ -330,8 +330,7 @@ pub enum Command {
     },
     /// Opens (for [`PAIRING_WINDOW`]) or closes pairing for devices that dial in.
     AllowPairing(bool),
-    /// Puts `peer`'s screen on `side` of `anchor`'s. Used by Pro to arrange 3+ computers;
-    /// the open controller ignores it.
+    /// Puts `peer`'s screen on `side` of `anchor`'s. The open controller ignores it.
     Place {
         /// The device whose screen moves.
         peer: PeerId,

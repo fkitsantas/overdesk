@@ -355,13 +355,7 @@ async fn a_desk_whose_sizes_differ_from_hello_is_refused() {
         [(1440, 900), (0, 0)],
     ] {
         let r = listener_gets(|a, b| Some(desk_of(a, b, sizes))).await;
-        assert!(
-            matches!(
-                r,
-                Err(overdeskd::DaemonError::DeskMismatch | overdeskd::DaemonError::Desk(_))
-            ),
-            "{sizes:?}"
-        );
+        assert!(matches!(r, Err(overdeskd::DaemonError::DeskMismatch)), "{sizes:?}");
     }
 }
 

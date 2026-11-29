@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Becoming a session: trusting a pinned peer, exchanging `Hello` and agreeing on a Desk.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::controller::Side;
 use overdesk_core::engine::Engine;
-use overdesk_core::{DeskError, LayoutError, adopt};
+use overdesk_core::{LayoutError, desk_pair};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::{Me, PeerHello, SessionError, hello};
 use overdesk_net::transport::{CloseReason, Link, LinkRx, LinkTx, Role, SETUP_TIMEOUT};
-use overdesk_proto::{Control, Desk, DeskScreen, MAX_SCREEN_SIDE, Os, PeerId, log};
+use overdesk_proto::{Control, Desk, DeskScreen, MAX_SCREEN_SIDE, Os, PeerId, Rect, log};
 
 /// Why a connection could not become a running session.
 #[derive(Debug, thiserror::Error)]
@@ -18,13 +17,10 @@ pub enum DaemonError {
     /// The secure link, the trust check or the `Hello` exchange failed.
     #[error(transparent)]
     Session(#[from] SessionError),
-    /// The Desk the dialer sent was refused by [`adopt`].
-    #[error("peer did not send a valid Desk: {0}")]
-    Desk(#[from] DeskError),
     /// The agreed Desk cannot be laid out on this device.
     #[error("the Desk cannot be laid out: {0}")]
     Layout(#[from] LayoutError),
-    /// The dialer's Desk is not newer than the empty one, or a screen is not the size its owner announced.
+    /// The dialer's Desk was not written by the dialer, or a screen is not the size its owner announced.
     #[error("peer sent a Desk that does not match its Hello")]
     DeskMismatch,
     /// The peer sent a control message other than the one this step expects.
@@ -127,7 +123,7 @@ pub async fn introduce(
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(SETUP_TIMEOUT.as_secs() * 2);
 
 /// Trusts a pinned peer, exchanges `Hello`, refuses an Android TV peer (a Pro feature), agrees
-/// on one Desk (the dialer authors it, the listener validates it with `adopt`), and splits the
+/// on one Desk (the dialer authors it, the listener validates it), and splits the
 /// link. A peer that stalls (say, never sends the Desk) ends it with [`SessionError::TimedOut`]
 /// after twice [`SETUP_TIMEOUT`]. With an embedder's [`Admit`] hook, it runs after `Hello` and
 /// before anything else is decided about the peer (the time limit covers it); a refusal is
@@ -160,8 +156,7 @@ async fn establish_inner(
             return Err(DaemonError::Refused(why));
         }
     }
-    // The Free gate for Android TV. Pro's hub calls `introduce`, not `establish`, so it
-    // is never subject to this check.
+    // An Android TV is not shared a Desk with in this edition.
     if peer.os == Os::Android {
         return Err(DaemonError::NeedsPro);
     }
@@ -181,7 +176,7 @@ async fn establish_inner(
             adopt_incoming(incoming, mine, me, &peer)?
         }
     };
-    let engine = Engine::try_new(mine, &desk, BTreeMap::from([(mine, me.os), (peer.id, peer.os)]))?;
+    let engine = Engine::new((mine, me.os), (peer.id, peer.os), &desk)?;
     let (tx, rx) = link.split().map_err(SessionError::from)?;
     Ok(Session {
         engine,
@@ -210,7 +205,7 @@ fn screen(peer: PeerId, x: i32, w: u32, h: u32) -> DeskScreen {
 
 /// The Desk the dialer proposes: its own screen at x = 0 and the peer's beside it on `side`.
 fn author_desk(mine: PeerId, me: &Me, peer: &Introduced, side: Side) -> Result<Desk, DaemonError> {
-    let out_of_range = |_| LayoutError::OutOfRange("screen".into());
+    let out_of_range = |_| LayoutError::OutOfRange;
     let peer_x = match side {
         Side::Right => i32::try_from(me.width).map_err(out_of_range)?,
         Side::Left => -i32::try_from(peer.width).map_err(out_of_range)?,
@@ -225,29 +220,19 @@ fn author_desk(mine: PeerId, me: &Me, peer: &Introduced, side: Side) -> Result<D
     })
 }
 
-/// The Desk the dialer sent, if it is one this device may adopt: valid, authored by `peer`,
-/// placing only the two of them, each screen the size its owner announced.
+/// The Desk the dialer sent, if it is one this device may adopt: authored by `peer`, placing
+/// only the two of them, each screen the size its owner announced.
 fn adopt_incoming(incoming: Desk, mine: PeerId, me: &Me, peer: &Introduced) -> Result<Desk, DaemonError> {
-    // Nothing has been adopted yet, so any valid Desk from the dialer counts as newer.
-    let empty = Desk {
-        version: 0,
-        author: PeerId([0; 16]),
-        screens: vec![],
-    };
-    // Only this device and the introduced peer may own a screen in the incoming Desk.
-    let adopted =
-        adopt(&empty, incoming, peer.id, |p| *p == mine || *p == peer.id)?.ok_or(DaemonError::DeskMismatch)?;
+    if incoming.author != peer.id {
+        return Err(DaemonError::DeskMismatch);
+    }
+    let (m, p) = desk_pair(&incoming, mine, peer.id)?;
     // Each screen must be the size its owner announced, or the Desk misplaces the edges.
-    let sized = |s: &DeskScreen| {
-        let (w, h) = if s.peer == mine {
-            (me.width, me.height)
-        } else {
-            (peer.width, peer.height)
-        };
-        (s.w, s.h) == (w, h) && (1..=MAX_SCREEN_SIDE).contains(&s.w) && (1..=MAX_SCREEN_SIDE).contains(&s.h)
+    let sized = |r: Rect, (w, h): (u32, u32)| {
+        (r.w, r.h) == (w, h) && (1..=MAX_SCREEN_SIDE).contains(&w) && (1..=MAX_SCREEN_SIDE).contains(&h)
     };
-    if adopted.screens.iter().all(sized) {
-        Ok(adopted)
+    if sized(m, (me.width, me.height)) && sized(p, (peer.width, peer.height)) {
+        Ok(incoming)
     } else {
         Err(DaemonError::DeskMismatch)
     }
@@ -256,7 +241,6 @@ fn adopt_incoming(incoming: Desk, mine: PeerId, me: &Me, peer: &Introduced) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overdesk_core::DeskError;
 
     const MINE: PeerId = PeerId([1; 16]);
     const THEIRS: PeerId = PeerId([2; 16]);
@@ -297,7 +281,7 @@ mod tests {
         let mut huge = me();
         huge.width = u32::MAX;
         let err = author_desk(MINE, &huge, &peer(), Side::Right).unwrap_err();
-        assert!(matches!(err, DaemonError::Layout(LayoutError::OutOfRange(_))), "{err}");
+        assert!(matches!(err, DaemonError::Layout(LayoutError::OutOfRange)), "{err}");
     }
 
     #[test]
@@ -321,17 +305,14 @@ mod tests {
         let adopt = |d| adopt_incoming(d, MINE, &me(), &peer());
         assert!(adopt(desk(THEIRS, 1920)).is_ok());
         assert!(matches!(adopt(desk(THEIRS, 1000)), Err(DaemonError::DeskMismatch)));
-        assert!(matches!(
-            adopt(desk(MINE, 1920)),
-            Err(DaemonError::Desk(DeskError::NotAuthor))
-        ));
+        assert!(matches!(adopt(desk(MINE, 1920)), Err(DaemonError::DeskMismatch)));
         let stranger = Desk {
             screens: vec![screen(PeerId([9; 16]), 0, 1920, 1080), screen(MINE, 1920, 1440, 900)],
             ..desk(THEIRS, 1920)
         };
         assert!(matches!(
             adopt(stranger),
-            Err(DaemonError::Desk(DeskError::UnknownPeer(_)))
+            Err(DaemonError::Layout(LayoutError::NotThisPair))
         ));
     }
 }

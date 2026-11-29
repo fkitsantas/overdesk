@@ -1,101 +1,54 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Platform-free Overdesk logic: screen layout, cursor handoff, held-key tracking.
+//! Platform-free Overdesk logic: the layout of this computer's screen and its one peer's,
+//! cursor handoff between them, held-key tracking.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 pub mod engine;
 
 pub use overdesk_proto::{Desk, DeskScreen, Os, PeerId, Rect};
 
-/// A named screen placed in the shared logical plane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Screen {
-    /// Name, unique within a [`Layout`].
-    pub name: String,
-    /// Position and size in global logical coordinates.
-    pub rect: Rect,
-}
-
-/// Why a set of screens does not form a valid [`Layout`]. Variants carry screen names.
+/// Why a Desk is not a valid pair of screens: this computer's and its peer's.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LayoutError {
-    /// The layout has no screens.
-    Empty,
-    /// The named screen has zero width or height.
-    ZeroSize(String),
-    /// The named screen's size or far edge does not fit in `i32` coordinates.
-    OutOfRange(String),
-    /// Two screens share this name.
-    DuplicateName(String),
-    /// The two named screens overlap; the first comes earlier in the list.
-    Overlap(String, String),
-    /// The Desk has no screen for this device (reported by `Engine::set_desk`).
-    Unplaced,
-    /// Two screens of the Desk belong to the same peer; the payload names the later one.
-    /// A device has one screen, so the document is ambiguous about where its cursor is.
-    DuplicatePeer(String),
+    /// A screen has zero width or height.
+    ZeroSize,
+    /// A screen's size or far edge does not fit in `i32` coordinates.
+    OutOfRange,
+    /// The two screens overlap.
+    Overlap,
+    /// The Desk is not exactly one screen for this computer and one for its peer.
+    NotThisPair,
 }
 
-/// A plain sentence for a person, naming the screens involved.
+/// A plain sentence for a person.
 impl std::fmt::Display for LayoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("the layout has no screens"),
-            Self::ZeroSize(n) => write!(f, "the screen \"{n}\" has no width or height"),
-            Self::OutOfRange(n) => write!(f, "the screen \"{n}\" is too large"),
-            Self::DuplicateName(n) => write!(f, "two screens are both named \"{n}\""),
-            Self::Overlap(a, b) => write!(f, "the screens \"{a}\" and \"{b}\" overlap"),
-            Self::Unplaced => f.write_str("this computer has no screen in the layout"),
-            Self::DuplicatePeer(n) => write!(f, "the computer of the screen \"{n}\" appears twice in the layout"),
-        }
+        f.write_str(match self {
+            Self::ZeroSize => "a screen has no width or height",
+            Self::OutOfRange => "a screen is too large",
+            Self::Overlap => "the two screens overlap",
+            Self::NotThisPair => "the layout is not this computer and the other one",
+        })
     }
 }
 
 impl std::error::Error for LayoutError {}
 
-/// A validated arrangement of screens: non-empty, uniquely named, non-zero sized,
-/// non-overlapping, and with every coordinate representable as `i32`.
-#[derive(Debug, Clone)]
-pub struct Layout {
-    /// Screens in input order; their index is the screen id.
-    screens: Vec<Screen>,
-}
-
-impl Layout {
-    /// Validates `screens` and builds a layout, reporting the first violation found.
-    /// The overlap check is O(n²); callers bound `n` for untrusted input (see [`MAX_SCREENS`]).
-    pub fn new(screens: Vec<Screen>) -> Result<Self, LayoutError> {
-        if screens.is_empty() {
-            return Err(LayoutError::Empty);
-        }
-        for (i, a) in screens.iter().enumerate() {
-            if a.rect.w == 0 || a.rect.h == 0 {
-                return Err(LayoutError::ZeroSize(a.name.clone()));
-            }
-            // Bounding size and far edges keeps every global and local coordinate within i32.
-            let too_big = a.rect.w > i32::MAX as u32 || a.rect.h > i32::MAX as u32;
-            if too_big || a.rect.right() > i32::MAX as i64 || a.rect.bottom() > i32::MAX as i64 {
-                return Err(LayoutError::OutOfRange(a.name.clone()));
-            }
-            for b in &screens[..i] {
-                if b.name == a.name {
-                    return Err(LayoutError::DuplicateName(a.name.clone()));
-                }
-                if b.rect.overlaps(&a.rect) {
-                    return Err(LayoutError::Overlap(b.name.clone(), a.name.clone()));
-                }
-            }
-        }
-        Ok(Self { screens })
-    }
-
-    /// Index of the screen containing the global point `p`, if any.
-    fn find(&self, p: (i64, i64)) -> Option<usize> {
-        self.screens.iter().position(|s| s.rect.contains(p))
-    }
-
-    /// Screens in their original order, indexed by screen id.
-    pub fn screens(&self) -> &[Screen] {
-        &self.screens
+/// The screens of `desk` as `(this computer's, the peer's)`, in Desk coordinates.
+///
+/// # Errors
+/// [`LayoutError::NotThisPair`] unless `desk` has exactly one screen for `me` and one for `peer`.
+pub fn desk_pair(desk: &Desk, me: PeerId, peer: PeerId) -> Result<(Rect, Rect), LayoutError> {
+    let rect = |s: &DeskScreen| Rect {
+        x: s.x,
+        y: s.y,
+        w: s.w,
+        h: s.h,
+    };
+    match desk.screens.as_slice() {
+        [a, b] if a.peer == me && b.peer == peer => Ok((rect(a), rect(b))),
+        [a, b] if b.peer == me && a.peer == peer => Ok((rect(b), rect(a))),
+        _ => Err(LayoutError::NotThisPair),
     }
 }
 
@@ -172,231 +125,132 @@ pub fn exit_push(monitors: &[Rect], size: (u32, u32), pos: (i32, i32), delta: (i
     (along(true), along(false))
 }
 
-/// Result of a relative cursor move. Coordinates are local to `screen` / `to`.
+/// Result of a relative cursor move. Coordinates are local to the screen that now holds the cursor.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Move {
-    /// The cursor stayed on `screen`, possibly clamped against an edge with no neighbour.
+    /// The cursor stayed on its screen, possibly clamped against an edge with no neighbour.
     Within {
-        /// Index of the screen that still holds the cursor.
-        screen: usize,
-        /// New x, local to `screen`.
+        /// New x.
         x: i32,
-        /// New y, local to `screen`.
+        /// New y.
         y: i32,
     },
-    /// The cursor crossed an edge from screen `from` onto screen `to`.
+    /// The cursor crossed an edge onto the other screen.
     Switched {
-        /// Index of the screen the cursor left.
-        from: usize,
-        /// Index of the screen the cursor entered.
-        to: usize,
-        /// Entry x, local to `to`.
+        /// Entry x.
         x: i32,
-        /// Entry y, local to `to`.
+        /// Entry y.
         y: i32,
     },
 }
 
-/// Tracks which screen owns the cursor, driven by relative mouse deltas.
-#[derive(Debug)]
+/// Tracks which of the two screens holds the cursor, driven by relative mouse deltas.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Switcher {
-    /// Screens the cursor can move across.
-    layout: Layout,
-    /// Index of the screen that holds the cursor.
-    active: usize,
-    /// Cursor position in global logical coordinates; always inside `active`.
+    /// This computer's screen.
+    mine: Rect,
+    /// The peer's screen.
+    theirs: Rect,
+    /// Whether the cursor is on the peer's screen.
+    on_peer: bool,
+    /// Cursor position in global logical coordinates; always inside the screen that holds it.
     pos: (i32, i32),
 }
 
 impl Switcher {
-    /// Starts at the center of screen `start`; `None` if no such screen.
-    pub fn new(layout: Layout, start: usize) -> Option<Self> {
-        let r = layout.screens.get(start)?.rect;
-        let pos = (r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32);
-        Some(Self {
-            layout,
-            active: start,
+    /// Starts at the center of `mine`.
+    ///
+    /// # Errors
+    /// A [`LayoutError`] if a screen has no size or does not fit `i32` coordinates, or they overlap.
+    pub fn new(mine: Rect, theirs: Rect) -> Result<Self, LayoutError> {
+        for r in [&mine, &theirs] {
+            if r.w == 0 || r.h == 0 {
+                return Err(LayoutError::ZeroSize);
+            }
+            // Bounding size and far edges keeps every global and local coordinate within i32.
+            let too_big = r.w > i32::MAX as u32 || r.h > i32::MAX as u32;
+            if too_big || r.right() > i32::MAX as i64 || r.bottom() > i32::MAX as i64 {
+                return Err(LayoutError::OutOfRange);
+            }
+        }
+        if mine.overlaps(&theirs) {
+            return Err(LayoutError::Overlap);
+        }
+        let pos = (mine.x + (mine.w / 2) as i32, mine.y + (mine.h / 2) as i32);
+        Ok(Self {
+            mine,
+            theirs,
+            on_peer: false,
             pos,
         })
     }
 
-    /// The layout the cursor moves across.
-    pub fn layout(&self) -> &Layout {
-        &self.layout
+    /// This computer's screen.
+    pub fn mine(&self) -> Rect {
+        self.mine
     }
 
-    /// Re-syncs to where the OS says the cursor is (`x`, `y` local to `screen`), clamped.
-    /// Panics if `screen` is not an index into the layout.
-    pub fn set_local(&mut self, screen: usize, x: i32, y: i32) {
-        let r = self.layout.screens[screen].rect;
+    /// Re-syncs to where the OS says the cursor is (`x`, `y` local to this computer's screen), clamped.
+    pub fn set_mine(&mut self, x: i32, y: i32) {
+        let r = self.mine;
         let p = r.clamp((r.x as i64 + x as i64, r.y as i64 + y as i64));
-        self.active = screen;
+        self.on_peer = false;
         self.pos = (p.0 as i32, p.1 as i32);
     }
 
-    /// `(screen, x, y)` with `x`, `y` local to that screen.
-    pub fn local(&self) -> (usize, i32, i32) {
-        let r = self.layout.screens[self.active].rect;
-        (self.active, self.pos.0 - r.x, self.pos.1 - r.y)
+    /// The cursor position, local to the screen that holds it.
+    pub fn local(&self) -> (i32, i32) {
+        let r = if self.on_peer { self.theirs } else { self.mine };
+        (self.pos.0 - r.x, self.pos.1 - r.y)
     }
 
     /// Moves the cursor by a relative delta in logical pixels. Crossing an edge that
-    /// touches another screen switches to it; an edge with no neighbour clamps the cursor.
+    /// touches the other screen switches to it; an edge with no neighbour clamps the cursor.
     pub fn move_by(&mut self, dx: i32, dy: i32) -> Move {
-        let from = self.active;
+        let (cur, other) = if self.on_peer {
+            (self.theirs, self.mine)
+        } else {
+            (self.mine, self.theirs)
+        };
         let target = (self.pos.0 as i64 + dx as i64, self.pos.1 as i64 + dy as i64);
-        let cur = self.layout.screens[from].rect;
         if cur.contains(target) {
-            return self.settle(target, |screen, x, y| Move::Within { screen, x, y });
+            return self.settle(target, false);
         }
         let edge = cur.clamp(target);
         // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
         let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
-        // Straight exit with exactly one screen along that edge: map the position along
-        // the edge proportionally, so screens of different sizes have no dead zones.
-        if (sx == 0) != (sy == 0) {
-            let mut along = self
-                .layout
-                .screens
-                .iter()
-                .enumerate()
-                .filter(|(i, s)| *i != from && touches(&cur, &s.rect, sx, sy));
-            // Taking two items tells "exactly one neighbour" apart from "several".
-            if let (Some((to, n)), None) = (along.next(), along.next()) {
-                let n = n.rect;
-                let landing = if sx != 0 {
-                    let y = n.y as i64 + (edge.1 - cur.y as i64) * n.h as i64 / cur.h as i64;
-                    (target.0.clamp(n.x as i64, n.right() - 1), y)
-                } else {
-                    let x = n.x as i64 + (edge.0 - cur.x as i64) * n.w as i64 / cur.w as i64;
-                    (x, target.1.clamp(n.y as i64, n.bottom() - 1))
-                };
-                self.active = to;
-                return self.settle(landing, |to, x, y| Move::Switched { from, to, x, y });
-            }
+        // Straight exit across a shared edge: map the position along the edge
+        // proportionally, so screens of different sizes have no dead zones.
+        if (sx == 0) != (sy == 0) && touches(&cur, &other, sx, sy) {
+            let landing = if sx != 0 {
+                let y = other.y as i64 + (edge.1 - cur.y as i64) * other.h as i64 / cur.h as i64;
+                (target.0.clamp(other.x as i64, other.right() - 1), y)
+            } else {
+                let x = other.x as i64 + (edge.0 - cur.x as i64) * other.w as i64 / cur.w as i64;
+                (x, target.1.clamp(other.y as i64, other.bottom() - 1))
+            };
+            return self.settle(landing, true);
         }
         // Otherwise probe the pixel just past the edge; for corner exits try each axis alone.
         for (px, py) in [(sx, sy), (sx, 0), (0, sy)] {
-            if (px, py) == (0, 0) {
-                continue;
-            }
-            if let Some(to) = self.layout.find((edge.0 + px, edge.1 + py)) {
-                self.active = to;
-                let landing = self.layout.screens[to].rect.clamp(target);
-                return self.settle(landing, |to, x, y| Move::Switched { from, to, x, y });
+            if (px, py) != (0, 0) && other.contains((edge.0 + px, edge.1 + py)) {
+                return self.settle(other.clamp(target), true);
             }
         }
-        self.settle(edge, |screen, x, y| Move::Within { screen, x, y })
+        self.settle(edge, false)
     }
 
-    /// Stores `p` (already inside the active screen) and reports it in local coordinates.
-    fn settle(&mut self, p: (i64, i64), make: impl FnOnce(usize, i32, i32) -> Move) -> Move {
+    /// Stores `p` (inside the screen the cursor ends on) and reports it in local coordinates;
+    /// `switch` moves the cursor to the other screen first.
+    fn settle(&mut self, p: (i64, i64), switch: bool) -> Move {
+        self.on_peer ^= switch;
         self.pos = (p.0 as i32, p.1 as i32);
-        let r = self.layout.screens[self.active].rect;
-        make(self.active, self.pos.0 - r.x, self.pos.1 - r.y)
-    }
-}
-
-/// Builds the validated layout a Desk document describes: a valid [`Layout`] in which each
-/// peer owns at most one screen.
-///
-/// # Errors
-/// Any [`Layout::new`] error, or [`LayoutError::DuplicatePeer`].
-pub fn desk_layout(desk: &Desk) -> Result<Layout, LayoutError> {
-    for (i, s) in desk.screens.iter().enumerate() {
-        if desk.screens[..i].iter().any(|b| b.peer == s.peer) {
-            return Err(LayoutError::DuplicatePeer(s.name.clone()));
+        let (x, y) = self.local();
+        if switch {
+            Move::Switched { x, y }
+        } else {
+            Move::Within { x, y }
         }
-    }
-    Layout::new(
-        desk.screens
-            .iter()
-            .map(|d| Screen {
-                name: d.name.clone(),
-                rect: Rect {
-                    x: d.x,
-                    y: d.y,
-                    w: d.w,
-                    h: d.h,
-                },
-            })
-            .collect(),
-    )
-}
-
-/// More screens than any real desk; bounds the O(n²) overlap check on peer input.
-pub const MAX_SCREENS: usize = overdesk_proto::MAX_DESK_SCREENS;
-/// Honest peers bump the version by one per edit, so a bigger jump is hostile or
-/// broken; it would otherwise let one peer saturate the version and lock out edits.
-pub(crate) const MAX_VERSION_JUMP: u64 = 1 << 20;
-
-/// Why a received Desk document was refused by [`adopt`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum DeskError {
-    /// The screens do not form a valid [`Layout`].
-    Layout(LayoutError),
-    /// The document's `author` is not the authenticated peer that sent it.
-    NotAuthor,
-    /// The version moves forward by more than `MAX_VERSION_JUMP` (2^20).
-    VersionJump,
-    /// The document has more than [`MAX_SCREENS`] screens.
-    TooManyScreens,
-    /// A screen belongs to a peer this device has not paired with.
-    UnknownPeer(PeerId),
-}
-
-/// A plain sentence for a person.
-impl std::fmt::Display for DeskError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Layout(e) => write!(f, "{e}"),
-            Self::NotAuthor => f.write_str("it was not written by the computer that sent it"),
-            Self::VersionJump => f.write_str("its version jumps too far ahead"),
-            Self::TooManyScreens => f.write_str("it has too many screens"),
-            Self::UnknownPeer(_) => f.write_str("it places a computer that is not paired"),
-        }
-    }
-}
-
-impl std::error::Error for DeskError {}
-
-/// Decides whether `incoming`, received from the authenticated peer `sender`, replaces
-/// `current`: the higher `(version, author)` wins, and only if it is well-formed.
-/// `known` says whether a peer is this device or one it has paired with.
-/// `Ok(None)` means "keep `current`".
-pub fn adopt(
-    current: &Desk,
-    incoming: Desk,
-    sender: PeerId,
-    known: impl Fn(&PeerId) -> bool,
-) -> Result<Option<Desk>, DeskError> {
-    if incoming.author != sender {
-        return Err(DeskError::NotAuthor);
-    }
-    if (incoming.version, incoming.author) <= (current.version, current.author) {
-        return Ok(None);
-    }
-    // Cannot underflow: passing the check above implies incoming.version >= current.version.
-    if incoming.version - current.version > MAX_VERSION_JUMP {
-        return Err(DeskError::VersionJump);
-    }
-    if incoming.screens.len() > MAX_SCREENS {
-        return Err(DeskError::TooManyScreens);
-    }
-    if let Some(s) = incoming.screens.iter().find(|s| !known(&s.peer)) {
-        return Err(DeskError::UnknownPeer(s.peer));
-    }
-    desk_layout(&incoming).map_err(DeskError::Layout)?;
-    Ok(Some(incoming))
-}
-
-/// A local edit: the new document outranks `current` on every peer.
-pub fn edit(current: &Desk, me: PeerId, screens: Vec<DeskScreen>) -> Desk {
-    // Saturating: a peer-sent u64::MAX version must not make our next edit panic.
-    Desk {
-        version: current.version.saturating_add(1),
-        author: me,
-        screens,
     }
 }
 
@@ -425,147 +279,134 @@ mod tests {
         Rect { x, y, w, h }
     }
 
-    fn screen(name: &str, x: i32, y: i32, w: u32, h: u32) -> Screen {
-        Screen {
-            name: name.into(),
-            rect: r(x, y, w, h),
-        }
+    fn within(x: i32, y: i32) -> Move {
+        Move::Within { x, y }
     }
 
-    /// A move that stayed on `screen`.
-    fn within(screen: usize, x: i32, y: i32) -> Move {
-        Move::Within { screen, x, y }
-    }
-
-    /// A move from screen `from` onto `to`, entering at (`x`, `y`).
-    fn switched(from: usize, to: usize, x: i32, y: i32) -> Move {
-        Move::Switched { from, to, x, y }
+    fn switched(x: i32, y: i32) -> Move {
+        Move::Switched { x, y }
     }
 
     /// Laptop 1920x1080 on the left, 2560x1440 monitor on the right, tops aligned.
-    fn two_screens() -> Layout {
-        Layout::new(vec![
-            screen("laptop", 0, 0, 1920, 1080),
-            screen("desk", 1920, 0, 2560, 1440),
-        ])
-        .unwrap()
+    fn pair() -> Switcher {
+        Switcher::new(r(0, 0, 1920, 1080), r(1920, 0, 2560, 1440)).unwrap()
     }
 
     #[test]
-    fn layout_rejects_invalid() {
-        assert_eq!(Layout::new(vec![]).unwrap_err(), LayoutError::Empty);
-        assert_eq!(
-            Layout::new(vec![screen("a", 0, 0, 0, 10)]).unwrap_err(),
-            LayoutError::ZeroSize("a".into())
-        );
-        assert_eq!(
-            Layout::new(vec![screen("a", 0, 0, 10, 10), screen("a", 10, 0, 10, 10)]).unwrap_err(),
-            LayoutError::DuplicateName("a".into())
-        );
-        assert_eq!(
-            Layout::new(vec![screen("a", 0, 0, 10, 10), screen("b", 9, 9, 10, 10)]).unwrap_err(),
-            LayoutError::Overlap("a".into(), "b".into())
-        );
-        assert_eq!(
-            Layout::new(vec![screen("a", i32::MAX - 5, 0, 10, 10)]).unwrap_err(),
-            LayoutError::OutOfRange("a".into())
-        );
+    fn a_pair_of_screens_must_be_valid() {
+        let ok = r(0, 0, 10, 10);
+        let new = |a, b| Switcher::new(a, b).err();
+        assert_eq!(new(r(0, 0, 0, 10), ok), Some(LayoutError::ZeroSize));
+        assert_eq!(new(ok, r(10, 0, 10, 0)), Some(LayoutError::ZeroSize));
+        assert_eq!(new(ok, r(9, 9, 10, 10)), Some(LayoutError::Overlap));
+        assert_eq!(new(ok, r(i32::MAX - 5, 0, 10, 10)), Some(LayoutError::OutOfRange));
         // right edge fits i32, but width alone does not: local x would overflow.
         assert_eq!(
-            Layout::new(vec![screen("a", -2_000_000_000, 0, 3_000_000_000, 10)]).unwrap_err(),
-            LayoutError::OutOfRange("a".into())
+            new(r(-2_000_000_000, 0, 3_000_000_000, 10), ok),
+            Some(LayoutError::OutOfRange)
         );
+        assert_eq!(new(ok, r(10, 0, 10, 10)), None, "touching edges do not overlap");
     }
 
     #[test]
-    fn switcher_rejects_unknown_start_screen() {
-        assert!(Switcher::new(two_screens(), 2).is_none());
+    fn the_desk_must_be_this_computer_and_its_peer() {
+        const A: PeerId = PeerId([1; 16]);
+        const B: PeerId = PeerId([2; 16]);
+        let screen = |peer, x| DeskScreen {
+            peer,
+            name: String::new(),
+            x,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        let desk = |screens| Desk {
+            version: 1,
+            author: A,
+            screens,
+        };
+        let both = desk(vec![screen(B, 10), screen(A, 0)]);
+        assert_eq!(desk_pair(&both, A, B), Ok((r(0, 0, 10, 10), r(10, 0, 10, 10))));
+        let c = PeerId([3; 16]);
+        for bad in [
+            desk(vec![]),
+            desk(vec![screen(A, 0)]),
+            desk(vec![screen(A, 0), screen(A, 10)]),
+            desk(vec![screen(A, 0), screen(c, 10)]),
+            desk(vec![screen(A, 0), screen(B, 10), screen(c, 20)]),
+        ] {
+            assert_eq!(desk_pair(&bad, A, B), Err(LayoutError::NotThisPair));
+        }
     }
 
     #[test]
-    fn touching_edges_do_not_overlap() {
-        assert!(Layout::new(vec![screen("a", 0, 0, 10, 10), screen("b", 10, 0, 10, 10)]).is_ok());
-    }
-
-    #[test]
-    fn starts_at_center_of_start_screen() {
-        let mut s = Switcher::new(two_screens(), 1).unwrap();
-        assert_eq!(s.move_by(0, 0), within(1, 1280, 720));
+    fn starts_at_center_of_this_screen() {
+        assert_eq!(pair().move_by(0, 0), within(960, 540));
     }
 
     #[test]
     fn moving_inside_screen_stays() {
-        let mut s = Switcher::new(two_screens(), 0).unwrap();
-        assert_eq!(s.move_by(10, -20), within(0, 970, 520));
+        assert_eq!(pair().move_by(10, -20), within(970, 520));
     }
 
     #[test]
     fn crossing_right_edge_switches_with_local_entry_point() {
-        let mut s = Switcher::new(two_screens(), 0).unwrap();
+        let mut s = pair();
         s.move_by(959, 0); // x = 1919, last laptop column
-        assert_eq!(s.move_by(1, 0), switched(0, 1, 0, 720));
-        assert_eq!(s.local().0, 1);
+        assert_eq!(s.move_by(1, 0), switched(0, 720));
+        assert_eq!(s.local(), (0, 720));
     }
 
     #[test]
     fn fast_flick_past_neighbour_lands_on_its_far_edge() {
-        let mut s = Switcher::new(two_screens(), 0).unwrap();
-        assert_eq!(s.move_by(100_000, 0), switched(0, 1, 2559, 720));
+        assert_eq!(pair().move_by(100_000, 0), switched(2559, 720));
     }
 
     #[test]
     fn edge_without_neighbour_clamps() {
-        let mut s = Switcher::new(two_screens(), 0).unwrap();
-        assert_eq!(s.move_by(-5000, -5000), within(0, 0, 0));
+        assert_eq!(pair().move_by(-5000, -5000), within(0, 0));
     }
 
     #[test]
-    fn single_neighbour_maps_the_edge_proportionally() {
-        // Desk is 1440 tall, laptop 1080: the whole left edge of the desk leads onto the
-        // laptop, scaled, instead of a dead zone below y = 1080.
-        let mut s = Switcher::new(two_screens(), 1).unwrap();
-        s.move_by(0, 600); // desk y = 1320
-        assert_eq!(s.move_by(-5000, 0), switched(1, 0, 0, 990));
+    fn the_edge_maps_proportionally() {
+        // The peer is 1440 tall, this laptop 1080: the whole left edge of the peer leads onto
+        // the laptop, scaled, instead of a dead zone below y = 1080.
+        let mut s = pair();
+        s.move_by(1000, 0); // onto the peer
+        s.move_by(0, 600); // peer y = 1320
+        assert_eq!(s.move_by(-5000, 0), switched(0, 990));
     }
 
     #[test]
     fn tall_mac_beside_short_pc_has_no_dead_zone() {
-        let layout = Layout::new(vec![screen("mac", 0, 0, 3840, 2160), screen("pc", 3840, 0, 1920, 1080)]).unwrap();
-        let mut s = Switcher::new(layout, 0).unwrap();
-        s.set_local(0, 3839, 1959);
-        assert_eq!(s.move_by(5, 0), switched(0, 1, 4, 979));
-        assert_eq!(s.move_by(-6, 0), switched(1, 0, 3838, 1958));
+        let mut s = Switcher::new(r(0, 0, 3840, 2160), r(3840, 0, 1920, 1080)).unwrap();
+        s.set_mine(3839, 1959);
+        assert_eq!(s.move_by(5, 0), switched(4, 979));
+        assert_eq!(s.move_by(-6, 0), switched(3838, 1958));
     }
 
     #[test]
-    fn several_neighbours_on_one_edge_keep_absolute_positions() {
-        // Two monitors stacked to the right: each keeps its own band.
-        let layout = Layout::new(vec![
-            screen("a", 0, 0, 100, 200),
-            screen("top", 100, 0, 100, 100),
-            screen("bottom", 100, 100, 100, 100),
-        ])
-        .unwrap();
-        let mut s = Switcher::new(layout, 0).unwrap();
-        s.set_local(0, 99, 150);
-        assert_eq!(s.move_by(1, 0), switched(0, 2, 0, 50));
+    fn the_peer_may_sit_above_or_below() {
+        let mut s = Switcher::new(r(0, 0, 100, 100), r(0, 100, 200, 200)).unwrap();
+        s.set_mine(50, 99);
+        assert_eq!(s.move_by(0, 1), switched(100, 0), "x maps 50 of 100 onto 200");
+        assert_eq!(s.move_by(0, -1), switched(50, 99));
     }
 
     #[test]
     fn round_trip_returns_to_original_screen() {
-        let mut s = Switcher::new(two_screens(), 0).unwrap();
+        let mut s = pair();
         s.move_by(960, 0);
-        assert_eq!(s.move_by(-1, 0), switched(1, 0, 1919, 540));
+        assert_eq!(s.move_by(-1, 0), switched(1919, 540));
     }
 
     #[test]
     fn diagonal_corner_exit_still_switches() {
-        // Screen b sits to the right of a; leaving a's top-right corner diagonally
-        // up-right has nothing above, but b is to the right.
-        let layout = Layout::new(vec![screen("a", 0, 0, 100, 100), screen("b", 100, 0, 100, 100)]).unwrap();
-        let mut s = Switcher::new(layout, 0).unwrap();
+        // The peer sits to the right; leaving the top-right corner diagonally
+        // up-right has nothing above, but the peer is to the right.
+        let mut s = Switcher::new(r(0, 0, 100, 100), r(100, 0, 100, 100)).unwrap();
         s.move_by(49, -50); // (99, 0) top-right pixel
-        assert_eq!(s.move_by(5, -5), switched(0, 1, 4, 0));
+        assert_eq!(s.move_by(5, -5), switched(4, 0));
     }
 
     const L_CTRL: u32 = 0xE0;
@@ -599,53 +440,6 @@ mod tests {
         assert_eq!(remap_key(KEY_C, Os::MacOs, Os::Windows), KEY_C);
     }
 
-    fn desk(version: u64, author: u8, screens: Vec<DeskScreen>) -> Desk {
-        Desk {
-            version,
-            author: PeerId([author; 16]),
-            screens,
-        }
-    }
-
-    /// Adopts as if the document's own author sent it and every peer is known.
-    fn take(cur: &Desk, incoming: Desk) -> Result<Option<Desk>, DeskError> {
-        let sender = incoming.author;
-        adopt(cur, incoming, sender, |_| true)
-    }
-
-    /// A 100x100 screen owned by a peer derived from the screen's name, so names are distinct peers.
-    fn ds(name: &str, x: i32) -> DeskScreen {
-        DeskScreen {
-            peer: PeerId([name.as_bytes()[0]; 16]),
-            name: name.into(),
-            x,
-            y: 0,
-            w: 100,
-            h: 100,
-        }
-    }
-
-    #[test]
-    fn newer_desk_wins_older_is_ignored() {
-        let cur = desk(5, 1, vec![ds("a", 0)]);
-        let newer = desk(6, 0, vec![ds("a", 0), ds("b", 100)]);
-        assert_eq!(take(&cur, newer.clone()), Ok(Some(newer)));
-        assert_eq!(take(&cur, desk(4, 9, vec![ds("a", 0)])), Ok(None));
-        assert_eq!(take(&cur, cur.clone()), Ok(None), "same document");
-    }
-
-    #[test]
-    fn two_screens_for_one_peer_are_refused() {
-        let mut twin = ds("b", 100);
-        twin.peer = ds("a", 0).peer;
-        let d = desk(1, 1, vec![ds("a", 0), twin]);
-        assert_eq!(desk_layout(&d).unwrap_err(), LayoutError::DuplicatePeer("b".into()));
-        assert_eq!(
-            take(&desk(0, 1, vec![]), d),
-            Err(DeskError::Layout(LayoutError::DuplicatePeer("b".into())))
-        );
-    }
-
     #[test]
     fn snapping_survives_extreme_coordinates() {
         let m = [r(0, 0, 10, 10), r(20, 0, 10, 10)];
@@ -671,78 +465,6 @@ mod tests {
         // A small monitor in a box wider than i32::MAX: the carry must not wrap negative.
         let m = [r(0, 0, 10, 10)];
         assert_eq!(exit_push(&m, (u32::MAX, 10), (9, 5), (1, 0)).0, i32::MAX);
-    }
-
-    #[test]
-    fn equal_versions_break_ties_by_author() {
-        let cur = desk(5, 1, vec![ds("a", 0)]);
-        let higher = desk(5, 2, vec![ds("b", 0)]);
-        assert_eq!(take(&cur, higher.clone()), Ok(Some(higher)));
-        assert_eq!(take(&cur, desk(5, 0, vec![ds("c", 0)])), Ok(None));
-    }
-
-    #[test]
-    fn newer_but_invalid_desk_is_rejected() {
-        let cur = desk(1, 1, vec![ds("a", 0)]);
-        let overlapping = desk(9, 1, vec![ds("a", 0), ds("b", 50)]);
-        assert_eq!(
-            take(&cur, overlapping),
-            Err(DeskError::Layout(LayoutError::Overlap("a".into(), "b".into())))
-        );
-    }
-
-    #[test]
-    fn local_edit_outranks_current_everywhere() {
-        let cur = desk(7, 200, vec![ds("a", 0)]);
-        let mine = edit(&cur, PeerId([1; 16]), vec![ds("a", 0), ds("b", 100)]);
-        assert_eq!((mine.version, mine.author), (8, PeerId([1; 16])));
-        assert_eq!(take(&cur, mine.clone()), Ok(Some(mine)));
-        let maxed = desk(u64::MAX, 0, vec![ds("a", 0)]);
-        assert_eq!(edit(&maxed, PeerId([1; 16]), vec![]).version, u64::MAX);
-    }
-
-    #[test]
-    fn desk_must_come_from_its_author() {
-        let cur = desk(1, 1, vec![ds("a", 0)]);
-        let forged = desk(2, 9, vec![ds("a", 0)]);
-        assert_eq!(
-            adopt(&cur, forged, PeerId([3; 16]), |_| true),
-            Err(DeskError::NotAuthor)
-        );
-    }
-
-    #[test]
-    fn huge_version_jump_is_rejected() {
-        let cur = desk(10, 1, vec![ds("a", 0)]);
-        assert_eq!(
-            take(&cur, desk(u64::MAX, 2, vec![ds("a", 0)])),
-            Err(DeskError::VersionJump)
-        );
-        assert!(
-            take(&cur, desk(10 + MAX_VERSION_JUMP, 2, vec![ds("a", 0)]))
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn too_many_screens_is_rejected_before_layout_check() {
-        let cur = desk(1, 1, vec![ds("a", 0)]);
-        let screens = (0..=MAX_SCREENS as i32).map(|i| ds(&i.to_string(), i * 100)).collect();
-        assert_eq!(take(&cur, desk(2, 1, screens)), Err(DeskError::TooManyScreens));
-    }
-
-    #[test]
-    fn screens_of_unknown_peers_are_rejected() {
-        let cur = desk(1, 1, vec![ds("a", 0)]);
-        let mut stranger = ds("b", 100);
-        stranger.peer = PeerId([0xEE; 16]);
-        let incoming = desk(2, 1, vec![ds("a", 0), stranger]);
-        let known = |p: &PeerId| *p != PeerId([0xEE; 16]);
-        assert_eq!(
-            adopt(&cur, incoming, PeerId([1; 16]), known),
-            Err(DeskError::UnknownPeer(PeerId([0xEE; 16])))
-        );
     }
 
     /// Laptop 1440x900 low-left beside a 1920x1080 display: box 3360x1080, hole top-left.

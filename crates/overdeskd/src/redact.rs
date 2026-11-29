@@ -31,10 +31,7 @@ pub(crate) fn redact_event(event: &Event) -> Event {
             code: 0,
             pressed: *pressed,
         },
-        Event::Peer { from, msg } => Event::Peer {
-            from: *from,
-            msg: redact_control(msg),
-        },
+        Event::Peer(msg) => Event::Peer(redact_control(msg)),
         other => other.clone(),
     }
 }
@@ -42,10 +39,7 @@ pub(crate) fn redact_event(event: &Event) -> Event {
 /// `action` with what the user typed or copied hidden, safe to print (see `redact_event`).
 pub fn redact_action(action: &Action) -> Action {
     match action {
-        Action::Send { to, msg } => Action::Send {
-            to: *to,
-            msg: redact_control(msg),
-        },
+        Action::Send(msg) => Action::Send(redact_control(msg)),
         Action::InjectKey { pressed, .. } => Action::InjectKey {
             code: 0,
             pressed: *pressed,
@@ -58,25 +52,17 @@ pub fn redact_action(action: &Action) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overdesk_proto::PeerId;
 
     #[test]
     fn debug_output_hides_what_was_typed_or_copied() {
         let secret = "hunter2";
-        let peer = PeerId([1; 16]);
         let shown = format!(
             "{:?}{:?}{:?}{:?}{:?}{:?}",
-            redact_event(&Event::Peer {
-                from: peer,
-                msg: Control::Clipboard { text: secret.into() }
-            }),
-            redact_event(&Event::Peer {
-                from: peer,
-                msg: Control::KeyText {
-                    code: 4242,
-                    text: secret.into()
-                }
-            }),
+            redact_event(&Event::Peer(Control::Clipboard { text: secret.into() })),
+            redact_event(&Event::Peer(Control::KeyText {
+                code: 4242,
+                text: secret.into()
+            })),
             redact_event(&Event::LocalKey {
                 code: 4242,
                 pressed: true
@@ -86,13 +72,10 @@ mod tests {
                 code: 4242,
                 pressed: true
             }),
-            redact_action(&Action::Send {
-                to: peer,
-                msg: Control::Key {
-                    code: 4242,
-                    pressed: true
-                }
-            }),
+            redact_action(&Action::Send(Control::Key {
+                code: 4242,
+                pressed: true
+            })),
         );
         assert!(!shown.contains(secret) && !shown.contains("4242"), "{shown}");
         assert!(shown.contains("pressed: true"), "{shown}");

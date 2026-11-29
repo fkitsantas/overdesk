@@ -51,7 +51,7 @@ Written at the time of the hand test above; what still holds and what has change
   monitors are passed to the engine (`Platform::monitors`), so uneven layouts have no dead
   zones. The display size and monitors are re-read at the start of every session, not while
   one is running: plugging in a monitor mid-session shows up at the next connection.
-- One session at a time (Free tier: 2 connected at once). Pro runs one per peer.
+- One session at a time.
 - The run above was against a headless peer on the same Mac. Mac to Mac has since been
   hand-tested; Windows, Linux and the BSDs are built and tested in software and wait for the
   real-hardware checks in [HAND-TESTS.md](../HAND-TESTS.md).

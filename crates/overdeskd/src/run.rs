@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use overdesk_core::engine::{Action, Engine, Event, Mode};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, NetError};
 use overdesk_platform::input::Captured;
-use overdesk_proto::{Control, PeerId};
+use overdesk_proto::Control;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 use tokio::sync::oneshot;
 
@@ -60,20 +60,20 @@ pub async fn run(
 /// If the queue is full, reading waits for room: the peer is throttled by QUIC flow control, and
 /// the session does not end. A stall ends the link only through [`SEND_TIMEOUT`] (the peer does
 /// the same on its side), so two peers stuck on each other cannot wait for ever.
-async fn read_control(mut rx: LinkRx, peer: PeerId, events: Sender<Event>, why: oneshot::Sender<Ended>) {
+async fn read_control(mut rx: LinkRx, events: Sender<Event>, why: oneshot::Sender<Ended>) {
     let mut why = Some(why);
     loop {
         let event = match rx.recv_control().await {
-            Ok(msg) => Event::Peer { from: peer, msg },
+            Ok(msg) => Event::Peer(msg),
             Err(e) => {
                 if let Some(why) = why.take() {
                     let _ = why.send(ended_by(&e));
                 }
-                Event::PeerLost(peer)
+                Event::PeerLost
             }
         };
         // After a loss there is nothing more to read; the engine needs `PeerLost` only once.
-        let lost = matches!(event, Event::PeerLost(_));
+        let lost = event == Event::PeerLost;
         if events.send(event).await.is_err() || lost {
             break;
         }
@@ -157,8 +157,7 @@ async fn perform<P: Platform + Sync>(
     let mut link_down = None;
     while let Some(action) = actions.pop_front() {
         match action {
-            // shortcut: one peer per session (Free tier: 2 devices); route by `to` for Pro.
-            Action::Send { msg, .. } => {
+            Action::Send(msg) => {
                 let send = tx.send_control_timeout(&msg, SEND_TIMEOUT);
                 tokio::pin!(send);
                 let sent = loop {
@@ -188,7 +187,7 @@ async fn perform<P: Platform + Sync>(
                     link_down.get_or_insert(ended_by(&e));
                 }
             }
-            Action::SendMotion { motion, .. } => {
+            Action::SendMotion(motion) => {
                 // Motion travels as datagrams and is best-effort: the next sample supersedes a lost one.
                 let _ = tx.send_motion(&motion);
             }
@@ -204,19 +203,13 @@ async fn perform<P: Platform + Sync>(
 fn intercept(event: Event, pump: &mut ClipboardPump) -> Option<Event> {
     match event {
         // The engine has no use for clipboard text, so it is handled here.
-        Event::Peer {
-            msg: Control::Clipboard { text },
-            ..
-        } => {
+        Event::Peer(Control::Clipboard { text }) => {
             pump.received(text);
             None
         }
         // Image and file offers are Pro-only: Free neither answers nor forwards them, and
         // ignoring them keeps the link and the session intact.
-        Event::Peer {
-            msg: Control::ClipOffer { .. } | Control::ClipGet { .. } | Control::ClipCancel { .. },
-            ..
-        } => None,
+        Event::Peer(Control::ClipOffer { .. } | Control::ClipGet { .. } | Control::ClipCancel { .. }) => None,
         event => Some(event),
     }
 }
@@ -248,8 +241,6 @@ struct Sources {
     motion_open: bool,
     /// The peer's control messages, queued by [`read_control`].
     queue: Receiver<Event>,
-    /// The peer, who sent them.
-    peer: PeerId,
 }
 
 impl Sources {
@@ -283,7 +274,7 @@ impl Sources {
                 }
             },
             m = self.motion.recv(), if self.motion_open => match m {
-                Ok(motion) => Step::Event(Event::PeerMotion { from: self.peer, motion }),
+                Ok(motion) => Step::Event(Event::PeerMotion(motion)),
                 Err(NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten) => {
                     self.motion_open = false;
                     Step::Skip
@@ -314,11 +305,7 @@ pub async fn run_with(
     mut on_notice: impl FnMut(String) + Send,
 ) -> Ended {
     let Session {
-        mut engine,
-        mut tx,
-        rx,
-        peer,
-        ..
+        mut engine, mut tx, rx, ..
     } = session;
     let platform = Arc::new(platform);
     let _cleanup = Cleanup(platform.clone());
@@ -349,9 +336,8 @@ pub async fn run_with(
         motion: rx.motion(),
         motion_open: true,
         queue,
-        peer,
     };
-    let _reader = AbortOnDrop(tokio::spawn(read_control(rx, peer, events, why)));
+    let _reader = AbortOnDrop(tokio::spawn(read_control(rx, events, why)));
     let mut clip = ClipboardPump::start(platform.clone()).await;
     let epoch = Instant::now();
     let debug = std::env::var_os("OVERDESK_DEBUG").is_some();
@@ -363,10 +349,7 @@ pub async fn run_with(
             Step::Event(event) => event,
             Step::Reading(now) => {
                 if let Some(text) = clip.on_reading(now, &mut on_notice) {
-                    actions.push_back(Action::Send {
-                        to: peer,
-                        msg: Control::Clipboard { text },
-                    });
+                    actions.push_back(Action::Send(Control::Clipboard { text }));
                     // A failed send means the link is going down; the reader reports the loss.
                     let mut feed = Feed {
                         engine: &mut engine,
@@ -396,7 +379,7 @@ pub async fn run_with(
         };
         // Note the loss now: the engine consumes the event, and its cleanup actions must
         // still run before the loop stops.
-        let lost = event == Event::PeerLost(peer);
+        let lost = event == Event::PeerLost;
         trace(debug, || format!("{:?} <- {:?}", engine.mode(), redact_event(&event)));
         let before = engine.mode();
         scratch.clear();
@@ -469,7 +452,7 @@ mod tests {
         let (_a_tx, a_rx) = a.split().unwrap();
         let (events, mut queue) = channel::<Event>(2);
         let (why, mut ended) = oneshot::channel();
-        let reader = tokio::spawn(read_control(a_rx, PeerId([7; 16]), events, why));
+        let reader = tokio::spawn(read_control(a_rx, events, why));
         // More frames than the queue holds, with nobody consuming yet.
         for _ in 0..5 {
             b_tx.send_control(&Control::Clipboard { text: "x".into() })

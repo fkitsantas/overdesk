@@ -239,7 +239,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
         })
         .map_err(|e| log::warn(format_args!("LAN discovery unavailable: {e}")))
         .ok();
-    // shortcut: one session at a time (Free tier: 2 devices); others wait for the next accept.
+    // One session at a time; other peers wait for the next accept.
     // Handshakes run in their own tasks, so a host that opens a connection and never finishes
     // cannot hold up a paired peer; finished links come back here one at a time.
     let (ready, mut links) = tokio::sync::mpsc::channel(8);
