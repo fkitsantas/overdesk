@@ -141,6 +141,8 @@ fn windows_tunnel(index: u32) -> bool {
             // SAFETY: on success the buffer holds a valid list: each `Next` is null or points inside it,
             // and each `Description` is a NUL-terminated UTF-16 string inside it.
             let a = unsafe { &*next };
+            // SAFETY: both members of this union are plain integers laid over the same bytes, so
+            // reading `IfIndex` is valid whichever the API wrote.
             if unsafe { a.Anonymous1.Anonymous.IfIndex } == index {
                 let mut len = 0;
                 // SAFETY: as above; the string ends at its NUL.

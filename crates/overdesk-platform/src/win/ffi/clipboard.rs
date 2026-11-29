@@ -124,7 +124,11 @@ pub fn clipboard_is_private() -> bool {
         // SAFETY: `wide` is NUL-terminated and outlives the call; neither function needs
         // the clipboard to be open.
         let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-        if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        if format == 0 {
+            return false;
+        }
+        // SAFETY: `format` is a registered format id and the call only reads clipboard state.
+        if unsafe { IsClipboardFormatAvailable(format) } == 0 {
             return false;
         }
         marker_is_private(value_matters, value_matters.then(|| clipboard_dword(format)).flatten())
