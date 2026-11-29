@@ -251,14 +251,21 @@ fn is_global_v6(a: &std::net::Ipv6Addr) -> bool {
 /// Whether an interface with these properties is a live VPN: a tunnel that is up and holds a
 /// routable-looking IPv4 address or a global IPv6 one (an IPv6-only VPN). Why not link-local or
 /// ULA: macOS always has idle utun0..utun7 with only fe80 addresses, and a real VPN tunnel gets
-/// an IPv4 (only the VPN's utun8 had `10.1.0.4` here).
+/// an IPv4 (only the VPN's utun8 had `10.1.0.4` here). Teredo (2001:0::/32) and 6to4 (2002::/16)
+/// are Windows' automatic IPv6 tunnels, global but never a VPN.
 fn is_vpn(tunnel: bool, up: bool, addrs: &[IpAddr]) -> bool {
     tunnel
         && up
         && addrs.iter().any(|a| match a {
             IpAddr::V4(v) => !v.is_loopback() && !v.is_link_local(),
-            IpAddr::V6(v) => is_global_v6(v),
+            IpAddr::V6(v) => is_global_v6(v) && !is_auto_tunnel_v6(v),
         })
+}
+
+/// Whether `a` belongs to an automatic IPv6 transition tunnel: Teredo (2001:0::/32) or 6to4 (2002::/16).
+fn is_auto_tunnel_v6(a: &std::net::Ipv6Addr) -> bool {
+    let s = a.segments();
+    (s[0] == 0x2001 && s[1] == 0) || s[0] == 0x2002
 }
 
 /// Whether a VPN tunnel is up on this computer now; `false` when the interfaces cannot be read.
@@ -695,6 +702,10 @@ mod tests {
         assert!(!is_vpn(true, true, &[]));
         let global = IpAddr::V6("2001:db8::5".parse().unwrap());
         assert!(is_vpn(true, true, &[ll6, global]), "an IPv6-only VPN");
+        let teredo = IpAddr::V6("2001:0:4136:e378::1".parse().unwrap());
+        let six_to_four = IpAddr::V6("2002:c000:204::1".parse().unwrap());
+        assert!(!is_vpn(true, true, &[ll6, teredo]), "Teredo is not a VPN");
+        assert!(!is_vpn(true, true, &[six_to_four]), "6to4 is not a VPN");
         assert!(!is_vpn(true, true, &[IpAddr::V6("fd00::5".parse().unwrap())]), "ULA");
         assert!(!is_vpn(true, true, &[IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)]));
         assert!(!is_vpn(true, false, &[global]), "down");

@@ -260,9 +260,10 @@ fn edition_id(e: &EditionReport) -> &'static str {
     if e.pro { "pro" } else { "free" }
 }
 
-/// The Downloads folder, if this computer has one already: the system's own answer first
-/// (the known folder on Windows; `xdg-user-dir` on Linux and the BSDs, where it is a config
-/// entry, not a variable), then the environment.
+/// The Downloads folder, if this computer has one already. On Windows the system's known folder
+/// comes first. Elsewhere an `XDG_DOWNLOAD_DIR` set in the environment wins (it overrides the
+/// configuration, and the hand test relies on it), then `xdg-user-dir`'s answer from the user's
+/// config (on Linux and the BSDs it is a config entry, rarely a variable), then `~/Downloads`.
 fn downloads() -> Option<PathBuf> {
     // Windows' own answer first: the folder can be moved off `%USERPROFILE%\Downloads`.
     #[cfg(windows)]
