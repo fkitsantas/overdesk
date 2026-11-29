@@ -295,6 +295,24 @@ fn best_address(addrs: &[IpAddr]) -> Option<IpAddr> {
     addrs.iter().min_by_key(|a| (is_link_local(a), a.is_ipv6())).copied()
 }
 
+/// `addr` with the interface ("zone") of a link-local IPv6 address set from the announcement:
+/// `fe80::/10` is only dialable through the interface it was heard on. Anything else is unchanged.
+fn with_zone<'a>(addr: SocketAddr, heard: impl IntoIterator<Item = &'a mdns_sd::ScopedIp>) -> SocketAddr {
+    let SocketAddr::V6(mut v6) = addr else { return addr };
+    if !is_link_local(&IpAddr::V6(*v6.ip())) {
+        return addr;
+    }
+    for h in heard {
+        if let mdns_sd::ScopedIp::V6(s) = h
+            && s.addr() == v6.ip()
+        {
+            v6.set_scope_id(s.scope_id().index);
+            break;
+        }
+    }
+    SocketAddr::V6(v6)
+}
+
 /// Longest device name advertised, in bytes: a TXT `name=` entry must fit in 255 bytes.
 const MAX_ADVERTISED_NAME_BYTES: usize = 240;
 
@@ -432,6 +450,10 @@ impl Browser {
                         let addrs: Vec<IpAddr> = svc.addresses.iter().map(|a| a.to_ip_addr()).collect();
                         parse(&txt, &on_our_lan(&addrs, &own_subnets()), svc.port)
                             .filter(|n| n.id != own_id)
+                            .map(|n| Nearby {
+                                address: with_zone(n.address, &svc.addresses),
+                                ..n
+                            })
                             .map(Change::Found)
                     }
                     // The instance name is the hex id, so removal needs no cached state.

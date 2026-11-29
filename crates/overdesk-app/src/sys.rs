@@ -36,7 +36,7 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     ));
     let config = controller::Config {
         store_dir: store_dir(),
-        listen: SocketAddr::from(([0, 0, 0, 0], PORT)),
+        listen: SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, PORT)), // IPv4 and IPv6 (overdesk_net Node::bind)
         discovery: true,
         admit: None,
         me: Me {

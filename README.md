@@ -136,6 +136,7 @@ Builds from source update by rebuilding.
 | 9 | **Apple TV** (Pro): a screen on the Desk; push the cursor onto it and your keyboard and mouse are its remote. The open core only carries the generic bits (remote devices in the nearby list, a PIN prompt, `Store::save_secret`) | 🧪 Built; tested against a fake TV, real-TV test pending |
 | 9b | VPNs: discovery ignores VPN tunnels and prefers the shared local network, reconnects as soon as the network changes, and a hint when a VPN blocks the local network | 🧪 Built; hand test pending ([VPN tests](docs/HAND-TESTS.md)) |
 | 9c | Bug reports a non-technical person can make: an always-on log file, and tray items **Report a bug…** and **Save diagnostics file** that save a text file (versions, OS, displays, paired devices, the newest log lines; never keystrokes, clipboard, PINs, keys or emails) to Downloads and open the support page prefilled | 🧪 Built; hand test pending ([diagnostics tests](docs/HAND-TESTS.md)) |
+| 9d | IPv4 and IPv6: one dual-stack socket takes both (IPv4 only on OpenBSD), link-local IPv6 dials through the interface it was heard on, and an address can be typed as `[2001:db8::5]` | 🧪 Built; hand test pending ([test 8.8](docs/HAND-TESTS.md)) |
 | 10 | Keep connections on the local network card when a VPN routes the local network into its tunnel (binding the QUIC socket to the physical interface) | ❓ To be decided after the Windows corporate VPN test |
 
 ## 🩺 Reporting a bug
@@ -168,7 +169,7 @@ flowchart LR
 |---|---|
 | [`overdesk-proto`](crates/overdesk-proto) | Wire types for both lanes, length-prefixed control frames (1 MiB cap), wrap-safe motion sequencing |
 | [`overdesk-core`](crates/overdesk-core) | Pure logic: layout, cursor focus across screen edges, held-key release, ⌘↔Ctrl remap |
-| [`overdesk-net`](crates/overdesk-net) | QUIC transport: mutual TLS 1.3 with device certificates, commit-reveal pairing, mDNS discovery |
+| [`overdesk-net`](crates/overdesk-net) | QUIC transport over IPv4 and IPv6: mutual TLS 1.3 with device certificates, commit-reveal pairing, mDNS discovery |
 | [`overdeskd`](crates/overdeskd) | The daemon and controller: capture, network and injection wired to the Desk engine |
 | [`overdesk-platform`](crates/overdesk-platform) | OS adapters: Quartz on macOS, hooks and `SendInput` on Windows, X11 and Wayland portals on Linux and FreeBSD (X11 only on OpenBSD) |
 | [`overdesk-app`](crates/overdesk-app) | The desktop app (iced): nearby computers, pairing, the Desk map, tray icon |

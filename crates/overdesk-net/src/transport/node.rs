@@ -2,12 +2,12 @@
 //! The QUIC endpoint: dialing, accepting, and the caps on handshakes in flight.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{Endpoint, TransportConfig};
+use quinn::{Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
 
 use overdesk_proto::{LEN_PREFIX, MAX_FRAME_LEN};
 
@@ -163,7 +163,8 @@ impl Drop for Slot {
 
 impl Node {
     /// Binds a UDP socket at `addr` and configures it to accept and dial with
-    /// `identity`. Only TLS 1.3 is offered, client certificates are mandatory, and only
+    /// `identity`. An unspecified `addr` (`0.0.0.0` or `[::]`) listens on IPv4 and IPv6 at
+    /// once (one dual-stack socket; IPv4 only where the system cannot). Only TLS 1.3 is offered, client certificates are mandatory, and only
     /// the [`ALPN`] protocol is negotiated.
     ///
     /// # Errors
@@ -211,7 +212,13 @@ impl Node {
         let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
         client.transport_config(transport(transfers));
 
-        let mut endpoint = Endpoint::server(server, addr).map_err(io)?;
+        let mut endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server),
+            bind_udp(addr).map_err(io)?,
+            Arc::new(TokioRuntime),
+        )
+        .map_err(io)?;
         endpoint.set_default_client_config(client);
         Ok(Self {
             endpoint,
@@ -307,6 +314,27 @@ impl Node {
     }
 }
 
+/// The UDP socket for `addr`. An unspecified address becomes one dual-stack socket on `[::]`
+/// with IPV6_V6ONLY off (Windows and FreeBSD default it on), so peers reach this node over IPv4
+/// (as mapped addresses) and IPv6 alike; where that is impossible (OpenBSD has no dual-stack
+/// sockets, or IPv6 is disabled) it falls back to IPv4 on `0.0.0.0`. A specific address binds as is.
+fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    if !addr.ip().is_unspecified() {
+        return UdpSocket::bind(addr);
+    }
+    let dual = || -> std::io::Result<UdpSocket> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, addr.port())).into())?;
+        Ok(socket.into())
+    };
+    dual().or_else(|_| UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], addr.port()))))
+}
+
 /// A bound node on the loopback interface with a fresh identity, for the tests of every
 /// transport module.
 #[cfg(test)]
@@ -330,6 +358,36 @@ mod tests {
         let (_, n) = node();
         let conn = n.endpoint.connect(addr, SERVER_NAME).unwrap().await.unwrap();
         (n, conn)
+    }
+
+    /// One node bound to "any" accepts peers over IPv4 and IPv6 alike (the dual-stack socket).
+    #[tokio::test]
+    async fn an_any_address_node_accepts_ipv4_and_ipv6() {
+        let id = Identity::generate().unwrap();
+        let server = Node::bind(&id, "0.0.0.0:0".parse().unwrap()).unwrap();
+        let port = server.local_addr().unwrap().port();
+        assert!(server.local_addr().unwrap().is_ipv6(), "dual-stack socket on [::]");
+        for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+            let local = if target.starts_with('[') {
+                "[::1]:0"
+            } else {
+                "127.0.0.1:0"
+            };
+            let client = Node::bind(&Identity::generate().unwrap(), local.parse().unwrap()).unwrap();
+            let dial = client.endpoint.connect(target.parse().unwrap(), SERVER_NAME).unwrap();
+            let incoming = server.endpoint.accept().await.unwrap();
+            let (conn, accepted) = tokio::join!(dial, incoming);
+            assert!(conn.is_ok() && accepted.is_ok(), "handshake over {target}");
+        }
+        // And the dual-stack node dials out to an IPv4-only peer.
+        let (_, v4_only) = node();
+        let dial = server
+            .endpoint
+            .connect(v4_only.local_addr().unwrap(), SERVER_NAME)
+            .unwrap();
+        let incoming = v4_only.endpoint.accept().await.unwrap();
+        let (conn, accepted) = tokio::join!(dial, incoming);
+        assert!(conn.is_ok() && accepted.is_ok(), "dual-stack node dialing an IPv4 peer");
     }
 
     #[test]
