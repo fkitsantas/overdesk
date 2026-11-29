@@ -11,7 +11,7 @@
 //! `OVERDESK_HOME` overrides where the identity and pinned peers are stored.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
@@ -36,9 +36,9 @@ const DEFAULT_PORT: u16 = 24801;
 /// The parsed command line.
 struct Args {
     /// The address to accept connections on, when running `listen`.
-    listen: Option<SocketAddr>,
+    listen: Option<SocketAddrV4>,
     /// The address to dial, when running `connect`.
-    connect: Option<SocketAddr>,
+    connect: Option<SocketAddrV4>,
     /// Whether an unknown device may pair after both users confirm the code.
     pair: bool,
     /// Whether to print actions instead of touching real input.
@@ -54,7 +54,7 @@ struct Args {
 /// Parses the command line, returning a usage message on error.
 fn parse() -> Result<Args, String> {
     let mut a = std::env::args().skip(1);
-    let default_listen = SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT));
+    let default_listen = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_PORT);
     let mut args = Args {
         listen: None,
         connect: None,
@@ -66,7 +66,7 @@ fn parse() -> Result<Args, String> {
     };
     let addr = |s: Option<String>| {
         s.ok_or("missing address")?
-            .parse::<SocketAddr>()
+            .parse::<SocketAddrV4>()
             .map_err(|e| e.to_string())
     };
     match a.next().as_deref() {
@@ -210,7 +210,9 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
         // `--pair` is the user opening pairing for as long as this process runs.
         window.set(Some(Instant::now() + Duration::from_secs(365 * 24 * 3600)));
     }
-    let bind = args.listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let bind = args
+        .listen
+        .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
     let node = Node::bind(&id, bind).map_err(|e| e.to_string())?;
     let fp = overdesk_proto::hex::hex(&id.fingerprint()[..4]);
     println!(

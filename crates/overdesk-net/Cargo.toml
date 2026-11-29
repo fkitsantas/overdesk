@@ -10,7 +10,6 @@ repository.workspace = true
 overdesk-proto.workspace = true
 mdns-sd = { version = "0.22.0", default-features = false }
 if-addrs = "0.15"
-socket2 = "0.6.5"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 ring = "0.17.14"

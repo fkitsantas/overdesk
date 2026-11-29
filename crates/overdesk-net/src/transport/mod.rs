@@ -19,4 +19,6 @@ pub use error::{CloseReason, NetError};
 pub use halves::{Closer, LinkRx, LinkTx, MotionRx, MotionSender, TransferOpener, TransferRx, TransferWriter};
 pub use identity::Identity;
 pub use link::{Link, Role};
+#[doc(hidden)]
+pub use node::endpoint_configs;
 pub use node::{ALPN, Node, SETUP_TIMEOUT};

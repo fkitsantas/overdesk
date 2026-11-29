@@ -2,7 +2,7 @@
 //! The operating system as the app meets it: starting the platform and controller, the
 //! computer's name and address, permissions, and relaunching.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use overdeskd::controller::{self, AppState, Command, StartError};
 use overdeskd::native::{self, NativePlatform};
@@ -36,7 +36,7 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     ));
     let config = controller::Config {
         store_dir: store_dir(),
-        listen: SocketAddr::from(([0, 0, 0, 0], PORT)), // IPv4; Overdesk Pro listens on [::] (IPv4 and IPv6)
+        listen: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT),
         discovery: true,
         admit: None,
         me: Me {
@@ -210,24 +210,23 @@ pub fn relaunch() -> ! {
     std::process::exit(0);
 }
 
-/// Parses `ip:port`, or a bare IP on the default port.
-pub(super) fn parse_address(s: &str) -> Option<SocketAddr> {
+/// Parses an IPv4 `ip:port`, or a bare IPv4 address on the default port.
+pub(super) fn parse_address(s: &str) -> Option<SocketAddrV4> {
     let s = s.trim();
-    s.parse::<SocketAddr>()
+    s.parse::<SocketAddrV4>()
         .ok()
-        .or_else(|| s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, PORT)))
+        .or_else(|| s.parse::<Ipv4Addr>().ok().map(|ip| SocketAddrV4::new(ip, PORT)))
 }
 
 /// This computer's address on the local network, as the route to a public address would use
 /// it. A UDP `connect` sends nothing; it only makes the OS pick the interface.
-pub(super) fn lan_ip() -> Option<IpAddr> {
+pub(super) fn lan_ip() -> Option<Ipv4Addr> {
     let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?; // TEST-NET-1: never routed, so nothing leaves
-    socket
-        .local_addr()
-        .ok()
-        .map(|a| a.ip())
-        .filter(|ip| !ip.is_unspecified())
+    match socket.local_addr().ok()? {
+        std::net::SocketAddr::V4(a) => Some(*a.ip()).filter(|ip| !ip.is_unspecified()),
+        std::net::SocketAddr::V6(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -238,10 +237,16 @@ mod tests {
     fn an_address_may_leave_out_the_port() {
         assert_eq!(
             parse_address(" 10.0.0.2:7 "),
-            Some(SocketAddr::from(([10, 0, 0, 2], 7)))
+            Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 7))
         );
-        assert_eq!(parse_address("10.0.0.2"), Some(SocketAddr::from(([10, 0, 0, 2], PORT))));
+        assert_eq!(
+            parse_address("10.0.0.2"),
+            Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), PORT))
+        );
         assert_eq!(parse_address("my-mac.local"), None);
+        assert_eq!(parse_address("[2001:db8::5]"), None, "IPv4 only");
+        assert_eq!(parse_address("[2001:db8::5]:24801"), None);
+        assert_eq!(parse_address("2001:db8::5"), None);
         assert_eq!(parse_address(""), None);
     }
 

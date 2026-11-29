@@ -12,7 +12,7 @@ use overdesk_proto::{Control, FrameError, LEN_PREFIX, MAX_FRAME_LEN, Pairing, en
 
 use super::error::{CloseReason, NetError, closed, closed_on, tls};
 use super::halves::{LinkRx, LinkTx};
-use super::node::PRE_TRUST_WINDOW;
+use super::node::{PRE_TRUST_WINDOW, STREAM_PREAMBLE, trusted_window};
 use crate::pairing::{Fingerprint, fingerprint};
 
 /// Largest pairing message is ~40 bytes; an unpaired peer gets no more than this.
@@ -51,21 +51,44 @@ pub struct Link {
 }
 
 impl Link {
-    /// Wraps an established connection and its control stream, reading the peer's
-    /// fingerprint from the leaf certificate TLS verified the handshake signature with.
-    /// The link starts untrusted.
+    /// Opens (as the [`Role::Dialer`]) or accepts (as the [`Role::Listener`]) the control stream of
+    /// an established connection and wraps it, reading the peer's fingerprint from the leaf
+    /// certificate TLS verified the handshake signature with. The link starts untrusted; `transfers`
+    /// is what the node that made `conn` was bound with.
+    ///
+    /// Not part of the stable API: it is how an endpoint of another address family (Overdesk Pro's)
+    /// makes [`Link`]s. It knows no address and has no timeout of its own; callers bound it with
+    /// [`SETUP_TIMEOUT`](super::SETUP_TIMEOUT).
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Tls`] if the peer presented no certificate.
-    pub(super) fn new(
+    /// Returns [`NetError::Closed`] if the stream cannot be set up and [`NetError::Tls`] if the peer
+    /// presented no certificate.
+    #[doc(hidden)]
+    pub async fn from_connection(
         conn: Connection,
-        send: SendStream,
-        recv: RecvStream,
         local: Fingerprint,
         role: Role,
-        trusted_window: u32,
+        transfers: bool,
     ) -> Result<Self, NetError> {
+        let (send, recv) = match role {
+            Role::Dialer => {
+                let (mut send, recv) = conn.open_bi().await.map_err(closed)?;
+                // Without this write the listener would never see the stream and would time out.
+                send.write_all(&[STREAM_PREAMBLE]).await.map_err(closed)?;
+                (send, recv)
+            }
+            Role::Listener => {
+                let (send, mut recv) = conn.accept_bi().await.map_err(closed)?;
+                let mut preamble = [0u8];
+                recv.read_exact(&mut preamble).await.map_err(closed)?;
+                if preamble[0] != STREAM_PREAMBLE {
+                    conn.close(1u32.into(), b"unknown stream format");
+                    return Err(closed("unknown stream format"));
+                }
+                (send, recv)
+            }
+        };
         let certs = conn
             .peer_identity()
             .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
@@ -76,7 +99,7 @@ impl Link {
             local,
             role,
             trusted: false,
-            trusted_window,
+            trusted_window: trusted_window(transfers),
             conn,
             send,
             recv,

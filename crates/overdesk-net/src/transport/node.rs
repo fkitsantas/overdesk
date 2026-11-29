@@ -2,7 +2,7 @@
 //! The QUIC endpoint: dialing, accepting, and the caps on handshakes in flight.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// First byte on the control stream. QUIC only announces a stream to the peer once data
 /// is written, so the dialer sends this immediately; it doubles as a stream-format version.
-const STREAM_PREAMBLE: u8 = 1;
+pub(super) const STREAM_PREAMBLE: u8 = 1;
 /// A peer that connects but never opens its control stream is dropped after this.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// quinn's bound on incoming connections it has received but we have not yet accepted
@@ -44,11 +44,6 @@ const MAX_HANDSHAKES: usize = 16;
 /// Handshakes in flight allowed from one source IP, so one host cannot fill
 /// [`MAX_HANDSHAKES`] and lock out the device the user is pairing.
 const MAX_HANDSHAKES_PER_IP: usize = 4;
-/// Most handshakes all link-local or unique-local IPv6 sources of one /64 may hold together.
-/// Those addresses count one by one (a LAN shares the /64), and a host can give itself many of
-/// them; this keeps the rest of [`MAX_HANDSHAKES`] for IPv4, the path discovery prefers.
-const MAX_HANDSHAKES_PER_LAN_PREFIX: usize = 12;
-
 /// QUIC transport settings shared by the server and client sides: liveness timers,
 /// tight flow-control windows and small datagram buffers, sized for one control stream
 /// and a trickle of motion datagrams. With `transfers`, the peer may also open one
@@ -98,26 +93,17 @@ pub struct Node {
     endpoint: Endpoint,
     /// This device's certificate fingerprint, copied into every [`Link`].
     local: Fingerprint,
-    /// Counts handshakes in flight, overall and per source IP.
+    /// Counts handshakes in flight, overall and per source address.
     admission: Arc<Admission>,
-    /// What a link's connection window becomes once its peer is trusted.
-    trusted_window: u32,
+    /// Whether links may carry transfers; sets the window a trusted peer gets.
+    transfers: bool,
 }
 
 /// Counts handshakes in flight so [`Node::accept`] can refuse the excess.
 #[derive(Default)]
 struct Admission {
-    /// Handshakes in flight: by source key (the total is their sum) and, for local IPv6, by /64.
-    in_flight: Mutex<Counts>,
-}
-
-/// The counters behind [`Admission`].
-#[derive(Default)]
-struct Counts {
-    /// Handshakes by [`source_key`].
-    by_source: HashMap<IpAddr, usize>,
-    /// Handshakes of link-local and unique-local IPv6 sources, by their /64 ([`lan_prefix`]).
-    by_lan_prefix: HashMap<IpAddr, usize>,
+    /// Handshakes in flight by source address (the total is their sum).
+    in_flight: Mutex<HashMap<Ipv4Addr, usize>>,
 }
 
 /// One admitted handshake; releases its slot on drop, whether setup finished, failed or
@@ -125,88 +111,92 @@ struct Counts {
 struct Slot {
     /// Where the slots are counted.
     admission: Arc<Admission>,
-    /// Source key this slot is charged to.
-    ip: IpAddr,
-    /// The local IPv6 /64 it is also charged to, if any.
-    prefix: Option<IpAddr>,
-}
-
-/// The address a handshake is charged to: IPv4-mapped IPv6 addresses count as their IPv4
-/// address, and global IPv6 addresses by their /64, since one host owns a whole /64 and
-/// could otherwise rotate through it to dodge the per-source cap. Link-local (fe80::/10) and
-/// unique-local (fc00::/7) addresses count one by one: every device on a LAN shares that /64,
-/// so grouping them would let one device use up the cap for all the others.
-fn source_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None if a.is_unicast_link_local() || a.is_unique_local() => ip,
-            None => IpAddr::V6((u128::from(a) & !0u128 << 64).into()),
-        },
-    }
-}
-
-/// The /64 of a link-local or unique-local IPv6 address, which every device on that LAN shares;
-/// `None` for anything else.
-fn lan_prefix(ip: IpAddr) -> Option<IpAddr> {
-    match ip {
-        IpAddr::V6(a) if a.to_ipv4_mapped().is_none() && (a.is_unicast_link_local() || a.is_unique_local()) => {
-            Some(IpAddr::V6((u128::from(a) & !0u128 << 64).into()))
-        }
-        _ => None,
-    }
+    /// Source address this slot is charged to.
+    ip: Ipv4Addr,
 }
 
 impl Admission {
-    /// Takes a slot for `ip`, or `None` if the endpoint, that source or its local IPv6 /64
-    /// ([`MAX_HANDSHAKES_PER_LAN_PREFIX`]) is at its limit.
-    fn enter(self: &Arc<Self>, ip: IpAddr, total_max: usize, per_ip_max: usize) -> Option<Slot> {
-        let (key, prefix) = (source_key(ip), lan_prefix(ip));
-        let mut c = self.in_flight.relock();
-        let count = |m: &HashMap<IpAddr, usize>, k: &IpAddr| m.get(k).copied().unwrap_or(0);
-        if c.by_source.values().sum::<usize>() >= total_max
-            || count(&c.by_source, &key) >= per_ip_max
-            || prefix.is_some_and(|p| count(&c.by_lan_prefix, &p) >= MAX_HANDSHAKES_PER_LAN_PREFIX)
-        {
+    /// Takes a slot for `ip`, or `None` if the endpoint or that source is at its limit.
+    fn enter(self: &Arc<Self>, ip: Ipv4Addr, total_max: usize, per_ip_max: usize) -> Option<Slot> {
+        let mut by_source = self.in_flight.relock();
+        if by_source.values().sum::<usize>() >= total_max || by_source.get(&ip).copied().unwrap_or(0) >= per_ip_max {
             return None;
         }
-        *c.by_source.entry(key).or_insert(0) += 1;
-        if let Some(p) = prefix {
-            *c.by_lan_prefix.entry(p).or_insert(0) += 1;
-        }
+        *by_source.entry(ip).or_insert(0) += 1;
         Some(Slot {
             admission: self.clone(),
-            ip: key,
-            prefix,
+            ip,
         })
-    }
-}
-
-/// Takes one from `key`'s count, dropping the entry at zero.
-fn release(m: &mut HashMap<IpAddr, usize>, key: &IpAddr) {
-    if let Some(n) = m.get_mut(key) {
-        *n -= 1;
-        if *n == 0 {
-            m.remove(key);
-        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut c = self.admission.in_flight.relock();
-        release(&mut c.by_source, &self.ip);
-        if let Some(p) = self.prefix {
-            release(&mut c.by_lan_prefix, &p);
+        let mut by_source = self.admission.in_flight.relock();
+        if let Some(n) = by_source.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                by_source.remove(&self.ip);
+            }
         }
     }
 }
 
+/// The server and client sides of the QUIC endpoint for `identity`: mutual TLS 1.3 only, client
+/// certificates mandatory, only the [`ALPN`] protocol, no session tickets, and the transport
+/// settings and incoming-connection bound of [`Node`]. With `transfers` the peer may also open one
+/// transfer stream.
+///
+/// Not part of the stable API: it is the one piece of TLS and transport setup that an endpoint of
+/// another address family (Overdesk Pro's) shares with [`Node`], and it chooses no address.
+///
+/// # Errors
+///
+/// Returns [`NetError::Tls`] if the TLS configuration cannot be built (for example a key that does
+/// not match the certificate).
+#[doc(hidden)]
+pub fn endpoint_configs(
+    identity: &Identity,
+    transfers: bool,
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinLater(provider.clone()));
+
+    let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls)?
+        .with_client_cert_verifier(verifier.clone())
+        .with_single_cert(vec![identity.cert.clone()], identity.key())
+        .map_err(tls)?;
+    server.alpn_protocols = vec![ALPN.to_vec()];
+    // Every dial uses one server name for different peers, so tickets could never resume
+    // the right one: keep no session state.
+    server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    server.send_tls13_tickets = 0;
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).map_err(tls)?));
+    server.transport_config(transport(transfers));
+    // A desk has a handful of devices; bound the queue of not-yet-accepted connections
+    // here and the accepted handshakes in `Node::accept`.
+    server.max_incoming(MAX_INCOMING);
+
+    let mut client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls)?
+        // Chain validation is replaced by fingerprint pinning; see `PinLater`.
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(vec![identity.cert.clone()], identity.key())
+        .map_err(tls)?;
+    client.alpn_protocols = vec![ALPN.to_vec()];
+    client.resumption = rustls::client::Resumption::disabled();
+    let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
+    client.transport_config(transport(transfers));
+    Ok((server, client))
+}
+
 impl Node {
-    /// Binds a UDP socket at `addr` and configures it to accept and dial with
-    /// `identity`. `[::]` listens on IPv4 and IPv6 at once (one dual-stack socket; IPv4 only
-    /// where the system cannot), which Overdesk Pro asks for; `0.0.0.0` is IPv4 only. Only TLS 1.3 is offered, client certificates are mandatory, and only
+    /// Binds a UDP socket at `addr` (IPv4) and configures it to accept and dial with
+    /// `identity`. Only TLS 1.3 is offered, client certificates are mandatory, and only
     /// the [`ALPN`] protocol is negotiated.
     ///
     /// # Errors
@@ -214,7 +204,7 @@ impl Node {
     /// Returns [`NetError::Tls`] if the TLS configuration cannot be built (for example
     /// a key that does not match the certificate) and [`NetError::Io`] if the socket
     /// cannot be bound.
-    pub fn bind(identity: &Identity, addr: SocketAddr) -> Result<Self, NetError> {
+    pub fn bind(identity: &Identity, addr: SocketAddrV4) -> Result<Self, NetError> {
         Self::bind_with_transfers(identity, addr, false)
     }
 
@@ -225,44 +215,12 @@ impl Node {
     /// # Errors
     ///
     /// Same as [`Node::bind`].
-    pub fn bind_with_transfers(identity: &Identity, addr: SocketAddr, transfers: bool) -> Result<Self, NetError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = Arc::new(PinLater(provider.clone()));
-
-        let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(tls)?
-            .with_client_cert_verifier(verifier.clone())
-            .with_single_cert(vec![identity.cert.clone()], identity.key())
-            .map_err(tls)?;
-        server.alpn_protocols = vec![ALPN.to_vec()];
-        // Every dial uses one server name for different peers, so tickets could never resume
-        // the right one: keep no session state.
-        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        server.send_tls13_tickets = 0;
-        let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).map_err(tls)?));
-        server.transport_config(transport(transfers));
-        // A desk has a handful of devices; bound the queue of not-yet-accepted connections
-        // here and the accepted handshakes in `Node::accept`.
-        server.max_incoming(MAX_INCOMING);
-
-        let mut client = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(tls)?
-            // Chain validation is replaced by fingerprint pinning; see `PinLater`.
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(vec![identity.cert.clone()], identity.key())
-            .map_err(tls)?;
-        client.alpn_protocols = vec![ALPN.to_vec()];
-        client.resumption = rustls::client::Resumption::disabled();
-        let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
-        client.transport_config(transport(transfers));
-
+    pub fn bind_with_transfers(identity: &Identity, addr: SocketAddrV4, transfers: bool) -> Result<Self, NetError> {
+        let (server, client) = endpoint_configs(identity, transfers)?;
         let mut endpoint = Endpoint::new(
             EndpointConfig::default(),
             Some(server),
-            bind_udp(addr).map_err(io)?,
+            UdpSocket::bind(addr).map_err(io)?,
             Arc::new(TokioRuntime),
         )
         .map_err(io)?;
@@ -271,7 +229,7 @@ impl Node {
             endpoint,
             local: identity.fingerprint(),
             admission: Arc::default(),
-            trusted_window: trusted_window(transfers),
+            transfers,
         })
     }
 
@@ -281,8 +239,11 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`NetError::Io`] if the socket address cannot be read.
-    pub fn local_addr(&self) -> Result<SocketAddr, NetError> {
-        self.endpoint.local_addr().map_err(io)
+    pub fn local_addr(&self) -> Result<SocketAddrV4, NetError> {
+        match self.endpoint.local_addr().map_err(io)? {
+            SocketAddr::V4(a) => Ok(a),
+            SocketAddr::V6(_) => Err(io(std::io::Error::other("not an IPv4 socket"))),
+        }
     }
 
     /// Dials `addr` and opens the control stream.
@@ -295,18 +256,15 @@ impl Node {
     /// Returns [`NetError::Io`] if the dial cannot start, [`NetError::Closed`] if the
     /// handshake or stream setup fails, and [`NetError::Tls`] if the peer presented no
     /// usable certificate.
-    pub async fn connect(&self, addr: SocketAddr) -> Result<Link, NetError> {
+    pub async fn connect(&self, addr: SocketAddrV4) -> Result<Link, NetError> {
         let setup = async {
             let conn = self
                 .endpoint
-                .connect(addr, SERVER_NAME)
+                .connect(addr.into(), SERVER_NAME)
                 .map_err(io)?
                 .await
                 .map_err(closed)?;
-            let (mut send, recv) = conn.open_bi().await.map_err(closed)?;
-            // Without this write the listener would never see the stream and would time out.
-            send.write_all(&[STREAM_PREAMBLE]).await.map_err(closed)?;
-            Link::new(conn, send, recv, self.local, Role::Dialer, self.trusted_window)
+            Link::from_connection(conn, self.local, Role::Dialer, self.transfers).await
         };
         // A peer that stalls at any step must not hang the caller; dropping closes the connection.
         tokio::time::timeout(SETUP_TIMEOUT, setup)
@@ -330,57 +288,28 @@ impl Node {
                 continue;
             }
             // The address is validated now, so charging it to a per-IP cap is meaningful.
-            let Some(slot) =
-                self.admission
-                    .enter(incoming.remote_address().ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)
-            else {
+            let SocketAddr::V4(from) = incoming.remote_address() else {
+                incoming.refuse();
+                continue;
+            };
+            let Some(slot) = self.admission.enter(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP) else {
                 incoming.refuse();
                 continue;
             };
             break (incoming, slot);
         };
-        let (local, trusted_window) = (self.local, self.trusted_window);
+        let (local, transfers) = (self.local, self.transfers);
         Some(async move {
             let _slot = slot;
-            let setup = async {
-                let conn = incoming.await.map_err(closed)?;
-                let (send, mut recv) = conn.accept_bi().await.map_err(closed)?;
-                let mut preamble = [0u8];
-                recv.read_exact(&mut preamble).await.map_err(closed)?;
-                if preamble[0] != STREAM_PREAMBLE {
-                    conn.close(1u32.into(), b"unknown stream format");
-                    return Err(closed("unknown stream format"));
-                }
-                Link::new(conn, send, recv, local, Role::Listener, trusted_window)
-            };
             // Dropping the timed-out setup drops the connection, which closes it.
-            tokio::time::timeout(SETUP_TIMEOUT, setup)
-                .await
-                .map_err(|_| closed("setup timed out"))?
+            tokio::time::timeout(SETUP_TIMEOUT, async {
+                let conn = incoming.await.map_err(closed)?;
+                Link::from_connection(conn, local, Role::Listener, transfers).await
+            })
+            .await
+            .map_err(|_| closed("setup timed out"))?
         })
     }
-}
-
-/// The UDP socket for `addr`. `[::]` becomes one dual-stack socket with IPV6_V6ONLY off
-/// (Windows and FreeBSD default it on), so peers reach this node over IPv4 (as mapped
-/// addresses) and IPv6 alike; where that is impossible (OpenBSD has no dual-stack sockets, or
-/// IPv6 is disabled) it falls back to IPv4 on `0.0.0.0`. Anything else, `0.0.0.0` included,
-/// binds as is. Dual-stack is an Overdesk Pro feature: the open app listens on `0.0.0.0`.
-fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
-    if addr.ip() != IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
-        return UdpSocket::bind(addr);
-    }
-    let dual = || -> std::io::Result<UdpSocket> {
-        let socket = socket2::Socket::new(
-            socket2::Domain::IPV6,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )?;
-        socket.set_only_v6(false)?;
-        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, addr.port())).into())?;
-        Ok(socket.into())
-    };
-    dual().or_else(|_| UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], addr.port()))))
 }
 
 /// A bound node on the loopback interface with a fresh identity, for the tests of every
@@ -402,90 +331,16 @@ mod tests {
     }
 
     /// Completes TLS but never opens the control stream.
-    async fn stalled_peer(addr: SocketAddr) -> (Node, quinn::Connection) {
+    async fn stalled_peer(addr: SocketAddrV4) -> (Node, quinn::Connection) {
         let (_, n) = node();
-        let conn = n.endpoint.connect(addr, SERVER_NAME).unwrap().await.unwrap();
+        let conn = n.endpoint.connect(addr.into(), SERVER_NAME).unwrap().await.unwrap();
         (n, conn)
-    }
-
-    /// A node bound to `[::]` accepts peers over IPv4 and IPv6 alike (the dual-stack socket);
-    /// one bound to `0.0.0.0` stays IPv4 only.
-    #[tokio::test]
-    async fn an_any_address_node_accepts_ipv4_and_ipv6() {
-        let id = Identity::generate().unwrap();
-        let v4 = Node::bind(&id, "0.0.0.0:0".parse().unwrap()).unwrap();
-        assert!(v4.local_addr().unwrap().is_ipv4(), "0.0.0.0 stays IPv4 only");
-        let server = Node::bind(&id, "[::]:0".parse().unwrap()).unwrap();
-        let port = server.local_addr().unwrap().port();
-        assert!(server.local_addr().unwrap().is_ipv6(), "dual-stack socket on [::]");
-        for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
-            let local = if target.starts_with('[') {
-                "[::1]:0"
-            } else {
-                "127.0.0.1:0"
-            };
-            let client = Node::bind(&Identity::generate().unwrap(), local.parse().unwrap()).unwrap();
-            let dial = client.endpoint.connect(target.parse().unwrap(), SERVER_NAME).unwrap();
-            let incoming = server.endpoint.accept().await.unwrap();
-            let (conn, accepted) = tokio::join!(dial, incoming);
-            assert!(conn.is_ok() && accepted.is_ok(), "handshake over {target}");
-        }
-        // And the dual-stack node dials out to an IPv4-only peer.
-        let (_, v4_only) = node();
-        let dial = server
-            .endpoint
-            .connect(v4_only.local_addr().unwrap(), SERVER_NAME)
-            .unwrap();
-        let incoming = v4_only.endpoint.accept().await.unwrap();
-        let (conn, accepted) = tokio::join!(dial, incoming);
-        assert!(conn.is_ok() && accepted.is_ok(), "dual-stack node dialing an IPv4 peer");
-    }
-
-    #[test]
-    fn source_key_groups_a_slash_64_and_unmaps_ipv4() {
-        let k = |s: &str| source_key(s.parse().unwrap());
-        assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:ffff:ffff:ffff"));
-        assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
-        assert_eq!(k("::ffff:10.0.0.1"), k("10.0.0.1"));
-        assert_ne!(k("fe80::1"), k("fe80::2"), "LAN link-local hosts are counted apart");
-        assert_ne!(k("fd12:3456::1"), k("fd12:3456::2"), "and unique-local ones");
-        let adm = Arc::new(Admission::default());
-        let a: IpAddr = "2001:db8::1".parse().unwrap();
-        let b: IpAddr = "2001:db8::2".parse().unwrap();
-        let _s = adm.enter(a, 9, 1).unwrap();
-        assert!(adm.enter(b, 9, 1).is_none());
-    }
-
-    #[test]
-    fn local_ipv6_sources_share_a_prefix_cap_that_leaves_room_for_ipv4() {
-        let adm = Arc::new(Admission::default());
-        let lan = |i: u16| IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i));
-        // One host rotating through link-local addresses: each counts apart, but together they stop
-        // at the /64 cap, below the total.
-        let held: Vec<_> = (1..=MAX_HANDSHAKES_PER_LAN_PREFIX as u16)
-            .filter_map(|i| adm.enter(lan(i), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP))
-            .collect();
-        assert_eq!(held.len(), MAX_HANDSHAKES_PER_LAN_PREFIX);
-        assert!(
-            adm.enter(lan(99), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).is_none(),
-            "the /64 is full"
-        );
-        assert!(
-            adm.enter("192.168.1.7".parse().unwrap(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)
-                .is_some(),
-            "IPv4 still gets in"
-        );
-        drop(held);
-        assert!(
-            adm.enter(lan(99), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).is_some(),
-            "freed on drop"
-        );
     }
 
     #[test]
     fn admission_caps_total_and_per_source() {
         let adm = Arc::new(Admission::default());
-        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let (a, b) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
         let held: Vec<_> = (0..2).map(|_| adm.enter(a, 3, 2).unwrap()).collect();
         assert!(adm.enter(a, 3, 2).is_none(), "per-IP cap");
         let _b = adm.enter(b, 3, 2).unwrap();

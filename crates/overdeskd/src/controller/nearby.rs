@@ -151,7 +151,7 @@ pub fn paired_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddrV4};
     use std::time::Duration;
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
             id: PeerId([n; 16]),
             name: name.into(),
             os: Os::Windows,
-            address: SocketAddr::from(([10, 0, 0, n], 24801)),
+            address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 24801),
             pro: false,
         }
     }
@@ -199,7 +199,7 @@ mod tests {
             kind: DeviceKind::Computer,
             name: format!("D{n}"),
             os: Os::Windows,
-            address: SocketAddr::from(([10, 0, 0, n], 24801)),
+            address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 24801),
             id: PeerId([n; 16]),
             paired,
         }
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(apply(&mut found, Change::Found(seen(1, "A"))), None, "first sighting");
         assert_eq!(apply(&mut found, Change::Found(seen(1, "A"))), None, "same address");
         let mut moved = seen(1, "A");
-        moved.address = SocketAddr::from(([10, 0, 1, 1], 24801));
+        moved.address = SocketAddrV4::new(Ipv4Addr::new(10, 0, 1, 1), 24801);
         assert_eq!(apply(&mut found, Change::Found(moved)), Some(id));
         assert_eq!(apply(&mut found, Change::Lost(id)), None);
         assert_eq!(apply(&mut found, Change::NetworkChanged), None);
@@ -345,6 +345,6 @@ mod tests {
             list.iter().map(|d| (d.name.as_str(), d.paired)).collect::<Vec<_>>(),
             [("Known", true), ("Stranger", false)]
         );
-        assert_eq!(list[0].address, SocketAddr::from(([10, 0, 0, 1], 24801)));
+        assert_eq!(list[0].address, SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 24801));
     }
 }

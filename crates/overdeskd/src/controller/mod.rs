@@ -10,7 +10,7 @@ mod shared;
 pub mod trust;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -200,7 +200,9 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     fn command(&mut self, cmd: Command) {
         let shared = &self.shared;
         match cmd {
-            Command::Connect { address, side, expect } if !self.busy() => {
+            Command::Connect {
+                address, side, expect, ..
+            } if !self.busy() => {
                 self.suppressed = false;
                 shared.left.relock().clear();
                 self.aimed = expect;
@@ -210,7 +212,10 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             // replacing a live session's screen with an error would hide it.
             Command::Connect { .. } => {}
             // With one peer there is nothing to place: the dialer chose the side when it connected.
-            Command::Place { .. } | Command::AcceptFiles { .. } | Command::SubmitPin(_) => {}
+            Command::Place { .. }
+            | Command::AcceptFiles { .. }
+            | Command::SubmitPin(_)
+            | Command::ConnectText { .. } => {}
             Command::AnswerCode(matches) => {
                 shared.window.answer(None, matches);
             }
@@ -267,7 +272,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         self.aimed = None;
         log::info(format_args!("incoming connection from {}", link.remote_address().ip()));
         let generation = self.shared.begin(Phase::Connecting {
-            address: link.remote_address(),
+            host: link.remote_address().ip().to_string(),
         });
         let task_shared = self.shared.clone();
         // The listener's side is decided by the dialer's Desk.
@@ -391,7 +396,7 @@ fn disconnect<P: Platform + Clone + Sync>(
 fn dial<P: Platform + Clone + Sync>(
     node: &Arc<Node>,
     shared: &Arc<Shared<P>>,
-    address: SocketAddr,
+    address: SocketAddrV4,
     side: Side,
     expect: Option<PeerId>,
     auto: Option<Auto>,
@@ -400,7 +405,9 @@ fn dial<P: Platform + Clone + Sync>(
         "dialing {address} ({})",
         if auto.is_some() { "automatic" } else { "manual" }
     ));
-    let generation = shared.begin(Phase::Connecting { address });
+    let generation = shared.begin(Phase::Connecting {
+        host: address.ip().to_string(),
+    });
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
         let link = node.connect(address).await;
@@ -440,6 +447,7 @@ mod tests {
     use overdesk_core::engine::Mode;
     use overdesk_net::transport::NetError;
     use overdesk_proto::Os;
+    use std::net::Ipv4Addr;
     use std::sync::atomic::Ordering;
 
     use super::model::{DeviceKind, PeerView};
@@ -463,7 +471,7 @@ mod tests {
 
     fn connecting() -> Phase {
         Phase::Connecting {
-            address: "127.0.0.1:1".parse().unwrap(),
+            host: "127.0.0.1".into(),
         }
     }
 
@@ -610,7 +618,7 @@ mod tests {
                 id,
                 name: "peer".into(),
                 os: Os::Linux,
-                address: SocketAddr::from(([127, 0, 0, 1], port)),
+                address: SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port),
                 pro: false,
             })
         };

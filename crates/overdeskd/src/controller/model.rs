@@ -2,7 +2,7 @@
 //! The controller's vocabulary: what the UI sends ([`Command`]), what it renders ([`AppState`]),
 //! and the plain data in between.
 
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ pub struct Config {
     /// The folder that holds this device's identity and its pinned peers.
     pub store_dir: PathBuf,
     /// The address to accept incoming connections on.
-    pub listen: SocketAddr,
+    pub listen: SocketAddrV4,
     /// This device's name, operating system and screen size, sent to every peer.
     pub me: Me,
     /// Whether to announce this device on the local network and list the others.
@@ -36,8 +36,8 @@ pub enum Phase {
     Idle,
     /// Dialing another device.
     Connecting {
-        /// The address being dialed.
-        address: SocketAddr,
+        /// The host being dialed, as text for the screen.
+        host: String,
     },
     /// Show `code`; the user answers with [`Command::AnswerCode`].
     Pairing {
@@ -138,7 +138,7 @@ pub struct NearbyDevice {
     ///
     /// Only a hint: it comes from an unauthenticated announcement and is verified by the
     /// handshake when connecting (see `Command::Connect`'s `expect`).
-    pub address: SocketAddr,
+    pub address: SocketAddrV4,
     /// The id the device announced; pass it as `expect` when connecting to a paired one.
     pub id: PeerId,
     /// Whether a pinned device has this id. Display only: the id is unauthenticated, so
@@ -171,7 +171,7 @@ pub struct AppState {
     /// This device's operating system.
     pub os: Os,
     /// Where other devices can reach this one.
-    pub address: Option<SocketAddr>,
+    pub address: Option<SocketAddrV4>,
     /// The current connection lifecycle phase.
     pub phase: Phase,
     /// The screens of the shared Desk; empty unless connected.
@@ -286,7 +286,7 @@ pub enum Command {
     /// Dial another device and, once trusted, share a Desk with it.
     Connect {
         /// The other device's address.
-        address: SocketAddr,
+        address: SocketAddrV4,
         /// Where the other device's screen sits relative to this one.
         side: Side,
         /// The device this must turn out to be. The UI sets it when the user picked a
@@ -294,6 +294,20 @@ pub enum Command {
         /// fingerprint must match this id *and* be pinned, or the link is dropped.
         /// `None` means a first pairing or a typed address; the code check protects those.
         expect: Option<PeerId>,
+        /// The nearby device the user picked, if it was one: `address` is then only its listed
+        /// hint, and a controller that knows other addresses for it may dial one of those. The
+        /// open controller dials `address`.
+        #[doc(hidden)]
+        nearby: Option<PeerId>,
+    },
+    /// An address the user typed that the UI could not read as an address of the open
+    /// controller. The open controller ignores it.
+    #[doc(hidden)]
+    ConnectText {
+        /// What was typed.
+        text: String,
+        /// Where the other device's screen sits relative to this one.
+        side: Side,
     },
     /// The user's answer to whatever pairing code is showing: `true` if both screens match.
     /// Prefer [`Command::Answer`], which cannot land on a newer code than the one answered.
@@ -385,8 +399,8 @@ mod tests {
 
     #[test]
     fn only_a_live_attempt_counts_as_leaving() {
-        let addr = SocketAddr::from(([10, 0, 0, 1], 1));
-        assert!(ends_attempt(&Phase::Connecting { address: addr }));
+        let host = "10.0.0.1".to_owned();
+        assert!(ends_attempt(&Phase::Connecting { host }));
         assert!(ends_attempt(&Phase::Pairing {
             peer: "x".into(),
             code: 1

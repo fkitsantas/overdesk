@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What the app draws: the screens, their rows and buttons, and the banners above them.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::OnceLock;
 
 use iced::theme::Mode as ThemeMode;
@@ -122,8 +122,8 @@ impl App {
         let me = &state.name;
         match &state.phase {
             Phase::Idle => self.idle_view(state),
-            Phase::Connecting { address } => column![
-                title(format!("Connecting to {}…", address.ip())),
+            Phase::Connecting { host } => column![
+                title(format!("Connecting to {host}…")),
                 subtitle("Waiting for the other computer to answer."),
                 Space::new().height(18),
                 cancel(big("Cancel")),
@@ -455,6 +455,7 @@ impl App {
                 // Hold a paired device to its pinned identity; a first pairing has none. A
                 // remote device is always named: the controller pairs it if it must.
                 expect: (d.paired || remote).then_some(d.id),
+                nearby: Some(d.id),
             }))
         };
         // A paired device can be forgotten: unpaired and taken off the Desk.
@@ -946,10 +947,10 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
 
 /// What to tell the user to type on the other computer: this computer's address with the port
 /// it listens on. `bound` is the listening socket, often the unspecified address; `lan` fills it in.
-fn address_line(bound: Option<SocketAddr>, lan: Option<std::net::IpAddr>) -> Option<String> {
+fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<String> {
     let bound = bound?;
-    let ip = if bound.ip().is_unspecified() { lan? } else { bound.ip() };
-    Some(format!("This computer: {}", SocketAddr::new(ip, bound.port())))
+    let ip = if bound.ip().is_unspecified() { lan? } else { *bound.ip() };
+    Some(format!("This computer: {}", SocketAddrV4::new(ip, bound.port())))
 }
 
 /// The question asked before a paired device is forgotten.
@@ -969,13 +970,13 @@ mod tests {
     #[test]
     fn the_address_to_type_uses_the_lan_ip_when_listening_everywhere() {
         let lan = Some("192.168.1.5".parse().unwrap());
-        let any = Some(SocketAddr::from(([0, 0, 0, 0], 24801)));
+        let any = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 24801));
         assert_eq!(
             address_line(any, lan).as_deref(),
             Some("This computer: 192.168.1.5:24801")
         );
         assert_eq!(address_line(any, None), None, "no network, nothing to show");
-        let bound = Some(SocketAddr::from(([10, 0, 0, 2], 7)));
+        let bound = Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 7));
         assert_eq!(address_line(bound, lan).as_deref(), Some("This computer: 10.0.0.2:7"));
         assert_eq!(address_line(None, lan), None);
     }

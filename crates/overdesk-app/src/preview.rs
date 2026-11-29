@@ -78,7 +78,7 @@ pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
     };
     let (phase, desk, perms) = match which {
         "permissions" => (Phase::Idle, vec![], Some((true, false))),
-        "connecting" => (Phase::Connecting { address: "192.168.1.50:24801".parse().unwrap() }, vec![], None),
+        "connecting" => (Phase::Connecting { host: "192.168.1.50".into() }, vec![], None),
         "pairing" => (Phase::Pairing { peer: "192.168.1.50".into(), code: 382930 }, vec![], None),
         "local" => (connected(Mode::Local), desk, None),
         "driving" | "three" | "arrange" => (connected(Mode::Driving(peer)), desk, None),

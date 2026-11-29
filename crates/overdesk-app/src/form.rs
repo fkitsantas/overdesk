@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The window's own form state: the address to dial, and Activate Pro while it waits for the browser.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use iced::Task;
 use overdeskd::Side;
@@ -18,7 +18,7 @@ pub(super) struct AddressForm {
     /// Whether the fallback is expanded.
     pub(super) open: bool,
     /// This computer's address on the local network, read when the fallback opens.
-    pub(super) lan_ip: Option<IpAddr>,
+    pub(super) lan_ip: Option<Ipv4Addr>,
 }
 
 impl AddressForm {
@@ -41,7 +41,7 @@ impl AddressForm {
     }
 
     /// The address typed, if it is one that can be dialed.
-    pub(super) fn target(&self) -> Option<SocketAddr> {
+    pub(super) fn target(&self) -> Option<SocketAddrV4> {
         parse_address(&self.address)
     }
 }

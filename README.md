@@ -169,7 +169,7 @@ flowchart LR
 |---|---|
 | [`overdesk-proto`](crates/overdesk-proto) | Wire types for both lanes, length-prefixed control frames (1 MiB cap), wrap-safe motion sequencing |
 | [`overdesk-core`](crates/overdesk-core) | Pure logic: layout, cursor focus across screen edges, held-key release, ⌘↔Ctrl remap |
-| [`overdesk-net`](crates/overdesk-net) | QUIC transport over IPv4 (and IPv6 when bound to `[::]`, which Pro does): mutual TLS 1.3 with device certificates, commit-reveal pairing, mDNS discovery |
+| [`overdesk-net`](crates/overdesk-net) | QUIC transport over IPv4: mutual TLS 1.3 with device certificates, commit-reveal pairing, mDNS discovery |
 | [`overdeskd`](crates/overdeskd) | The daemon and controller: capture, network and injection wired to the Desk engine |
 | [`overdesk-platform`](crates/overdesk-platform) | OS adapters: Quartz on macOS, hooks and `SendInput` on Windows, X11 and Wayland portals on Linux and FreeBSD (X11 only on OpenBSD) |
 | [`overdesk-app`](crates/overdesk-app) | The desktop app (iced): nearby computers, pairing, the Desk map, tray icon |

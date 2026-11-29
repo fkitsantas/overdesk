@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Two controllers (what the app runs) over real loopback QUIC, on fake platforms.
 
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +70,7 @@ async fn pair_connect_and_lose_a_peer() {
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     let pa = wait(&mut a, "A pairing code", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -130,6 +131,7 @@ async fn android_tv_needs_pro() {
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -151,6 +153,7 @@ async fn declined_pairing_returns_to_idle_with_a_reason() {
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -172,6 +175,7 @@ async fn unknown_device_cannot_prompt_unless_pairing_is_open() {
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A refused", |p| matches!(p, Phase::Error(_))).await;
@@ -188,6 +192,7 @@ async fn repeated_failed_pairings_back_off_even_with_the_window_open() {
         address: b_addr,
         side: Side::Right,
         expect: None,
+        nearby: None,
     };
     for _ in 0..3 {
         a_cmd.send(dial()).unwrap();
@@ -241,6 +246,7 @@ async fn connect_pair(
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     wait(a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -269,6 +275,7 @@ async fn expecting_a_different_device_errors_and_never_pairs() {
             address: b_addr,
             side: Side::Right,
             expect: Some(PeerId([7; 16])),
+            nearby: None,
         })
         .unwrap();
     let got = wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
@@ -293,6 +300,7 @@ async fn expecting_the_pinned_device_reconnects() {
             address: b.borrow().address.unwrap(),
             side: Side::Right,
             expect: Some(id_of("rec-b")),
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
@@ -336,6 +344,7 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
             address: addr,
             side: Side::Right,
             expect: Some(id_of("fd-b")),
+            nearby: None,
         })
         .unwrap();
     a_cmd.send(Command::Forget(id_of("fd-b"))).unwrap();
@@ -362,6 +371,7 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
             address: addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     for _ in 0..40 {
@@ -379,7 +389,7 @@ async fn probes_and_half_open_dials_leave_the_target_idle() {
     let (_cmd, mut t) = spawn(config("probe-target", Os::Linux, 1280, 720), Silent)
         .await
         .unwrap();
-    let addr: SocketAddr = t.borrow().address.unwrap();
+    let addr: SocketAddrV4 = t.borrow().address.unwrap();
     // Raw garbage on the listening port.
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.send_to(&[0xC0; 1200], addr).unwrap();
@@ -451,6 +461,7 @@ async fn connect_while_connected_leaves_the_session_alone() {
             address: addr,
             side: Side::Left,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     // The live session's screen must survive a stray Connect.
@@ -525,6 +536,7 @@ async fn a_panicking_session_shows_an_error_and_hands_input_back() {
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -546,6 +558,7 @@ async fn an_answer_to_an_old_code_is_ignored() {
             address: b_addr,
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     let Phase::Pairing { code, .. } = wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. }))
@@ -582,6 +595,7 @@ async fn dismissing_an_error_does_not_switch_off_reconnecting() {
             address: "127.0.0.1:9".parse().unwrap(),
             side: Side::Right,
             expect: None,
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
@@ -685,6 +699,7 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
             address: b.borrow().address.unwrap(),
             side: Side::Right,
             expect: Some(id_of("rs-b")),
+            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;

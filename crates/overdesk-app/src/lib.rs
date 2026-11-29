@@ -542,11 +542,19 @@ impl App {
             Message::Address(a) => self.form.address = a,
             Message::Side(s) => self.form.side = s,
             Message::Connect => {
+                let side = self.form.side;
                 if let Some(address) = self.form.target() {
                     self.send(Command::Connect {
                         address,
-                        side: self.form.side,
+                        side,
                         expect: None, // a typed address has no earlier identity to hold it to
+                        nearby: None,
+                    });
+                } else if !self.form.address.trim().is_empty() {
+                    // Not an address of the open controller: whether another one reads it is its call.
+                    self.send(Command::ConnectText {
+                        text: self.form.address.trim().to_owned(),
+                        side,
                     });
                 }
             }

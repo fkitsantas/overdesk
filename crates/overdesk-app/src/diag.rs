@@ -538,7 +538,7 @@ mod tests {
         assert!(!text.contains("10.0.0.2"), "{text}");
         for phase in [
             Phase::Connecting {
-                address: "10.9.8.7:24801".parse().unwrap(),
+                host: "10.9.8.7".into(),
             },
             Phase::Error("cannot reach 10.9.8.7 /home/ada/key".into()),
         ] {

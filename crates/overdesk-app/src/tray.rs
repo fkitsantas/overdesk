@@ -250,7 +250,6 @@ mod tests {
 
     #[test]
     fn the_status_line_tells_each_phase_apart() {
-        let addr = std::net::SocketAddr::from(([10, 0, 0, 1], 24801));
         let text = |p| status_text(&state(p));
         assert_eq!(text(Phase::Idle), "Not connected");
         assert_eq!(text(Phase::Error("x".into())), "Couldn't connect");
@@ -258,7 +257,12 @@ mod tests {
             text(Phase::EnterPin { name: "TV".into() }),
             "Waiting for the PIN from TV"
         );
-        assert_eq!(text(Phase::Connecting { address: addr }), "Connecting…");
+        assert_eq!(
+            text(Phase::Connecting {
+                host: "10.0.0.1".into()
+            }),
+            "Connecting…"
+        );
         assert_eq!(
             text(Phase::Pairing {
                 peer: "p".into(),
