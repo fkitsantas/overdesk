@@ -224,8 +224,9 @@ Free edition stays a complete product.
 
 Bug reports are welcome at **[overdesk.org/support](https://overdesk.org/support)** or as
 [GitHub issues](https://github.com/fkitsantas/overdesk/issues). Pull requests are welcome
-too: before your first one is merged you'll be asked to sign the
-[Contributor License Agreement](CLA.md).
+too: see **[CONTRIBUTING.md](CONTRIBUTING.md)** for the checks and conventions. Before your
+first one is merged you'll be asked to sign the [Contributor License Agreement](CLA.md).
+Security problems go privately, as **[SECURITY.md](SECURITY.md)** explains.
 
 Overdesk is a clean-room project. Please don't copy code from Deskflow, Synergy, Barrier or
 Input Leap.
