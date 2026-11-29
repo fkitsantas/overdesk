@@ -39,8 +39,22 @@ pub struct Drag {
     at: Point,
 }
 
-/// The screens, focus and darkness a drawing was made for.
-type DrawnFor = (Vec<ScreenView>, Option<PeerId>, bool);
+/// What a drawing was made from (the screens, focus, darkness and size) and what was worked
+/// out from it, so the layout and the ribbons are computed again only when an input changes.
+struct Drawn {
+    /// The screens drawn.
+    screens: Vec<ScreenView>,
+    /// The focused device.
+    focus: Option<PeerId>,
+    /// Whether the theme was dark.
+    dark: bool,
+    /// The canvas size.
+    size: Size,
+    /// Each screen's rectangle on the canvas, in the order of `screens`.
+    rects: Vec<Rectangle>,
+    /// The ribbons joining touching screens.
+    ribbons: Vec<Ribbon>,
+}
 
 /// What the map keeps between frames: a drag in progress, and the drawn screens and ribbons
 /// with the inputs they were drawn from.
@@ -50,8 +64,8 @@ pub struct DeskState {
     drag: Option<Drag>,
     /// The drawn screens and ribbons; redrawn when [`DeskState::key`] changes or the size does.
     cache: canvas::Cache,
-    /// The screens, focus and darkness the cache was drawn for.
-    key: std::cell::RefCell<Option<DrawnFor>>,
+    /// What the cache was drawn from, with the layout worked out from it.
+    key: std::cell::RefCell<Option<Drawn>>,
 }
 
 /// How far the cursor must travel before a press counts as a drag, not a click.
@@ -143,29 +157,40 @@ impl Program<Message> for DeskMap<'_> {
         bounds: Rectangle,
         _: Cursor,
     ) -> Vec<Geometry> {
-        let Some(rects) = layout(self.screens, bounds.width, bounds.height) else {
-            // An empty or degenerate Desk has nothing to scale; draw nothing rather than divide by zero.
-            return Vec::new();
-        };
-        let rects: Vec<(Rectangle, &ScreenView)> = rects.into_iter().zip(self.screens).collect();
-        let ribbons = ribbons(&rects);
         let dark = is_dark(theme);
         // The screens and ribbons change only with the Desk, the focus, the theme or the size:
-        // redrawing them 30 times a second for the light that flows along them is waste.
-        let same = state
-            .key
-            .borrow()
+        // neither they nor their layout are redone 30 times a second for the light that flows along them.
+        let mut memo = state.key.borrow_mut();
+        let size = bounds.size();
+        if !memo
             .as_ref()
-            .is_some_and(|(s, f, d)| s == self.screens && *f == self.focus && *d == dark);
-        if !same {
+            .is_some_and(|m| m.screens == self.screens && m.focus == self.focus && m.dark == dark && m.size == size)
+        {
+            // An empty or degenerate Desk has nothing to scale; draw nothing rather than divide by zero.
+            let Some(rects) = layout(self.screens, bounds.width, bounds.height) else {
+                *memo = None;
+                return Vec::new();
+            };
+            let pairs: Vec<(Rectangle, &ScreenView)> = rects.iter().copied().zip(self.screens).collect();
+            let ribbons = ribbons(&pairs);
             state.cache.clear();
-            *state.key.borrow_mut() = Some((self.screens.to_vec(), self.focus, dark));
+            *memo = Some(Drawn {
+                screens: self.screens.to_vec(),
+                focus: self.focus,
+                dark,
+                size,
+                rects,
+                ribbons,
+            });
         }
+        let Some(Drawn { rects, ribbons, .. }) = memo.as_ref() else {
+            return Vec::new();
+        };
         let fixed = state.cache.draw(renderer, bounds.size(), |frame| {
-            for (r, s) in &rects {
+            for (r, s) in rects.iter().zip(self.screens) {
                 draw_screen(frame, theme, *r, s, self.focus == Some(s.id));
             }
-            for ribbon in &ribbons {
+            for ribbon in ribbons {
                 frame.stroke(
                     &ribbon.path,
                     Stroke {
@@ -185,7 +210,7 @@ impl Program<Message> for DeskMap<'_> {
         let mut frame = Frame::new(renderer, bounds.size());
         // Light flows toward whichever screen has the cursor, on the ribbons that reach it.
         if self.mode != Mode::Local {
-            for ribbon in &ribbons {
+            for ribbon in ribbons {
                 let Some(dir) = ribbon.toward(self.focus) else { continue };
                 frame.stroke(
                     &ribbon.path,
@@ -204,7 +229,7 @@ impl Program<Message> for DeskMap<'_> {
             }
         }
         if let Some(d) = &state.drag
-            && let Some((r, _)) = rects.iter().find(|(_, s)| s.id == d.peer)
+            && let Some((r, _)) = rects.iter().zip(self.screens).find(|(_, s)| s.id == d.peer)
         {
             let ghost = Path::rounded_rectangle(
                 Point::new(d.at.x - r.width / 2.0, d.at.y - r.height / 2.0),

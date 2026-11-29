@@ -17,14 +17,18 @@ use crate::input::{Rect, bounding_box, box_relative};
 /// only runs while some thread services the main run loop); computed afresh otherwise.
 pub(super) fn desktop_bounds() -> Rect {
     let now = Instant::now();
-    let cached = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner).fresh(now);
+    let (cached, generation) = {
+        let st = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
+        (st.fresh(now), st.generation)
+    };
     if let Some(bounds) = cached {
         return bounds;
     }
     // CoreGraphics is called without the lock held: the reconfiguration callback takes it.
     let bounds = read_desktop_bounds();
     let mut st = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
-    if st.watchers > 0 {
+    // A display change since the read bumped the generation: this reading may be stale.
+    if st.watchers > 0 && st.generation == generation {
         st.bounds = Some((bounds, now));
     }
     bounds
@@ -70,6 +74,8 @@ struct DisplayState {
     watchers: usize,
     /// Last [`read_desktop_bounds`] result and when it was read; `None` after a display change.
     bounds: Option<(Rect, Instant)>,
+    /// Bumped by every display change, so a reading started before one is not cached.
+    generation: u64,
 }
 
 /// How long a cached bounds reading is trusted at most, as a safety net for a reconfiguration
@@ -88,7 +94,13 @@ impl DisplayState {
 static DISPLAYS: Mutex<DisplayState> = Mutex::new(DisplayState {
     watchers: 0,
     bounds: None,
+    generation: 0,
 });
+
+/// Serialises registering and removing the callback with the watcher count, so a last drop and a
+/// first new watch cannot interleave and leave the callback removed while a watch is alive. Only
+/// ever taken before [`DISPLAYS`]; the callback takes [`DISPLAYS`] alone.
+static REGISTRATION: Mutex<()> = Mutex::new(());
 
 /// Called by CoreGraphics on display changes; drops the cached bounds once the
 /// reconfiguration has finished (the `Begin` call precedes the change).
@@ -98,7 +110,9 @@ extern "C-unwind" fn display_changed(
     _info: *mut c_void,
 ) {
     if !flags.contains(objc2_core_graphics::CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
-        DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner).bounds = None;
+        let mut st = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
+        st.bounds = None;
+        st.generation += 1;
     }
 }
 
@@ -108,6 +122,7 @@ pub(super) struct DisplayWatch;
 impl DisplayWatch {
     /// Registers the callback if this is the first watch.
     pub(super) fn new() -> Self {
+        let _serial = REGISTRATION.lock().unwrap_or_else(PoisonError::into_inner);
         let first = {
             let mut st = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
             st.watchers += 1;
@@ -116,7 +131,7 @@ impl DisplayWatch {
         };
         if first {
             // SAFETY: `display_changed` matches the callback signature and ignores `user_info` (null).
-            // Called with the lock released, as the callback takes it.
+            // `DISPLAYS` is not held here, as the callback takes it.
             let _ = unsafe {
                 objc2_core_graphics::CGDisplayRegisterReconfigurationCallback(Some(display_changed), null_mut())
             };
@@ -127,6 +142,7 @@ impl DisplayWatch {
 
 impl Drop for DisplayWatch {
     fn drop(&mut self) {
+        let _serial = REGISTRATION.lock().unwrap_or_else(PoisonError::into_inner);
         let last = {
             let mut st = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
             st.watchers -= 1;
@@ -168,6 +184,7 @@ mod tests {
         let st = |watchers| DisplayState {
             watchers,
             bounds: Some((rect, t0)),
+            generation: 0,
         };
         assert_eq!(st(1).fresh(t0 + BOUNDS_TTL / 2), Some(rect));
         assert_eq!(st(1).fresh(t0 + BOUNDS_TTL), None, "stale: re-read");
@@ -175,7 +192,8 @@ mod tests {
         assert_eq!(
             DisplayState {
                 watchers: 1,
-                bounds: None
+                bounds: None,
+                generation: 0
             }
             .fresh(t0),
             None

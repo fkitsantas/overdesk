@@ -115,7 +115,7 @@ impl Settings {
         let mut s = Self::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
             if key == "seen" {
-                let name = overdesk_net::session::sanitize_name(value).trim().to_owned();
+                let name = overdesk_net::text::sanitize_name(value).trim().to_owned();
                 s.seen = (!name.is_empty()).then_some(name);
             } else if let (Some(t), Some(a)) = (
                 Trigger::ALL.into_iter().find(|t| t.id() == key),

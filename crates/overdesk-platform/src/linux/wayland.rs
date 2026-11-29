@@ -35,11 +35,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
 use super::wayland_core::{
-    Input, MAX_STEPS, Machine, Out, Pointer, ScrollOut, Zone, desk_bounds, evdev_from_button, home_corner,
+    HOME, Input, MAX_STEPS, Machine, Out, Pointer, ScrollOut, Zone, desk_bounds, evdev_from_button, home_corner,
     plan_barriers, portal_unavailable, scroll_out,
 };
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, chord_events, pinch_wheel,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, pinch_wheel, release_held,
+    type_chord, with_ctrl,
 };
 
 /// The id Overdesk registers with the portal as an unsandboxed app (basename of its
@@ -461,8 +462,14 @@ enum Msg {
 }
 
 /// Folds `next` into `msg` when both are the same kind of motion (their deltas add up, which
-/// is the same motion delivered once). Gives `next` back when it cannot be folded.
+/// is the same motion delivered once). Gives `next` back when it cannot be folded. A homing move
+/// (see `HOME`) never folds: the compositor clamps it at the corner, so a sum with the real move
+/// after it would be clamped too and the tracked position would be off.
 fn merge(msg: &mut Msg, next: Msg) -> Option<Msg> {
+    let homing = |m: &Msg| matches!(m, Msg::Motion(x, y) if x.abs().max(y.abs()) >= HOME);
+    if homing(msg) || homing(&next) {
+        return Some(next);
+    }
     match (msg, next) {
         (Msg::Motion(x, y), Msg::Motion(dx, dy)) | (Msg::Smooth(x, y), Msg::Smooth(dx, dy)) => {
             *x += dx;
@@ -569,32 +576,26 @@ impl Injector {
             return;
         }
         let held = self.keys.contains(&CTRL_KEY);
-        if !held {
-            self.key(CTRL_KEY, true);
-        }
         // The portal's discrete axis is positive down; pinch-out (positive) is wheel up.
-        let _ = self.tx.send(Msg::Steps(false, (-steps).clamp(-MAX_STEPS, MAX_STEPS)));
-        if !held {
-            self.key(CTRL_KEY, false);
-        }
+        with_ctrl(self, held, Self::key, |s| {
+            let _ = s.tx.send(Msg::Steps(false, (-steps).clamp(-MAX_STEPS, MAX_STEPS)));
+        });
     }
 
     /// Types `chord` (a desktop shortcut such as Super+Page Down) through the tracked key path,
     /// so [`Self::release_all`] covers it; a key the remote user already holds is left alone.
     pub fn chord(&mut self, chord: &[u32]) {
-        for (code, pressed) in chord_events(chord, |c| self.keys.contains(&c)) {
-            self.key(code, pressed);
-        }
+        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
     }
 
     /// Releases every key and button this injector holds down.
     pub fn release_all(&mut self) {
-        for code in self.keys.snapshot().into_iter().rev() {
-            self.key(code, false);
-        }
-        for button in self.buttons.snapshot() {
-            self.button(button, false);
-        }
+        release_held(
+            self,
+            |s| (s.keys.snapshot(), s.buttons.snapshot()),
+            Self::key,
+            Self::button,
+        );
     }
 }
 
@@ -725,5 +726,17 @@ mod tests {
         let mut s = Msg::Smooth(0.5, 0.0);
         assert!(merge(&mut s, Msg::Smooth(0.5, 2.0)).is_none());
         assert!(matches!(s, Msg::Smooth(x, y) if x == 1.0 && y == 2.0));
+    }
+
+    #[test]
+    fn a_homing_move_never_folds_with_the_move_after_it() {
+        let mut m = Msg::Motion(-HOME, -HOME);
+        assert!(matches!(
+            merge(&mut m, Msg::Motion(5.0, 6.0)),
+            Some(Msg::Motion(5.0, 6.0))
+        ));
+        assert!(matches!(m, Msg::Motion(x, y) if x == -HOME && y == -HOME));
+        let mut real = Msg::Motion(5.0, 6.0);
+        assert!(merge(&mut real, Msg::Motion(HOME, 0.0)).is_some());
     }
 }

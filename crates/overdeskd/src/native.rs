@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The real OS adapter. macOS, Windows and Linux expose the same `Capture` / `Injector` API.
 
+#[cfg(feature = "pro-clipboard")]
 use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -220,6 +221,7 @@ impl Clipboard for NativePlatform {
         }
     }
 
+    #[cfg(feature = "pro-clipboard")]
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         if overdesk_platform::clipboard_is_private() {
             return None;
@@ -228,6 +230,7 @@ impl Clipboard for NativePlatform {
         Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
     }
 
+    #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_image(&self, width: u32, height: u32, rgba: Vec<u8>) {
         if let Ok(mut c) = arboard::Clipboard::new() {
             let _ = c.set_image(arboard::ImageData {
@@ -238,6 +241,7 @@ impl Clipboard for NativePlatform {
         }
     }
 
+    #[cfg(feature = "pro-clipboard")]
     fn clipboard_files(&self) -> Option<Vec<PathBuf>> {
         if overdesk_platform::clipboard_is_private() {
             return None;
@@ -245,6 +249,7 @@ impl Clipboard for NativePlatform {
         arboard::Clipboard::new().ok()?.get().file_list().ok()
     }
 
+    #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_files(&self, files: &[PathBuf]) {
         if let Ok(mut c) = arboard::Clipboard::new() {
             let _ = c.set().file_list(files);

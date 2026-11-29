@@ -195,11 +195,7 @@ fn release(m: &mut HashMap<IpAddr, usize>, key: &IpAddr) {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut c = self
-            .admission
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut c = self.admission.in_flight.relock();
         release(&mut c.by_source, &self.ip);
         if let Some(p) = self.prefix {
             release(&mut c.by_lan_prefix, &p);
@@ -240,6 +236,10 @@ impl Node {
             .with_single_cert(vec![identity.cert.clone()], identity.key())
             .map_err(tls)?;
         server.alpn_protocols = vec![ALPN.to_vec()];
+        // Every dial uses one server name for different peers, so tickets could never resume
+        // the right one: keep no session state.
+        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        server.send_tls13_tickets = 0;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).map_err(tls)?));
         server.transport_config(transport(transfers));
         // A desk has a handful of devices; bound the queue of not-yet-accepted connections
@@ -255,6 +255,7 @@ impl Node {
             .with_client_auth_cert(vec![identity.cert.clone()], identity.key())
             .map_err(tls)?;
         client.alpn_protocols = vec![ALPN.to_vec()];
+        client.resumption = rustls::client::Resumption::disabled();
         let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
         client.transport_config(transport(transfers));
 

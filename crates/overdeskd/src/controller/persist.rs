@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use overdesk_proto::{Os, PeerId};
 
-use overdesk_net::session::sanitize_name;
+use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::NetError;
 
 use super::Side;

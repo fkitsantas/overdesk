@@ -44,12 +44,16 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
     match change {
         Change::Found(n) => {
             // A re-announcement of the same device at the same place is not news.
-            let line = format!("nearby found: {} {} at {}", short_id(&n.id), n.os.id(), n.address);
             let (id, address) = (n.id, n.address);
-            let old = found.insert(id, n);
-            if old.as_ref().is_none_or(|old| old.address != address) {
-                log::info(line);
+            if found.get(&id).is_none_or(|old| old.address != address) {
+                log::info(format_args!(
+                    "nearby found: {} {} at {}",
+                    short_id(&id),
+                    n.os.id(),
+                    address
+                ));
             }
+            let old = found.insert(id, n);
             old.is_some_and(|old| old.address != address).then_some(id)
         }
         Change::Lost(id) => {

@@ -292,6 +292,8 @@ struct App {
     status: Option<StatusLine>,
     /// Whether Overdesk is set to open at login.
     login: bool,
+    /// Whether Pro features are on, read when a state or an activation arrives, not on every frame.
+    pro: bool,
     /// Why the last change to "Open at login" failed, until the next attempt.
     login_error: Option<String>,
     /// The licence key row.
@@ -398,6 +400,7 @@ impl App {
             ext: EXTENSION.get().cloned(),
             status: None,
             login: false,
+            pro: EDITION.get().is_some_and(|e| (e.report)(0).pro),
             login_error: None,
             licence: Activation::default(),
             notice: None,
@@ -512,6 +515,9 @@ impl App {
             }
             Message::Focus(f) => {
                 self.focused = f;
+                if f {
+                    self.login = login::is_enabled(); // it may have been removed in the OS settings
+                }
                 // A focused window is on screen, whatever hid it (the tray cannot always say).
                 self.visible |= f;
                 // Minimising sends no event of its own but takes the focus: ask whether that is why.
@@ -556,7 +562,10 @@ impl App {
                 }
             }
             Message::CancelActivate => self.licence.cancel(),
-            Message::Activated(result) => self.licence.finish(result),
+            Message::Activated(result) => {
+                self.licence.finish(result);
+                self.refresh_pro();
+            }
             Message::OpenSettings(p) => open_settings(p),
             Message::Relaunch => relaunch(),
             #[cfg(feature = "preview")]
@@ -573,8 +582,14 @@ impl App {
         Task::none()
     }
 
+    /// Asks the edition whether Pro is on now (the licence can change while running).
+    fn refresh_pro(&mut self) {
+        self.pro = EDITION.get().is_some_and(|e| (e.report)(0).pro);
+    }
+
     /// Takes a state the controller published.
     fn on_state(&mut self, new: AppState) {
+        self.refresh_pro();
         self.drop_stale(&new.phase, &new.paired);
         if let Some(ext) = &self.ext {
             ext.on_state(&new);

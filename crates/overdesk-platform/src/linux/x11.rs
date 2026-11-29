@@ -6,7 +6,7 @@
 //! for Wayland ones.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
@@ -27,7 +27,10 @@ use super::events::{button_from_x, wheel_from_x, x_button};
 use super::ffi::LinuxError;
 use super::keymap::{code_to_keycode, keycode_to_code};
 use crate::input::EscapeChord;
-use crate::input::{CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, chord_events, pinch_wheel};
+use crate::input::{
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, pinch_wheel, release_held, type_chord,
+    with_ctrl,
+};
 
 /// Most wheel clicks one scroll event may inject, so a runaway remote delta cannot flood
 /// the server.
@@ -111,12 +114,18 @@ impl Capture {
         let (conn, root) = connect()?;
         let conn = Arc::new(conn);
         conn.xinput_xi_query_version(2, 0).map_err(x11)?.reply().map_err(x11)?;
+        let infos = conn
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .map_err(x11)?
+            .reply()
+            .map_err(x11)?
+            .infos;
         let ignore = if capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref()) {
             HashSet::new()
         } else {
-            xtest_devices(&conn)?
+            xtest_devices(&infos)
         };
-        let absolute = absolute_devices(&conn)?;
+        let absolute = absolute_devices(&infos);
         let screen = conn
             .setup()
             .roots
@@ -209,30 +218,18 @@ impl Drop for Capture {
 }
 
 /// Device ids of the XTest virtual pointer and keyboard: the source of every injected event.
-fn xtest_devices(conn: &RustConnection) -> Result<HashSet<u16>, LinuxError> {
-    let devices = conn
-        .xinput_xi_query_device(xinput::Device::ALL)
-        .map_err(x11)?
-        .reply()
-        .map_err(x11)?;
-    Ok(devices
-        .infos
+fn xtest_devices(infos: &[xinput::XIDeviceInfo]) -> HashSet<u16> {
+    infos
         .iter()
         .filter(|d| d.name.starts_with(b"Virtual core XTEST"))
         .map(|d| d.deviceid)
-        .collect())
+        .collect()
 }
 
 /// Absolute pointing devices (usb-tablet of a VM, graphics tablets) by device id, with the
 /// `(min, max)` range of their X and Y valuators: their raw motion is a position, not a delta.
-fn absolute_devices(conn: &RustConnection) -> Result<HashMap<u16, [(f64, f64); 2]>, LinuxError> {
-    let devices = conn
-        .xinput_xi_query_device(xinput::Device::ALL)
-        .map_err(x11)?
-        .reply()
-        .map_err(x11)?;
-    Ok(devices
-        .infos
+fn absolute_devices(infos: &[xinput::XIDeviceInfo]) -> HashMap<u16, [(f64, f64); 2]> {
+    infos
         .iter()
         .filter_map(|d| {
             let mut axes = [None; 2];
@@ -246,7 +243,7 @@ fn absolute_devices(conn: &RustConnection) -> Result<HashMap<u16, [(f64, f64); 2
             }
             Some((d.deviceid, [axes[0]?, axes[1]?]))
         })
-        .collect())
+        .collect()
 }
 
 /// Where raw absolute value `v` lies on a screen `extent` pixels wide, given the axis `range`.
@@ -475,12 +472,12 @@ impl Thread {
             }
             None => self.pointer(),
         };
-        self.send(Captured::Moved {
-            dx,
-            dy,
-            x: x.into(),
-            y: y.into(),
-        })
+        let (x, y) = (i32::from(x), i32::from(y));
+        // Far from every edge the engine has no use for a move: skip the send.
+        if !self.tx.wants_move(dx, dy, x, y, self.frozen.is_some()) {
+            return true;
+        }
+        self.send(Captured::Moved { dx, dy, x, y })
     }
 
     /// Reports a raw button edge: buttons 1-3, 8, 9 as buttons, 4-7 presses as scroll clicks.
@@ -568,14 +565,21 @@ impl Injector {
     pub fn cursor() -> (f64, f64) {
         /// One long-lived connection for polling, so a caller that asks per event
         /// does not reconnect each time.
-        static QUERY: OnceLock<Option<(RustConnection, xproto::Window)>> = OnceLock::new();
-        let Some((conn, root)) = QUERY.get_or_init(|| connect().ok()) else {
+        static QUERY: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
+        let mut slot = QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = connect().ok();
+        }
+        let Some((conn, root)) = slot.as_ref() else {
             return (0.0, 0.0);
         };
-        conn.query_pointer(*root)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map_or((0.0, 0.0), |p| (p.root_x.into(), p.root_y.into()))
+        match conn.query_pointer(*root).ok().and_then(|c| c.reply().ok()) {
+            Some(p) => (p.root_x.into(), p.root_y.into()),
+            None => {
+                *slot = None; // reconnect on the next call
+                (0.0, 0.0)
+            }
+        }
     }
 
     /// Queues one `FakeInput` event without flushing, so several can share one flush.
@@ -657,31 +661,25 @@ impl Injector {
         }
         // Ctrl stays held only for these clicks, unless the remote user already holds it.
         let held = self.keys.contains(&CTRL_KEY);
-        if !held {
-            self.key(CTRL_KEY, true);
-        }
-        self.wheel_clicks(if clicks > 0 { 4 } else { 5 }, clicks);
-        if !held {
-            self.key(CTRL_KEY, false);
-        }
+        with_ctrl(self, held, Self::key, |s| {
+            s.wheel_clicks(if clicks > 0 { 4 } else { 5 }, clicks)
+        });
     }
 
     /// Types `chord` (a desktop shortcut such as Super+Page Down) through the tracked key path,
     /// so [`Self::release_all`] covers it; a key the remote user already holds is left alone.
     pub fn chord(&mut self, chord: &[u32]) {
-        for (code, pressed) in chord_events(chord, |c| self.keys.contains(&c)) {
-            self.key(code, pressed);
-        }
+        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
     }
 
     /// Releases every key and button this injector holds down.
     pub fn release_all(&mut self) {
-        for code in self.keys.snapshot().into_iter().rev() {
-            self.key(code, false);
-        }
-        for button in self.buttons.snapshot() {
-            self.button(button, false);
-        }
+        release_held(
+            self,
+            |s| (s.keys.snapshot(), s.buttons.snapshot()),
+            Self::key,
+            Self::button,
+        );
     }
 }
 

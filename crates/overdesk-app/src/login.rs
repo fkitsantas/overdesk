@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! "Open at login", per user and never admin: a LaunchAgent in `~/Library/LaunchAgents`
-//! on macOS, the `HKCU\...\Run` key on Windows, an XDG autostart `.desktop` file in
-//! `~/.config/autostart` on Linux (the `auto-launch` crate has no BSD backend, so FreeBSD and
-//! OpenBSD write that same file here). The login item passes `--background`, so the app
+//! on macOS, the `HKCU\...\Run` key on Windows (both through the `auto-launch` crate), an
+//! XDG autostart `.desktop` file in `~/.config/autostart` on Linux, FreeBSD and OpenBSD,
+//! written here because the crate leaves the `Exec` path unquoted. The login item passes `--background`, so the app
 //! starts hidden in the tray instead of opening its window at every login.
 //!
 //! macOS uses the LaunchAgent mode on purpose: it only writes a plist the user owns and
@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(not(all(free_unix, not(target_os = "linux"))))]
+#[cfg(not(free_unix))]
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
 
 /// The login item's name: the app's bundle identifier, which is also the LaunchAgent label.
@@ -50,7 +50,7 @@ fn launch_path<'a>(exe: &'a Path, appimage: Option<&'a Path>) -> &'a Path {
 }
 
 /// The XDG autostart file's text. `Exec` quotes the path, so spaces and `%` survive.
-#[cfg(any(test, all(free_unix, not(target_os = "linux"))))]
+#[cfg(any(test, free_unix))]
 fn desktop_entry(path: &Path) -> String {
     let exec = path
         .to_string_lossy()
@@ -63,8 +63,8 @@ fn desktop_entry(path: &Path) -> String {
     )
 }
 
-/// The BSDs' autostart file, `$XDG_CONFIG_HOME/autostart/<NAME>.desktop` (else under `~/.config`).
-#[cfg(all(free_unix, not(target_os = "linux")))]
+/// The XDG autostart file, `$XDG_CONFIG_HOME/autostart/<NAME>.desktop` (else under `~/.config`).
+#[cfg(free_unix)]
 fn autostart_file() -> Result<PathBuf, String> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -74,15 +74,32 @@ fn autostart_file() -> Result<PathBuf, String> {
     Ok(config.join("autostart").join(format!("{NAME}.desktop")))
 }
 
+/// The Windows Run value's program: quoted, so a space in the path (a user name) cannot
+/// split it into another program.
+#[cfg(any(test, windows))]
+fn quoted(path: &str) -> String {
+    format!("\"{path}\"")
+}
+
+/// The path as XML text for the LaunchAgent plist, which the crate writes verbatim.
+#[cfg(any(test, target_os = "macos"))]
+fn xml_escaped(path: &str) -> String {
+    path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// The login item for the running executable.
-#[cfg(not(all(free_unix, not(target_os = "linux"))))]
+#[cfg(not(free_unix))]
 fn item() -> Result<AutoLaunch, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    let path = launch_path(&exe, appimage.as_deref());
+    let path = launch_path(&exe, appimage.as_deref()).to_string_lossy();
+    #[cfg(windows)]
+    let path = quoted(&path);
+    #[cfg(target_os = "macos")]
+    let path = xml_escaped(&path);
     AutoLaunchBuilder::new()
         .set_app_name(NAME)
-        .set_app_path(&path.to_string_lossy())
+        .set_app_path(&path)
         .set_args(&[crate::BACKGROUND_ARG])
         .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
@@ -91,13 +108,13 @@ fn item() -> Result<AutoLaunch, String> {
 }
 
 /// Whether Overdesk is registered to open at login.
-#[cfg(all(free_unix, not(target_os = "linux")))]
+#[cfg(free_unix)]
 pub fn is_enabled() -> bool {
     autostart_file().is_ok_and(|f| f.exists())
 }
 
 /// Whether Overdesk is registered to open at login.
-#[cfg(not(all(free_unix, not(target_os = "linux"))))]
+#[cfg(not(free_unix))]
 pub fn is_enabled() -> bool {
     item()
         .and_then(|i| i.is_enabled().map_err(|e| e.to_string()))
@@ -105,7 +122,7 @@ pub fn is_enabled() -> bool {
 }
 
 /// Registers or removes the login item.
-#[cfg(all(free_unix, not(target_os = "linux")))]
+#[cfg(free_unix)]
 pub fn set(on: bool) -> Result<(), String> {
     let file = autostart_file()?;
     if !on {
@@ -115,12 +132,13 @@ pub fn set(on: bool) -> Result<(), String> {
         };
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    std::fs::write(file, desktop_entry(&exe)).map_err(|e| e.to_string())
+    std::fs::write(file, desktop_entry(launch_path(&exe, appimage.as_deref()))).map_err(|e| e.to_string())
 }
 
 /// Registers or removes the login item.
-#[cfg(not(all(free_unix, not(target_os = "linux"))))]
+#[cfg(not(free_unix))]
 pub fn set(on: bool) -> Result<(), String> {
     let item = item()?;
     if on { item.enable() } else { item.disable() }.map_err(|e| e.to_string())
@@ -185,6 +203,12 @@ mod tests {
         assert!(e.contains(r#"Exec="/usr/local/bin/My \"Desk\" 100%%""#), "{e}");
         assert!(e.starts_with("[Desktop Entry]\n"));
         assert!(e.contains(" --background\n"), "starts hidden at login: {e}");
+    }
+
+    #[test]
+    fn login_paths_are_safe_for_their_formats() {
+        assert_eq!(quoted(r"C:\Users\Ana Maria\o.exe"), r#""C:\Users\Ana Maria\o.exe""#);
+        assert_eq!(xml_escaped("/A&B/<x>/o"), "/A&amp;B/&lt;x&gt;/o");
     }
 
     #[test]

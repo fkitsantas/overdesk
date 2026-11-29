@@ -684,6 +684,43 @@ pub fn chord_events(chord: &[u32], held: impl Fn(u32) -> bool) -> Vec<(u32, bool
         .collect()
 }
 
+/// Types `chord` on injector `s` through its tracked `key` sender; `held` tells which keys the
+/// remote user already holds (see [`chord_events`]).
+pub fn type_chord<S>(s: &mut S, chord: &[u32], held: impl Fn(&S, u32) -> bool, key: fn(&mut S, u32, bool) -> bool) {
+    for (code, pressed) in chord_events(chord, |c| held(s, c)) {
+        key(s, code, pressed);
+    }
+}
+
+/// Releases everything injector `s` holds: keys newest first, then buttons. `held` snapshots
+/// them (see [`Pressed::snapshot`]), `key` and `button` are its tracked senders.
+pub fn release_held<S>(
+    s: &mut S,
+    held: impl Fn(&S) -> (Vec<u32>, Vec<Button>),
+    key: fn(&mut S, u32, bool) -> bool,
+    button: fn(&mut S, Button, bool),
+) {
+    let (keys, buttons) = held(s);
+    for code in keys.into_iter().rev() {
+        key(s, code, false);
+    }
+    for b in buttons {
+        button(s, b, false);
+    }
+}
+
+/// Runs `body` on injector `s` with Ctrl held, as pinch zoom needs; Ctrl is pressed and released
+/// around it only when `ctrl_held` (the remote user already holds it) is false.
+pub fn with_ctrl<S>(s: &mut S, ctrl_held: bool, key: fn(&mut S, u32, bool) -> bool, body: impl FnOnce(&mut S)) {
+    if !ctrl_held {
+        key(s, CTRL_KEY, true);
+    }
+    body(s);
+    if !ctrl_held {
+        key(s, CTRL_KEY, false);
+    }
+}
+
 /// Control+Option/Alt+Command/Win+Escape, left or right modifiers. Detected in the
 /// capture layer itself so a hung engine or dead peer can never lock the user out.
 #[derive(Debug, Default)]
@@ -822,6 +859,62 @@ mod tests {
         let ev = chord_events(chord(GestureAction::PreviousDesktop, Windows), |c| c == 0xE0);
         assert_eq!(ev, [(0xE3, true), (0x50, true), (0x50, false), (0xE3, false)]);
         assert!(chord_events(chord(GestureAction::Nothing, Other), |_| false).is_empty());
+    }
+
+    /// A stand-in injector that logs every key and button edge.
+    #[derive(Default)]
+    struct Fake {
+        keys: Pressed<u32>,
+        buttons: Pressed<Button>,
+        log: Vec<String>,
+    }
+
+    impl Fake {
+        fn key(&mut self, code: u32, down: bool) -> bool {
+            self.keys.set(code, down);
+            self.log.push(format!("k{code}{}", if down { "+" } else { "-" }));
+            true
+        }
+        fn button(&mut self, b: Button, down: bool) {
+            self.buttons.set(b, down);
+            self.log.push(format!("{b:?}{}", if down { "+" } else { "-" }));
+        }
+    }
+
+    #[test]
+    fn release_held_frees_keys_newest_first_then_buttons() {
+        let mut f = Fake::default();
+        f.key(1, true);
+        f.key(2, true);
+        f.button(Button::Left, true);
+        f.log.clear();
+        release_held(
+            &mut f,
+            |s| (s.keys.snapshot(), s.buttons.snapshot()),
+            Fake::key,
+            Fake::button,
+        );
+        assert_eq!(f.log, ["k2-", "k1-", "Left-"]);
+        assert!(f.keys.as_slice().is_empty() && f.buttons.as_slice().is_empty());
+    }
+
+    #[test]
+    fn with_ctrl_leaves_a_held_ctrl_alone() {
+        let mut f = Fake::default();
+        with_ctrl(&mut f, false, Fake::key, |s| s.log.push("body".into()));
+        assert_eq!(f.log, [format!("k{CTRL_KEY}+"), "body".into(), format!("k{CTRL_KEY}-")]);
+        f.log.clear();
+        with_ctrl(&mut f, true, Fake::key, |s| s.log.push("body".into()));
+        assert_eq!(f.log, ["body"]);
+    }
+
+    #[test]
+    fn type_chord_skips_keys_already_held() {
+        let mut f = Fake::default();
+        f.key(7, true);
+        f.log.clear();
+        type_chord(&mut f, &[7, 8], |s, c| s.keys.contains(&c), Fake::key);
+        assert_eq!(f.log, ["k8+", "k8-"]);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use overdesk_core::engine::Action;
@@ -112,19 +112,36 @@ impl Platform for Headless {
     }
 }
 
-/// Shows the pairing code and, in the background, reads the user's yes or no from stdin into `window`.
+/// The prompt waiting for the user's line: the window to answer and the code it shows.
+static PROMPT: Mutex<Option<(Arc<PairingWindow>, u32)>> = Mutex::new(None);
+
+/// Shows the pairing code; the user's yes or no is read from stdin by one reader that lives as
+/// long as the process, so an unanswered prompt cannot swallow the answer to the next one.
 fn ask(window: &Arc<PairingWindow>, code: u32) {
+    static READER: Once = Once::new();
     println!(
         "Pairing code: {:03} {:03}. Does the other screen show the same? [y/N]",
         code / 1000,
         code % 1000
     );
-    let window = window.clone();
-    tokio::spawn(async move {
-        let mut line = String::new();
-        // An unreadable stdin is a "no".
-        let _ = BufReader::new(tokio::io::stdin()).read_line(&mut line).await;
-        window.answer(Some(code), line.trim().eq_ignore_ascii_case("y"));
+    *PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((window.clone(), code));
+    READER.call_once(|| {
+        tokio::spawn(async move {
+            let mut stdin = BufReader::new(tokio::io::stdin());
+            loop {
+                let mut line = String::new();
+                // An unreadable or closed stdin is a "no", and the end of the reader.
+                let read = stdin.read_line(&mut line).await.unwrap_or(0);
+                // A line typed with no prompt open is dropped.
+                let prompt = PROMPT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((window, code)) = prompt {
+                    window.answer(Some(code), line.trim().eq_ignore_ascii_case("y"));
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+        });
     });
 }
 
@@ -223,22 +240,36 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
         .map_err(|e| log::warn(format_args!("LAN discovery unavailable: {e}")))
         .ok();
     // shortcut: one session at a time (Free tier: 2 devices); others wait for the next accept.
-    while let Some(setup) = node.accept().await {
-        match setup.await {
-            Ok(link) => {
-                // A listener keeps serving after one bad session.
-                let setup = Setup {
-                    args: &args,
-                    book: &book,
-                    window: &window,
-                    me: &me,
-                    platform: platform.clone(),
-                };
-                if let Err(e) = session(link, Direction::Inbound, setup).await {
-                    log::warn(&e);
+    // Handshakes run in their own tasks, so a host that opens a connection and never finishes
+    // cannot hold up a paired peer; finished links come back here one at a time.
+    let (ready, mut links) = tokio::sync::mpsc::channel(8);
+    loop {
+        let link = tokio::select! {
+            setup = node.accept() => match setup {
+                Some(setup) => {
+                    let ready = ready.clone();
+                    tokio::spawn(async move {
+                        match setup.await {
+                            Ok(link) => drop(ready.send(link).await),
+                            Err(e) => println!("Incoming connection failed: {e}"),
+                        }
+                    });
+                    continue;
                 }
-            }
-            Err(e) => println!("Incoming connection failed: {e}"),
+                None => break,
+            },
+            Some(link) = links.recv() => link,
+        };
+        // A listener keeps serving after one bad session.
+        let setup = Setup {
+            args: &args,
+            book: &book,
+            window: &window,
+            me: &me,
+            platform: platform.clone(),
+        };
+        if let Err(e) = session(link, Direction::Inbound, setup).await {
+            log::warn(&e);
         }
     }
     Ok(())

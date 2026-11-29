@@ -57,8 +57,9 @@ pub async fn run(
 }
 /// Reads the peer's control messages into `events` until the link is lost, telling `why` how it
 /// ended. A frame read must never be cancelled mid-way, hence its own task.
-/// If the queue is full the peer is flooding faster than the session can act: reading stops and
-/// the session ends, which closes the link.
+/// If the queue is full, reading waits for room: the peer is throttled by QUIC flow control, and
+/// the session does not end. A stall ends the link only through [`SEND_TIMEOUT`] (the peer does
+/// the same on its side), so two peers stuck on each other cannot wait for ever.
 async fn read_control(mut rx: LinkRx, peer: PeerId, events: Sender<Event>, why: oneshot::Sender<Ended>) {
     let mut why = Some(why);
     loop {
@@ -73,7 +74,7 @@ async fn read_control(mut rx: LinkRx, peer: PeerId, events: Sender<Event>, why: 
         };
         // After a loss there is nothing more to read; the engine needs `PeerLost` only once.
         let lost = matches!(event, Event::PeerLost(_));
-        if events.try_send(event).is_err() || lost {
+        if events.send(event).await.is_err() || lost {
             break;
         }
     }
@@ -88,8 +89,9 @@ fn ended_by(e: &NetError) -> Ended {
     }
 }
 
-/// How many peer events may wait for the session loop before the peer counts as flooding.
-const EVENT_QUEUE: usize = 1024;
+/// How many peer events may wait for the session loop before reading from the peer pauses. Small,
+/// because one clipboard event can hold a megabyte.
+const EVENT_QUEUE: usize = 64;
 /// The next local input. A run of moves already queued is merged into one (deltas added,
 /// position of the last) so a burst costs the engine one wake-up; the event that ends the run
 /// is parked in `carry` and comes out next, so order is kept. A move that turns back against the
@@ -450,6 +452,37 @@ mod tests {
         assert!(matches!(ended_by(&NetError::PeerLeft), Ended::PeerLeft));
         assert!(matches!(ended_by(&NetError::Forgotten), Ended::Forgotten));
         assert!(matches!(ended_by(&NetError::Closed("x".into())), Ended::Lost));
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_pauses_the_reader_instead_of_ending_the_session() {
+        use overdesk_net::transport::{Identity, Node};
+        let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = b_node.local_addr().unwrap();
+        let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        a.trust(|_| true).unwrap();
+        b.trust(|_| true).unwrap();
+        let (mut b_tx, _b_rx) = b.split().unwrap();
+        let (_a_tx, a_rx) = a.split().unwrap();
+        let (events, mut queue) = channel::<Event>(2);
+        let (why, mut ended) = oneshot::channel();
+        let reader = tokio::spawn(read_control(a_rx, PeerId([7; 16]), events, why));
+        // More frames than the queue holds, with nobody consuming yet.
+        for _ in 0..5 {
+            b_tx.send_control(&Control::Clipboard { text: "x".into() })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!reader.is_finished(), "the reader waits for room");
+        assert!(ended.try_recv().is_err(), "the session is not ended");
+        // Draining lets every frame through, none dropped.
+        for _ in 0..5 {
+            assert!(queue.recv().await.is_some());
+        }
     }
 
     #[tokio::test]

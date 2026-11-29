@@ -54,19 +54,19 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
     };
     let connection = match &state.phase {
         Phase::Idle => "idle".to_owned(),
-        Phase::Connecting { address } => format!("connecting to {address}"),
+        Phase::Connecting { .. } => "connecting".into(),
         Phase::Pairing { .. } => "pairing".into(),
         Phase::EnterPin { .. } => "waiting for a PIN".into(),
         Phase::Connected { peers, mode } => format!("connected to {} (cursor: {mode:?})", peers.len()),
         Phase::Lost { .. } => "lost the connection".into(),
-        Phase::Error(why) => format!("error: {why}"),
+        Phase::Error(_) => "error".into(), // the text may carry an address or a path
     };
     let mut lines = vec![
         format!("connection: {connection}"),
         format!(
-            "this computer: {}, listening on {}",
+            "this computer: {}, listening: {}",
             state.os.id(),
-            state.address.map_or_else(|| "nowhere".into(), |a| a.to_string())
+            if state.address.is_some() { "yes" } else { "no" }
         ),
     ];
     lines.extend(state.paired.iter().map(|p| {
@@ -82,7 +82,7 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
             .nearby
             .iter()
             .filter(|n| !n.paired)
-            .map(|n| format!("nearby: {} {} at {}", log::short_id(&n.id), n.os.id(), n.address)),
+            .map(|n| format!("nearby: {} {}", log::short_id(&n.id), n.os.id())),
     );
     lines.extend(state.desk.iter().map(|s| {
         format!(
@@ -225,12 +225,22 @@ fn write_first(dirs: &[(PathBuf, bool)], name: &str, text: &str) -> Result<(Path
     let mut last = String::from("no folder to save to");
     for (dir, downloads) in dirs {
         let path = dir.join(name);
-        match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, text)) {
+        match std::fs::create_dir_all(dir).and_then(|()| write_private(&path, text)) {
             Ok(()) => return Ok((path, *downloads)),
             Err(e) => last = e.to_string(),
         }
     }
     Err(last)
+}
+
+/// Writes `text` to `path`, readable by this user alone on Unix (it is a support attachment).
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// The file's name for the time `stamp` (see [`log::stamp`]).
@@ -524,6 +534,22 @@ mod tests {
             ..state
         };
         assert!(!facts(Some(&pin), report(&[])).lines.join("\n").contains("TV"));
+        // No address, nor free text, whatever the phase.
+        assert!(!text.contains("10.0.0.2"), "{text}");
+        for phase in [
+            Phase::Connecting {
+                address: "10.9.8.7:24801".parse().unwrap(),
+            },
+            Phase::Error("cannot reach 10.9.8.7 /home/ada/key".into()),
+        ] {
+            let st = AppState {
+                phase,
+                address: Some("10.1.1.1:24801".parse().unwrap()),
+                ..away.clone()
+            };
+            let t = facts(Some(&st), report(&[])).lines.join("\n");
+            assert!(!t.contains("10.") && !t.contains("ada"), "{t}");
+        }
     }
 
     #[test]

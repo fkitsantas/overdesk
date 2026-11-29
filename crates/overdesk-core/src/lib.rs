@@ -325,7 +325,7 @@ pub fn desk_layout(desk: &Desk) -> Result<Layout, LayoutError> {
 }
 
 /// More screens than any real desk; bounds the O(n²) overlap check on peer input.
-pub const MAX_SCREENS: usize = 64;
+pub const MAX_SCREENS: usize = overdesk_proto::MAX_DESK_SCREENS;
 /// Honest peers bump the version by one per edit, so a bigger jump is hostile or
 /// broken; it would otherwise let one peer saturate the version and lock out edits.
 pub(crate) const MAX_VERSION_JUMP: u64 = 1 << 20;

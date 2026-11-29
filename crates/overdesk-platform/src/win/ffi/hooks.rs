@@ -25,12 +25,12 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DefWindowProcW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSLLHOOKSTRUCT,
     PostThreadMessageW, SPI_GETMOUSE, SPI_GETMOUSESPEED, SetTimer, SetWindowsHookExW, SystemParametersInfoW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 
-use super::display::{VIRTUAL, cursor_local, ensure_dpi_aware};
+use super::display::{cursor_local, ensure_dpi_aware};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink};
@@ -368,11 +368,6 @@ unsafe extern "system" fn raw_input_window(hwnd: HWND, msg: u32, wparam: WPARAM,
 ///
 /// As for [`raw_input_window`].
 unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_DISPLAYCHANGE
-        && let Ok(mut c) = VIRTUAL.lock()
-    {
-        c.clear();
-    }
     if msg == WM_INPUT {
         // SAFETY: RAWINPUT is plain data for which all-zero bytes are valid.
         let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };

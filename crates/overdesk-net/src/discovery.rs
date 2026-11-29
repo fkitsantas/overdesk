@@ -206,12 +206,22 @@ impl Drop for Engine {
 impl Mdns {
     /// Starts the engine, with tunnels kept out: not announced on, not listened on, and so not
     /// reported as a network change. A selection, so a tunnel that appears later is excluded too.
+    ///
+    /// One engine serves the whole process: while any [`Mdns`] is alive, `start` returns a clone of
+    /// it, and the daemon shuts down when the last clone drops.
     pub fn start() -> Result<Self, DiscoveryError> {
+        static LIVE: std::sync::Mutex<std::sync::Weak<Engine>> = std::sync::Mutex::new(std::sync::Weak::new());
+        let mut live = crate::sync::Relock::relock(&LIVE);
+        if let Some(engine) = live.upgrade() {
+            return Ok(Self(engine));
+        }
         let engine = Engine(ServiceDaemon::new()?);
         engine
             .0
             .disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
-        Ok(Self(Arc::new(engine)))
+        let engine = Arc::new(engine);
+        *live = Arc::downgrade(&engine);
+        Ok(Self(engine))
     }
 
     /// The daemon, for browsing or registering a service of its own.
@@ -335,7 +345,7 @@ fn clamp_name(name: &str) -> &str {
 ///
 /// Returns `None` when the id is not 32 hex digits, the OS is unknown, the protocol
 /// version differs from [`PROTOCOL_VERSION`], the name is empty after sanitising, or there
-/// is no address. Names longer than 64 characters are truncated (not rejected) and control
+/// is no usable address (loopback, unspecified and multicast ones are ignored) or the port is 0. Names longer than 64 characters are truncated (not rejected) and control
 /// characters are dropped, so a hostile name cannot disturb the UI.
 fn parse(txt: &[(&str, &str)], addrs: &[IpAddr], port: u16) -> Option<Nearby> {
     let get = |key: &str| txt.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
@@ -348,7 +358,16 @@ fn parse(txt: &[(&str, &str)], addrs: &[IpAddr], port: u16) -> Option<Nearby> {
     if name.is_empty() {
         return None;
     }
-    let ip = best_address(addrs)?;
+    // The address is unauthenticated: never aim a dial at port 0 or at this host itself.
+    if port == 0 {
+        return None;
+    }
+    let usable: Vec<IpAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|a| !(a.is_loopback() || a.is_unspecified() || a.is_multicast()))
+        .collect();
+    let ip = best_address(&usable)?;
     Some(Nearby {
         id,
         name,
@@ -511,7 +530,7 @@ mod tests {
 
     const HEX: &str = "000102030405060708090a0b0c0d0e0f";
     const V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
-    const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    const V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
 
     fn txt<'a>(id: &'a str, name: &'a str, os: &'a str, v: &'a str) -> Vec<(&'a str, &'a str)> {
         vec![("id", id), ("name", name), ("os", os), ("v", v)]
@@ -618,6 +637,17 @@ mod tests {
     }
 
     #[test]
+    fn port_zero_and_loopback_unspecified_or_multicast_addresses_are_rejected() {
+        assert!(parse(&good(), &[V4], 0).is_none());
+        for bad in ["127.0.0.1", "0.0.0.0", "224.0.0.251", "::1", "::", "ff02::fb"] {
+            let bad: IpAddr = bad.parse().unwrap();
+            assert!(parse(&good(), &[bad], 9).is_none(), "{bad}");
+            // A usable address next to a bad one still wins.
+            assert_eq!(parse(&good(), &[bad, V4], 9).unwrap().address.ip(), V4);
+        }
+    }
+
+    #[test]
     fn routable_beats_link_local_but_link_local_beats_nothing() {
         let ll4 = IpAddr::V4(Ipv4Addr::new(169, 254, 3, 4));
         let ll6 = IpAddr::V6("fe80::1".parse().unwrap());
@@ -641,6 +671,13 @@ mod tests {
     fn ipv4_is_preferred_over_ipv6() {
         assert_eq!(parse(&good(), &[V6, V4], 9).unwrap().address.ip(), V4);
         assert_eq!(parse(&good(), &[V6], 9).unwrap().address.ip(), V6);
+    }
+
+    #[test]
+    #[ignore = "starts a real daemon"]
+    fn two_starts_share_one_engine() {
+        let (a, b) = (Mdns::start().expect("engine"), Mdns::start().expect("engine"));
+        assert!(Arc::ptr_eq(&a.0, &b.0));
     }
 
     #[test]

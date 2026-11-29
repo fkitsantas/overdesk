@@ -12,10 +12,10 @@ mod keystore;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::hex::{hex, unhex};
 use crate::pairing::Fingerprint;
 use crate::sync::Relock;
 use crate::transport::{Identity, NetError, io};
+use overdesk_proto::hex::{hex, unhex};
 
 /// A directory holding this device's certificate (`cert.der`), its private key (see the
 /// module docs for where) and its pinned peers (`pins.txt`, one hex fingerprint per line).
@@ -182,6 +182,7 @@ impl Store {
     /// [`NetError::Io`] if the certificate or key store cannot be read, the certificate
     /// exists without a key, or the new identity cannot be saved.
     pub fn identity(&self) -> Result<Identity, NetError> {
+        let _dir = self.lock_dir()?;
         let mut warnings = self.warnings.relock();
         let w = &mut *warnings;
         let cert_path = self.dir.join("cert.der");
@@ -340,6 +341,19 @@ impl Store {
             .collect()
     }
 
+    /// Takes an exclusive lock on `<dir>/.lock`, held until the returned file drops, so that two
+    /// processes sharing this directory cannot generate mismatched keys or lose a pin.
+    fn lock_dir(&self) -> Result<std::fs::File, NetError> {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(".lock"))
+            .map_err(io)?;
+        f.lock().map_err(io)?;
+        Ok(f)
+    }
+
     /// Rewrites `pins.txt` atomically with `pins`, one hex fingerprint per line.
     fn write_pins(&self, pins: &BTreeSet<Fingerprint>) -> Result<(), NetError> {
         let text: String = pins.iter().map(|p| hex(p) + "\n").collect();
@@ -355,6 +369,7 @@ impl Store {
     /// be written.
     pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
         let _guard = self.pin_lock.relock();
+        let _dir = self.lock_dir()?;
         let mut pins = self.pins()?;
         pins.insert(fp);
         self.write_pins(&pins)
@@ -369,6 +384,7 @@ impl Store {
     /// be written.
     pub fn unpin(&self, fp: Fingerprint) -> Result<(), NetError> {
         let _guard = self.pin_lock.relock();
+        let _dir = self.lock_dir()?;
         let mut pins = self.pins()?;
         if !pins.remove(&fp) {
             return Ok(());
@@ -459,6 +475,29 @@ mod tests {
         let first = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
         let again = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
         assert_eq!(first, again);
+        cleanup(dir);
+    }
+
+    #[test]
+    fn separate_handles_on_one_directory_neither_split_the_identity_nor_lose_pins() {
+        let dir = temp_dir("race");
+        let stores: Vec<Store> = (0..4).map(|_| Store::open(&dir).unwrap()).collect();
+        let fps: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = stores
+                .iter()
+                .enumerate()
+                .map(|(i, st)| {
+                    sc.spawn(move || {
+                        let fp = st.identity().unwrap().fingerprint();
+                        st.pin([i as u8; 32]).unwrap();
+                        fp
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(fps.iter().all(|f| *f == fps[0]));
+        assert_eq!(stores[0].pins().unwrap().len(), 4);
         cleanup(dir);
     }
 

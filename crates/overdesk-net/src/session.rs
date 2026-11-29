@@ -6,6 +6,7 @@ use overdesk_proto::{Control, MAX_SCREEN_SIDE, Os, PROTOCOL_VERSION, Pairing, Pe
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, Step, peer_id};
+use crate::text::sanitize_name;
 use crate::transport::{CloseReason, Link, NetError, Role};
 
 /// Errors from the session handshakes run on a fresh link: pairing and `Hello`.
@@ -202,8 +203,6 @@ fn side_ok(side: u32) -> bool {
 /// Limit on the whole `Hello` exchange, so a peer that completes pairing but never answers
 /// cannot hold the link open.
 pub const HELLO_TIMEOUT: std::time::Duration = crate::transport::SETUP_TIMEOUT;
-
-pub use crate::text::sanitize_name;
 
 /// Exchanges `Hello` with a trusted peer. Returns the peer's [`PeerHello`], whose `name` has been
 /// made safe to show with [`sanitize_name`]. Bounded by [`HELLO_TIMEOUT`]; on timeout the

@@ -13,7 +13,7 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 use super::display::{DisplayWatch, desktop_bounds};
 use super::{INJECTED_TAG, MacError, permissions};
-use crate::input::{Notches, Pressed, Rect, chord_events};
+use crate::input::{Notches, Pressed, Rect, release_held, type_chord};
 use crate::mac::events::{ClickCounter, MoveKind, flags_for, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
 
@@ -193,12 +193,12 @@ impl Injector {
         if let Some(g) = self.open_gesture {
             self.gesture(g, Phase::Ended);
         }
-        for code in self.keys.snapshot().into_iter().rev() {
-            self.key(code, false);
-        }
-        for button in self.buttons.snapshot() {
-            self.button(button, false);
-        }
+        release_held(
+            self,
+            |s| (s.keys.snapshot(), s.buttons.snapshot()),
+            Self::key,
+            Self::button,
+        );
     }
 
     /// Presses or releases `button` at the injector's pointer position, with the
@@ -252,9 +252,7 @@ impl Injector {
     /// Types `chord` (a system shortcut such as Ctrl+Up), tracked like every key so
     /// [`Self::release_all`] covers it; a key the remote user already holds is left alone.
     pub fn chord(&mut self, chord: &[u32]) {
-        for (code, pressed) in chord_events(chord, |c| self.keys.contains(&c)) {
-            self.key(code, pressed);
-        }
+        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
     }
 
     /// Posts a trackpad magnify, rotate or smart-zoom gesture event (see `private_gesture_event`),

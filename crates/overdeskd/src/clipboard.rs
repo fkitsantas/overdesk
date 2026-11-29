@@ -124,7 +124,11 @@ impl ClipboardSync {
             return None;
         }
         self.seen = now;
-        let echo = self.remote.take() == now;
+        // Only the peer's own text is an echo; a different reading must not forget it.
+        let echo = self.remote == now;
+        if echo {
+            self.remote = None;
+        }
         let sendable = text.filter(|t| !echo && !t.is_empty());
         self.too_large = sendable.as_ref().is_some_and(|t| !fits_frame(t));
         sendable.filter(|t| fits_frame(t))
@@ -284,6 +288,18 @@ mod tests {
 
     fn some(s: &str) -> Option<String> {
         Some(s.into())
+    }
+
+    #[test]
+    fn a_different_reading_does_not_make_the_peers_text_sendable() {
+        let mut sync = ClipboardSync::new(None);
+        sync.received("from peer");
+        // The clipboard reads empty first, then shows the peer's text: still the echo.
+        assert_eq!(sync.local_changed(some("")), None);
+        assert_eq!(sync.local_changed(some("from peer")), None);
+        // Once seen, the echo is spent: copying it again by hand is a real copy.
+        assert_eq!(sync.local_changed(some("other")), some("other"));
+        assert_eq!(sync.local_changed(some("from peer")), some("from peer"));
     }
 
     #[test]

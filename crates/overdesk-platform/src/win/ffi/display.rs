@@ -38,11 +38,11 @@ pub fn ensure_dpi_aware() -> Option<Warning> {
 const VIRTUAL_TTL: Duration = Duration::from_secs(1);
 
 /// The last [`virtual_screen`] reading.
-pub(super) static VIRTUAL: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
+static VIRTUAL: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
 
 /// The virtual screen (bounding box of all monitors) in global pixels; its origin is
 /// negative when a monitor sits left of or above the primary one. Cached for
-/// [`VIRTUAL_TTL`] (and dropped on `WM_DISPLAYCHANGE`), so the motion path does not ask the
+/// [`VIRTUAL_TTL`], so the motion path does not ask the
 /// OS four questions per event while monitor hot-plug is still picked up.
 pub(super) fn virtual_screen() -> Rect {
     let _ = ensure_dpi_aware(); // a refusal is reported by the first caller: the app or daemon startup

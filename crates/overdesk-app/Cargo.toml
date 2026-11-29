@@ -23,8 +23,8 @@ png = "0.18.1"
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
 tray-icon = "0.27.0"
 
-# The BSDs write the XDG autostart file themselves (src/login.rs): the crate has no BSD backend.
-[target.'cfg(not(any(target_os = "freebsd", target_os = "openbsd")))'.dependencies]
+# Linux and the BSDs write the XDG autostart file themselves (src/login.rs): the crate leaves its path unquoted.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 auto-launch = "0.6.0"
 
 # Linux uses the StatusNotifierItem (D-Bus) backend: its own worker thread, no GTK and no

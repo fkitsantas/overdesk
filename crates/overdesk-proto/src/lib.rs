@@ -261,6 +261,7 @@ pub enum Control {
         /// What the offer holds.
         kind: ClipKind,
         /// The items on offer: one image, or the copied files.
+        #[serde(deserialize_with = "capped::<_, _, MAX_CLIP_ITEMS>")]
         items: Vec<ClipItem>,
     },
     /// The receiver wants the content of offer `id`; the sender then opens a transfer stream.
@@ -314,6 +315,37 @@ fn lease_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Err
         return Err(serde::de::Error::custom("lease size out of range"));
     }
     Ok(b)
+}
+
+/// Most items one [`Control::ClipOffer`] may list: a bound on decoding, well above the hub's own
+/// 100-file rule, so an offer past that rule is refused politely rather than ending the link.
+pub const MAX_CLIP_ITEMS: usize = 1024;
+
+/// Most screens one [`Desk`] may hold.
+pub const MAX_DESK_SCREENS: usize = 64;
+
+/// Serde hook: reads a list, stopping with an error at item `MAX + 1`, so a small frame cannot
+/// expand into a large allocation (the items are never all built before the count is known).
+fn capped<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(d: D) -> Result<Vec<T>, D::Error> {
+    /// Collects at most `MAX` items.
+    struct Capped<T, const MAX: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for Capped<T, MAX> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of at most {MAX} items")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX));
+            while let Some(item) = seq.next_element()? {
+                if out.len() == MAX {
+                    return Err(serde::de::Error::custom("list too long"));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Capped::<T, MAX>(std::marker::PhantomData))
 }
 
 /// Most characters one [`Control::KeyText`] may carry (a base letter plus combining marks).
@@ -461,6 +493,7 @@ pub struct Desk {
     /// Peer that made this edit; breaks ties between equal versions.
     pub author: PeerId,
     /// Every screen on the Desk; rectangles must not overlap.
+    #[serde(deserialize_with = "capped::<_, _, MAX_DESK_SCREENS>")]
     pub screens: Vec<DeskScreen>,
 }
 
@@ -783,6 +816,47 @@ mod tests {
         assert!(matches!(decode_frame::<Control>(&frame), Err(FrameError::Malformed(_))));
         assert!(matches!(
             decode_frame::<Control>(&[0, 0, 0, 2, 12, 0]),
+            Err(FrameError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn list_lengths_are_capped_on_decode() {
+        let offer = |n| Control::ClipOffer {
+            id: [0; 16],
+            kind: ClipKind::Files,
+            items: (0..n)
+                .map(|i| ClipItem {
+                    name: format!("f{i}"),
+                    size: 1,
+                })
+                .collect(),
+        };
+        let desk = |n: usize| {
+            Control::Desk(Desk {
+                version: 1,
+                author: PEER,
+                screens: (0..n)
+                    .map(|i| DeskScreen {
+                        peer: PEER,
+                        name: i.to_string(),
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    })
+                    .collect(),
+            })
+        };
+        let back = |c: &Control| decode_frame::<Control>(&encode_frame(c).unwrap());
+        assert!(matches!(back(&offer(MAX_CLIP_ITEMS)), Ok(Some(_))));
+        assert!(matches!(
+            back(&offer(MAX_CLIP_ITEMS + 1)),
+            Err(FrameError::Malformed(_))
+        ));
+        assert!(matches!(back(&desk(MAX_DESK_SCREENS)), Ok(Some(_))));
+        assert!(matches!(
+            back(&desk(MAX_DESK_SCREENS + 1)),
             Err(FrameError::Malformed(_))
         ));
     }

@@ -16,7 +16,7 @@ pub const ARBITRATION_MS: u64 = 400;
 pub const MAX_STEPS: i32 = 64;
 /// Relative motion that surely reaches the homing corner (see [`home_corner`]), used to find the pointer when its
 /// position is unknown.
-const HOME: f64 = 32768.0;
+pub const HOME: f64 = 32768.0;
 /// Barrier ids are fixed per edge (index + 1) so an activation maps back to its edge.
 const EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 

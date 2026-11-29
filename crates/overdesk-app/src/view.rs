@@ -241,6 +241,7 @@ impl App {
             Mode::Driven(_) => format!("{peer} is controlling {me}."),
             Mode::Local => format!("Move the cursor across the screen edge to use {peer}."),
         };
+        let mac = self.gestures_mac(peers);
         column![
             container(
                 canvas(desk::DeskMap {
@@ -252,7 +253,7 @@ impl App {
                 })
                 .width(Fill)
                 // Leaves room for the arrange rows and the gesture choices.
-                .height(match (state.can_arrange, self.gestures_shown(peers)) {
+                .height(match (state.can_arrange, mac.is_some()) {
                     (true, true) => 110,
                     (false, true) => 150,
                     (true, false) => 170,
@@ -266,7 +267,7 @@ impl App {
             text(hint).style(muted),
             Space::new().height(12),
             arrange_rows(state, peers),
-            self.gestures_section(peers),
+            self.gestures_section(mac),
             Space::new().height(6),
             row![
                 column![
@@ -303,15 +304,10 @@ impl App {
         gestures::section_mac(gestures::has_picker(), connected, self.gestures.seen.as_deref())
     }
 
-    /// Whether [`Self::gestures_section`] draws anything.
-    fn gestures_shown(&self, peers: &[PeerView]) -> bool {
-        self.gestures_mac(peers).is_some()
-    }
-
     /// "Gestures from <Mac>": what each gesture of its Magic Mouse or trackpad does here. Free
     /// only says it needs Pro, because the Mac's Pro link is what sends gestures.
-    fn gestures_section<'a>(&'a self, peers: &[PeerView]) -> Element<'a, Message> {
-        let Some(mac) = self.gestures_mac(peers) else {
+    fn gestures_section<'a>(&'a self, mac: Option<String>) -> Element<'a, Message> {
+        let Some(mac) = mac else {
             return Space::new().into();
         };
         // The picker exists only for a Mac's gestures, so the mark is Apple's.
@@ -320,7 +316,7 @@ impl App {
             Some(Os::MacOs),
             text(format!("Gestures from {mac}")).size(14).font(bold()),
         );
-        if !EDITION.get().is_some_and(|e| (e.report)(0).pro) {
+        if !self.pro {
             return column![title, text("Gestures need Overdesk Pro.").size(13).style(muted)]
                 .spacing(2)
                 .into();
@@ -417,7 +413,7 @@ impl App {
             settings = settings.push(text(e.as_str()).size(13).style(muted));
         }
         page = page.push(Space::new().height(8)).push(settings);
-        page = page.push(self.gestures_section(&[]));
+        page = page.push(self.gestures_section(self.gestures_mac(&[])));
         if let Some(edition) = EDITION.get() {
             page = page.push(self.licence_view(edition));
         }

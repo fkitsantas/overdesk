@@ -114,19 +114,6 @@ impl Drop for TransferWriter {
 /// Reset code of a transfer stream dropped before it was shut down.
 const TRANSFER_ABORTED: u32 = 1;
 
-/// Opens a uni stream on `conn` and writes the 16-byte transfer `id`; the caller writes
-/// the content and shuts the writer down to end it.
-///
-/// # Errors
-///
-/// Returns [`NetError::Closed`] if the connection is gone. Against a peer bound without
-/// transfers it never completes (no stream credit): bound it with a timeout.
-async fn open_transfer(conn: &Connection, id: [u8; 16]) -> Result<TransferWriter, NetError> {
-    let mut send = conn.open_uni().await.map_err(closed)?;
-    send.write_all(&id).await.map_err(closed)?;
-    Ok(TransferWriter { send: Some(send) })
-}
-
 /// Waits for the peer's next transfer stream and reads its 16-byte id, which must arrive
 /// within [`TRANSFER_ID_TIMEOUT`]. Not cancel-safe once a stream has arrived: dropping it
 /// mid-way discards that transfer.
@@ -168,7 +155,9 @@ impl TransferOpener {
     ///
     /// Returns [`NetError::Closed`] once the connection is gone.
     pub async fn open_transfer(&self, id: [u8; 16]) -> Result<TransferWriter, NetError> {
-        open_transfer(&self.0, id).await
+        let mut send = self.0.open_uni().await.map_err(closed)?;
+        send.write_all(&id).await.map_err(closed)?;
+        Ok(TransferWriter { send: Some(send) })
     }
 }
 

@@ -78,8 +78,9 @@ impl Live {
         Ok(())
     }
 
-    /// The keysyms of `keycode` and the active group; `Err` if the connection is broken.
-    fn lookup(&mut self, keycode: u8) -> Result<Option<(Vec<u32>, usize)>, ()> {
+    /// Applies `pick` to the keysyms of `keycode` and the active group, inside the borrow so no
+    /// copy is made per key; `Err` if the connection is broken.
+    fn lookup<T>(&mut self, keycode: u8, pick: impl FnOnce(&[u32], usize) -> T) -> Result<Option<T>, ()> {
         self.drain()?;
         if self.map.is_none() {
             let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
@@ -99,7 +100,7 @@ impl Live {
             .map
             .as_ref()
             .and_then(|m| m.of(keycode))
-            .map(|syms| (syms.to_vec(), self.group)))
+            .map(|syms| pick(syms, self.group)))
     }
 
     /// The modifier state the server holds; `Err` if the connection is broken.
@@ -153,10 +154,11 @@ impl Layout for X11Layout {
         let Some(keycode) = code_to_keycode(code) else {
             return Raw::None;
         };
-        let Some(Some((syms, group))) = self.with_live(|l| l.lookup(keycode)) else {
+        let picked = |syms: &[u32], group| pick(syms, group, mods.shifted(), mods.alt_gr(), mods.caps);
+        let Some(Some(sym)) = self.with_live(|l| l.lookup(keycode, picked)) else {
             return Raw::None;
         };
-        match classify(pick(&syms, group, mods.shifted(), mods.alt_gr(), mods.caps)) {
+        match classify(sym) {
             Sym::None => Raw::None,
             Sym::Dead(accent) => {
                 self.pending = Some(accent);
