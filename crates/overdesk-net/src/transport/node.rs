@@ -117,13 +117,16 @@ struct Slot {
 }
 
 /// The address a handshake is charged to: IPv4-mapped IPv6 addresses count as their IPv4
-/// address, and other IPv6 addresses by their /64, since one host owns a whole /64 and
-/// could otherwise rotate through it to dodge the per-source cap.
+/// address, and global IPv6 addresses by their /64, since one host owns a whole /64 and
+/// could otherwise rotate through it to dodge the per-source cap. Link-local (fe80::/10) and
+/// unique-local (fc00::/7) addresses count one by one: every device on a LAN shares that /64,
+/// so grouping them would let one device use up the cap for all the others.
 fn source_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(a) => match a.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
+            None if a.is_unicast_link_local() || a.is_unique_local() => ip,
             None => IpAddr::V6((u128::from(a) & !0u128 << 64).into()),
         },
     }
@@ -163,8 +166,8 @@ impl Drop for Slot {
 
 impl Node {
     /// Binds a UDP socket at `addr` and configures it to accept and dial with
-    /// `identity`. An unspecified `addr` (`0.0.0.0` or `[::]`) listens on IPv4 and IPv6 at
-    /// once (one dual-stack socket; IPv4 only where the system cannot). Only TLS 1.3 is offered, client certificates are mandatory, and only
+    /// `identity`. `[::]` listens on IPv4 and IPv6 at once (one dual-stack socket; IPv4 only
+    /// where the system cannot), which Overdesk Pro asks for; `0.0.0.0` is IPv4 only. Only TLS 1.3 is offered, client certificates are mandatory, and only
     /// the [`ALPN`] protocol is negotiated.
     ///
     /// # Errors
@@ -314,12 +317,13 @@ impl Node {
     }
 }
 
-/// The UDP socket for `addr`. An unspecified address becomes one dual-stack socket on `[::]`
-/// with IPV6_V6ONLY off (Windows and FreeBSD default it on), so peers reach this node over IPv4
-/// (as mapped addresses) and IPv6 alike; where that is impossible (OpenBSD has no dual-stack
-/// sockets, or IPv6 is disabled) it falls back to IPv4 on `0.0.0.0`. A specific address binds as is.
+/// The UDP socket for `addr`. `[::]` becomes one dual-stack socket with IPV6_V6ONLY off
+/// (Windows and FreeBSD default it on), so peers reach this node over IPv4 (as mapped
+/// addresses) and IPv6 alike; where that is impossible (OpenBSD has no dual-stack sockets, or
+/// IPv6 is disabled) it falls back to IPv4 on `0.0.0.0`. Anything else, `0.0.0.0` included,
+/// binds as is. Dual-stack is an Overdesk Pro feature: the open app listens on `0.0.0.0`.
 fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
-    if !addr.ip().is_unspecified() {
+    if addr.ip() != IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
         return UdpSocket::bind(addr);
     }
     let dual = || -> std::io::Result<UdpSocket> {
@@ -360,11 +364,14 @@ mod tests {
         (n, conn)
     }
 
-    /// One node bound to "any" accepts peers over IPv4 and IPv6 alike (the dual-stack socket).
+    /// A node bound to `[::]` accepts peers over IPv4 and IPv6 alike (the dual-stack socket);
+    /// one bound to `0.0.0.0` stays IPv4 only.
     #[tokio::test]
     async fn an_any_address_node_accepts_ipv4_and_ipv6() {
         let id = Identity::generate().unwrap();
-        let server = Node::bind(&id, "0.0.0.0:0".parse().unwrap()).unwrap();
+        let v4 = Node::bind(&id, "0.0.0.0:0".parse().unwrap()).unwrap();
+        assert!(v4.local_addr().unwrap().is_ipv4(), "0.0.0.0 stays IPv4 only");
+        let server = Node::bind(&id, "[::]:0".parse().unwrap()).unwrap();
         let port = server.local_addr().unwrap().port();
         assert!(server.local_addr().unwrap().is_ipv6(), "dual-stack socket on [::]");
         for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
@@ -396,6 +403,8 @@ mod tests {
         assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:ffff:ffff:ffff"));
         assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
         assert_eq!(k("::ffff:10.0.0.1"), k("10.0.0.1"));
+        assert_ne!(k("fe80::1"), k("fe80::2"), "LAN link-local hosts are counted apart");
+        assert_ne!(k("fd12:3456::1"), k("fd12:3456::2"), "and unique-local ones");
         let adm = Arc::new(Admission::default());
         let a: IpAddr = "2001:db8::1".parse().unwrap();
         let b: IpAddr = "2001:db8::2".parse().unwrap();
