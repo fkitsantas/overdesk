@@ -48,8 +48,8 @@ const INTER: Font = Font::with_name("Inter");
 
 /// How long the controller gets to say goodbye and release input before the process ends.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
-/// How often the ribbon animation redraws (about 30 frames a second).
-const FRAME_EVERY: Duration = Duration::from_millis(33);
+/// How often the ribbon animation redraws (20 frames a second; the phase follows elapsed time, so the speed does not depend on this).
+const FRAME_EVERY: Duration = Duration::from_millis(50);
 /// Full turns of the ribbon animation's phase per second.
 const PHASE_PER_SEC: f64 = 2.4;
 

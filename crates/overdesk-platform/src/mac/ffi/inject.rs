@@ -11,7 +11,7 @@ use objc2_core_graphics::{
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-use super::display::{DisplayWatch, desktop_bounds};
+use super::display::desktop_bounds;
 use super::{INJECTED_TAG, MacError, permissions};
 use crate::input::{Notches, Pressed, Rect, release_held, type_chord};
 use crate::mac::events::{ClickCounter, MoveKind, flags_for, move_kind, phase_to_cg};
@@ -107,8 +107,6 @@ pub struct Injector {
     double_click_ms: u64,
     /// Sub-notch wheel remainders carried between scroll events.
     notches: Notches,
-    /// Keeps the desktop bounds live for the injector's lifetime.
-    _watch: DisplayWatch,
 }
 
 impl Injector {
@@ -134,7 +132,6 @@ impl Injector {
             epoch: Instant::now(),
             double_click_ms: double_click_ms(),
             notches: Notches::default(),
-            _watch: DisplayWatch::new(),
         })
     }
 

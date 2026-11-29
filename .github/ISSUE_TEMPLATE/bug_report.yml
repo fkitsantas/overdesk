@@ -1,0 +1,122 @@
+# Asks for what the Report a bug page on overdesk.org asks for (overdesk.org src/components/BugForm.tsx, src/lib/report.ts): keep the two in step.
+name: Bug report
+description: Something in Overdesk doesn't work as it should.
+title: "Bug report: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. One bug per issue, please.
+        Prefer to keep diagnostics private? Use **[Report a bug on overdesk.org](https://overdesk.org/support)** (or **Report a bug…** in Overdesk's menu, which fills in your details). Everything posted here is public.
+        **Never paste passwords, licence keys, pairing codes, or anything you typed or copied.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      placeholder: When I push the cursor off the right edge of my Mac, it stops instead of crossing to the PC.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. …
+        2. …
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: dropdown
+    id: me-os
+    attributes:
+      label: "This computer (the one you are using now): operating system"
+      options:
+        - macOS
+        - Windows
+        - Linux
+        - FreeBSD
+        - OpenBSD
+    validations:
+      required: true
+  - type: input
+    id: me-osv
+    attributes:
+      label: Operating system version
+      description: "macOS: Apple menu, About This Mac. Windows: Settings, System, About. Linux and the BSDs: the distribution and version, and the desktop with X11 or Wayland."
+      placeholder: e.g. macOS 26.1, Windows 11 24H2, Ubuntu 26.04 GNOME on Wayland
+    validations:
+      required: true
+  - type: dropdown
+    id: me-cpu
+    attributes:
+      label: Processor
+      options:
+        - Apple silicon
+        - Intel
+        - ARM
+        - x86-64
+    validations:
+      required: true
+  - type: input
+    id: me-app
+    attributes:
+      label: Overdesk version
+      description: The `app:` line of the diagnostics file (Overdesk's menu, **Save diagnostics file**).
+      placeholder: e.g. 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: me-edition
+    attributes:
+      label: Free or Pro
+      options:
+        - Free
+        - Pro
+        - Built from source
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: others
+    attributes:
+      label: Other computers (the ones you share with)
+      description: One line each, the same details as above. An Android TV counts too.
+      placeholder: |
+        Windows 11 24H2, x86-64, Overdesk 0.1.0, Free
+        Ubuntu 26.04 (GNOME, Wayland), x86-64, Overdesk 0.1.0, Free
+    validations:
+      required: true
+  - type: dropdown
+    id: link
+    attributes:
+      label: How are the computers connected?
+      options:
+        - All on the same Wi-Fi
+        - All on a network cable
+        - A mix of Wi-Fi and cable
+        - A VPN is on
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics files (optional, public)
+      description: |
+        In Overdesk's menu choose **Save diagnostics file**, on each computer involved, and drag the files here. A file holds Overdesk's own messages: versions, screens, connection events and errors, never what you type or copy. **Files attached here are public**: to keep them private, report on [overdesk.org](https://overdesk.org/support) instead.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true
+        - label: Nothing private (passwords, licence keys, pairing codes, what I typed or copied) is in this report.
+          required: true

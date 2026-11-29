@@ -224,7 +224,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         // Read the pins again: pairing may have just added this peer.
         let pins = shared.pins();
         // The display may have changed since the last session (a monitor, a resolution): announce it as it is now.
-        let me = session_me(&shared.me, shared.platform.display_size());
+        // The device walk behind the features is blocking IOKit work on a Mac: keep it off the async worker.
+        let (base, size) = (shared.me.clone(), shared.platform.display_size());
+        let me = tokio::task::spawn_blocking(move || session_me(&base, size))
+            .await
+            .unwrap_or_else(|_| shared.me.clone());
         let s = match establish(link, |fp| pins.contains(fp), &me, side, shared.admit.as_deref()).await {
             Ok(s) => s,
             Err(DaemonError::Session(SessionError::TimedOut)) => {

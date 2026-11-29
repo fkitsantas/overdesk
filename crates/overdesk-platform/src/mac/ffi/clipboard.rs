@@ -3,7 +3,8 @@
 
 /// The general pasteboard's change count: it increments on every copy.
 pub fn clipboard_change_count() -> i64 {
-    objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as i64
+    // Worker threads have no autorelease pool.
+    objc2::rc::autoreleasepool(|_| objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as i64)
 }
 
 /// True when the general pasteboard carries a marker that password managers (and other

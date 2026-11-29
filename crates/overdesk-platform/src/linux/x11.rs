@@ -748,8 +748,8 @@ impl Injector {
     }
 }
 
-/// How long to wait for the selection owner to answer `TARGETS`. This runs every 500 ms
-/// during a session, so it stays well under that.
+/// How long to wait for the selection owner to answer `TARGETS`. This runs on each copy
+/// event, so it stays short.
 const TARGETS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// True when `targets` (the atoms the owner offers) contains the password-manager `hint`.
@@ -757,7 +757,7 @@ fn offers_hint(targets: &[u32], hint: u32) -> bool {
     hint != 0 && targets.contains(&hint)
 }
 
-/// What the privacy check keeps between its 500 ms ticks: one connection, one hidden window
+/// What the privacy check keeps between copy events: one connection, one hidden window
 /// to receive answers on, and the atoms it needs.
 struct Probe {
     /// The check's own connection.
@@ -843,12 +843,12 @@ impl Probe {
 ///
 /// Failure policy: when the owner exists but does not answer in time (or refuses `TARGETS`)
 /// the copy cannot be proven harmless, so this returns `true` and the copy is skipped; the
-/// next 500 ms tick tries again. When the X server itself is unreachable it returns `false`:
+/// next copy event tries again. When the X server itself is unreachable it returns `false`:
 /// the input adapter is dead then too, and failing closed would silently disable sharing
 /// forever. An X protocol error or a malformed reply is a live server's answer, so it counts as
 /// private.
 pub fn clipboard_is_private() -> bool {
-    /// The connection the check keeps between its 500 ms ticks, dropped when it fails.
+    /// The connection the check keeps between copy events, dropped when it fails.
     static CONN: Mutex<Option<Probe>> = Mutex::new(None);
     let mut slot = CONN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if slot.is_none() {

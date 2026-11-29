@@ -565,7 +565,10 @@ impl Injector {
     pub fn pointer(&mut self, x: f64, y: f64) {
         with_pointer(|p| p.move_to(x, y, &mut self.moves));
         for (dx, dy) in self.moves.drain(..) {
-            Self::post(&self.tx, Msg::Motion(dx, dy));
+            // A dropped delta leaves the cursor offset; forget the position so the next move homes.
+            if !Self::post(&self.tx, Msg::Motion(dx, dy)) {
+                with_pointer(Pointer::forget);
+            }
         }
     }
 

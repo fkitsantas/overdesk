@@ -21,7 +21,7 @@ use objc2_core_graphics::{
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-use super::display::{DisplayWatch, desktop_bounds};
+use super::display::desktop_bounds;
 use super::{Captured, INJECTED_TAG, MacError, permissions};
 use crate::input::{EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, to_local};
 use crate::mac::events::{DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, modifier_change, phase_from_cg};
@@ -208,8 +208,6 @@ pub struct Capture {
     tx: Sink,
     /// The tap thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
-    /// Keeps the desktop bounds live for the tap's lifetime.
-    _watch: DisplayWatch,
 }
 
 impl Capture {
@@ -222,7 +220,6 @@ impl Capture {
             (_, false) => return Err(MacError::NoPostPermission),
             _ => {}
         }
-        let watch = DisplayWatch::new();
         let (ready_tx, ready_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let swallow = Arc::new(AtomicBool::new(false));
@@ -240,7 +237,6 @@ impl Capture {
             swallow,
             tx,
             thread: Some(thread),
-            _watch: watch,
         })
     }
 

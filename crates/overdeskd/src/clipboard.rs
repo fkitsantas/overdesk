@@ -48,22 +48,28 @@ fn trusted_read<T: PartialEq>(
 /// the OS has none). `None` means skip this time. Blocks. Every outbound clipboard read, text,
 /// image or files, must go through this, in the open daemon and in the Pro hub alike.
 pub fn read_checked<P: Clipboard + ?Sized, T: PartialEq>(p: &P, read: impl Fn(&P) -> T) -> Option<T> {
-    read_checked_unless(p, read, |_| false)
+    read_checked_unless(p, read, |_| false, |_| false)
 }
 
 /// [`read_checked`], but a first reading for which `unsendable` holds is returned as it is, with
 /// no re-read: a copy that can never be sent needs no change check, and reading a huge text
-/// twice per poll would spike memory.
+/// twice per poll would spike memory. Likewise a first reading for which `unchanged` holds (it
+/// equals the last trusted one) is returned at once: nothing new can be sent, so an idle poll
+/// skips the stability read and the second privacy check.
 fn read_checked_unless<P: Clipboard + ?Sized, T: PartialEq>(
     p: &P,
     read: impl Fn(&P) -> T,
     unsendable: impl Fn(&T) -> bool,
+    unchanged: impl Fn(&T) -> bool,
 ) -> Option<T> {
     let token_before = p.clipboard_change_count();
     if p.clipboard_is_private() {
         return None;
     }
     let first = read(p);
+    if unchanged(&first) {
+        return Some(first);
+    }
     if unsendable(&first) {
         return (!p.clipboard_is_private()).then_some(first);
     }
@@ -196,18 +202,20 @@ const CLIPBOARD_TOO_LARGE: &str = "Clipboard text too large to share (over 1 MB)
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input.
 async fn read_text<P: Clipboard + Sync>(p: Arc<P>) -> Reading {
-    read_clean(p).await.unwrap_or(Reading::Text(None))
+    read_clean(p, None).await.unwrap_or(Reading::Text(None))
 }
 
 /// [`read_text`], but `None` when the read was not clean (private, changing, failed), as
 /// opposed to `Some(Reading::Text(None))` for a clean read of no text. An oversize text is
-/// dropped here, right after the read.
-async fn read_clean<P: Clipboard + Sync>(p: Arc<P>) -> Option<Reading> {
+/// dropped here, right after the read. A text equal to `last` is returned without the second
+/// read, since the caller will not publish it again.
+async fn read_clean<P: Clipboard + Sync>(p: Arc<P>, last: Option<Arc<Reading>>) -> Option<Reading> {
     tokio::task::spawn_blocking(move || {
         read_checked_unless(
             &*p,
             |q: &P| q.clipboard_text(),
             |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
+            |t| matches!(last.as_deref(), Some(Reading::Text(l)) if l == t),
         )
         .map(|t| match t {
             Some(t) if !fits_frame(&t) => Reading::TooLarge(digest(&t)),
@@ -242,6 +250,7 @@ async fn watch_clipboard<P: Clipboard + Sync>(
         CLIPBOARD_POLL_BLIND
     };
     let mut last = None;
+    let mut published = None;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -249,8 +258,15 @@ async fn watch_clipboard<P: Clipboard + Sync>(
         if !clipboard_moved(&mut last, platform.clipboard_change_count()) {
             continue;
         }
-        if readings.send(read_text(platform.clone()).await).is_err() {
-            break;
+        let reading = read_clean(platform.clone(), published.clone())
+            .await
+            .unwrap_or(Reading::Text(None));
+        // Where nothing moves the session is not woken for an unchanged clipboard.
+        if published.as_deref() != Some(&reading) {
+            published = Some(Arc::new(reading.clone()));
+            if readings.send(reading).is_err() {
+                break;
+            }
         }
     }
 }
@@ -331,7 +347,7 @@ impl ClipboardPump {
         let wake = Arc::new(Notify::new());
         let notify = wake.clone();
         let watch = platform.watch_clipboard(Box::new(move || notify.notify_one()));
-        let baseline = tokio::time::timeout(BASELINE_TIMEOUT, read_clean(platform.clone())).await;
+        let baseline = tokio::time::timeout(BASELINE_TIMEOUT, read_clean(platform.clone(), None)).await;
         let sync = match baseline.unwrap_or(None) {
             None => ClipboardSync::unknown(),
             Some(Reading::Text(t)) => ClipboardSync::new(t),
@@ -452,6 +468,7 @@ mod tests {
             &*p,
             |q| q.clipboard_text(),
             |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
+            |_| false,
         );
         assert!(got.is_some(), "reported as a copy, so the user can be told");
         assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -459,6 +476,18 @@ mod tests {
         let p = held("ok".into());
         assert!(read_checked(&*p, |q| q.clipboard_text()).is_some());
         assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_reading_is_not_read_again() {
+        let p = held("same".into());
+        let last = Some(Arc::new(Reading::Text(some("same"))));
+        let got = read_clean(p.clone(), last).await;
+        assert_eq!(got, Some(Reading::Text(some("same"))));
+        assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A different previous reading gets the full stability check.
+        read_clean(p.clone(), Some(Arc::new(Reading::Text(None)))).await;
+        assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[test]

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/fkitsantas/overdesk/security/advisories/new
+    about: Please report vulnerabilities privately, never in a public issue. See SECURITY.md.
+  - name: Overdesk Pro, licences and purchases
+    url: https://overdesk.org/support
+    about: Activation, licence keys, refunds and anything about Overdesk Pro.
+  - name: Help with setup
+    url: https://overdesk.org/support
+    about: Permissions, firewalls, pairing and other "how do I" questions.

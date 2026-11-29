@@ -595,6 +595,11 @@ impl Pointer {
         self.pos = Some(p);
     }
 
+    /// Forgets the position (a move was lost), so the next move homes again.
+    pub fn forget(&mut self) {
+        self.pos = None;
+    }
+
     /// The last known position.
     pub fn get(&self) -> Option<(f64, f64)> {
         self.pos
@@ -1116,6 +1121,8 @@ mod tests {
         known.set((10.0, 10.0));
         assert_eq!(moves(&mut known, 15.0, 10.0), vec![(5.0, 0.0)]);
         assert_eq!(known.get(), Some((15.0, 10.0)));
+        known.forget();
+        assert_eq!(moves(&mut known, 15.0, 10.0), vec![(-HOME, -HOME), (15.0, 10.0)]);
     }
 
     #[test]
