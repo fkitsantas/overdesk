@@ -138,7 +138,8 @@ struct Feed<'a> {
 
 /// Performs the engine's `actions` in order, and the ones local input makes while a send waits.
 /// A failed send does not stop the rest: the Swallow and Inject actions still to run are what
-/// hand input back to this device. Returns whether the link is down.
+/// hand input back to this device. Returns why the link is down, if a send found it so (the reader
+/// task may not have stored its own result yet, so a deliberate leave must not be lost here).
 ///
 /// A control send may take up to [`SEND_TIMEOUT`] against a peer that stopped reading. Local
 /// input is still handled meanwhile (the queue grows by what the engine makes of it), and when
@@ -150,8 +151,8 @@ async fn perform<P: Platform + Sync>(
     tx: &mut LinkTx,
     platform: &P,
     feed: &mut Feed<'_>,
-) -> bool {
-    let mut link_down = false;
+) -> Option<Ended> {
+    let mut link_down = None;
     while let Some(action) = actions.pop_front() {
         match action {
             // shortcut: one peer per session (Free tier: 2 devices); route by `to` for Pro.
@@ -181,8 +182,8 @@ async fn perform<P: Platform + Sync>(
                     }
                 };
                 // A peer that stops reading must not freeze the loop: a stalled send closes the link.
-                if let Err(NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten) = sent {
-                    link_down = true;
+                if let Err(e @ (NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten)) = sent {
+                    link_down.get_or_insert(ended_by(&e));
                 }
             }
             Action::SendMotion { motion, .. } => {
@@ -337,6 +338,8 @@ pub async fn run_with(
     // hop between them and the engine.
     let (events, queue) = channel::<Event>(EVENT_QUEUE);
     let (why, mut ended) = oneshot::channel();
+    // Why a send found the link down, in case the reader has not reported yet.
+    let mut from_send = None;
     let mut sources = Sources {
         local,
         carry: None,
@@ -371,7 +374,13 @@ pub async fn run_with(
                         on_mode: &mut on_mode,
                         scratch: &mut scratch,
                     };
-                    if perform(&mut actions, &mut tx, &*platform, &mut feed).await {
+                    if perform(&mut actions, &mut tx, &*platform, &mut feed)
+                        .await
+                        .is_some_and(|e| {
+                            from_send = Some(e);
+                            true
+                        })
+                    {
                         break;
                     }
                 }
@@ -408,13 +417,15 @@ pub async fn run_with(
             on_mode: &mut on_mode,
             scratch: &mut scratch,
         };
-        let link_down = perform(&mut actions, &mut tx, &*platform, &mut feed).await;
-        if lost || link_down {
+        let down = perform(&mut actions, &mut tx, &*platform, &mut feed).await;
+        if lost || down.is_some() {
+            from_send = from_send.or(down);
             break;
         }
     }
     // `_cleanup` leaves this device usable, whatever happened.
-    ended.try_recv().unwrap_or(Ended::Lost)
+    // The reader's verdict wins; a send error is the fallback while it has not stored one.
+    ended.try_recv().ok().or(from_send).unwrap_or(Ended::Lost)
 }
 
 /// Platform capture event to engine event.
@@ -433,6 +444,13 @@ pub fn to_event(c: Captured) -> Event {
 mod tests {
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn a_send_that_hit_a_leave_or_forget_keeps_its_reason() {
+        assert!(matches!(ended_by(&NetError::PeerLeft), Ended::PeerLeft));
+        assert!(matches!(ended_by(&NetError::Forgotten), Ended::Forgotten));
+        assert!(matches!(ended_by(&NetError::Closed("x".into())), Ended::Lost));
+    }
 
     #[tokio::test]
     async fn a_run_of_moves_is_one_wake_up_and_order_is_kept() {
