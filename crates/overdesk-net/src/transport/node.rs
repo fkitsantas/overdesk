@@ -91,6 +91,8 @@ pub(super) fn trusted_window(transfers: bool) -> u32 {
 pub struct Node {
     /// The underlying quinn endpoint, configured as both server and client.
     endpoint: Endpoint,
+    /// The IPv4 address the socket was bound to; with the endpoint's port it is [`Node::local_addr`].
+    ip: Ipv4Addr,
     /// This device's certificate fingerprint, copied into every [`Link`].
     local: Fingerprint,
     /// Counts handshakes in flight, overall and per source address.
@@ -227,6 +229,7 @@ impl Node {
         endpoint.set_default_client_config(client);
         Ok(Self {
             endpoint,
+            ip: *addr.ip(),
             local: identity.fingerprint(),
             admission: Arc::default(),
             transfers,
@@ -240,10 +243,10 @@ impl Node {
     ///
     /// Returns [`NetError::Io`] if the socket address cannot be read.
     pub fn local_addr(&self) -> Result<SocketAddrV4, NetError> {
-        match self.endpoint.local_addr().map_err(io)? {
-            SocketAddr::V4(a) => Ok(a),
-            SocketAddr::V6(_) => Err(io(std::io::Error::other("not an IPv4 socket"))),
-        }
+        Ok(SocketAddrV4::new(
+            self.ip,
+            self.endpoint.local_addr().map_err(io)?.port(),
+        ))
     }
 
     /// Dials `addr` and opens the control stream.

@@ -16,6 +16,7 @@ use crate::pairing::Fingerprint;
 use crate::sync::Relock;
 use crate::transport::{Identity, NetError, io};
 use overdesk_proto::hex::{hex, unhex};
+use zeroize::Zeroizing;
 
 /// A directory holding this device's certificate (`cert.der`), its private key (see the
 /// module docs for where) and its pinned peers (`pins.txt`, one hex fingerprint per line).
@@ -108,30 +109,21 @@ fn check_secret_name(name: &str) -> Result<(), NetError> {
     }
 }
 
-/// Rejects bytes that are not a usable PKCS#8 private key, so a damaged key store entry
-/// is an error instead of surfacing later as a failed handshake.
+/// Whether `key` is the private half of `cert`: the key's public key (SPKI) must appear in
+/// the certificate. The key is parsed once, borrowed, so no unwiped copy is made. A key whose
+/// public half cannot be derived is given the benefit of the doubt, since it parses.
 ///
 /// # Errors
 ///
-/// Returns [`NetError::Tls`] if the key cannot be parsed.
-fn check_key(key: &[u8]) -> Result<(), NetError> {
-    let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.to_vec().into());
-    rustls::crypto::ring::sign::any_supported_type(&der)
-        .map(drop)
-        .map_err(|e| NetError::Tls(format!("stored device key is unusable: {e}")))
-}
-
-/// Whether `key` is the private half of `cert`: the key's public key (SPKI) must appear in
-/// the certificate. A key whose public half cannot be derived is given the benefit of the
-/// doubt, since [`check_key`] already vouches it parses.
-fn key_matches_cert(cert: &[u8], key: &[u8]) -> bool {
-    let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.to_vec().into());
-    let Ok(signer) = rustls::crypto::ring::sign::any_supported_type(&der) else {
-        return false;
-    };
-    signer
+/// Returns [`NetError::Tls`] if `key` is not a usable PKCS#8 private key, so a damaged key
+/// store entry is an error instead of surfacing later as a failed handshake.
+fn key_matches_cert(cert: &[u8], key: &[u8]) -> Result<bool, NetError> {
+    let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.into());
+    let signer = rustls::crypto::ring::sign::any_supported_type(&der)
+        .map_err(|e| NetError::Tls(format!("stored device key is unusable: {e}")))?;
+    Ok(signer
         .public_key()
-        .is_none_or(|spki| cert.windows(spki.as_ref().len()).any(|w| w == spki.as_ref()))
+        .is_none_or(|spki| cert.windows(spki.as_ref().len()).any(|w| w == spki.as_ref())))
 }
 
 impl Store {
@@ -200,8 +192,7 @@ impl Store {
         };
         match (cert, key) {
             (Some(cert), Some(key)) => {
-                check_key(&key)?;
-                if !key_matches_cert(&cert, &key) {
+                if !key_matches_cert(&cert, &key)? {
                     return Err(NetError::Tls("stored device key does not match cert.der".into()));
                 }
                 Ok(Identity::from_der(cert, key))
@@ -226,7 +217,7 @@ impl Store {
     /// interrupted migration). A failed delete is reported and retried on the next load.
     #[cfg(any(target_os = "macos", windows))]
     fn drop_stale_key_file(&self, key: &[u8], w: &mut Vec<StoreWarning>) {
-        if std::fs::read(self.dir.join("key.der")).is_ok_and(|f| f == key) {
+        if std::fs::read(self.dir.join("key.der")).is_ok_and(|f| Zeroizing::new(f).as_slice() == key) {
             keystore::remove_stale_key_file(&self.dir, w);
         }
     }
@@ -239,7 +230,7 @@ impl Store {
     /// A key saved by an older build under the directory name as given (not canonical):
     /// copied to the canonical entry and returned. The old entry is left in place, since a
     /// downgrade would still look there. `None` when the names agree or nothing is there.
-    fn migrate_given_name(&self, w: &mut Vec<StoreWarning>) -> Result<Option<Vec<u8>>, NetError> {
+    fn migrate_given_name(&self, w: &mut Vec<StoreWarning>) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
         if self.given == self.dir {
             return Ok(None);
         }
@@ -254,11 +245,11 @@ impl Store {
     /// back, then deletes the file. Returns the legacy key if there was one. On any
     /// failure the file is kept (and the problem reported), so the key is never lost.
     #[cfg(any(target_os = "macos", windows))]
-    fn migrate_legacy_key(&self, w: &mut Vec<StoreWarning>) -> Option<Vec<u8>> {
+    fn migrate_legacy_key(&self, w: &mut Vec<StoreWarning>) -> Option<Zeroizing<Vec<u8>>> {
         let path = self.dir.join("key.der");
-        let key = std::fs::read(&path).ok()?;
+        let key = Zeroizing::new(std::fs::read(&path).ok()?);
         if let Ok(cert) = std::fs::read(self.dir.join("cert.der"))
-            && !key_matches_cert(&cert, &key)
+            && !matches!(key_matches_cert(&cert, &key), Ok(true))
         {
             w.push(StoreWarning::KeyFileMismatch);
             return Some(key);
@@ -274,7 +265,7 @@ impl Store {
     /// the file is the live store.
     #[cfg(not(any(target_os = "macos", windows)))]
     #[expect(clippy::unused_self, reason = "same signature as the migrating variant")]
-    fn migrate_legacy_key(&self, _w: &mut Vec<StoreWarning>) -> Option<Vec<u8>> {
+    fn migrate_legacy_key(&self, _w: &mut Vec<StoreWarning>) -> Option<Zeroizing<Vec<u8>>> {
         None
     }
 
@@ -302,7 +293,9 @@ impl Store {
     /// [`NetError::Io`] if `name` is not allowed or the store cannot be read.
     pub fn load_secret(&self, name: &str) -> Result<Option<Vec<u8>>, NetError> {
         check_secret_name(name)?;
+        // Moves the buffer out, so the caller owns the one copy (it is not wiped from here).
         keystore::load(&self.dir, Some(name), &mut self.warnings.relock())
+            .map(|s| s.map(|mut s| std::mem::take(&mut *s)))
     }
 
     /// Forgets the secret kept under `name`; there being none is not an error. Blocking I/O.
@@ -396,6 +389,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_matches_cert_parses_once_and_tells_mismatch_from_unusable() {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let ((cert_a, key_a), (_, key_b)) = (a.to_der(), b.to_der());
+        assert!(matches!(key_matches_cert(&cert_a, &key_a), Ok(true)));
+        assert!(matches!(key_matches_cert(&cert_a, &key_b), Ok(false)));
+        assert!(matches!(key_matches_cert(&cert_a, b"junk"), Err(NetError::Tls(_))));
+    }
 
     /// A fresh, unique store path; also the Keychain account on macOS.
     fn temp_dir(name: &str) -> PathBuf {

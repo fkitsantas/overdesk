@@ -378,44 +378,19 @@ fn driven_ends_cleanly_when_the_driver_leaves_or_vanishes() {
 }
 
 #[test]
-fn gestures_are_sent_when_driving_and_injected_when_driven() {
+fn gestures_are_pro_only_and_never_sent_or_injected() {
     let g = Gesture::Magnify { milli: 40 };
-    let sent = driving().handle(
-        Event::LocalGesture {
-            gesture: g,
-            phase: Phase::Changed,
-        },
-        1,
-    );
-    assert_eq!(
-        sent,
-        vec![Action::Send(Control::Gesture {
-            gesture: g,
-            phase: Phase::Changed
-        })]
-    );
-    let got = driven(0).handle(
-        Event::Peer(Control::Gesture {
-            gesture: g,
-            phase: Phase::Began,
-        }),
-        1,
-    );
-    assert_eq!(
-        got,
-        vec![Action::InjectGesture {
-            gesture: g,
-            phase: Phase::Began
-        }]
-    );
-    let local = engine(MAC).handle(
-        Event::LocalGesture {
-            gesture: g,
-            phase: Phase::Changed,
-        },
-        1,
-    );
-    assert!(local.is_empty(), "a local gesture stays on this device");
+    let local = Event::LocalGesture {
+        gesture: g,
+        phase: Phase::Changed,
+    };
+    let peer = Event::Peer(Control::Gesture {
+        gesture: g,
+        phase: Phase::Began,
+    });
+    assert!(driving().handle(local.clone(), 1).is_empty());
+    assert!(driven(0).handle(peer, 1).is_empty());
+    assert!(engine(MAC).handle(local, 1).is_empty());
 }
 
 /// Mac's only monitor is the top 100 rows of its 900-row box.

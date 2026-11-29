@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFString, CFType, kCFBooleanTrue, kCFRunLoopDefaultMode,
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFString, CFType, kCFBooleanTrue, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -45,8 +45,8 @@ struct TapCtx {
     sub: RefCell<Subpixel>,
     /// Failsafe detector for the escape chord.
     chord: RefCell<EscapeChord>,
-    /// Whether this tap last hid the cursor.
-    detached: Cell<bool>,
+    /// The cursor, hidden while input is swallowed; shown again when the context drops.
+    cursor: HiddenCursor,
     /// Folds a Dock swipe's events into one gesture.
     dock: RefCell<DockSwipe>,
     /// Logs the raw fields of gesture events (`OVERDESK_GESTURE_PROBE`), to confirm them on hardware.
@@ -104,15 +104,51 @@ fn allow_background_cursor_hiding() {
 }
 
 /// While swallowing, the Mac's cursor is hidden: swallowed moves still move it, and no
-/// public API stops that for a background process. Hide and show calls are counted by
-/// macOS, so callers keep them balanced via `TapCtx::detached`.
-fn detach_cursor(on: bool) {
-    let display = objc2_core_graphics::CGMainDisplayID();
-    let _ = if on {
-        objc2_core_graphics::CGDisplayHideCursor(display)
-    } else {
-        objc2_core_graphics::CGDisplayShowCursor(display)
-    };
+/// public API stops that for a background process. macOS counts hide and show calls, so this
+/// type keeps them balanced: it hides at most once and its `Drop` shows a hidden cursor.
+#[derive(Default)]
+struct HiddenCursor(Cell<bool>);
+
+impl HiddenCursor {
+    /// Hides (`true`) or shows (`false`) the cursor, if it is not in that state already.
+    fn set(&self, hidden: bool) {
+        if self.0.replace(hidden) != hidden {
+            let display = objc2_core_graphics::CGMainDisplayID();
+            let _ = if hidden {
+                objc2_core_graphics::CGDisplayHideCursor(display)
+            } else {
+                objc2_core_graphics::CGDisplayShowCursor(display)
+            };
+        }
+    }
+}
+
+impl Drop for HiddenCursor {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+/// The installed tap on the tap thread; dropping it (also on a panic) disables the tap, takes
+/// its source off the run loop and invalidates the port, so Quartz never calls into a dropped
+/// `TapCtx`. Declare it after the context so it drops first.
+struct TapGuard {
+    /// The tap's mach port.
+    port: CFRetained<CFMachPort>,
+    /// The port's run-loop source.
+    source: CFRetained<CFRunLoopSource>,
+    /// The run loop the source was added to.
+    run_loop: CFRetained<CFRunLoop>,
+    /// The mode the source was added in.
+    mode: Option<&'static CFString>,
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        CGEvent::tap_enable(&self.port, false);
+        self.run_loop.remove_source(Some(&self.source), self.mode);
+        self.port.invalidate();
+    }
 }
 
 /// The tap thread's run loop, handed to [`Capture`] so dropping it can stop the loop.
@@ -237,7 +273,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         local: RefCell::new(LocalDowns::default()),
         sub: RefCell::new(Subpixel::default()),
         chord: RefCell::new(EscapeChord::default()),
-        detached: Cell::new(false),
+        cursor: HiddenCursor::default(),
         dock: RefCell::new(DockSwipe::default()),
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
     });
@@ -274,6 +310,12 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     let mode = unsafe { kCFRunLoopDefaultMode };
     run_loop.add_source(Some(&source), mode);
     CGEvent::tap_enable(&port, true);
+    let tap = TapGuard {
+        port,
+        source,
+        run_loop: run_loop.clone(),
+        mode,
+    };
     allow_background_cursor_hiding();
     let _ = ready.send(Ok(RunLoop(run_loop.clone())));
 
@@ -282,19 +324,10 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // the thread instead, which drops the sink and so tells the receiver the capture is over.
     while !stop.load(Ordering::Relaxed) {
         CFRunLoop::run();
-        if !port.is_valid() {
+        if !tap.port.is_valid() {
             break;
         }
     }
-    CGEvent::tap_enable(&port, false);
-    if ctx.detached.get() {
-        detach_cursor(false);
-    }
-    run_loop.remove_source(Some(&source), mode);
-    port.invalidate();
-    drop(source);
-    drop(port);
-    drop(ctx);
 }
 
 /// The `CGEventTapCallBack` given to Quartz. Returns the event to let it through, or
@@ -371,10 +404,7 @@ fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mu
     let swallowing = ctx.swallow.load(Ordering::Relaxed);
     // Reconciled here so every path that ends swallowing (engine, escape chord, dead
     // receiver) also shows the cursor again.
-    if ctx.detached.get() != swallowing {
-        detach_cursor(swallowing);
-        ctx.detached.set(swallowing);
-    }
+    ctx.cursor.set(swallowing);
     let deliver = match edge {
         Some((held, down)) => ctx.local.borrow_mut().deliver_locally(held, down, swallowing),
         None => passes_unmapped(ty, swallowing),
@@ -613,7 +643,7 @@ mod tests {
             local: RefCell::new(LocalDowns::default()),
             sub: RefCell::new(Subpixel::default()),
             chord: RefCell::new(EscapeChord::default()),
-            detached: Cell::new(false),
+            cursor: HiddenCursor::default(),
             dock: RefCell::new(DockSwipe::default()),
             probe: false,
         };

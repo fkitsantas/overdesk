@@ -49,18 +49,53 @@ fn launch_path<'a>(exe: &'a Path, appimage: Option<&'a Path>) -> &'a Path {
     appimage.filter(|a| a.has_root()).unwrap_or(exe)
 }
 
-/// The XDG autostart file's text. `Exec` quotes the path, so spaces and `%` survive.
+/// The XDG autostart file's text, or why the path cannot be written into one. `Exec` quotes the
+/// path: `%` is doubled, and `"`, `` ` ``, `$` and `\` get the Desktop Entry spec's backslash, itself
+/// doubled by the string-escape layer applied first (so a literal `\` takes four). A line break
+/// would start another key, so a path with one is refused.
 #[cfg(any(test, free_unix))]
-fn desktop_entry(path: &Path) -> String {
-    let exec = path
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%");
-    format!(
+fn desktop_entry(path: &Path) -> Result<String, String> {
+    let path = path.to_string_lossy();
+    if path.contains(['\n', '\r']) {
+        return Err("the program's path has a line break".into());
+    }
+    let mut exec = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '\\' => exec.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                exec.push_str(r"\\");
+                exec.push(c);
+            }
+            '%' => exec.push_str("%%"),
+            _ => exec.push(c),
+        }
+    }
+    Ok(format!(
         "[Desktop Entry]\nType=Application\nName=Overdesk\nExec=\"{exec}\" {}\nTerminal=false\n",
         crate::BACKGROUND_ARG
-    )
+    ))
+}
+
+/// Writes `text` to `file` through a private temporary file and a rename, so a crash or a
+/// full disk never leaves half an autostart entry for the desktop to read.
+#[cfg(free_unix)]
+fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let temp = file.with_extension("desktop.tmp");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// The XDG autostart file, `$XDG_CONFIG_HOME/autostart/<NAME>.desktop` (else under `~/.config`).
@@ -134,7 +169,8 @@ pub fn set(on: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    std::fs::write(file, desktop_entry(launch_path(&exe, appimage.as_deref()))).map_err(|e| e.to_string())
+    let entry = desktop_entry(launch_path(&exe, appimage.as_deref()))?;
+    write_atomic(&file, &entry).map_err(|e| e.to_string())
 }
 
 /// Registers or removes the login item.
@@ -199,10 +235,18 @@ mod tests {
 
     #[test]
     fn the_autostart_entry_quotes_the_path() {
-        let e = desktop_entry(Path::new(r#"/usr/local/bin/My "Desk" 100%"#));
-        assert!(e.contains(r#"Exec="/usr/local/bin/My \"Desk\" 100%%""#), "{e}");
+        let e = desktop_entry(Path::new(r#"/usr/local/bin/My "Desk" 100%"#)).unwrap();
+        assert!(e.contains(r#"Exec="/usr/local/bin/My \\"Desk\\" 100%%""#), "{e}");
         assert!(e.starts_with("[Desktop Entry]\n"));
         assert!(e.contains(" --background\n"), "starts hidden at login: {e}");
+    }
+
+    #[test]
+    fn the_autostart_entry_escapes_what_a_shell_would_expand_and_refuses_line_breaks() {
+        let e = desktop_entry(Path::new(r"/home/a$b/`x`/c\d/o")).unwrap();
+        assert!(e.contains(r#"Exec="/home/a\\$b/\\`x\\`/c\\\\d/o""#), "{e}");
+        assert!(desktop_entry(Path::new("/tmp/a\nExec=evil")).is_err());
+        assert!(desktop_entry(Path::new("/tmp/a\rb")).is_err());
     }
 
     #[test]

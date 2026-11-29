@@ -50,6 +50,9 @@ impl App {
             Message::Tray(tray::Action::Report) => self.diagnose(true),
             Message::Tray(tray::Action::SaveDiagnostics) => self.diagnose(false),
             Message::Diagnosed(result) => {
+                // What opened (the browser, the file manager) has the user's eyes; the window
+                // comes forward only when something needs saying that they have not seen.
+                let show = !matches!(&result, Ok(saved) if saved.opened);
                 self.notice = Some(match result {
                     Ok(saved) => saved.notice(),
                     Err(e) => {
@@ -58,7 +61,11 @@ impl App {
                     }
                 });
                 // The notice is in the window, which may be hidden in the tray.
-                Task::done(Message::Tray(tray::Action::Show))
+                if show {
+                    Task::done(Message::Tray(tray::Action::Show))
+                } else {
+                    Task::none()
+                }
             }
             Message::ToggleLogin | Message::Tray(tray::Action::ToggleLogin) => {
                 self.toggle_login();
@@ -152,9 +159,10 @@ impl App {
 
     /// Flips "Open at login" and shows what really happened.
     fn toggle_login(&mut self) {
-        match login::set(!self.login) {
+        let on = !login::is_enabled(); // the OS settings may have changed it since `self.login` was read
+        match login::set(on) {
             Ok(()) => {
-                self.login = !self.login;
+                self.login = on;
                 self.login_error = None;
             }
             Err(e) => {
@@ -251,6 +259,26 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Couldn't save") && !n.contains("secret"))
         );
+    }
+
+    #[test]
+    fn the_window_comes_forward_for_a_diagnostics_result_only_when_it_is_needed() {
+        let saved = |opened| diag::Saved {
+            name: "d.txt".into(),
+            path: "/Users/x/Downloads/d.txt".into(),
+            in_downloads: true,
+            opened,
+            url: None,
+        };
+        let (mut app, _) = app();
+        let units = |app: &mut App, r| app.apply(Message::Diagnosed(r)).units();
+        assert_eq!(
+            units(&mut app, Ok(saved(true))),
+            0,
+            "the browser already has the user's eyes"
+        );
+        assert_eq!(units(&mut app, Ok(saved(false))), 1);
+        assert_eq!(units(&mut app, Err("x".into())), 1);
     }
 
     #[test]

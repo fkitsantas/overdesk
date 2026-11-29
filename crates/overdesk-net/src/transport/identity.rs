@@ -8,6 +8,7 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use zeroize::Zeroizing;
 
 use super::error::{NetError, tls};
 use crate::pairing::{Fingerprint, fingerprint};
@@ -23,8 +24,8 @@ pub struct Identity {
     /// Self-signed X.509 certificate in DER form, presented to every peer.
     pub(super) cert: CertificateDer<'static>,
     /// PKCS#8 private key matching `cert`; it signs the TLS handshake, which proves to
-    /// the peer that this device owns the certificate.
-    key: PrivatePkcs8KeyDer<'static>,
+    /// the peer that this device owns the certificate. Wiped on drop.
+    key: Zeroizing<Vec<u8>>,
 }
 
 impl Identity {
@@ -40,7 +41,7 @@ impl Identity {
         let ck = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()]).map_err(tls)?;
         Ok(Self {
             cert: ck.cert.der().clone(),
-            key: PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
+            key: Zeroizing::new(ck.signing_key.serialize_der()),
         })
     }
 
@@ -50,23 +51,24 @@ impl Identity {
     }
 
     /// `(certificate DER, PKCS#8 private key DER)` for persisting.
-    pub(crate) fn to_der(&self) -> (Vec<u8>, Vec<u8>) {
-        (self.cert.to_vec(), self.key.secret_pkcs8_der().to_vec())
+    pub(crate) fn to_der(&self) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+        (self.cert.to_vec(), self.key.clone())
     }
 
     /// Rebuilds an identity from bytes previously produced by [`Identity::to_der`].
     /// The pair is not validated here; a corrupt key is reported as [`NetError::Tls`]
     /// when [`Node::bind`] builds the TLS configuration.
-    pub(crate) fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Self {
+    pub(crate) fn from_der(cert: Vec<u8>, key: Zeroizing<Vec<u8>>) -> Self {
         Self {
             cert: CertificateDer::from(cert),
-            key: PrivatePkcs8KeyDer::from(key),
+            key,
         }
     }
 
-    /// A fresh owned copy of the private key, in the form rustls configuration takes.
+    /// A fresh owned copy of the private key, in the form rustls configuration takes (it
+    /// consumes the copy, so that one cannot be wiped from here).
     pub(super) fn key(&self) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::Pkcs8(self.key.clone_key())
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.to_vec()))
     }
 }
 
@@ -77,9 +79,11 @@ impl Identity {
 pub(super) struct PinLater(pub(super) Arc<CryptoProvider>);
 
 impl PinLater {
-    /// Signature schemes the crypto provider can verify, advertised to the peer.
+    /// The one signature scheme our certificates use (`rcgen` makes ECDSA P-256 keys, and
+    /// every build has), advertised to the peer. Offering less keeps the parsing of a
+    /// peer's still unauthenticated certificate and signature to the one algorithm.
     fn schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
     }
 }
 
@@ -156,5 +160,28 @@ impl ClientCertVerifier for PinLater {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only ECDSA P-256 is offered, and a freshly generated identity can sign with it, so
+    /// pairing keeps working (certificates of every build use that scheme).
+    #[test]
+    fn only_the_scheme_our_certificates_use_is_offered() {
+        let schemes = PinLater(Arc::new(rustls::crypto::ring::default_provider())).schemes();
+        assert_eq!(schemes, [SignatureScheme::ECDSA_NISTP256_SHA256]);
+        let id = Identity::generate().unwrap();
+        let signer = rustls::crypto::ring::sign::any_supported_type(&id.key()).unwrap();
+        assert!(signer.choose_scheme(&schemes).is_some());
+    }
+
+    #[test]
+    fn der_round_trip_keeps_the_key() {
+        let id = Identity::generate().unwrap();
+        let (cert, key) = id.to_der();
+        assert_eq!(Identity::from_der(cert, key).fingerprint(), id.fingerprint());
     }
 }

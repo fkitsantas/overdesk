@@ -48,46 +48,55 @@ impl AddressForm {
 
 /// The licence row of the official build.
 #[derive(Default)]
-pub(super) struct Activation {
-    /// While waiting for the browser: the code the page shows, and the handle that stops the wait.
-    pub(super) waiting: Option<(String, iced::task::Handle)>,
-    /// Why the last activation failed, until the next attempt.
-    pub(super) error: Option<String>,
-    /// The licence email, once Pro was activated in this run (applies after a restart).
-    pub(super) activated: Option<String>,
+pub(super) enum Activation {
+    /// Nothing started.
+    #[default]
+    Idle,
+    /// Waiting for the browser; dropping this stops the wait.
+    Waiting {
+        /// The code the page shows.
+        code: String,
+        /// A problem that does not stop the wait: the browser would not open.
+        note: Option<String>,
+        /// Aborts the wait when dropped.
+        _wait: iced::task::Handle,
+    },
+    /// The last activation failed, with a sentence for the user, until the next attempt.
+    Failed(String),
+    /// Pro was activated in this run for this licence email (applies after a restart).
+    Activated(String),
 }
 
 impl Activation {
     /// Starts Activate Pro with `edition`: opens the browser page and waits for the licence.
     pub(super) fn start(&mut self, edition: &Edition) -> Task<Message> {
-        self.cancel();
-        self.error = None;
         let started = (edition.activate)();
-        if super::sys::open(&started.url).is_err() {
-            self.error = Some(format!("Couldn't open the browser. Open {} to activate.", started.url));
-        }
+        let note = super::sys::open(&started.url)
+            .is_err()
+            .then(|| format!("Couldn't open the browser. Open {} to activate.", started.url));
         let (task, handle) = Task::perform(started.done, Message::Activated).abortable();
-        self.waiting = Some((started.code, handle.abort_on_drop()));
+        // Replacing a wait drops it, which aborts it.
+        *self = Self::Waiting {
+            code: started.code,
+            note,
+            _wait: handle.abort_on_drop(),
+        };
         task
     }
 
     /// Stops waiting (the browser page, if approved later, is simply never collected).
     pub(super) fn cancel(&mut self) {
-        if let Some((_, handle)) = self.waiting.take() {
-            handle.abort();
+        if matches!(self, Self::Waiting { .. }) {
+            *self = Self::Idle;
         }
     }
 
     /// The wait ended with the licensed email or why not.
     pub(super) fn finish(&mut self, result: Result<String, String>) {
-        self.waiting = None;
-        match result {
-            Ok(email) => {
-                self.activated = Some(email);
-                self.error = None;
-            }
-            Err(e) => self.error = Some(e),
-        }
+        *self = match result {
+            Ok(email) => Self::Activated(email),
+            Err(e) => Self::Failed(e),
+        };
     }
 }
 
@@ -99,12 +108,18 @@ mod tests {
     fn a_finished_activation_keeps_the_email_and_a_failed_one_the_reason() {
         let mut form = Activation::default();
         form.finish(Err("no Pro".into()));
-        assert_eq!(
-            (form.activated.as_deref(), form.error.as_deref()),
-            (None, Some("no Pro"))
-        );
+        assert!(matches!(&form, Activation::Failed(e) if e == "no Pro"));
         form.finish(Ok("k@example.org".into()));
-        assert_eq!(form.activated.as_deref(), Some("k@example.org"));
-        assert!(form.error.is_none() && form.waiting.is_none());
+        assert!(matches!(&form, Activation::Activated(e) if e == "k@example.org"));
+    }
+
+    #[test]
+    fn cancelling_stops_only_a_wait() {
+        let mut form = Activation::Failed("x".into());
+        form.cancel();
+        assert!(
+            matches!(form, Activation::Failed(_)),
+            "an error stays until the next attempt"
+        );
     }
 }

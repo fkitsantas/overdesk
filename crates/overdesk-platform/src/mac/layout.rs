@@ -12,43 +12,31 @@
 //! cache: every lookup answers "no character" and the hub sends the plain `Key`.
 #![allow(unsafe_code)] // Carbon FFI; each unsafe block states its invariant.
 
-use std::ffi::{CStr, c_char, c_void};
-use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::ffi::c_void;
+use std::ptr::{NonNull, copy_nonoverlapping, null, null_mut};
 use std::sync::{Once, RwLock};
+
+use objc2_core_foundation::{
+    CFArray, CFData, CFDictionary, CFNotificationCenter, CFNotificationSuspensionBehavior, CFRetained, CFString, CFType,
+};
 
 use super::keymap::code_to_vk;
 use crate::text::{Layout, Mods, OsMods, Raw};
 
-/// An opaque CoreFoundation object pointer.
-type CfRef = *const c_void;
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(cf: CfRef);
-    fn CFDataGetBytePtr(data: CfRef) -> *const u8;
-    fn CFDataGetLength(data: CfRef) -> isize;
-    fn CFNotificationCenterGetDistributedCenter() -> CfRef;
-    fn CFNotificationCenterAddObserver(
-        center: CfRef,
-        observer: *const c_void,
-        callback: extern "C" fn(CfRef, *mut c_void, CfRef, *const c_void, CfRef),
-        name: CfRef,
-        object: *const c_void,
-        suspension_behavior: isize,
-    );
-    fn CFArrayGetCount(array: CfRef) -> isize;
-    fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
-    fn CFStringGetCString(s: CfRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
-}
-
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    static kTISPropertyUnicodeKeyLayoutData: CfRef;
-    static kTISPropertyInputSourceID: CfRef;
-    static kTISNotifySelectedKeyboardInputSourceChanged: CfRef;
-    fn TISCopyCurrentKeyboardLayoutInputSource() -> CfRef;
-    fn TISGetInputSourceProperty(source: CfRef, key: CfRef) -> CfRef;
-    fn TISCreateInputSourceList(properties: CfRef, include_all_installed: u8) -> CfRef;
+    static kTISPropertyUnicodeKeyLayoutData: &'static CFString;
+    static kTISPropertyInputSourceID: &'static CFString;
+    static kTISNotifySelectedKeyboardInputSourceChanged: &'static CFString;
+    /// The current layout's source; a +1 reference, null if none.
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> Option<NonNull<CFType>>;
+    /// Property `key` of `source`, borrowed from it (null if it has none).
+    fn TISGetInputSourceProperty(source: &CFType, key: &CFString) -> Option<NonNull<CFType>>;
+    /// The input sources matching `properties` (null: all); a +1 array, null on failure.
+    fn TISCreateInputSourceList(
+        properties: *const c_void,
+        include_all_installed: u8,
+    ) -> Option<NonNull<CFArray<CFType>>>;
     fn LMGetKbdType() -> u8;
     fn UCKeyTranslate(
         layout: *const u8,
@@ -72,12 +60,8 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
-/// `CFNotificationSuspensionBehaviorDeliverImmediately`.
-const DELIVER_IMMEDIATELY: isize = 4;
 /// `kCGEventSourceStateCombinedSessionState`.
 const COMBINED_SESSION_STATE: i32 = 0;
-/// `kCFStringEncodingUTF8`.
-const UTF8: u32 = 0x0800_0100;
 /// `UCKeyTranslate` modifier bits (Carbon modifiers shifted right by 8).
 const MOD_SHIFT: u32 = 1 << 1;
 /// Caps Lock (`alphaLock`).
@@ -119,66 +103,31 @@ fn aligned_copy(bytes: &[u8]) -> Option<Uchr> {
     Some(out)
 }
 
-/// Copies the bytes of a `CFData` holding a `uchr`; `None` if it is too short to be one.
-///
-/// # Safety
-///
-/// `data` must be a live CFData.
-unsafe fn copy_uchr(data: CfRef) -> Option<Uchr> {
-    // SAFETY: the pointer is valid for the CFData's length while it lives, and the slice is
-    // dropped before the CFData can be.
-    let bytes = unsafe {
-        let len = usize::try_from(CFDataGetLength(data)).unwrap_or(0);
-        let ptr = CFDataGetBytePtr(data);
-        if ptr.is_null() {
-            return None;
-        }
-        std::slice::from_raw_parts(ptr, len)
-    };
-    aligned_copy(bytes)
+/// Property `key` of the input source `src`, borrowed from it.
+fn tis_property<'a>(src: &'a CFType, key: &CFString) -> Option<&'a CFType> {
+    // SAFETY: `src` is a live input source; the result is borrowed from it, so `'a` bounds its use.
+    unsafe { TISGetInputSourceProperty(src, key).map(|p| p.as_ref()) }
 }
 
-/// The layout data of `src` (borrowed), copied; `None` if it has none (an input method).
-///
-/// # Safety
-///
-/// `src` must be null or a live `TISInputSourceRef`.
-unsafe fn uchr_of(src: CfRef) -> Option<Uchr> {
-    if src.is_null() {
-        return None;
-    }
-    // SAFETY: `src` is live per the contract; the returned CFData is borrowed from it.
-    unsafe {
-        let data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
-        if data.is_null() { None } else { copy_uchr(data) }
-    }
+/// The layout data of `src`, copied; `None` if it has none (an input method).
+fn uchr_of(src: &CFType) -> Option<Uchr> {
+    // SAFETY: reading an immutable Carbon constant.
+    let key = unsafe { kTISPropertyUnicodeKeyLayoutData };
+    aligned_copy(&tis_property(src, key)?.downcast_ref::<CFData>()?.to_vec())
 }
 
 /// Reads the active keyboard layout from TIS. Call on the main queue only (tests excepted).
 fn read_current() -> Option<Uchr> {
-    // SAFETY: the Copy'd source is ours until released, once, after its data is copied.
-    unsafe {
-        let src = TISCopyCurrentKeyboardLayoutInputSource();
-        let out = uchr_of(src);
-        if !src.is_null() {
-            CFRelease(src);
-        }
-        out
-    }
+    // SAFETY: the Copy rule gives a +1 reference, which the `CFRetained` now owns.
+    let src = unsafe { TISCopyCurrentKeyboardLayoutInputSource().map(|p| CFRetained::from_raw(p)) };
+    uchr_of(&*src?)
 }
 
 /// Reads the layout of the installed input source `id` from TIS (it need not be selected).
 fn read_named(id: &str) -> Option<Uchr> {
-    // SAFETY: the created list owns the source `find` borrows; both are used before the one release.
-    unsafe {
-        let list = TISCreateInputSourceList(null(), 1);
-        if list.is_null() {
-            return None;
-        }
-        let out = uchr_of(find(list, id));
-        CFRelease(list);
-        out
-    }
+    // SAFETY: the Create rule gives a +1 array, which the `CFRetained` now owns.
+    let list = unsafe { TISCreateInputSourceList(null(), 1).map(|p| CFRetained::from_raw(p)) }?;
+    uchr_of(&*find(&list, id)?)
 }
 
 /// Stores the active layout into [`CURRENT`]. Main queue only.
@@ -194,24 +143,31 @@ extern "C" fn on_main(_: *mut c_void) {
     static SUBSCRIBE: Once = Once::new();
     store_current();
     SUBSCRIBE.call_once(|| {
-        // SAFETY: runs on the main thread, whose run loop delivers distributed notifications.
         // The observer token is only an identity (never dereferenced); the callback has the
         // CFNotificationCallback signature and, with no data of its own, lives forever.
-        unsafe {
-            CFNotificationCenterAddObserver(
-                CFNotificationCenterGetDistributedCenter(),
-                (&raw const CURRENT).cast(),
-                layout_changed,
-                kTISNotifySelectedKeyboardInputSourceChanged,
-                null(),
-                DELIVER_IMMEDIATELY,
-            );
+        if let Some(center) = CFNotificationCenter::distributed_center() {
+            // SAFETY: runs on the main thread, whose run loop delivers distributed notifications.
+            unsafe {
+                center.add_observer(
+                    (&raw const CURRENT).cast(),
+                    Some(layout_changed),
+                    Some(kTISNotifySelectedKeyboardInputSourceChanged),
+                    null(),
+                    CFNotificationSuspensionBehavior::DeliverImmediately,
+                );
+            }
         }
     });
 }
 
 /// The notification callback; delivered on the main thread that subscribed.
-extern "C" fn layout_changed(_: CfRef, _: *mut c_void, _: CfRef, _: *const c_void, _: CfRef) {
+unsafe extern "C-unwind" fn layout_changed(
+    _: *mut CFNotificationCenter,
+    _: *mut c_void,
+    _: *const CFString,
+    _: *const c_void,
+    _: *const CFDictionary,
+) {
     store_current();
 }
 
@@ -349,28 +305,15 @@ pub fn os_mods() -> OsMods {
     mods_from_flags(unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) })
 }
 
-/// The element of `list` (a CFArray of input sources) whose ID is `id`, borrowed; null if none.
-///
-/// # Safety
-///
-/// `list` must be a live CFArray of `TISInputSourceRef`s.
-unsafe fn find(list: CfRef, id: &str) -> CfRef {
-    // SAFETY: indices are within the array's count; each element and its ID string are
-    // borrowed and only read here, into a buffer of the length we pass.
-    unsafe {
-        for i in 0..CFArrayGetCount(list) {
-            let src = CFArrayGetValueAtIndex(list, i);
-            let name = TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
-            let mut buf = [0 as c_char; 128];
-            if !name.is_null()
-                && CFStringGetCString(name, buf.as_mut_ptr(), 128, UTF8) != 0
-                && CStr::from_ptr(buf.as_ptr()).to_bytes() == id.as_bytes()
-            {
-                return src;
-            }
-        }
-        null()
-    }
+/// The element of `list` (input sources) whose ID is `id`.
+fn find(list: &CFArray<CFType>, id: &str) -> Option<CFRetained<CFType>> {
+    // SAFETY: reading an immutable Carbon constant.
+    let key = unsafe { kTISPropertyInputSourceID };
+    list.iter().find(|src| {
+        tis_property(src, key)
+            .and_then(|name| name.downcast_ref::<CFString>())
+            .is_some_and(|name| name.to_string() == id)
+    })
 }
 
 impl Layout for MacLayout {

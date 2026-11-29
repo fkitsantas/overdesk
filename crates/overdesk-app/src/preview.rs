@@ -137,6 +137,7 @@ pub fn edition(which: &str) -> Option<crate::Edition> {
             code: "AB12-CD34".into(),
             done: Box::pin(std::future::pending()),
         },
+        pro: || false,
         report: crate::free_report,
     })
 }

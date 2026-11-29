@@ -133,6 +133,15 @@ impl Capture {
             Self::Wayland(c) => c.set_swallow(on),
         }
     }
+
+    /// False once the backend has ended on its own (Wayland portal or EIS failure); build a new
+    /// capture then. X11 reports true: its thread ends only with this value.
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::X11(_) => true,
+            Self::Wayland(c) => c.is_alive(),
+        }
+    }
 }
 
 /// Injects input on whichever backend this session uses.
@@ -154,6 +163,15 @@ impl Injector {
                 wayland_allowed()?;
                 wayland::Injector::new(token_dir, warnings).map(Self::Wayland)
             }
+        }
+    }
+
+    /// False once the backend has ended on its own (Wayland portal failure); build a new injector
+    /// then. X11 reports true.
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::X11(_) => true,
+            Self::Wayland(i) => i.is_alive(),
         }
     }
 

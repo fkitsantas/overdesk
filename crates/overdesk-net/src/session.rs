@@ -5,7 +5,7 @@
 use overdesk_proto::{Control, MAX_SCREEN_SIDE, Os, PROTOCOL_VERSION, Pairing, PeerId};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, Step, peer_id};
+use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, peer_id};
 use crate::text::sanitize_name;
 use crate::transport::{CloseReason, Link, NetError, Role};
 
@@ -128,27 +128,17 @@ async fn pair_inner(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> 
     let nonce = fresh_nonce()?;
     let code = match link.role() {
         Role::Dialer => {
-            let (mut d, commit) = Dialer::new(nonce, my_fp, peer_fp);
+            let (d, commit) = Dialer::new(nonce, my_fp, peer_fp);
             link.send_pairing(&commit).await?;
-            match d.on_message(&link.recv_pairing().await?)? {
-                Step::SendAndShow(reveal, code) => {
-                    link.send_pairing(&reveal).await?;
-                    code
-                }
-                _ => return Err(PairError::Unexpected.into()),
-            }
+            let (reveal, code) = d.on_nonce(&link.recv_pairing().await?)?;
+            link.send_pairing(&reveal).await?;
+            code
         }
         Role::Listener => {
             // The fingerprints are passed in role order, so both sides hash the same input.
-            let mut l = Listener::new(nonce, peer_fp, my_fp);
-            let Step::Send(reply) = l.on_message(&link.recv_pairing().await?)? else {
-                return Err(PairError::Unexpected.into());
-            };
+            let (l, reply) = Listener::new(nonce, peer_fp, my_fp).on_commit(&link.recv_pairing().await?)?;
             link.send_pairing(&reply).await?;
-            let Step::Show(code) = l.on_message(&link.recv_pairing().await?)? else {
-                return Err(PairError::Unexpected.into());
-            };
-            code
+            l.on_reveal(&link.recv_pairing().await?)?
         }
     };
     let ok = confirm(code).await;

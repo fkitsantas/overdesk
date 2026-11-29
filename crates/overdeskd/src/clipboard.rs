@@ -3,10 +3,12 @@
 //! private copy, and the per-session [`ClipboardPump`] that watches, reads and writes it.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use overdesk_net::sync::Relock;
 
 use crate::Clipboard;
 use crate::task::AbortOnDrop;
@@ -41,11 +43,25 @@ fn trusted_read<T: PartialEq>(
 /// the OS has none). `None` means skip this time. Blocks. Every outbound clipboard read, text,
 /// image or files, must go through this, in the open daemon and in the Pro hub alike.
 pub fn read_checked<P: Clipboard + ?Sized, T: PartialEq>(p: &P, read: impl Fn(&P) -> T) -> Option<T> {
+    read_checked_unless(p, read, |_| false)
+}
+
+/// [`read_checked`], but a first reading for which `unsendable` holds is returned as it is, with
+/// no re-read: a copy that can never be sent needs no change check, and reading a huge text
+/// twice per poll would spike memory.
+fn read_checked_unless<P: Clipboard + ?Sized, T: PartialEq>(
+    p: &P,
+    read: impl Fn(&P) -> T,
+    unsendable: impl Fn(&T) -> bool,
+) -> Option<T> {
     let token_before = p.clipboard_change_count();
     if p.clipboard_is_private() {
         return None;
     }
     let first = read(p);
+    if unsendable(&first) {
+        return (!p.clipboard_is_private()).then_some(first);
+    }
     let token_after = p.clipboard_change_count();
     let second = (token_before.is_none() || token_after.is_none()).then(|| read(p));
     trusted_read(
@@ -163,9 +179,15 @@ async fn read_text<P: Clipboard + Sync>(p: Arc<P>) -> Option<String> {
 /// [`read_text`], but `None` when the read was not clean (private, changing, failed), as
 /// opposed to `Some(None)` for a clean read of no text.
 async fn read_clean<P: Clipboard + Sync>(p: Arc<P>) -> Option<Option<String>> {
-    tokio::task::spawn_blocking(move || read_checked(&*p, |q: &P| q.clipboard_text()))
-        .await
-        .unwrap_or(None)
+    tokio::task::spawn_blocking(move || {
+        read_checked_unless(
+            &*p,
+            |q: &P| q.clipboard_text(),
+            |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
+        )
+    })
+    .await
+    .unwrap_or(None)
 }
 
 /// Sends a reading of the local clipboard to `readings` whenever it may have changed: on the
@@ -204,26 +226,65 @@ async fn watch_clipboard<P: Clipboard + Sync>(
     }
 }
 
-/// One writer applies the peer's clipboard text in order, off the async threads; only the
-/// newest of a backlog is applied. It ends when the returned sender drops.
-fn spawn_clipboard_writer<P: Clipboard + Sync>(platform: Arc<P>) -> UnboundedSender<String> {
-    let (writes, mut pending) = unbounded_channel::<String>();
-    drop(tokio::task::spawn_blocking(move || {
-        while let Some(mut text) = pending.blocking_recv() {
-            while let Ok(newer) = pending.try_recv() {
-                text = newer;
+/// What the clipboard writer thread waits on: the newest text not yet applied, and whether the
+/// owner is gone.
+#[derive(Default)]
+struct WriteSlot {
+    /// The newest text from the peer; a newer one replaces it, so memory stays at one text even
+    /// while the OS clipboard is held by another app.
+    text: Option<String>,
+    /// Set when the [`ClipboardWriter`] drops: the thread ends.
+    closed: bool,
+}
+
+/// Applies the peer's clipboard text off the async threads through a latest-wins slot: a
+/// blocked write holds at most one pending text. The thread ends when this drops.
+struct ClipboardWriter(Arc<(Mutex<WriteSlot>, Condvar)>);
+
+impl ClipboardWriter {
+    /// Starts the writer thread for `platform`.
+    fn spawn<P: Clipboard + Sync>(platform: Arc<P>) -> Self {
+        let shared = Arc::new((Mutex::new(WriteSlot::default()), Condvar::new()));
+        let slot = shared.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            let (lock, wake) = &*slot;
+            loop {
+                let mut state = lock.relock();
+                while state.text.is_none() && !state.closed {
+                    state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                if state.closed {
+                    return;
+                }
+                let text = state.text.take();
+                drop(state); // never hold the slot across the (possibly blocked) write
+                if let Some(text) = text {
+                    platform.set_clipboard_text(&text);
+                }
             }
-            platform.set_clipboard_text(&text);
-        }
-    }));
-    writes
+        }));
+        Self(shared)
+    }
+
+    /// Queues `text` to be applied, replacing one still waiting.
+    fn write(&self, text: String) {
+        self.0.0.relock().text = Some(text);
+        self.0.1.notify_one();
+    }
+}
+
+impl Drop for ClipboardWriter {
+    fn drop(&mut self) {
+        self.0.0.relock().closed = true;
+        self.0.1.notify_one();
+    }
 }
 
 /// The clipboard half of a running session: a watcher feeding readings in, a writer applying
 /// the peer's text, and the [`ClipboardSync`] that decides what is worth sending.
 pub(crate) struct ClipboardPump {
     /// Applies the peer's text off the async threads; ends when this drops.
-    writes: UnboundedSender<String>,
+    writes: ClipboardWriter,
     /// Watches or polls the local clipboard; aborted on drop.
     _poll: AbortOnDrop,
     /// Readings of the local clipboard, from [`watch_clipboard`].
@@ -251,7 +312,7 @@ impl ClipboardPump {
             wake,
             readings_tx,
         )));
-        let writes = spawn_clipboard_writer(platform);
+        let writes = ClipboardWriter::spawn(platform);
         Self {
             writes,
             _poll: poll,
@@ -278,7 +339,7 @@ impl ClipboardPump {
     /// Applies text the peer sent, without echoing it back.
     pub(crate) fn received(&mut self, text: String) {
         self.sync.received(&text);
-        let _ = self.writes.send(text);
+        self.writes.write(text);
     }
 }
 
@@ -288,6 +349,74 @@ mod tests {
 
     fn some(s: &str) -> Option<String> {
         Some(s.into())
+    }
+
+    /// A clipboard whose writes block until released, as when another app holds it.
+    struct Held {
+        /// Texts written so far.
+        written: Mutex<Vec<String>>,
+        /// Open while writes may proceed.
+        open: (Mutex<bool>, Condvar),
+        /// How many texts `clipboard_text` returned.
+        reads: std::sync::atomic::AtomicUsize,
+        /// What `clipboard_text` returns.
+        text: String,
+    }
+    impl Clipboard for Held {
+        fn set_clipboard_text(&self, text: &str) {
+            let (m, c) = &self.open;
+            drop(c.wait_while(m.lock().unwrap(), |open| !*open).unwrap());
+            self.written.lock().unwrap().push(text.into());
+        }
+        fn clipboard_text(&self) -> Option<String> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(self.text.clone())
+        }
+    }
+    fn held(text: String) -> Arc<Held> {
+        Arc::new(Held {
+            written: Mutex::default(),
+            open: (Mutex::new(false), Condvar::new()),
+            reads: 0.into(),
+            text,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocked_clipboard_keeps_only_the_newest_pending_text() {
+        let p = held(String::new());
+        let writer = ClipboardWriter::spawn(p.clone());
+        for i in 0..1000 {
+            writer.write(format!("t{i}"));
+        }
+        *p.open.0.lock().unwrap() = true;
+        p.open.1.notify_all();
+        for _ in 0..100 {
+            if p.written.lock().unwrap().last().is_some_and(|t| t == "t999") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let written = p.written.lock().unwrap().clone();
+        assert_eq!(written.last().map(String::as_str), Some("t999"));
+        assert!(written.len() <= 2, "{} writes", written.len());
+    }
+
+    #[test]
+    fn a_copy_too_big_to_send_is_not_read_twice() {
+        let big = "x".repeat(overdesk_proto::MAX_FRAME_LEN);
+        let p = held(big);
+        let got = read_checked_unless(
+            &*p,
+            |q| q.clipboard_text(),
+            |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
+        );
+        assert!(got.is_some(), "reported as a copy, so the user can be told");
+        assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A small text with no tokens is still confirmed by a second read.
+        let p = held("ok".into());
+        assert!(read_checked(&*p, |q| q.clipboard_text()).is_some());
+        assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

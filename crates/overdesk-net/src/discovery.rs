@@ -215,6 +215,8 @@ impl Mdns {
         engine
             .0
             .disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
+        // IPv6 stays off (no multicast join, no AAAA announced): the open core is IPv4 only.
+        engine.0.disable_interface(IfKind::IPv6)?;
         let engine = Arc::new(engine);
         *live = Arc::downgrade(&engine);
         Ok(Self(engine))
@@ -280,15 +282,25 @@ pub fn vpn_active() -> bool {
     })
 }
 
-/// The addresses of `addrs` that are on a subnet of `own` (a tunnel address never is), or all of
-/// them when none is: the announcing device may be reached on our LAN only by one of them.
+/// Whether `a` is an address a LAN host may legitimately have: private, link-local or shared
+/// (CGNAT 100.64/10, where overlay networks live).
+fn local_range(a: Ipv4Addr) -> bool {
+    a.is_private() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64)
+}
+
+/// The announced addresses worth dialing: only those on a subnet of `own` if any is (a tunnel
+/// address never is), else those in a [`local_range`]. Never a public address off our subnets:
+/// anyone on the LAN can announce a known id with one and would be sent our client certificate.
 fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
     let near: Vec<Ipv4Addr> = addrs
         .iter()
         .copied()
         .filter(|a| own.iter().any(|s| same_subnet(*a, *s)))
         .collect();
-    if near.is_empty() { addrs.to_vec() } else { near }
+    if !near.is_empty() {
+        return near;
+    }
+    addrs.iter().copied().filter(|a| local_range(*a)).collect()
 }
 
 /// The address to dial: routable IPv4, then link-local. `None` for an empty list.
@@ -437,13 +449,7 @@ impl Browser {
                         let txt: Vec<(&str, &str)> =
                             svc.txt_properties.iter().map(|p| (p.key(), p.val_str())).collect();
                         let addrs = ipv4_only(svc.addresses.iter().map(|a| a.to_ip_addr()));
-                        // One address needs no choosing, so skip reading the interfaces.
-                        let addrs = if addrs.len() > 1 {
-                            on_our_lan(&addrs, &own_subnets())
-                        } else {
-                            addrs
-                        };
-                        parse(&txt, &addrs, svc.port)
+                        parse(&txt, &on_our_lan(&addrs, &own_subnets()), svc.port)
                             .filter(|n| n.id != own_id)
                             .map(Change::Found)
                     }
@@ -682,10 +688,28 @@ mod tests {
     }
 
     #[test]
-    fn without_a_shared_subnet_every_address_stays_for_the_usual_order() {
+    fn without_a_shared_subnet_only_local_ranges_stay() {
         let (a, b) = (Ipv4Addr::new(10, 8, 0, 3), Ipv4Addr::new(100, 64, 0, 9));
         assert_eq!(on_our_lan(&[a, b], &lan()), vec![a, b]);
         assert_eq!(on_our_lan(&[a, b], &[]), vec![a, b], "interfaces unreadable");
+    }
+
+    #[test]
+    fn a_public_address_off_our_subnets_is_never_dialed() {
+        let public = Ipv4Addr::new(8, 8, 8, 8);
+        assert!(on_our_lan(&[public], &lan()).is_empty());
+        assert!(on_our_lan(&[public], &[]).is_empty());
+        assert_eq!(on_our_lan(&[public, V4], &[]), vec![V4]);
+        // 100.128/10 and 172.32/12 are public, 100.64/10 and 172.16/12 are not.
+        for (ip, ok) in [
+            ([100, 127, 0, 1], true),
+            ([100, 128, 0, 1], false),
+            ([172, 32, 0, 1], false),
+        ] {
+            assert_eq!(!on_our_lan(&[Ipv4Addr::from(ip)], &[]).is_empty(), ok, "{ip:?}");
+        }
+        // A public subnet we are actually on is fine.
+        assert_eq!(on_our_lan(&[public], &[(Ipv4Addr::new(8, 8, 8, 1), 24)]), vec![public]);
     }
 
     #[test]

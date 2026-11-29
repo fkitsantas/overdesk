@@ -137,9 +137,9 @@ thread_local! {
 /// Sends one captured event to the engine, turning swallowing off if the engine has
 /// gone so local input can never be lost.
 fn send(ctx: &HookCtx, c: Captured) {
-    // Nobody listening any more (engine gone): never keep swallowing input.
-    if ctx.tx.send(c).is_err() {
-        ctx.swallow.store(false, Ordering::Relaxed);
+    // Nobody listening any more (engine gone): never keep swallowing input. Wake the thread
+    // only on the true-to-false transition, not once per later event.
+    if ctx.tx.send(c).is_err() && ctx.swallow.swap(false, Ordering::Relaxed) {
         // SAFETY: a plain query.
         wake(unsafe { GetCurrentThreadId() });
     }
@@ -533,15 +533,13 @@ fn read_ballistics() -> Ballistics {
     Ballistics::new(speed, ok_accel != 0 && accel[2] != 0, dpi_factor, curve)
 }
 
-/// Unhooks a low-level hook when dropped (a null hook is nothing to remove).
+/// An installed low-level hook (never null); unhooked when dropped. A missing hook is `None`.
 struct HookGuard(HHOOK);
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the handle came from `SetWindowsHookExW` on this thread and is removed once.
-            unsafe { UnhookWindowsHookEx(self.0) };
-        }
+        // SAFETY: the handle came from `SetWindowsHookExW` on this thread and is removed once.
+        unsafe { UnhookWindowsHookEx(self.0) };
     }
 }
 
@@ -569,30 +567,30 @@ const CHECK_TIMER: usize = 1;
 
 /// Replaces `hook` with a fresh installation of `procedure` and restarts `clock` from now. The
 /// old one is removed first: two live hooks would deliver every event twice. A failure leaves
-/// a null hook, which [`recheck`] tries again.
+/// `None`, which [`recheck`] tries again on its next tick.
 fn reinstall(
-    hook: &mut HookGuard,
+    hook: &mut Option<HookGuard>,
     id: i32,
     procedure: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
     clock: &'static std::thread::LocalKey<HookClock>,
 ) {
     clock.with(|c| c.hook.set(Instant::now()));
-    drop(std::mem::replace(hook, HookGuard(null_mut())));
+    *hook = None;
     // SAFETY: `procedure` has the hook signature; a null module with thread id 0 is valid
     // for the low-level hooks, which run in the installing thread's message loop.
     let new = unsafe { SetWindowsHookExW(id, Some(procedure), GetModuleHandleW(null()), 0) };
-    *hook = HookGuard(new);
+    *hook = (!new.is_null()).then_some(HookGuard(new));
 }
 
 /// Reinstalls `hook` if it is missing or [`hook_is_dead`]; a live hook is left alone, so no
 /// event slips past it.
 fn recheck(
-    hook: &mut HookGuard,
+    hook: &mut Option<HookGuard>,
     id: i32,
     procedure: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
     clock: &'static std::thread::LocalKey<HookClock>,
 ) {
-    if hook.0.is_null() || clock.with(|c| hook_is_dead(c.hook.get(), c.raw.get())) {
+    if hook.is_none() || clock.with(|c| hook_is_dead(c.hook.get(), c.raw.get())) {
         reinstall(hook, id, procedure, clock);
     }
 }
@@ -601,13 +599,13 @@ fn recheck(
 /// Windows removed it) while swallowing, removed otherwise, and [`MOUSE_HOOK_ON`] told which.
 /// Capture thread only. Moves and buttons that arrive before the install reach local apps: a
 /// short window when swallowing starts, which Raw Input still reports to the engine.
-fn sync_mouse_hook(mouse: &mut HookGuard, swallowing: bool) {
+fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
     if swallowing {
         recheck(mouse, WH_MOUSE_LL, mouse_hook, &MOUSE_CLOCK);
     } else {
-        drop(std::mem::replace(mouse, HookGuard(null_mut())));
+        *mouse = None;
     }
-    MOUSE_HOOK_ON.set(!mouse.0.is_null());
+    MOUSE_HOOK_ON.set(mouse.is_some());
 }
 
 /// Body of the capture thread: installs [`CTX`], creates the Raw Input window,
@@ -660,15 +658,19 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
         let _ = ready.send(Err(WinError::RawInputFailed));
         return;
     }
-    let (mut kb, mut mouse) = (HookGuard(null_mut()), HookGuard(null_mut()));
+    let (mut kb, mut mouse) = (None, None);
     reinstall(&mut kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
     // The mouse hook waits for the first swallow; see `sync_mouse_hook`.
-    if kb.0.is_null() {
+    if kb.is_none() {
         let _ = ready.send(Err(WinError::HookFailed));
         return;
     }
+    // Without the timer a hook Windows removed is never reinstalled: refuse to start.
     // SAFETY: the window is ours and the timer is killed with it.
-    unsafe { SetTimer(window.0, CHECK_TIMER, CHECK_EVERY_MS, None) };
+    if unsafe { SetTimer(window.0, CHECK_TIMER, CHECK_EVERY_MS, None) } == 0 {
+        let _ = ready.send(Err(WinError::HookFailed));
+        return;
+    }
     // SAFETY: plain Win32 call.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     // Low-level hooks are called through this thread's message loop.

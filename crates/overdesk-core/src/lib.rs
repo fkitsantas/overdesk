@@ -71,7 +71,7 @@ fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
 /// The nearest pixel of any monitor to `(x, y)`: the point itself when it is on a monitor.
 /// Where the cursor enters from a peer is a point of the box, which may fall in a hole the
 /// OS would clamp somewhere arbitrary. `(x, y)` is returned unchanged without monitors.
-pub(crate) fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
+pub fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
     let p = (i64::from(x), i64::from(y));
     monitors
         .iter()
@@ -257,7 +257,7 @@ impl Switcher {
 /// Maps a HID key usage typed on a `from` keyboard to the usage the `to` OS should see.
 /// Mac <-> PC swaps Command and Control so Cmd+C on a Mac keyboard copies on Windows,
 /// and Ctrl+C on a PC keyboard copies on the Mac.
-pub(crate) fn remap_key(code: u32, from: Os, to: Os) -> u32 {
+pub fn remap_key(code: u32, from: Os, to: Os) -> u32 {
     if (from == Os::MacOs) == (to == Os::MacOs) {
         return code;
     }

@@ -58,7 +58,7 @@ pub fn code(dialer_nonce: &Nonce, listener_nonce: &Nonce, dialer_fp: &Fingerprin
 /// attempt; neither reveals anything secret to the peer.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PairError {
-    /// Message arrived out of order or from the wrong role.
+    /// The peer sent a message of the wrong kind for this step of the exchange.
     #[error("pairing message out of order")]
     Unexpected,
     /// The revealed nonce does not match the commitment.
@@ -66,21 +66,11 @@ pub enum PairError {
     BadReveal,
 }
 
-/// What the caller does next.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Step {
-    /// Send the message to the peer and wait for its reply.
-    Send(Pairing),
-    /// Send the message, then show the code to the user.
-    SendAndShow(Pairing, u32),
-    /// Show the code to the user; the exchange is complete on this side.
-    Show(u32),
-}
-
-/// The side that opened the connection.
+/// The side that opened the connection, before the listener's nonce has arrived.
 ///
-/// It commits to its nonce first and reveals it only after receiving the listener's,
-/// so it cannot choose its nonce to steer the code.
+/// It committed to its nonce first and reveals it only after receiving the listener's,
+/// so it cannot choose its nonce to steer the code. Each step consumes the state, so a
+/// second nonce or a second reveal cannot be expressed.
 pub struct Dialer {
     /// This side's secret nonce, hidden behind the commitment until the reveal.
     nonce: Nonce,
@@ -88,13 +78,11 @@ pub struct Dialer {
     dialer_fp: Fingerprint,
     /// The peer's certificate fingerprint, as seen on this connection.
     listener_fp: Fingerprint,
-    /// Set once the reveal has been produced; any later message is unexpected.
-    done: bool,
 }
 
 impl Dialer {
-    /// Starts an attempt and returns the state machine together with the `Commit`
-    /// message to send first.
+    /// Starts an attempt and returns the state together with the `Commit` message to
+    /// send first.
     ///
     /// `nonce` must be fresh random bytes for every attempt.
     pub fn new(nonce: Nonce, dialer_fp: Fingerprint, listener_fp: Fingerprint) -> (Self, Pairing) {
@@ -106,31 +94,27 @@ impl Dialer {
                 nonce,
                 dialer_fp,
                 listener_fp,
-                done: false,
             },
             commit,
         )
     }
 
     /// Handles the listener's `Nonce`, returning the `Reveal` to send and the code to
-    /// show.
+    /// show. The exchange is complete on this side.
     ///
     /// # Errors
     ///
-    /// Returns [`PairError::Unexpected`] for any other message, or for a second `Nonce`.
-    pub fn on_message(&mut self, msg: &Pairing) -> Result<Step, PairError> {
-        match msg {
-            Pairing::Nonce { nonce: theirs } if !self.done => {
-                self.done = true;
-                let shown = code(&self.nonce, theirs, &self.dialer_fp, &self.listener_fp);
-                Ok(Step::SendAndShow(Pairing::Reveal { nonce: self.nonce }, shown))
-            }
-            _ => Err(PairError::Unexpected),
-        }
+    /// Returns [`PairError::Unexpected`] if `msg` is not a `Nonce`.
+    pub fn on_nonce(self, msg: &Pairing) -> Result<(Pairing, u32), PairError> {
+        let Pairing::Nonce { nonce: theirs } = msg else {
+            return Err(PairError::Unexpected);
+        };
+        let shown = code(&self.nonce, theirs, &self.dialer_fp, &self.listener_fp);
+        Ok((Pairing::Reveal { nonce: self.nonce }, shown))
     }
 }
 
-/// The side that accepted the connection.
+/// The side that accepted the connection, before the dialer's commitment has arrived.
 ///
 /// It sends its nonce only after it holds the dialer's commitment, and checks the
 /// reveal against that commitment before producing a code.
@@ -141,11 +125,14 @@ pub struct Listener {
     dialer_fp: Fingerprint,
     /// This device's certificate fingerprint, as seen on this connection.
     listener_fp: Fingerprint,
-    /// The dialer's commitment, once received; `None` until then.
-    commit: Option<[u8; 32]>,
-    /// Set once a reveal has been processed, whether it matched or not, so a failed
-    /// reveal cannot be retried on the same attempt.
-    done: bool,
+}
+
+/// The listener after it answered the dialer's `Commit`, waiting for the `Reveal`.
+pub struct AwaitReveal {
+    /// The listener this came from.
+    listener: Listener,
+    /// The dialer's commitment.
+    commit: [u8; 32],
 }
 
 impl Listener {
@@ -157,41 +144,48 @@ impl Listener {
             nonce,
             dialer_fp,
             listener_fp,
-            commit: None,
-            done: false,
         }
     }
 
-    /// Handles the dialer's `Commit` (answered with our `Nonce`) and then its `Reveal`
-    /// (answered with the code to show).
+    /// Handles the dialer's `Commit`, returning the state that awaits the reveal and our
+    /// `Nonce` to send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairError::Unexpected`] if `msg` is not a `Commit`.
+    pub fn on_commit(self, msg: &Pairing) -> Result<(AwaitReveal, Pairing), PairError> {
+        let Pairing::Commit { digest } = msg else {
+            return Err(PairError::Unexpected);
+        };
+        let reply = Pairing::Nonce { nonce: self.nonce };
+        Ok((
+            AwaitReveal {
+                listener: self,
+                commit: *digest,
+            },
+            reply,
+        ))
+    }
+}
+
+impl AwaitReveal {
+    /// Handles the dialer's `Reveal`, returning the code to show. Consumed either way,
+    /// so a failed reveal cannot be retried on the same attempt.
     ///
     /// # Errors
     ///
     /// Returns [`PairError::BadReveal`] if the revealed nonce does not open the
-    /// commitment, and [`PairError::Unexpected`] for any message out of order or
-    /// repeated.
-    pub fn on_message(&mut self, msg: &Pairing) -> Result<Step, PairError> {
-        match (msg, self.commit) {
-            (Pairing::Commit { digest }, None) => {
-                self.commit = Some(*digest);
-                Ok(Step::Send(Pairing::Nonce { nonce: self.nonce }))
-            }
-            (Pairing::Reveal { nonce: theirs }, Some(committed)) if !self.done => {
-                // Marked done before the check, so a bad reveal ends the attempt for good.
-                self.done = true;
-                // Not constant-time: the commitment is public, so timing leaks nothing secret.
-                if commitment(theirs, &self.dialer_fp) != committed {
-                    return Err(PairError::BadReveal);
-                }
-                Ok(Step::Show(code(
-                    theirs,
-                    &self.nonce,
-                    &self.dialer_fp,
-                    &self.listener_fp,
-                )))
-            }
-            _ => Err(PairError::Unexpected),
+    /// commitment, and [`PairError::Unexpected`] if `msg` is not a `Reveal`.
+    pub fn on_reveal(self, msg: &Pairing) -> Result<u32, PairError> {
+        let Pairing::Reveal { nonce: theirs } = msg else {
+            return Err(PairError::Unexpected);
+        };
+        let l = self.listener;
+        // Not constant-time: the commitment is public, so timing leaks nothing secret.
+        if commitment(theirs, &l.dialer_fp) != self.commit {
+            return Err(PairError::BadReveal);
         }
+        Ok(code(theirs, &l.nonce, &l.dialer_fp, &l.listener_fp))
     }
 }
 
@@ -204,18 +198,10 @@ mod tests {
 
     /// Runs a full exchange and returns (dialer code, listener code).
     fn run(dn: Nonce, ln: Nonce) -> (u32, u32) {
-        let (mut d, commit) = Dialer::new(dn, DFP, LFP);
-        let mut l = Listener::new(ln, DFP, LFP);
-        let Ok(Step::Send(nonce)) = l.on_message(&commit) else {
-            panic!("listener must answer commit")
-        };
-        let Ok(Step::SendAndShow(reveal, dcode)) = d.on_message(&nonce) else {
-            panic!("dialer must reveal")
-        };
-        let Ok(Step::Show(lcode)) = l.on_message(&reveal) else {
-            panic!("listener must accept reveal")
-        };
-        (dcode, lcode)
+        let (d, commit) = Dialer::new(dn, DFP, LFP);
+        let (l, nonce) = Listener::new(ln, DFP, LFP).on_commit(&commit).unwrap();
+        let (reveal, dcode) = d.on_nonce(&nonce).unwrap();
+        (dcode, l.on_reveal(&reveal).unwrap())
     }
 
     #[test]
@@ -242,10 +228,9 @@ mod tests {
     #[test]
     fn reveal_not_matching_commit_is_rejected() {
         let (_d, commit) = Dialer::new([1; 32], DFP, LFP);
-        let mut l = Listener::new([2; 32], DFP, LFP);
-        l.on_message(&commit).unwrap();
+        let (l, _) = Listener::new([2; 32], DFP, LFP).on_commit(&commit).unwrap();
         assert_eq!(
-            l.on_message(&Pairing::Reveal { nonce: [9; 32] }),
+            l.on_reveal(&Pairing::Reveal { nonce: [9; 32] }),
             Err(PairError::BadReveal)
         );
     }
@@ -254,30 +239,24 @@ mod tests {
     fn commit_made_for_another_dialer_fingerprint_is_rejected() {
         // A relay that replays a commit across connections cannot get it accepted.
         let (_d, commit) = Dialer::new([1; 32], [0xEE; 32], LFP);
-        let mut l = Listener::new([2; 32], DFP, LFP);
-        l.on_message(&commit).unwrap();
+        let (l, _) = Listener::new([2; 32], DFP, LFP).on_commit(&commit).unwrap();
         assert_eq!(
-            l.on_message(&Pairing::Reveal { nonce: [1; 32] }),
+            l.on_reveal(&Pairing::Reveal { nonce: [1; 32] }),
             Err(PairError::BadReveal)
         );
     }
 
     #[test]
-    fn out_of_order_messages_are_rejected() {
-        let mut l = Listener::new([2; 32], DFP, LFP);
-        assert_eq!(
-            l.on_message(&Pairing::Reveal { nonce: [1; 32] }),
+    fn wrong_kind_of_message_is_rejected_at_every_step() {
+        let (d, commit) = Dialer::new([1; 32], DFP, LFP);
+        let reveal = Pairing::Reveal { nonce: [1; 32] };
+        assert!(matches!(
+            Listener::new([2; 32], DFP, LFP).on_commit(&reveal),
             Err(PairError::Unexpected)
-        );
-        let (mut d, commit) = Dialer::new([1; 32], DFP, LFP);
-        assert_eq!(d.on_message(&commit), Err(PairError::Unexpected));
-        l.on_message(&commit).unwrap();
-        assert_eq!(l.on_message(&commit), Err(PairError::Unexpected), "second commit");
-        let Ok(Step::Send(nonce)) = Listener::new([2; 32], DFP, LFP).on_message(&commit) else {
-            panic!()
-        };
-        d.on_message(&nonce).unwrap();
-        assert_eq!(d.on_message(&nonce), Err(PairError::Unexpected), "second nonce");
+        ));
+        assert_eq!(d.on_nonce(&commit).err(), Some(PairError::Unexpected));
+        let (l, _) = Listener::new([2; 32], DFP, LFP).on_commit(&commit).unwrap();
+        assert_eq!(l.on_reveal(&commit), Err(PairError::Unexpected));
     }
 
     #[test]

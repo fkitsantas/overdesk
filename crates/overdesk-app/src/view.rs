@@ -2,7 +2,7 @@
 //! What the app draws: the screens, their rows and buttons, and the banners above them.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use iced::theme::Mode as ThemeMode;
 use iced::widget::{
@@ -16,6 +16,7 @@ use overdeskd::gestures::{self, Trigger};
 use overdeskd::gestures::{Desktop, GestureAction};
 use overdeskd::{Mode, Side};
 
+use super::form::Activation;
 use super::{App, EDITION, Edition, INTER, Message, Permission, Screen, backdrop, desk, style};
 use crate::icons::{Icon, Logo};
 
@@ -296,17 +297,20 @@ impl App {
     }
 
     /// The Mac the gesture choices are about, if the section shows now.
-    fn gestures_mac(&self, peers: &[PeerView]) -> Option<String> {
+    fn gestures_mac<'a>(&'a self, peers: &'a [PeerView]) -> Option<&'a str> {
         let connected = peers
             .iter()
             .find(|p| gestures::reports_pointing(p.os, p.features))
             .map(|p| p.name.as_str());
-        gestures::section_mac(gestures::has_picker(), connected, self.gestures.seen.as_deref())
+        // As `gestures::section_mac`, which would copy the name every frame.
+        gestures::has_picker()
+            .then(|| connected.or(self.gestures.seen.as_deref()))
+            .flatten()
     }
 
     /// "Gestures from <Mac>": what each gesture of its Magic Mouse or trackpad does here. Free
     /// only says it needs Pro, because the Mac's Pro link is what sends gestures.
-    fn gestures_section<'a>(&'a self, mac: Option<String>) -> Element<'a, Message> {
+    fn gestures_section<'a>(&'a self, mac: Option<&'a str>) -> Element<'a, Message> {
         let Some(mac) = mac else {
             return Space::new().into();
         };
@@ -322,12 +326,13 @@ impl App {
                 .into();
         }
         let desktop = gestures::desktop();
-        let choices: Vec<Choice> = desktop.actions().into_iter().map(|a| Choice(a, desktop)).collect();
+        // Shared by every row's list, not copied for each.
+        let choices: Arc<[Choice]> = desktop.actions().into_iter().map(|a| Choice(a, desktop)).collect();
         let rows = Trigger::ALL.into_iter().map(|t| {
             row![
                 text(t.label()).size(13).style(muted).width(170),
                 pick_list(
-                    choices.clone(),
+                    Arc::clone(&choices),
                     Some(Choice(self.gestures.map.get(t, desktop), desktop)),
                     move |c: Choice| Message::Gesture(t, c.0)
                 )
@@ -592,58 +597,57 @@ impl App {
     /// The "Overdesk Pro" row: the licensee, a restart prompt after activating, the wait for the
     /// browser, or the Activate Pro button.
     fn licence_view<'a>(&'a self, edition: &'a Edition) -> Element<'a, Message> {
-        if let (Some(email), None, None) = (&edition.licensed_to, &self.licence.activated, &self.licence.waiting) {
+        let aside = |note: &'a str| text(note).size(13).style(muted);
+        let (waiting, failed) = match &self.licence {
+            Activation::Activated(email) => {
+                return row![
+                    text(format!("Pro, licensed to {email}")).size(13).style(muted),
+                    small("Restart to finish")
+                        .style(style::primary)
+                        .on_press(Message::Relaunch),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into();
+            }
+            Activation::Waiting { code, note, .. } => (Some(code), note.as_deref()),
+            Activation::Failed(e) => (None, Some(e.as_str())),
+            Activation::Idle => (None, None),
+        };
+        let main: Element<'a, Message> = match (waiting, &edition.licensed_to) {
+            (Some(code), _) => row![
+                text(format!("Finish in your browser: sign in and type the code {code}"))
+                    .size(13)
+                    .style(muted),
+                small("Cancel")
+                    .style(style::secondary)
+                    .on_press(Message::CancelActivate),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
             // Activate again: a computer removed from the licence, or a switch to another account.
-            let again = row![
+            (None, Some(email)) => row![
                 text(format!("Pro, licensed to {email}")).size(13).style(muted),
                 small("Activate again")
                     .style(style::secondary)
                     .on_press(Message::Activate),
             ]
             .spacing(10)
-            .align_y(Alignment::Center);
-            return match &self.licence.error {
-                Some(e) => column![again, text(e.as_str()).size(13).style(muted)].spacing(4).into(),
-                None => again.into(),
-            };
-        }
-        if let Some(email) = &self.licence.activated {
-            return row![
-                text(format!("Pro, licensed to {email}")).size(13).style(muted),
-                small("Restart to finish")
-                    .style(style::primary)
-                    .on_press(Message::Relaunch),
-            ]
-            .spacing(10)
             .align_y(Alignment::Center)
-            .into();
-        }
-        let mut licence = column![].spacing(4);
-        licence = licence.push(match &self.licence.waiting {
-            Some((code, _)) => Element::from(
-                row![
-                    text(format!("Finish in your browser: sign in and type the code {code}"))
-                        .size(13)
-                        .style(muted),
-                    small("Cancel")
-                        .style(style::secondary)
-                        .on_press(Message::CancelActivate),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ),
-            None => row![
+            .into(),
+            (None, None) => row![
                 small("Activate Pro").style(style::primary).on_press(Message::Activate),
                 text("Sign in with the email you bought Pro with").size(13).style(muted),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
             .into(),
-        });
-        if let Some(e) = &self.licence.error {
-            licence = licence.push(text(e.as_str()).size(13).style(muted));
+        };
+        match failed {
+            Some(e) => column![main, aside(e)].spacing(4).into(),
+            None => main,
         }
-        licence.into()
     }
 }
 

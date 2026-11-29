@@ -6,14 +6,15 @@
 //! they only identify the systems Overdesk runs on or controls. A small SVG path parser turns
 //! each `d` string into canvas path commands once, so the app needs no SVG renderer.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
-use iced::widget::canvas::{Frame, Geometry, Path, Program};
+use iced::widget::canvas::{Cache, Geometry, Path, Program};
 use iced::{Point, Rectangle, Renderer, Theme, mouse};
 use overdesk_proto::Os;
 use overdeskd::controller::DeviceKind;
 
-use crate::style::ink;
+use crate::style::{ink, is_dark};
 
 /// Simple Icons (CC0) path data for the apple mark.
 const APPLE: &str = r#"M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"#;
@@ -69,26 +70,47 @@ impl Icon {
 /// A logo on a square canvas, filled with the theme's text colour.
 pub(crate) struct Logo(pub(crate) Icon);
 
-impl<Message> Program<Message> for Logo {
-    type State = ();
+/// What survives between frames: the tessellated mark, redrawn only when the size or the theme's
+/// darkness (which sets its colour) changes, not on every animation frame.
+#[derive(Default)]
+pub(crate) struct LogoState {
+    /// The drawn mark.
+    cache: Cache,
+    /// Whether the cached drawing was made for a dark theme; `None` before the first draw.
+    dark: Cell<Option<bool>>,
+}
 
-    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        frame.scale(bounds.width.min(bounds.height) / 24.0);
-        let path = Path::new(|b| {
-            for seg in self.0.segments() {
-                match *seg {
-                    Seg::Move(p) => b.move_to(pt(p)),
-                    Seg::Line(p) => b.line_to(pt(p)),
-                    Seg::Quad(c, p) => b.quadratic_curve_to(pt(c), pt(p)),
-                    Seg::Cubic(c1, c2, p) => b.bezier_curve_to(pt(c1), pt(c2), pt(p)),
-                    Seg::Close => b.close(),
+impl<Message> Program<Message> for Logo {
+    type State = LogoState;
+
+    fn draw(
+        &self,
+        state: &LogoState,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let dark = is_dark(theme);
+        if state.dark.replace(Some(dark)) != Some(dark) {
+            state.cache.clear();
+        }
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            frame.scale(bounds.width.min(bounds.height) / 24.0);
+            let path = Path::new(|b| {
+                for seg in self.0.segments() {
+                    match *seg {
+                        Seg::Move(p) => b.move_to(pt(p)),
+                        Seg::Line(p) => b.line_to(pt(p)),
+                        Seg::Quad(c, p) => b.quadratic_curve_to(pt(c), pt(p)),
+                        Seg::Cubic(c1, c2, p) => b.bezier_curve_to(pt(c1), pt(c2), pt(p)),
+                        Seg::Close => b.close(),
+                    }
                 }
-            }
-        });
-        // Non-zero is the canvas default, which is what Simple Icons paths are drawn for.
-        frame.fill(&path, ink(theme));
-        vec![frame.into_geometry()]
+            });
+            // Non-zero is the canvas default, which is what Simple Icons paths are drawn for.
+            frame.fill(&path, ink(theme));
+        })]
     }
 }
 

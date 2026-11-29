@@ -67,17 +67,37 @@ fn run_clipboard_watch(on_change: Box<dyn Fn() + Send>, ready: Sender<Option<u32
     ON_CLIPBOARD.with_borrow_mut(|f| *f = None);
 }
 
+/// A running clipboard watcher; dropping it stops and joins the watcher thread, which
+/// removes the listener and destroys the window.
+pub struct ClipboardGuard {
+    /// The watcher thread; taken on drop.
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The thread's Win32 id, the target of `WM_QUIT`.
+    id: u32,
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            quit_thread(thread, self.id);
+        }
+    }
+}
+
 /// Calls `on_change` on the watcher thread (not the caller's) each time the clipboard
 /// changes (`WM_CLIPBOARDUPDATE`), so it must be quick and must not block. `None` if the
-/// listener could not be set up. The returned function stops the thread.
-pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+/// listener could not be set up. Dropping the guard stops the thread.
+pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard> {
     let (ready_tx, ready_rx) = channel();
     let thread = std::thread::Builder::new()
         .name("overdesk-win-clipboard".into())
         .spawn(move || run_clipboard_watch(on_change, ready_tx))
         .ok()?;
-    let thread_id = ready_rx.recv().ok()??;
-    Some(Box::new(move || quit_thread(thread, thread_id)))
+    let id = ready_rx.recv().ok()??;
+    Some(ClipboardGuard {
+        thread: Some(thread),
+        id,
+    })
 }
 
 /// Reads the DWORD payload of clipboard `format`. `None` if the clipboard cannot be

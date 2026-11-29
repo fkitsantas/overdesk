@@ -138,13 +138,27 @@ struct Feed<'a> {
     scratch: &'a mut Vec<Action>,
 }
 
+/// Sorts what the engine made while a send is pending: sends join the `queue` in order, and
+/// everything else (Swallow, Inject) runs now, so a stalled send never delays handing input
+/// back to this device or taking it.
+fn route<P: Platform + Sync>(made: impl Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &P) {
+    for action in made {
+        match action {
+            Action::Send(_) | Action::SendMotion(_) => queue.push_back(action),
+            Action::Swallow(on) => platform.swallow(on),
+            other => platform.inject(other),
+        }
+    }
+}
+
 /// Performs the engine's `actions` in order, and the ones local input makes while a send waits.
 /// A failed send does not stop the rest: the Swallow and Inject actions still to run are what
 /// hand input back to this device. Returns why the link is down, if a send found it so (the reader
 /// task may not have stored its own result yet, so a deliberate leave must not be lost here).
 ///
 /// A control send may take up to [`SEND_TIMEOUT`] against a peer that stopped reading. Local
-/// input is still handled meanwhile (the queue grows by what the engine makes of it), and when
+/// input is still handled meanwhile (sends it makes join the queue, the Swallow and Inject
+/// actions run at once), and when
 /// the engine leaves `Driving` (the escape chord, the cursor back across the edge) the link is
 /// closed at once: this device must not wait for a dead peer to hand input back. Dropping the
 /// pending write leaves the stream mid-frame, so that link is closed and never used again.
@@ -169,7 +183,7 @@ async fn perform<P: Platform + Sync>(
                             let now = feed.epoch.elapsed().as_millis() as u64;
                             feed.scratch.clear();
                             feed.engine.handle_into(event, now, feed.scratch);
-                            actions.extend(feed.scratch.drain(..));
+                            route(feed.scratch.drain(..), actions, platform);
                             let after = feed.engine.mode();
                             if after != before {
                                 (feed.on_mode)(after);
@@ -199,7 +213,7 @@ async fn perform<P: Platform + Sync>(
 }
 
 /// Handles what the session loop must not give the engine: the peer's clipboard text goes to
-/// `pump`, and the Pro-only image and file offers are dropped. Anything else is returned.
+/// `pump`, and the Pro-only image and file offers and gestures are dropped. Anything else is returned.
 fn intercept(event: Event, pump: &mut ClipboardPump) -> Option<Event> {
     match event {
         // The engine has no use for clipboard text, so it is handled here.
@@ -210,6 +224,8 @@ fn intercept(event: Event, pump: &mut ClipboardPump) -> Option<Event> {
         // Image and file offers are Pro-only: Free neither answers nor forwards them, and
         // ignoring them keeps the link and the session intact.
         Event::Peer(Control::ClipOffer { .. } | Control::ClipGet { .. } | Control::ClipCancel { .. }) => None,
+        // Trackpad gestures are Pro-only: a Pro peer's gesture must not be injected here.
+        Event::Peer(Control::Gesture { .. }) => None,
         event => Some(event),
     }
 }
@@ -429,6 +445,45 @@ pub fn to_event(c: Captured) -> Event {
 mod tests {
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
+
+    /// A platform that records what it was asked to do.
+    #[derive(Default)]
+    struct Spy(std::sync::Mutex<Vec<String>>);
+    impl crate::Clipboard for Spy {}
+    impl Platform for Spy {
+        fn swallow(&self, on: bool) {
+            self.0.lock().unwrap().push(format!("swallow {on}"));
+        }
+        fn inject(&self, action: Action) {
+            self.0.lock().unwrap().push(format!("{action:?}"));
+        }
+    }
+
+    #[test]
+    fn swallow_and_inject_run_at_once_and_only_sends_queue_in_order() {
+        let spy = Spy::default();
+        let mut queue = VecDeque::new();
+        let send = |t: &str| Action::Send(Control::Clipboard { text: t.into() });
+        route(
+            [send("a"), Action::Swallow(true), send("b"), Action::ReleaseAll].into_iter(),
+            &mut queue,
+            &spy,
+        );
+        assert_eq!(*spy.0.lock().unwrap(), ["swallow true", "ReleaseAll"]);
+        assert_eq!(queue, [send("a"), send("b")]);
+    }
+
+    #[tokio::test]
+    async fn a_peers_gesture_is_dropped_but_other_input_is_kept() {
+        let mut pump = ClipboardPump::start(Arc::new(Spy::default())).await;
+        let gesture = Event::Peer(Control::Gesture {
+            gesture: overdesk_proto::Gesture::Magnify { milli: 1 },
+            phase: overdesk_proto::Phase::Began,
+        });
+        assert_eq!(intercept(gesture, &mut pump), None);
+        let key = Event::Peer(Control::Key { code: 4, pressed: true });
+        assert_eq!(intercept(key.clone(), &mut pump), Some(key));
+    }
 
     #[test]
     fn a_send_that_hit_a_leave_or_forget_keeps_its_reason() {

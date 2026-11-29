@@ -3,6 +3,7 @@
 //! computer's name and address, permissions, and relaunching.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::PoisonError;
 
 use overdeskd::controller::{self, AppState, Command, StartError};
 use overdeskd::native::{self, NativePlatform};
@@ -49,8 +50,8 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     };
     let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;
     let now = state.borrow().clone();
-    // The subscription reads the state from here; it is set once per launch.
-    let _ = STATE.set(state);
+    // The subscription takes the state from here, once per start.
+    *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
     Ok((commands, now))
 }
 
@@ -142,9 +143,16 @@ pub(super) fn open_settings(which: Permission) {
     let _ = which;
 }
 
-/// Opens `target` (a web address) in the default browser. Returns once the opener has started.
+/// Opens `target` (an `https://` address) in the default browser. Returns once the opener has
+/// started. Anything else is refused: the opener would run a file or a program just as readily.
 pub(super) fn open(target: &str) -> std::io::Result<()> {
     use std::process::Command;
+    if !target.starts_with("https://") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an https address",
+        ));
+    }
     // No shell on Windows: `&` in the address would end a `cmd` command.
     let mut opener = if cfg!(target_os = "macos") {
         Command::new("open")
@@ -270,6 +278,21 @@ mod tests {
             "the port in use is named: {}",
             texts[0]
         );
+    }
+
+    #[test]
+    fn only_https_addresses_are_opened() {
+        for target in [
+            "file:///etc/passwd",
+            "calc.exe",
+            "http://overdesk.org",
+            "/bin/sh",
+            "-a Calculator",
+            "",
+        ] {
+            let e = open(target).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{target}");
+        }
     }
 
     #[test]

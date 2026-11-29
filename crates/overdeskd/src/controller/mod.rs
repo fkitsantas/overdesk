@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use overdesk_core::engine::Action;
 use overdesk_net::discovery::{Advertiser, Browser, Change, Mdns};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
@@ -383,10 +382,9 @@ fn disconnect<P: Platform + Clone + Sync>(
         }
     }
     if let Some(task) = active.take() {
+        // The session's `Cleanup` guard is the single owner of swallow-off and release-all; it
+        // runs when the aborted future is dropped.
         task.abort();
-        // An aborted session cannot clean up after itself.
-        shared.platform.swallow(false);
-        shared.platform.inject(Action::ReleaseAll);
     }
     shared.begin(Phase::Idle);
 }

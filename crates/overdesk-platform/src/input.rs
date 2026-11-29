@@ -188,7 +188,7 @@ impl MoveFilter {
 /// Physical input seen on this device, in Overdesk terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Captured {
-    /// Relative motion plus where the system cursor is now (global points), so the
+    /// Relative motion plus where the system cursor is now (relative to the capture origin, see `to_local`), so the
     /// engine never dead-reckons the local cursor.
     Moved {
         /// Horizontal motion since the previous event, in device units (pixels or
@@ -197,9 +197,9 @@ pub enum Captured {
         dx: i32,
         /// Vertical motion since the previous event, in device units, positive downwards.
         dy: i32,
-        /// Current horizontal cursor position in global display coordinates.
+        /// Current horizontal cursor position relative to the desktop's top-left corner.
         x: i32,
-        /// Current vertical cursor position in global display coordinates (top-left origin).
+        /// Current vertical cursor position relative to the desktop's top-left corner.
         y: i32,
     },
     /// A mouse button was pressed or released.

@@ -30,7 +30,8 @@ use futures_util::StreamExt;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver as MsgRx, Sender as MsgTx, UnboundedSender, channel as bounded, unbounded_channel};
+use tokio::sync::watch;
 
 use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
@@ -203,12 +204,6 @@ fn save_token(dir: &Path, token: &str) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-/// Commands to the capture task.
-enum Cmd {
-    /// The engine turned swallowing on or off.
-    Swallow(bool),
-}
-
 /// Tells the engine to return to local input when the capture task ends for any reason
 /// (error, disconnect, panic, shutdown), so the user is never left without local input.
 struct EscapeOnDrop(Sink);
@@ -221,8 +216,9 @@ impl Drop for EscapeOnDrop {
 
 /// A running capture. Dropping it ends the portal session, which releases any capture.
 pub struct Capture {
-    /// Commands to the capture task; closing it ends the task.
-    cmds: UnboundedSender<Cmd>,
+    /// Whether the engine wants swallowing on (only the latest value matters, so nothing
+    /// queues); dropping it ends the task.
+    cmds: watch::Sender<bool>,
     /// Signalled when the task has closed its session.
     done: Mutex<Receiver<()>>,
 }
@@ -232,7 +228,7 @@ impl Capture {
     /// event to `tx` on the portal thread. Blocks until it is armed (the compositor may ask
     /// for consent first). Errors say the portal is unavailable and why X11 is not used instead.
     pub fn start_with(tx: Sink) -> Result<Self, LinuxError> {
-        let (cmds, cmd_rx) = unbounded_channel();
+        let (cmds, cmd_rx) = watch::channel(false);
         let warnings = tx.warnings().clone();
         let done = start_portal_task("capture", warnings, move |ready| {
             Box::pin(async move {
@@ -249,15 +245,20 @@ impl Capture {
     /// While on, the compositor keeps input from local apps (the activation is claimed); off
     /// releases it. Asynchronous.
     pub fn set_swallow(&self, on: bool) {
-        let _ = self.cmds.send(Cmd::Swallow(on));
+        let _ = self.cmds.send(on);
+    }
+
+    /// False once the portal task has ended (a portal or EIS failure), after which the adapter
+    /// does nothing and the caller should build a new one.
+    pub fn is_alive(&self) -> bool {
+        !self.cmds.is_closed()
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         // Closing the channel ends the task, which closes the session.
-        let (dead, _) = unbounded_channel();
-        drop(std::mem::replace(&mut self.cmds, dead));
+        drop(std::mem::replace(&mut self.cmds, watch::channel(false).0));
         let _ = self
             .done
             .lock()
@@ -336,7 +337,7 @@ fn convert(event: EiEvent, context: &ei::Context) -> Option<Input> {
 
 /// The capture task: owns the session and the EIS stream and drives the state machine.
 /// Returns when the adapter is dropped, the engine is gone or the session fails.
-async fn capture(tx: &Sink, mut cmds: UnboundedReceiver<Cmd>, ready: &mut Ready) -> Result<(), String> {
+async fn capture(tx: &Sink, mut cmds: watch::Receiver<bool>, ready: &mut Ready) -> Result<(), String> {
     register().await;
     let ic = InputCapture::new().await.map_err(|e| e.to_string())?;
     let (session, _caps) = ic
@@ -354,7 +355,7 @@ async fn capture(tx: &Sink, mut cmds: UnboundedReceiver<Cmd>, ready: &mut Ready)
 /// The body of [`capture`], split out so the session is always closed afterwards.
 async fn capture_session(
     tx: &Sink,
-    cmds: &mut UnboundedReceiver<Cmd>,
+    cmds: &mut watch::Receiver<bool>,
     ready: &mut Ready,
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
@@ -408,9 +409,9 @@ async fn capture_session(
                 let _ = ic.disable(session, Default::default()).await;
                 Some(Input::ZonesChanged)
             }
-            cmd = cmds.recv() => match cmd {
-                Some(Cmd::Swallow(on)) => Some(Input::Swallow(on)),
-                None => return Ok(()),
+            changed = cmds.changed() => match changed {
+                Ok(()) => Some(Input::Swallow(*cmds.borrow_and_update())),
+                Err(_) => return Ok(()),
             },
             () = async {
                 match deadline {
@@ -433,7 +434,11 @@ async fn capture_session(
                 Out::Release { id, at, local } => {
                     with_pointer(|p| p.set(local));
                     let opts = ReleaseOptions::default().set_activation_id(id).set_cursor_position(at);
-                    ic.release(session, opts).await.map_err(|e| e.to_string())?;
+                    // A refused release is not the end of sharing: the compositor ends the
+                    // activation itself on the next one.
+                    if ic.release(session, opts).await.is_err() {
+                        overdesk_proto::log::warn("Wayland: the capture release was refused");
+                    }
                 }
                 Out::Rearm => {
                     // Arming again produces no output, only the new zones.
@@ -480,10 +485,26 @@ fn merge(msg: &mut Msg, next: Msg) -> Option<Msg> {
     }
 }
 
+/// Requests the injection queue holds; past it input is dropped instead of piling up behind a
+/// slow portal.
+const QUEUE: usize = 256;
+/// Queue slots only releases may use, so letting go of a key or button always finds room.
+const RESERVE: usize = 64;
+
+/// Whether `msg` may be queued with `free` slots left: releases always, everything else only
+/// while the reserve is untouched. A lost motion or press is harmless; a lost release is a
+/// stuck key.
+///
+/// shortcut: a release is still lost if the reserve itself fills (more than `RESERVE` releases
+/// in one stall); the key then stays down until the next release of it.
+fn admit(msg: &Msg, free: usize) -> bool {
+    matches!(msg, Msg::Key(_, false) | Msg::Button(_, false)) || free > RESERVE
+}
+
 /// Injects input through the RemoteDesktop portal.
 pub struct Injector {
     /// Requests to the injection task; closing it ends the task and its session.
-    tx: UnboundedSender<Msg>,
+    tx: MsgTx<Msg>,
     /// Signalled when the task has finished.
     done: Receiver<()>,
     /// Keys pressed and not yet released (Overdesk codes).
@@ -505,7 +526,7 @@ impl Injector {
     /// dialog; the restore token, kept in the store folder `token_dir`, makes later runs
     /// silent. What goes wrong later is reported to `warnings`. Blocks until it is ready.
     pub fn new(token_dir: &Path, warnings: Warnings) -> Result<Self, LinuxError> {
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = bounded(QUEUE);
         let dir = token_dir.to_path_buf();
         let reported = warnings.clone();
         let done = start_portal_task("injection", warnings, move |ready| {
@@ -523,6 +544,17 @@ impl Injector {
         })
     }
 
+    /// False once the portal task has ended (a portal failure), after which the adapter does
+    /// nothing and the caller should build a new one.
+    pub fn is_alive(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
+    /// Queues `msg` for the portal task unless [`admit`] refuses it; `false` when it was dropped.
+    fn post(tx: &MsgTx<Msg>, msg: Msg) -> bool {
+        admit(&msg, tx.capacity()) && tx.try_send(msg).is_ok()
+    }
+
     /// Where the pointer is according to what this adapter has done; `(0, 0)` if unknown.
     pub fn cursor() -> (f64, f64) {
         with_pointer(|p| p.get()).unwrap_or((0.0, 0.0))
@@ -533,7 +565,7 @@ impl Injector {
     pub fn pointer(&mut self, x: f64, y: f64) {
         with_pointer(|p| p.move_to(x, y, &mut self.moves));
         for (dx, dy) in self.moves.drain(..) {
-            let _ = self.tx.send(Msg::Motion(dx, dy));
+            Self::post(&self.tx, Msg::Motion(dx, dy));
         }
     }
 
@@ -541,7 +573,9 @@ impl Injector {
     pub fn button(&mut self, button: Button, pressed: bool) {
         self.buttons.set(button, pressed);
         let code = i32::try_from(evdev_from_button(button)).unwrap_or(0);
-        let _ = self.tx.send(Msg::Button(code, pressed));
+        if !Self::post(&self.tx, Msg::Button(code, pressed)) && pressed {
+            self.release_all(); // the press was lost: let go of everything rather than guess
+        }
     }
 
     /// Presses or releases a key; `false` for codes Linux has no key for.
@@ -551,7 +585,9 @@ impl Injector {
         };
         self.keys.set(code, pressed);
         // The keymap holds X11 keycodes, which are evdev codes plus 8.
-        let _ = self.tx.send(Msg::Key(i32::from(keycode) - 8, pressed));
+        if !Self::post(&self.tx, Msg::Key(i32::from(keycode) - 8, pressed)) && pressed {
+            self.release_all();
+        }
         true
     }
 
@@ -560,10 +596,13 @@ impl Injector {
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, _phase: Phase) {
         scroll_out(&mut self.scroll, dx, dy, unit, &mut self.scrolls);
         for out in self.scrolls.drain(..) {
-            let _ = self.tx.send(match out {
-                ScrollOut::Smooth(x, y) => Msg::Smooth(x, y),
-                ScrollOut::Steps { horizontal, steps } => Msg::Steps(horizontal, steps),
-            });
+            Self::post(
+                &self.tx,
+                match out {
+                    ScrollOut::Smooth(x, y) => Msg::Smooth(x, y),
+                    ScrollOut::Steps { horizontal, steps } => Msg::Steps(horizontal, steps),
+                },
+            );
         }
     }
 
@@ -578,7 +617,7 @@ impl Injector {
         let held = self.keys.contains(&CTRL_KEY);
         // The portal's discrete axis is positive down; pinch-out (positive) is wheel up.
         with_ctrl(self, held, Self::key, |s| {
-            let _ = s.tx.send(Msg::Steps(false, (-steps).clamp(-MAX_STEPS, MAX_STEPS)));
+            Self::post(&s.tx, Msg::Steps(false, (-steps).clamp(-MAX_STEPS, MAX_STEPS)));
         });
     }
 
@@ -603,27 +642,35 @@ impl Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all();
-        let (dead, _) = unbounded_channel();
-        drop(std::mem::replace(&mut self.tx, dead));
+        drop(std::mem::replace(&mut self.tx, bounded(1).0));
         let _ = self.done.recv_timeout(DROP_WAIT);
     }
 }
 
 /// The injection task: creates the RemoteDesktop session and replays requests until the
 /// adapter is dropped or the session fails.
-async fn inject(
-    mut rx: UnboundedReceiver<Msg>,
-    ready: &mut Ready,
-    dir: &Path,
-    warnings: &Warnings,
-) -> Result<(), String> {
+async fn inject(mut rx: MsgRx<Msg>, ready: &mut Ready, dir: &Path, warnings: &Warnings) -> Result<(), String> {
     register().await;
     let rd = RemoteDesktop::new().await.map_err(|e| e.to_string())?;
     let session = rd.create_session(Default::default()).await.map_err(|e| e.to_string())?;
+    let result = inject_session(&mut rx, ready, dir, warnings, &rd, &session).await;
+    let _ = session.close().await;
+    result
+}
+
+/// The body of [`inject`], split out so the session is closed on every path.
+async fn inject_session(
+    rx: &mut MsgRx<Msg>,
+    ready: &mut Ready,
+    dir: &Path,
+    warnings: &Warnings,
+    rd: &RemoteDesktop,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+) -> Result<(), String> {
     let wanted = DeviceType::KEYBOARD | DeviceType::POINTER;
     let token = load_token(dir);
     rd.select_devices(
-        &session,
+        session,
         SelectDevicesOptions::default()
             .set_devices(wanted)
             .set_persist_mode(PersistMode::ExplicitlyRevoked)
@@ -634,7 +681,7 @@ async fn inject(
     .response()
     .map_err(|e| e.to_string())?;
     let started = rd
-        .start(&session, None, Default::default())
+        .start(session, None, Default::default())
         .await
         .map_err(|e| e.to_string())?
         .response()
@@ -646,13 +693,12 @@ async fn inject(
         warnings.raise(Warning::RestoreTokenNotSaved(e.to_string()));
     }
     if !started.devices().contains(wanted) {
-        let _ = session.close().await;
         return Err("consent was given without keyboard and pointer control".into());
     }
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
     }
-    let result = async {
+    async {
         // A message taken from the queue while folding that turned out not to fold.
         let mut carry = None;
         loop {
@@ -673,18 +719,15 @@ async fn inject(
             }
             let state = |p: bool| if p { KeyState::Pressed } else { KeyState::Released };
             match msg {
-                Msg::Motion(dx, dy) => rd.notify_pointer_motion(&session, dx, dy, Default::default()).await,
-                Msg::Button(b, p) => {
-                    rd.notify_pointer_button(&session, b, state(p), Default::default())
-                        .await
-                }
+                Msg::Motion(dx, dy) => rd.notify_pointer_motion(session, dx, dy, Default::default()).await,
+                Msg::Button(b, p) => rd.notify_pointer_button(session, b, state(p), Default::default()).await,
                 Msg::Key(k, p) => {
-                    rd.notify_keyboard_keycode(&session, k, state(p), Default::default())
+                    rd.notify_keyboard_keycode(session, k, state(p), Default::default())
                         .await
                 }
                 Msg::Smooth(dx, dy) => {
                     rd.notify_pointer_axis(
-                        &session,
+                        session,
                         dx,
                         dy,
                         ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default(),
@@ -693,7 +736,7 @@ async fn inject(
                 }
                 Msg::Steps(horizontal, steps) => {
                     let axis = if horizontal { Axis::Horizontal } else { Axis::Vertical };
-                    rd.notify_pointer_axis_discrete(&session, axis, steps, Default::default())
+                    rd.notify_pointer_axis_discrete(session, axis, steps, Default::default())
                         .await
                 }
             }
@@ -701,9 +744,7 @@ async fn inject(
         }
         Ok(())
     }
-    .await;
-    let _ = session.close().await;
-    result
+    .await
 }
 
 #[cfg(test)]
@@ -738,5 +779,34 @@ mod tests {
         assert!(matches!(m, Msg::Motion(x, y) if x == -HOME && y == -HOME));
         let mut real = Msg::Motion(5.0, 6.0);
         assert!(merge(&mut real, Msg::Motion(HOME, 0.0)).is_some());
+    }
+
+    #[test]
+    fn a_full_queue_drops_everything_but_releases() {
+        let full = 0;
+        let reserve_only = RESERVE;
+        for free in [full, reserve_only] {
+            assert!(!admit(&Msg::Motion(1.0, 1.0), free));
+            assert!(!admit(&Msg::Smooth(1.0, 1.0), free));
+            assert!(!admit(&Msg::Steps(false, 1), free));
+            assert!(!admit(&Msg::Key(30, true), free));
+            assert!(!admit(&Msg::Button(0x110, true), free));
+            assert!(admit(&Msg::Key(30, false), free));
+            assert!(admit(&Msg::Button(0x110, false), free));
+        }
+        assert!(admit(&Msg::Key(30, true), RESERVE + 1));
+        assert!(admit(&Msg::Motion(1.0, 1.0), QUEUE));
+    }
+
+    #[test]
+    fn a_swallow_switch_keeps_only_the_latest_and_reports_a_dead_task() {
+        let (tx, mut rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        tx.send(false).unwrap();
+        assert!(rx.has_changed().unwrap());
+        assert!(!*rx.borrow_and_update());
+        assert!(!tx.is_closed());
+        drop(rx);
+        assert!(tx.is_closed());
     }
 }

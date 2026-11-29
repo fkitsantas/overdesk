@@ -339,7 +339,6 @@ impl Engine {
                     out.push(Action::Swallow(true));
                 }
             }
-            Event::LocalButton { button, pressed } => Self::toggle(&mut self.local_buttons, button, pressed),
             Event::Peer(Control::Focus { peer, x, y, seq }) if peer == self.me => {
                 self.enter_driven(x, y, seq, now_ms, out);
             }
@@ -364,7 +363,6 @@ impl Engine {
             Event::LocalScroll { dx, dy, unit, phase } => {
                 out.push(Action::Send(Control::Scroll { dx, dy, unit, phase }));
             }
-            Event::LocalGesture { gesture, phase } => out.push(Action::Send(Control::Gesture { gesture, phase })),
             Event::Escape => self.driving_escape(out),
             Event::PeerLost => self.driving_peer_lost(out),
             // The peer became the source: our hand left the mouse.
@@ -478,7 +476,6 @@ impl Engine {
                     out.push(Action::InjectButton { button, pressed });
                 }
                 Control::Scroll { dx, dy, unit, phase } => out.push(Action::InjectScroll { dx, dy, unit, phase }),
-                Control::Gesture { gesture, phase } => out.push(Action::InjectGesture { gesture, phase }),
                 _ => {}
             },
             Event::PeerMotion(motion) if self.gate.accept(motion.seq) => {

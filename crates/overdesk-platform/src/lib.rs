@@ -32,7 +32,8 @@ impl Drop for ClipboardWatch {
 /// could not be set up: the caller polls instead.
 pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardWatch> {
     #[cfg(windows)]
-    let stop = win::ffi::watch_clipboard(on_change);
+    let stop =
+        win::ffi::watch_clipboard(on_change).map(|guard| Box::new(move || drop(guard)) as Box<dyn FnOnce() + Send>);
     #[cfg(free_unix)]
     let stop = linux::ffi::watch_clipboard(on_change);
     #[cfg(not(any(windows, free_unix)))]

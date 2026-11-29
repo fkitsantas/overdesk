@@ -14,6 +14,7 @@ use std::path::Path;
 
 use super::StoreWarning;
 use crate::transport::NetError;
+use zeroize::Zeroizing;
 
 /// Keychain service name of the device key on macOS.
 #[cfg(any(target_os = "macos", free_unix))]
@@ -41,11 +42,11 @@ pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) {
 pub(super) fn finish_import(
     dir: &Path,
     key: &[u8],
-    read_back: Result<Option<Vec<u8>>, String>,
+    read_back: Result<Option<Zeroizing<Vec<u8>>>, String>,
     w: &mut Vec<StoreWarning>,
 ) {
     match read_back {
-        Ok(Some(back)) if back == key => {
+        Ok(Some(back)) if back.as_slice() == key => {
             if let Err(e) = std::fs::remove_file(dir.join("key.der")) {
                 w.push(StoreWarning::MigratedKeyFileKept(e.to_string()));
             }
@@ -72,7 +73,7 @@ pub(super) use imp::{delete, load, save};
 /// macOS: Keychain generic password.
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{NetError, Path, SECRETS, SERVICE, StoreWarning};
+    use super::{NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing};
     use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
     /// `errSecItemNotFound`.
@@ -98,10 +99,10 @@ mod imp {
         dir: &Path,
         name: Option<&str>,
         _w: &mut Vec<StoreWarning>,
-    ) -> Result<Option<Vec<u8>>, NetError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
         let (service, account) = target(dir, name);
         match get_generic_password(service, &account) {
-            Ok(k) => Ok(Some(k)),
+            Ok(k) => Ok(Some(Zeroizing::new(k))),
             Err(e) if e.code() == NOT_FOUND => Ok(None),
             Err(e) => Err(err(&e)),
         }
@@ -132,7 +133,7 @@ mod imp {
 #[cfg(windows)]
 #[allow(unsafe_code)] // FFI to DPAPI; every call is wrapped and its buffers are owned here.
 mod imp {
-    use super::{NetError, Path, StoreWarning};
+    use super::{NetError, Path, StoreWarning, Zeroizing};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -152,19 +153,19 @@ mod imp {
         })
     }
 
-    /// Copies a DPAPI-allocated output blob into a `Vec` and frees it.
+    /// Copies a DPAPI-allocated output blob into a `Vec` that wipes itself on drop, and frees it.
     ///
     /// # Safety
     ///
     /// `out` must be a blob filled in by a successful DPAPI call, not yet freed.
-    unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
         // An empty or null result has nothing to read (a null slice pointer is undefined even for length 0).
         if out.pbData.is_null() || out.cbData == 0 {
-            return Vec::new();
+            return Zeroizing::new(Vec::new());
         }
         let len = out.cbData as usize;
         // SAFETY: per the contract, pbData points to cbData readable bytes.
-        let v = unsafe { std::slice::from_raw_parts(out.pbData, len) }.to_vec();
+        let v = Zeroizing::new(unsafe { std::slice::from_raw_parts(out.pbData, len) }.to_vec());
         // The buffer may hold a plaintext key: wipe it (volatile, so the compiler keeps the writes).
         for i in 0..len {
             // SAFETY: `i < len` bytes of the DPAPI allocation, which this function owns until freed below.
@@ -198,11 +199,11 @@ mod imp {
             return Err(err(std::io::Error::last_os_error()));
         }
         // SAFETY: the call succeeded, so `out` is a fresh DPAPI allocation.
-        Ok(unsafe { take(out) })
+        Ok(unsafe { take(out) }.to_vec())
     }
 
     /// Decrypts a blob made by [`protect`]; garbage or another user's blob is an error.
-    fn unprotect(blob_bytes: &[u8]) -> Result<Vec<u8>, NetError> {
+    fn unprotect(blob_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, NetError> {
         let input = blob(blob_bytes)?;
         let mut out = CRYPT_INTEGER_BLOB {
             cbData: 0,
@@ -237,7 +238,7 @@ mod imp {
         dir: &Path,
         name: Option<&str>,
         _w: &mut Vec<StoreWarning>,
-    ) -> Result<Option<Vec<u8>>, NetError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
         match std::fs::read(path(dir, name)) {
             Ok(b) => unprotect(&b).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -291,7 +292,8 @@ fn plan(ss: Option<bool>, file: bool) -> Plan {
 #[cfg(free_unix)]
 mod imp {
     use super::{
-        NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, file, finish_import, plan, remove_stale_key_file,
+        NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, file, finish_import, plan,
+        remove_stale_key_file,
     };
     use crate::transport::io;
     use secret_service::EncryptionType;
@@ -338,12 +340,12 @@ mod imp {
     }
 
     /// Reads the key: outer `None` = Secret Service unusable, inner `None` = no item.
-    fn ss_get(dir: &Path, name: Option<&str>) -> Option<Option<Vec<u8>>> {
+    fn ss_get(dir: &Path, name: Option<&str>) -> Option<Option<Zeroizing<Vec<u8>>>> {
         let a = attrs(dir, name);
         with_collection(|c| {
             let items = c.search_items(borrowed(&a)).ok()?;
             match items.first() {
-                Some(i) => i.get_secret().ok().map(Some),
+                Some(i) => i.get_secret().ok().map(|s| Some(Zeroizing::new(s))),
                 None => Some(None),
             }
         })
@@ -363,7 +365,7 @@ mod imp {
             .ok()
             .map(|_| ())
         });
-        stored.is_some() && ss_get(dir, name) == Some(Some(key.to_vec()))
+        stored.is_some() && ss_get(dir, name).is_some_and(|k| k.is_some_and(|k| k.as_slice() == key))
     }
 
     /// Removes every Secret Service item of the device key or of a named secret. `false` if the
@@ -381,7 +383,11 @@ mod imp {
 
     /// Backend of [`super::load`]. A named secret is the Secret Service's, else the file's;
     /// the device key also migrates a `key.der` into the Secret Service.
-    pub(crate) fn load(dir: &Path, name: Option<&str>, w: &mut Vec<StoreWarning>) -> Result<Option<Vec<u8>>, NetError> {
+    pub(crate) fn load(
+        dir: &Path,
+        name: Option<&str>,
+        w: &mut Vec<StoreWarning>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
         let ss = ss_get(dir, name);
         if name.is_some() {
             return match ss {
@@ -454,7 +460,7 @@ use file as imp;
 /// The 0600 `key.der` file.
 #[cfg(not(any(target_os = "macos", windows)))]
 mod file {
-    use super::{NetError, Path, StoreWarning};
+    use super::{NetError, Path, StoreWarning, Zeroizing};
     use crate::transport::io;
 
     /// The 0600 file of the device key or of a named secret.
@@ -467,9 +473,9 @@ mod file {
         dir: &Path,
         name: Option<&str>,
         _w: &mut Vec<StoreWarning>,
-    ) -> Result<Option<Vec<u8>>, NetError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
         match std::fs::read(path(dir, name)) {
-            Ok(b) => Ok(Some(b)),
+            Ok(b) => Ok(Some(Zeroizing::new(b))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io(e)),
         }
@@ -498,7 +504,7 @@ mod file {
 mod tests {
     use super::{Plan, plan};
     #[cfg(any(target_os = "macos", windows, free_unix))]
-    use super::{StoreWarning, finish_import};
+    use super::{StoreWarning, Zeroizing, finish_import};
 
     /// The backend choice for every combination of Secret Service state and file presence.
     #[test]
@@ -522,7 +528,7 @@ mod tests {
         std::fs::write(&file, b"key").unwrap();
         let mut w = Vec::new();
         finish_import(&dir, b"key", Ok(None), &mut w);
-        finish_import(&dir, b"key", Ok(Some(b"other".to_vec())), &mut w);
+        finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"other".to_vec()))), &mut w);
         finish_import(&dir, b"key", Err("no".into()), &mut w);
         assert!(file.exists());
         assert_eq!(
@@ -533,7 +539,7 @@ mod tests {
                 StoreWarning::ImportFailed("no".into())
             ]
         );
-        finish_import(&dir, b"key", Ok(Some(b"key".to_vec())), &mut w);
+        finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
         assert!(!file.exists());
         assert_eq!(w.len(), 3);
         std::fs::remove_dir_all(dir).unwrap();

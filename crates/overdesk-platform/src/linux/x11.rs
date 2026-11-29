@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xinput::{self, ConnectionExt as _, Fp3232, XIEventMask};
 use x11rb::protocol::xproto::{
@@ -114,18 +114,8 @@ impl Capture {
         let (conn, root) = connect()?;
         let conn = Arc::new(conn);
         conn.xinput_xi_query_version(2, 0).map_err(x11)?.reply().map_err(x11)?;
-        let infos = conn
-            .xinput_xi_query_device(xinput::Device::ALL)
-            .map_err(x11)?
-            .reply()
-            .map_err(x11)?
-            .infos;
-        let ignore = if capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref()) {
-            HashSet::new()
-        } else {
-            xtest_devices(&infos)
-        };
-        let absolute = absolute_devices(&infos);
+        let keep_xtest = capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref());
+        let (ignore, absolute) = device_tables(&conn, keep_xtest)?;
         let screen = conn
             .setup()
             .roots
@@ -156,20 +146,30 @@ impl Capture {
             | XIEventMask::RAW_KEY_RELEASE;
         // Raw events go to every client that selects them, grab or not, so the escape
         // chord keeps working while input is swallowed.
-        let select = [xinput::EventMask {
-            deviceid: xinput::Device::ALL_MASTER.into(),
-            mask: vec![mask],
-        }];
+        // Hierarchy changes (a tablet plugged in later) refresh the device tables.
+        let select = [
+            xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![mask],
+            },
+            xinput::EventMask {
+                deviceid: xinput::Device::ALL.into(),
+                mask: vec![XIEventMask::HIERARCHY],
+            },
+        ];
         conn.xinput_xi_select_events(root, &select)
             .map_err(x11)?
             .check()
             .map_err(x11)?;
+        // Best effort: without RandR the cached screen size merely stays as it was.
+        let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         // Best effort: without XFixes the cursor merely stays visible while swallowing.
         let _ = conn.xfixes_query_version(4, 0).map(|c| c.reply());
         let mut state = Thread {
             conn: conn.clone(),
             root,
             tx,
+            keep_xtest,
             ignore,
             absolute,
             screen,
@@ -217,6 +217,26 @@ impl Drop for Capture {
     }
 }
 
+/// Absolute devices by id with their X and Y valuator ranges.
+type Absolute = HashMap<u16, [(f64, f64); 2]>;
+
+/// Queries every input device once and returns the XTest ids to ignore (none when `keep_xtest`)
+/// and the absolute devices; see [`xtest_devices`] and [`absolute_devices`].
+fn device_tables(conn: &RustConnection, keep_xtest: bool) -> Result<(HashSet<u16>, Absolute), LinuxError> {
+    let infos = conn
+        .xinput_xi_query_device(xinput::Device::ALL)
+        .map_err(x11)?
+        .reply()
+        .map_err(x11)?
+        .infos;
+    let ignore = if keep_xtest {
+        HashSet::new()
+    } else {
+        xtest_devices(&infos)
+    };
+    Ok((ignore, absolute_devices(&infos)))
+}
+
 /// Device ids of the XTest virtual pointer and keyboard: the source of every injected event.
 fn xtest_devices(infos: &[xinput::XIDeviceInfo]) -> HashSet<u16> {
     infos
@@ -228,7 +248,7 @@ fn xtest_devices(infos: &[xinput::XIDeviceInfo]) -> HashSet<u16> {
 
 /// Absolute pointing devices (usb-tablet of a VM, graphics tablets) by device id, with the
 /// `(min, max)` range of their X and Y valuators: their raw motion is a position, not a delta.
-fn absolute_devices(infos: &[xinput::XIDeviceInfo]) -> HashMap<u16, [(f64, f64); 2]> {
+fn absolute_devices(infos: &[xinput::XIDeviceInfo]) -> Absolute {
     infos
         .iter()
         .filter_map(|d| {
@@ -282,10 +302,12 @@ struct Thread {
     root: xproto::Window,
     /// Where captured input goes; the receiving end belongs to the engine.
     tx: Sink,
+    /// Whether XTest input is captured too (`OVERDESK_X11_CAPTURE_XTEST`), kept for refreshes.
+    keep_xtest: bool,
     /// Source device ids whose events are ours (XTest) and must not be captured again.
     ignore: HashSet<u16>,
     /// Absolute source devices and their X and Y valuator ranges (see [`absolute_devices`]).
-    absolute: HashMap<u16, [(f64, f64); 2]>,
+    absolute: Absolute,
     /// Size of the root window in pixels, to scale absolute positions to.
     screen: (f64, f64),
     /// The last screen-scaled position of each absolute source, to turn positions into deltas.
@@ -325,6 +347,21 @@ impl Thread {
                         }
                     }
                     self.moved(dx, dy)
+                }
+                // A device came or went: rebuild the tables (a stale one sums a tablet as deltas).
+                Event::XinputHierarchy(_) => {
+                    if let Ok((ignore, absolute)) = device_tables(&self.conn, self.keep_xtest) {
+                        self.last_abs.retain(|id, _| absolute.contains_key(id));
+                        (self.ignore, self.absolute) = (ignore, absolute);
+                    }
+                    true
+                }
+                // The root window was resized (monitor plugged in or rotated).
+                Event::RandrScreenChangeNotify(_) => {
+                    if let Some(g) = self.conn.get_geometry(self.root).ok().and_then(|c| c.reply().ok()) {
+                        self.screen = (f64::from(g.width), f64::from(g.height));
+                    }
+                    true
                 }
                 Event::XinputRawButtonPress(e) if !self.ignore.contains(&e.sourceid) => self.button(e.detail, true),
                 Event::XinputRawButtonRelease(e) if !self.ignore.contains(&e.sourceid) => self.button(e.detail, false),
@@ -692,47 +729,78 @@ fn offers_hint(targets: &[u32], hint: u32) -> bool {
     hint != 0 && targets.contains(&hint)
 }
 
-/// Asks the CLIPBOARD owner for its `TARGETS` and reports whether it offers
-/// `x-kde-passwordManagerHint`; `None` when the owner did not answer in time or refused.
-fn query_private(conn: &RustConnection, root: xproto::Window) -> Result<Option<bool>, LinuxError> {
-    let atom = |name: &[u8], only_if_exists| -> Result<u32, LinuxError> {
-        Ok(conn
-            .intern_atom(only_if_exists, name)
+/// What the privacy check keeps between its 500 ms ticks: one connection, one hidden window
+/// to receive answers on, and the atoms it needs.
+struct Probe {
+    /// The check's own connection.
+    conn: RustConnection,
+    /// Window the `TARGETS` answer is requested into; lives as long as the connection.
+    win: xproto::Window,
+    /// The `CLIPBOARD` atom.
+    clipboard: u32,
+    /// The `TARGETS` atom.
+    targets: u32,
+    /// The `x-kde-passwordManagerHint` atom; 0 until some client on this server has used it.
+    hint: u32,
+}
+
+impl Probe {
+    /// Connects, creates the answer window and interns the atoms (two requests in flight).
+    fn new() -> Result<Self, LinuxError> {
+        let (conn, root) = connect()?;
+        let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(x11)?;
+        let targets = conn.intern_atom(false, b"TARGETS").map_err(x11)?;
+        let win = conn.generate_id().map_err(x11)?;
+        conn.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .map_err(x11)?;
+        let clipboard = clipboard.reply().map_err(x11)?.atom;
+        let targets = targets.reply().map_err(x11)?.atom;
+        Ok(Self {
+            conn,
+            win,
+            clipboard,
+            targets,
+            hint: 0,
+        })
+    }
+
+    /// Asks the CLIPBOARD owner for its `TARGETS` and reports whether it offers
+    /// `x-kde-passwordManagerHint`; `None` when the owner did not answer in time or refused.
+    fn query(&mut self) -> Result<Option<bool>, LinuxError> {
+        let (conn, win) = (&self.conn, self.win);
+        // Absent atom (0) means nobody on this server ever used the hint, so nothing is private;
+        // look again each time until it exists, then keep it.
+        if self.hint == 0 {
+            self.hint = conn
+                .intern_atom(true, b"x-kde-passwordManagerHint")
+                .map_err(x11)?
+                .reply()
+                .map_err(x11)?
+                .atom;
+        }
+        let (clipboard, targets, hint) = (self.clipboard, self.targets, self.hint);
+        if conn
+            .get_selection_owner(clipboard)
             .map_err(x11)?
             .reply()
             .map_err(x11)?
-            .atom)
-    };
-    let clipboard = atom(b"CLIPBOARD", false)?;
-    let targets = atom(b"TARGETS", false)?;
-    // Absent atom (0) means nobody on this server ever used the hint, so nothing is private.
-    let hint = atom(b"x-kde-passwordManagerHint", true)?;
-    if conn
-        .get_selection_owner(clipboard)
-        .map_err(x11)?
-        .reply()
-        .map_err(x11)?
-        .owner
-        == NONE
-    {
-        return Ok(Some(false));
-    }
-    let win = conn.generate_id().map_err(x11)?;
-    conn.create_window(
-        0,
-        win,
-        root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &CreateWindowAux::new(),
-    )
-    .map_err(x11)?;
-    let result = (|| {
+            .owner
+            == NONE
+        {
+            return Ok(Some(false));
+        }
         conn.convert_selection(win, clipboard, targets, targets, CURRENT_TIME)
             .map_err(x11)?;
         conn.flush().map_err(x11)?;
@@ -756,10 +824,7 @@ fn query_private(conn: &RustConnection, root: xproto::Window) -> Result<Option<b
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         Ok(None)
-    })();
-    let _ = conn.destroy_window(win);
-    let _ = conn.flush();
-    result
+    }
 }
 
 /// True when the clipboard is marked private by the app that set it (it offers the
@@ -772,20 +837,20 @@ fn query_private(conn: &RustConnection, root: xproto::Window) -> Result<Option<b
 /// forever.
 pub fn clipboard_is_private() -> bool {
     /// The connection the check keeps between its 500 ms ticks, dropped when it fails.
-    static CONN: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
+    static CONN: Mutex<Option<Probe>> = Mutex::new(None);
     let mut slot = CONN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if slot.is_none() {
-        match connect() {
-            Ok(c) => *slot = Some(c),
+        match Probe::new() {
+            Ok(p) => *slot = Some(p),
             Err(_) => return false, // no DISPLAY, or X unreachable
         }
     }
-    let Some((conn, root)) = slot.as_ref() else {
+    let Some(probe) = slot.as_mut() else {
         return false;
     };
     // Late answers to an earlier, timed-out question are not an answer to this one.
-    while matches!(conn.poll_for_event(), Ok(Some(_))) {}
-    match query_private(conn, *root) {
+    while matches!(probe.conn.poll_for_event(), Ok(Some(_))) {}
+    match probe.query() {
         Ok(Some(private)) => private,
         Ok(None) => true,
         Err(_) => {

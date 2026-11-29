@@ -52,8 +52,9 @@ const FRAME_EVERY: Duration = Duration::from_millis(33);
 /// Full turns of the ribbon animation's phase per second.
 const PHASE_PER_SEC: f64 = 2.4;
 
-/// The controller's live state, read by the subscription (which takes no captures).
-static STATE: OnceLock<watch::Receiver<AppState>> = OnceLock::new();
+/// The controller's live state, handed to the subscription (which takes no captures): set by each
+/// start, taken once by the stream that follows it.
+static STATE: Mutex<Option<watch::Receiver<AppState>>> = Mutex::new(None);
 
 /// What starts the controller: the contract of [`controller::spawn`], with the future boxed so
 /// that any async function (or a non-capturing closure around one) fits a plain `fn` pointer.
@@ -76,6 +77,8 @@ pub struct Edition {
     /// Starts "Activate Pro": the page to open in the browser, the code it shows, and the wait
     /// for the licence (`Ok(email)` once it is stored, `Err` with a sentence for the user).
     pub activate: fn() -> ActivationStart,
+    /// Whether Pro features are on right now: cheap, asked on every state the controller publishes.
+    pub pro: fn() -> bool,
     /// Describes the edition for diagnostics, given how many computers are linked now.
     pub report: fn(usize) -> EditionReport,
 }
@@ -141,8 +144,27 @@ pub fn run_with(spawn: Spawn, edition: Edition, extension: Option<Arc<dyn Extens
 }
 
 /// The async runtime for the app: two workers instead of one per core, since the app only
-/// waits on a few sockets and timers.
-struct Executor(tokio::runtime::Runtime);
+/// waits on a few sockets and timers. The runtime is only ever `None` while dropping.
+struct Executor(Option<tokio::runtime::Runtime>);
+
+impl Executor {
+    /// The runtime, which lives until the executor is dropped.
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.0
+            .as_ref()
+            .expect("the runtime lives until the executor is dropped")
+    }
+}
+
+impl Drop for Executor {
+    /// Dropping a runtime waits for its blocking tasks, and the tray's menu reader never ends:
+    /// leave them behind instead, so quitting cannot hang.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
 
 impl iced::Executor for Executor {
     fn new() -> Result<Self, std::io::Error> {
@@ -150,19 +172,19 @@ impl iced::Executor for Executor {
             .worker_threads(2)
             .enable_all()
             .build()
-            .map(Self)
+            .map(|runtime| Self(Some(runtime)))
     }
 
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        drop(self.0.spawn(future));
+        drop(self.runtime().spawn(future));
     }
 
     fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
-        self.0.block_on(future)
+        self.runtime().block_on(future)
     }
 
     fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.0.enter();
+        let _guard = self.runtime().enter();
         f()
     }
 }
@@ -400,7 +422,7 @@ impl App {
             ext: EXTENSION.get().cloned(),
             status: None,
             login: false,
-            pro: EDITION.get().is_some_and(|e| (e.report)(0).pro),
+            pro: EDITION.get().is_some_and(|e| (e.pro)()),
             login_error: None,
             licence: Activation::default(),
             notice: None,
@@ -429,9 +451,10 @@ impl App {
             };
             let app = Self {
                 phase: 0.3,
-                licence: Activation {
-                    error: (which == "licence-error").then(|| "There is no active Pro licence on that account.".into()),
-                    ..Activation::default()
+                licence: if which == "licence-error" {
+                    Activation::Failed("There is no active Pro licence on that account.".into())
+                } else {
+                    Activation::default()
                 },
                 ..Self::new(screen, preview::theme())
             };
@@ -592,7 +615,7 @@ impl App {
 
     /// Asks the edition whether Pro is on now (the licence can change while running).
     fn refresh_pro(&mut self) {
-        self.pro = EDITION.get().is_some_and(|e| (e.report)(0).pro);
+        self.pro = EDITION.get().is_some_and(|e| (e.pro)());
     }
 
     /// Takes a state the controller published.
@@ -733,19 +756,32 @@ fn host_requests() -> impl iced::futures::Stream<Item = Request> {
     })
 }
 
-/// Streams each new controller state to the app as [`Message::State`].
+/// Streams each new controller state to the app as [`Message::State`]; when the controller ends
+/// (or panics), a [`Message::Started`] error, so the window shows Retry instead of a frozen state.
 fn watch_state() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(16, async |mut out: iced::futures::channel::mpsc::Sender<Message>| {
-        let Some(rx) = STATE.get() else { return };
-        let mut rx = rx.clone();
-        // `changed` fails once the controller drops its sender; the stream then ends.
+        let rx = STATE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        relay(rx, &mut out).await;
+    })
+}
+
+/// Sends `out` each state `rx` changes to; once `rx` is gone or its sender dropped, the error that
+/// moves the app to its failed screen. A closed `out` means the app stopped listening: nothing more.
+async fn relay(rx: Option<watch::Receiver<AppState>>, out: &mut iced::futures::channel::mpsc::Sender<Message>) {
+    if let Some(mut rx) = rx {
+        // `changed` fails once the controller drops its sender.
         while rx.changed().await.is_ok() {
             let now = rx.borrow_and_update().clone();
             if out.send(Message::State(now)).await.is_err() {
                 return;
             }
         }
-    })
+    }
+    let _ = out
+        .send(Message::Started(Err(
+            "Overdesk stopped unexpectedly. Try again, and if it keeps happening, send a bug report.".into(),
+        )))
+        .await;
 }
 
 // Re-exported for the official build, which keeps its licence in the same folder as the identity.
@@ -808,6 +844,31 @@ mod tests {
         let _ = app.apply(Message::State(state));
         assert_eq!(app.confirm_forget, None, "the other side forgot us meanwhile");
     }
+    #[test]
+    fn the_app_moves_to_failed_when_the_controller_ends() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
+        let (mut out, mut got) = iced::futures::channel::mpsc::channel(16);
+        drop(tx); // the controller ended
+        rt.block_on(relay(Some(rx), &mut out));
+        assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
+        // A start that left no receiver ends the same way.
+        rt.block_on(relay(None, &mut out));
+        assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
+    }
+
+    #[test]
+    fn dropping_the_executor_does_not_wait_for_a_parked_blocking_task() {
+        use iced::Executor as _;
+        let ex = Executor::new().unwrap();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        ex.enter(|| tokio::task::spawn_blocking(move || parked.recv()));
+        let started = Instant::now();
+        drop(ex);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(release);
+    }
+
     #[test]
     fn the_ribbon_phase_follows_the_clock_not_the_frame_count() {
         let mut app = App::boot().0;

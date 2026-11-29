@@ -84,8 +84,12 @@ type Slot = Arc<Mutex<Option<UnboundedSender<Captured>>>>;
 /// Cloning is cheap; every clone shares the same capture tap and injector thread.
 #[derive(Clone)]
 pub struct NativePlatform {
-    /// The OS capture tap, shared so swallowing can be switched from any clone.
-    capture: Arc<Capture>,
+    /// The OS capture tap, shared so swallowing can be switched from any clone. Rebuilt from
+    /// `sink` when a Wayland portal failure ended it (see [`Capture::is_alive`]).
+    capture: Arc<Mutex<Capture>>,
+    /// Where captured input goes, kept to build the capture again.
+    #[cfg(free_unix)]
+    sink: Sink,
     /// Sends actions to the injector thread.
     inject: Sender<Action>,
     /// The session that currently receives captured input.
@@ -110,6 +114,10 @@ fn coalesce_moves(batch: &mut Vec<Action>) -> impl Iterator<Item = Action> + '_ 
     })
 }
 
+/// Least time between two attempts to build a dead injector again.
+#[cfg(free_unix)]
+const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl NativePlatform {
     /// Starts capture and the injector thread. Fails if the OS refuses either, for
     /// example when a permission is missing.
@@ -130,7 +138,7 @@ impl NativePlatform {
         })
         .with_warnings(warnings())
         .with_move_filter(moves.clone());
-        let capture = Capture::start_with(sink).map_err(|e| {
+        let capture = Capture::start_with(sink.clone()).map_err(|e| {
             if denied(&e) {
                 StartError::PermissionDenied
             } else {
@@ -162,7 +170,19 @@ impl NativePlatform {
                     }
                 };
                 let mut batch = Vec::new();
+                // When a rebuild of a dead injector was last tried, so a refusing portal is
+                // asked at most every few seconds.
+                #[cfg(free_unix)]
+                let mut tried = std::time::Instant::now();
                 while let Ok(first) = actions.recv() {
+                    // A Wayland portal failure ended the injector for good: build a new one.
+                    #[cfg(free_unix)]
+                    if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
+                        tried = std::time::Instant::now();
+                        if let Ok(fresh) = Injector::new(&crate::store_dir(), warnings()) {
+                            injector = fresh;
+                        }
+                    }
                     // Take everything queued: if the injector fell behind, only the newest
                     // of a run of moves matters (each is an absolute position).
                     batch.push(first);
@@ -193,7 +213,9 @@ impl NativePlatform {
         // Wait for the injector: start() fails rather than inject into nothing.
         ready.recv().map_err(|e| StartError::Thread(e.to_string()))??;
         Ok(Self {
-            capture: Arc::new(capture),
+            capture: Arc::new(Mutex::new(capture)),
+            #[cfg(free_unix)]
+            sink,
             inject,
             slot,
             moves,
@@ -267,7 +289,17 @@ impl Clipboard for NativePlatform {
 
 impl Platform for NativePlatform {
     fn swallow(&self, on: bool) {
-        self.capture.set_swallow(on);
+        #[cfg_attr(not(free_unix), expect(unused_mut))]
+        let mut capture = self.capture.relock();
+        // Swallowing again is the user's next try after a portal failure: build the capture anew.
+        #[cfg(free_unix)]
+        if on
+            && !capture.is_alive()
+            && let Ok(fresh) = Capture::start_with(self.sink.clone())
+        {
+            *capture = fresh;
+        }
+        capture.set_swallow(on);
     }
 
     fn inject(&self, action: Action) {
