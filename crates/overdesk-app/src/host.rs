@@ -15,7 +15,7 @@ impl App {
     /// closing the window and the extension's requests; any other message does nothing.
     pub(super) fn apply_host(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::CreateTray => self.create_tray(),
+            Message::CreateTray(host) => self.create_tray(host),
             Message::CloseRequested(id) => {
                 // With no tray there would be no way back, so closing must quit then.
                 if self.tray.is_some() {
@@ -113,12 +113,13 @@ impl App {
     }
 
     /// Creates the tray icon, or copes without it.
-    fn create_tray(&mut self) -> Task<Message> {
+    fn create_tray(&mut self, host: bool) -> Task<Message> {
         let state = match &self.screen {
             Screen::Running { state, .. } => Some(state),
             _ => None,
         };
         match tray::Tray::new(
+            host,
             state,
             self.login,
             &self.ext.as_ref().map(|e| e.menu()).unwrap_or_default(),

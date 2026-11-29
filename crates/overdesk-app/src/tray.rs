@@ -77,9 +77,8 @@ pub struct Tray {
 impl Tray {
     /// Creates the icon and its menu, showing `state`. Must run on the main thread once
     /// the event loop is up (macOS requirement).
-    pub fn new(state: Option<&AppState>, login: bool, extra: &[MenuItemSpec]) -> Result<Self, String> {
-        #[cfg(free_unix)]
-        if !host_present() {
+    pub fn new(host: bool, state: Option<&AppState>, login: bool, extra: &[MenuItemSpec]) -> Result<Self, String> {
+        if !host {
             return Err("no StatusNotifier host on the session bus".into());
         }
         let status = MenuItem::new("Not connected", false, None);
@@ -144,6 +143,15 @@ impl Tray {
         let _ = self.icon.set_tooltip(Some(format!("Overdesk: {}", now.0)));
         *shown = Some(now);
     }
+}
+
+/// Whether the desktop has a tray to show the icon in, asked off the UI thread because the
+/// Linux/BSD answer waits on the session bus. Other systems always have one.
+pub async fn probe() -> bool {
+    #[cfg(free_unix)]
+    return tokio::task::spawn_blocking(host_present).await.unwrap_or(false);
+    #[cfg(not(free_unix))]
+    true
 }
 
 /// Whether a StatusNotifier host (the desktop's tray) is running. tray-icon's Linux backend

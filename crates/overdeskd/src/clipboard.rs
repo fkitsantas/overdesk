@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::Notify;
 use tokio::sync::watch;
 
 use overdesk_net::sync::Relock;
@@ -21,6 +21,10 @@ const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
 /// The same where there is no counter either (Wayland): every tick reads the clipboard
 /// through the portal or data-control, so it is slower.
 const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
+
+/// Longest the session start waits for the baseline clipboard read; a clipboard owner that
+/// never answers then counts as an unknown clipboard instead of hanging the session.
+const BASELINE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One clipboard read, or `None` to skip it. The read is trusted only if the copy was not
 /// private before or after it, and nothing was copied during it: the change tokens match, or
@@ -219,12 +223,12 @@ async fn read_clean<P: Clipboard + Sync>(p: Arc<P>) -> Option<Reading> {
 async fn watch_clipboard<P: Clipboard + Sync>(
     platform: Arc<P>,
     watch: Option<Box<dyn Send>>,
-    mut wake: UnboundedReceiver<()>,
+    wake: Arc<Notify>,
     readings: watch::Sender<Reading>,
 ) {
     if watch.is_some() {
-        while wake.recv().await.is_some() {
-            while wake.try_recv().is_ok() {} // one read covers a burst of notifications
+        loop {
+            wake.notified().await; // one read covers a burst of notifications
             if readings.send(read_text(platform.clone()).await).is_err() {
                 break;
             }
@@ -239,6 +243,7 @@ async fn watch_clipboard<P: Clipboard + Sync>(
     };
     let mut last = None;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         if !clipboard_moved(&mut last, platform.clipboard_change_count()) {
@@ -323,11 +328,11 @@ impl ClipboardPump {
     /// (never sent).
     pub(crate) async fn start<P: Clipboard + Sync>(platform: Arc<P>) -> Self {
         // Watch before the first read, so a copy landing between the two is not missed.
-        let (wake_tx, wake) = unbounded_channel::<()>();
-        let watch = platform.watch_clipboard(Box::new(move || {
-            let _ = wake_tx.send(());
-        }));
-        let sync = match read_clean(platform.clone()).await {
+        let wake = Arc::new(Notify::new());
+        let notify = wake.clone();
+        let watch = platform.watch_clipboard(Box::new(move || notify.notify_one()));
+        let baseline = tokio::time::timeout(BASELINE_TIMEOUT, read_clean(platform.clone())).await;
+        let sync = match baseline.unwrap_or(None) {
             None => ClipboardSync::unknown(),
             Some(Reading::Text(t)) => ClipboardSync::new(t),
             Some(Reading::TooLarge(d)) => ClipboardSync {

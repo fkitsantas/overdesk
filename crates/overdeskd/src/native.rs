@@ -118,6 +118,9 @@ pub struct NativePlatform {
     /// Where captured input goes, kept to build the capture again.
     #[cfg(free_unix)]
     sink: Sink,
+    /// Bookkeeping for building the capture again off the caller's thread.
+    #[cfg(free_unix)]
+    rebuild: Arc<Rebuild>,
     /// Sends actions to the injector thread.
     inject: Sender<Action>,
     /// The session that currently receives captured input.
@@ -145,6 +148,18 @@ fn coalesce_moves(batch: &mut Vec<Action>) -> impl Iterator<Item = Action> + '_ 
 /// Least time between two attempts to build a dead injector again.
 #[cfg(free_unix)]
 const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// State of rebuilding a dead capture on its own thread, shared by every clone.
+#[cfg(free_unix)]
+#[derive(Default)]
+struct Rebuild {
+    /// A rebuild thread is running.
+    building: std::sync::atomic::AtomicBool,
+    /// The newest swallow state asked for, applied to the capture once built.
+    wanted: std::sync::atomic::AtomicBool,
+    /// When a rebuild was last started, so a refusing portal is asked at most every [`REBUILD_EVERY`].
+    last: Mutex<Option<std::time::Instant>>,
+}
 
 impl NativePlatform {
     /// Starts capture and the injector thread. Fails if the OS refuses either, for
@@ -244,6 +259,8 @@ impl NativePlatform {
             capture: Arc::new(Mutex::new(capture)),
             #[cfg(free_unix)]
             sink,
+            #[cfg(free_unix)]
+            rebuild: Arc::default(),
             inject,
             slot,
             moves,
@@ -317,21 +334,51 @@ impl Clipboard for NativePlatform {
 
 impl Platform for NativePlatform {
     fn swallow(&self, on: bool) {
-        #[cfg_attr(not(free_unix), expect(unused_mut))]
-        let mut capture = self.capture.relock();
-        // Swallowing again is the user's next try after a portal failure: build the capture anew.
         #[cfg(free_unix)]
-        if on
-            && !capture.is_alive()
-            && let Ok(fresh) = Capture::start_with(self.sink.clone())
         {
-            *capture = fresh;
+            use std::sync::atomic::Ordering::SeqCst;
+            let r = &self.rebuild;
+            r.wanted.store(on, SeqCst);
+            let dead = {
+                let capture = self.capture.relock();
+                capture.set_swallow(on);
+                on && !capture.is_alive()
+            };
+            // Swallowing again is the user's next try after a portal failure: build the capture
+            // anew, on its own thread, since the Wayland portal may wait on a dialog.
+            let mut last = r.last.relock();
+            if dead && last.is_none_or(|t| t.elapsed() >= REBUILD_EVERY) && !r.building.swap(true, SeqCst) {
+                *last = Some(std::time::Instant::now());
+                let (r, sink, capture) = (self.rebuild.clone(), self.sink.clone(), self.capture.clone());
+                let spawned = std::thread::Builder::new().name("overdesk-capture".into()).spawn({
+                    let r = r.clone();
+                    move || {
+                        if let Ok(fresh) = Capture::start_with(sink) {
+                            let old = {
+                                let mut c = capture.relock();
+                                let old = std::mem::replace(&mut *c, fresh);
+                                c.set_swallow(r.wanted.load(SeqCst));
+                                old
+                            };
+                            drop(old); // its Drop may wait; never under the lock
+                        }
+                        r.building.store(false, SeqCst);
+                    }
+                });
+                if spawned.is_err() {
+                    r.building.store(false, SeqCst);
+                }
+            }
         }
-        capture.set_swallow(on);
+        #[cfg(not(free_unix))]
+        self.capture.relock().set_swallow(on);
     }
 
     fn inject(&self, action: Action) {
-        let _ = self.inject.send(action);
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if self.inject.send(action).is_err() {
+            WARNED.call_once(|| overdesk_proto::log::warn("the input injector thread has ended; input is dropped"));
+        }
     }
 
     fn display_size(&self) -> Option<(u32, u32)> {

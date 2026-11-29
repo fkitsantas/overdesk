@@ -30,8 +30,6 @@ pub struct Store {
     /// the OS key store entry on this, so a key saved through a symlinked path (`/tmp` on
     /// macOS, a linked home) is still found and moved to the canonical name.
     given: PathBuf,
-    /// Serialises the read-modify-write of `pins.txt` between threads sharing this store.
-    pin_lock: std::sync::Mutex<()>,
     /// What the key store worked around since the last [`Store::take_warnings`].
     warnings: std::sync::Mutex<Vec<StoreWarning>>,
 }
@@ -152,7 +150,6 @@ impl Store {
         Ok(Self {
             dir,
             given,
-            pin_lock: std::sync::Mutex::new(()),
             warnings: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -361,7 +358,6 @@ impl Store {
     /// Returns [`NetError::Io`] if the current pins cannot be read or the file cannot
     /// be written.
     pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
-        let _guard = self.pin_lock.relock();
         let _dir = self.lock_dir()?;
         let mut pins = self.pins()?;
         pins.insert(fp);
@@ -376,7 +372,6 @@ impl Store {
     /// Returns [`NetError::Io`] if the current pins cannot be read or the file cannot
     /// be written.
     pub fn unpin(&self, fp: Fingerprint) -> Result<(), NetError> {
-        let _guard = self.pin_lock.relock();
         let _dir = self.lock_dir()?;
         let mut pins = self.pins()?;
         if !pins.remove(&fp) {

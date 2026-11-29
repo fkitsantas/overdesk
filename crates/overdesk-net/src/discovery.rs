@@ -415,7 +415,7 @@ impl Drop for Advertiser {
 
 /// Listens for other Overdesk devices until dropped.
 pub struct Browser {
-    /// The shared mDNS engine; ending the browse ends the forwarding thread.
+    /// The shared mDNS engine; ending the browse ends the event thread (the monitor thread ends at the next address change or daemon shutdown).
     mdns: Mdns,
 }
 
@@ -447,7 +447,7 @@ impl Browser {
             }
         });
         std::thread::spawn(move || {
-            let mut subnets = (Instant::now() - SUBNET_TTL * 2, Vec::new());
+            let mut subnets = (None::<Instant>, Vec::new());
             while let Ok(event) = events.recv() {
                 let change = match event {
                     ServiceEvent::ServiceResolved(svc) => {
@@ -458,8 +458,8 @@ impl Browser {
                         parse(&txt, &addrs, svc.port)
                             .filter(|n| n.id != own_id)
                             .and_then(|_| {
-                                if subnets.0.elapsed() > SUBNET_TTL {
-                                    subnets = (Instant::now(), own_subnets());
+                                if subnets.0.is_none_or(|t| t.elapsed() > SUBNET_TTL) {
+                                    subnets = (Some(Instant::now()), own_subnets());
                                 }
                                 parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port)
                             })
@@ -497,7 +497,7 @@ fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
 }
 
 impl Drop for Browser {
-    /// Stops the browse, which closes the event stream and ends the forwarding thread; the shared
+    /// Stops the browse, which closes the event stream and ends the event thread (the monitor thread outlives it until the next address change or daemon shutdown); the shared
     /// engine keeps running for the others.
     fn drop(&mut self) {
         let _ = self.mdns.daemon().stop_browse(SERVICE);

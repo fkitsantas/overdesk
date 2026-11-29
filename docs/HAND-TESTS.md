@@ -170,3 +170,10 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **12.6 A second launch (Windows, Linux).** Steps: with Overdesk running (window or tray), start it again. Expected: no second tray icon or input hook. (Today nothing visible happens; bringing the first window forward is an open follow-up.)
 - [ ] **12.7 Taking control back.** Steps: while the other computer drives this one, press a key here. Expected: this computer takes over and the other one cannot pull control back for about a second, even if its cursor is still at the edge.
 
+
+## 13. Concurrency checks (added 2026-11-29, round 4)
+
+- [ ] **13.1 Wayland consent left open (Linux VM, Wayland).** Steps: while connected, end the portal (`systemctl --user restart xdg-desktop-portal`), push the cursor to the edge so the consent dialog appears, and leave it unanswered for a minute. Expected: the Mac keeps its own input and the connection stays up (no drop while the dialog waits); answering it makes sharing work again.
+- [ ] **13.2 Input permission revoked mid-session (Mac).** Steps: while the Mac drives the other computer, remove Overdesk from System Settings, Privacy & Security, Input Monitoring (or Accessibility). Expected: control comes back to the Mac at once instead of the other computer staying "driven".
+- [ ] **13.3 Restart after an update (Windows).** Steps: install an update from the tray (or use Restart in the app). Expected: one tray icon afterwards, no ghost icon that vanishes on hover.
+- [ ] **13.4 Login start on a slow session (Linux VM).** Steps: Open at login on, log out and in. Expected: the window (or the tray) appears without a frozen blank window; on a desktop without a tray the window still opens.

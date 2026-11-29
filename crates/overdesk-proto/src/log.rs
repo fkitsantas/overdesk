@@ -29,8 +29,6 @@ pub const LIMIT: u64 = 1 << 20;
 
 /// The folder of the log files, set once by [`init`].
 static DIR: OnceLock<PathBuf> = OnceLock::new();
-/// Held while a line is appended, so threads never interleave a rotation with a write.
-static WRITING: Mutex<()> = Mutex::new(());
 
 /// Starts logging to `<store>/logs/`. Call once, first thing in a binary; later calls and a
 /// folder that cannot be created change nothing (lines then go to stderr).
@@ -91,7 +89,7 @@ impl Collapse {
     }
 }
 
-/// What has been logged last, for [`Collapse`]; held while writing so lines stay in order.
+/// What has been logged last, for [`Collapse`]; held while writing, so lines stay in order and file writes and rotation never overlap.
 static LAST: Mutex<Collapse> = Mutex::new(Collapse { last: None, repeats: 0 });
 
 /// Writes the "repeated N times" line a run of identical lines still owes. Call before reading
@@ -138,7 +136,6 @@ fn format_line(secs: u64, level: &str, what: &str) -> String {
 /// Appends `text` to `dir`'s log, first moving the file to the old name if `text` would push it
 /// past `limit` bytes. The file is opened per line, so a rotation never leaves a handle on the old file.
 fn append(dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
-    let _held = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let path = dir.join(FILE);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() + text.len() as u64 > limit) {
         std::fs::rename(&path, dir.join(OLD))?;

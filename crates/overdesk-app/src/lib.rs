@@ -370,9 +370,10 @@ enum Message {
     ConfirmForget,
     /// Re-open the pairing window while it is still wanted (see [`App::pairing_wanted`]).
     KeepPairingOpen,
-    /// Create the tray icon. Queued from `boot` so it runs on the main thread inside the
-    /// event loop, which macOS requires.
-    CreateTray,
+    /// Create the tray icon, given whether the desktop has a tray to show it in (see
+    /// [`tray::probe`]). Queued from `boot` so it runs on the main thread inside the event
+    /// loop, which macOS requires.
+    CreateTray(bool),
     /// The extension asked for something.
     Host(Request),
     /// A message of the extension's own screens, for [`ProUi::update`].
@@ -496,7 +497,7 @@ impl App {
             ..Self::new(screen, ThemeMode::Light)
         };
         let theme = iced::system::theme().map(Message::Theme);
-        let theme = Task::batch([theme, Task::done(Message::CreateTray)]);
+        let theme = Task::batch([theme, Task::perform(tray::probe(), Message::CreateTray)]);
         (
             app,
             if starting {
@@ -621,11 +622,15 @@ impl App {
                 self.refresh_pro();
             }
             Message::OpenSettings(p) => open_settings(p),
-            Message::Relaunch => relaunch(),
+            Message::Relaunch => {
+                // `relaunch` exits without unwinding: drop the icon now or Windows keeps a ghost.
+                self.tray = None;
+                relaunch()
+            }
             #[cfg(feature = "preview")]
             Message::Shot(shot) => preview::save(shot),
             // The tray, the login item, closing and the extension (host.rs).
-            m @ (Message::CreateTray
+            m @ (Message::CreateTray(_)
             | Message::CloseRequested(_)
             | Message::Tray(_)
             | Message::Host(_)

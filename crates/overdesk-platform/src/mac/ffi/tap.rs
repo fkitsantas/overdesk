@@ -368,12 +368,15 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
 
     // Sleeps in the run loop until `Capture::drop` stops it.
     // A dead port leaves the loop with no sources, so `run` would return at once forever: end
-    // the thread instead, which drops the sink and so tells the receiver the capture is over.
+    // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
     while !stop.load(Ordering::Relaxed) {
         CFRunLoop::run();
         if !tap.port.is_valid() {
             break;
         }
+    }
+    if !stop.load(Ordering::Relaxed) {
+        let _ = ctx.tx.send(Captured::Escape);
     }
 }
 
