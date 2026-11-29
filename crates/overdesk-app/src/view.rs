@@ -394,6 +394,7 @@ impl App {
             settings = settings.push(text(e.as_str()).size(13).style(muted));
         }
         page = page.push(Space::new().height(8)).push(settings);
+        page = page.extend(self.ext_view(Slot::Settings, state, None));
         page = page.push(self.gestures_section(self.gestures_mac(None)));
         if let Some(edition) = EDITION.get() {
             page = page.push(self.licence_view(edition));

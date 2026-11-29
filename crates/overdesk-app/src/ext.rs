@@ -157,6 +157,8 @@ pub enum Slot {
     /// Below the address field, when it is open. Typed text the app cannot read as an address goes
     /// to [`ProUi::connect_text`].
     Address,
+    /// Rows under the app's own settings ("Open at login").
+    Settings,
 }
 
 /// What the app lends a view of the extension: its own state and the few facts of the window the
