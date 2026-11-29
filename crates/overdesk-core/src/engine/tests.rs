@@ -479,6 +479,28 @@ fn touching_the_driven_device_takes_over_after_the_hold() {
 }
 
 #[test]
+fn a_button_that_takes_over_keeps_the_drag_guard_until_released() {
+    let mut e = driven(0);
+    e.handle(btn(Button::Left, true), 400); // past the hold: takes over, button still down
+    assert_eq!(e.mode(), Mode::Local);
+    let push = || Event::LocalMove {
+        dx: -5,
+        dy: 0,
+        x: 0,
+        y: 450,
+    };
+    assert_eq!(
+        e.handle(push(), 401),
+        vec![],
+        "no crossing while the takeover button is held"
+    );
+    assert_eq!(e.mode(), Mode::Local);
+    e.handle(btn(Button::Left, false), 402);
+    e.handle(push(), 403);
+    assert_eq!(e.mode(), Mode::Driving(MAC), "crosses once released");
+}
+
+#[test]
 fn driven_ends_cleanly_when_the_driver_leaves_or_vanishes() {
     let mut e = driven(0);
     let a = e.handle(focus(MAC, MAC, 1439, 450, 11), 5);

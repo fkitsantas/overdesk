@@ -338,6 +338,11 @@ impl Engine {
     /// Like [`Engine::handle`], but appends the actions to `out` (not cleared first), so a
     /// caller can reuse one buffer for every event.
     pub fn handle_into(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
+        // Held local buttons are tracked in every mode (toggle is idempotent), so a button pressed
+        // while driven, which takes over, still holds the drag guard until it is released.
+        if let Event::LocalButton { button, pressed } = event {
+            Self::toggle(&mut self.local_buttons, button, pressed);
+        }
         match self.mode {
             Mode::Local => self.local(event, now_ms, out),
             Mode::Driving(peer) => self.driving(peer, event, now_ms, out),
