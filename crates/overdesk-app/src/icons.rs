@@ -27,7 +27,7 @@ const ANDROID: &str = r#"M18.4395 5.5586c-.675 1.1664-1.352 2.3318-2.0274 3.498-
 
 /// Which mark to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Icon {
+pub enum Icon {
     /// Apple: a Mac, and an Apple TV.
     Apple,
     /// The Windows flag.
@@ -42,7 +42,7 @@ impl Icon {
     /// The mark for a device: a remote device (Pro lists Apple TVs) is Apple whatever OS its
     /// placeholder carries; a computer follows its OS; no OS, no mark. The BSDs have no
     /// [`Os`] of their own, so they keep whatever the build reports.
-    pub(crate) fn of(kind: DeviceKind, os: Option<Os>) -> Option<Self> {
+    pub fn of(kind: DeviceKind, os: Option<Os>) -> Option<Self> {
         match (kind, os) {
             (DeviceKind::Remote { .. }, _) => Some(Self::Apple),
             (DeviceKind::Computer, Some(Os::MacOs)) => Some(Self::Apple),
@@ -68,12 +68,12 @@ impl Icon {
 }
 
 /// A logo on a square canvas, filled with the theme's text colour.
-pub(crate) struct Logo(pub(crate) Icon);
+pub struct Logo(pub Icon);
 
 /// What survives between frames: the tessellated mark, redrawn only when the size or the theme's
 /// darkness (which sets its colour) changes, not on every animation frame.
 #[derive(Default)]
-pub(crate) struct LogoState {
+pub struct LogoState {
     /// The drawn mark.
     cache: Cache,
     /// Whether the cached drawing was made for a dark theme; `None` before the first draw.

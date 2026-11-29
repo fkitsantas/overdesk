@@ -172,7 +172,7 @@ flowchart LR
 | [`overdesk-net`](crates/overdesk-net) | QUIC transport over IPv4: mutual TLS 1.3 with device certificates, commit-reveal pairing, mDNS discovery |
 | [`overdeskd`](crates/overdeskd) | The daemon and controller: capture, network and injection wired to the Desk engine |
 | [`overdesk-platform`](crates/overdesk-platform) | OS adapters: Quartz on macOS, hooks and `SendInput` on Windows, X11 and Wayland portals on Linux and FreeBSD (X11 only on OpenBSD) |
-| [`overdesk-app`](crates/overdesk-app) | The desktop app (iced): nearby computers, pairing, the Desk map, tray icon |
+| [`overdesk-app`](crates/overdesk-app) | The desktop app (iced): nearby computers, pairing, the Desk map, tray icon. Its `Extension`, `ProUi` slots and `kit` widgets let another build add screens |
 
 The full design is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 

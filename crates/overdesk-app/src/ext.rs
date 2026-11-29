@@ -3,8 +3,18 @@
 //! [`Extension`] that adds tray menu items and one status line to the window. The app renders
 //! them and forwards the clicks; it knows nothing about what they do.
 
-use overdeskd::controller::AppState;
+use std::any::Any;
+use std::cell::Cell;
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use iced::Element;
+use iced::widget::Space;
+use overdeskd::Side;
+use overdeskd::controller::{AppState, Command};
 use tokio::sync::mpsc;
+
+use crate::Message;
 
 /// An extra item of the tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +45,18 @@ pub(crate) enum Request {
     ShowWindow,
     /// End the session cleanly and start the app again.
     Restart,
+    /// The extension's own state, lent to its views as [`Ctx::ext`].
+    State(Opaque),
+}
+
+/// What an extension keeps in the app: opaque to the app, which only hands it back to the extension's views.
+#[derive(Clone)]
+pub(crate) struct Opaque(pub(crate) Arc<dyn Any + Send + Sync>);
+
+impl Debug for Opaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opaque")
+    }
 }
 
 /// The extension's way to the app; cheap to clone, usable from any thread.
@@ -46,6 +68,11 @@ impl Host {
     pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<Request>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self(tx), rx)
+    }
+
+    /// A handle with no app behind it, for testing an extension: what it is asked goes nowhere.
+    pub fn detached() -> Self {
+        Self::channel().0
     }
 
     /// Shows `line` as the status line, or clears it with `None`.
@@ -61,6 +88,11 @@ impl Host {
     /// Brings the window forward.
     pub fn show_window(&self) {
         let _ = self.0.send(Request::ShowWindow);
+    }
+
+    /// Hands the app the extension's state for its views: [`Ctx::ext`] lends it back, replacing the last one.
+    pub fn set_state(&self, state: Arc<dyn Any + Send + Sync>) {
+        let _ = self.0.send(Request::State(Opaque(state)));
     }
 
     /// Ends any session and starts the app again, so a replaced binary runs.
@@ -84,4 +116,109 @@ pub trait Extension: Send + Sync {
     fn on_button(&self) {}
     /// The controller published `state`, or the app has just received its first one.
     fn on_state(&self, _state: &AppState) {}
+    /// The screens this build adds to the window, if any (see [`ProUi`]).
+    fn ui(&self) -> Option<&dyn ProUi> {
+        None
+    }
+}
+
+/// A message of an extension's own screens: it travels through the app untouched and comes back to
+/// [`ProUi::update`], where the extension downcasts it.
+pub trait ExtMsg: Any + Debug + Send + Sync {}
+
+/// What an extension's views send: the app's own message, which stays private. Make one from a
+/// [`Command`] (the app forwards it to the controller) or from the extension's own [`ExtMsg`].
+#[derive(Debug, Clone)]
+pub struct Msg(pub(crate) Message);
+
+impl Msg {
+    /// A message for the extension's own [`ProUi::update`].
+    pub fn ext(m: impl ExtMsg) -> Self {
+        Self(Message::Ext(Arc::new(m)))
+    }
+}
+
+impl From<Command> for Msg {
+    fn from(c: Command) -> Self {
+        Self(Message::Send(c))
+    }
+}
+
+/// The places in the window where [`ProUi::view`] may add or replace a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// The whole page of a connected session or a PIN prompt; when it is `Some` it replaces the app's own.
+    Page,
+    /// A strip above the running page, under the app's own notices.
+    Banner,
+    /// Rows added to the list of nearby devices; the app then leaves out the remote devices (see
+    /// [`DeviceKind::Remote`](overdeskd::controller::DeviceKind)) it would have listed itself.
+    Nearby,
+    /// Below the address field, when it is open. Typed text the app cannot read goes to
+    /// [`ProUi::connect_text`].
+    Address,
+}
+
+/// What the app lends a view of the extension: its own state and the few facts of the window the
+/// extension's screens need.
+pub struct Ctx<'a> {
+    /// What the controller published.
+    pub open: &'a AppState,
+    /// The state the extension gave [`Host::set_state`], if any.
+    pub ext: Option<&'a (dyn Any + Send + Sync)>,
+    /// The side the user picked for a device they connect to.
+    pub side: Side,
+    /// The ribbon animation's position, 0.0..1.0.
+    pub phase: f32,
+    /// Whether the gesture choices show on the page, which the Desk map leaves room for.
+    has_gestures: bool,
+    /// The gesture choices, taken by the first [`Ctx::gestures`].
+    gestures: Cell<Option<Element<'a, Msg>>>,
+}
+
+impl<'a> Ctx<'a> {
+    /// A context with no gesture choices.
+    pub fn new(open: &'a AppState, ext: Option<&'a (dyn Any + Send + Sync)>, side: Side, phase: f32) -> Self {
+        Self {
+            open,
+            ext,
+            side,
+            phase,
+            has_gestures: false,
+            gestures: Cell::new(None),
+        }
+    }
+
+    /// The same context with the page's gesture choices to place.
+    pub(crate) fn with_gestures(mut self, gestures: Element<'a, Msg>) -> Self {
+        self.has_gestures = true;
+        self.gestures = Cell::new(Some(gestures));
+        self
+    }
+
+    /// Whether the page has gesture choices, so the Desk map leaves them room.
+    pub fn has_gestures(&self) -> bool {
+        self.has_gestures
+    }
+
+    /// The gesture choices of the page, to place where they belong; nothing when there are none
+    /// or they were taken already.
+    pub fn gestures(&self) -> Element<'a, Msg> {
+        self.gestures.take().unwrap_or_else(|| Space::new().into())
+    }
+}
+
+/// The screens an extension adds to the window. Every method has an empty default; none may block.
+pub trait ProUi: Send + Sync {
+    /// What to show in `slot`, or `None` to leave it to the app.
+    fn view<'a>(&'a self, _slot: Slot, _cx: &Ctx<'a>) -> Option<Element<'a, Msg>> {
+        None
+    }
+    /// A message made with [`Msg::ext`] came back from a view.
+    fn update(&self, _msg: &dyn Any, _host: &Host) {}
+    /// The user asked to connect to `text`, which the app could not read as an address. `true` if the
+    /// extension reads it (and dials it); otherwise the app passes it on to the controller.
+    fn connect_text(&self, _text: &str, _side: Side) -> bool {
+        false
+    }
 }

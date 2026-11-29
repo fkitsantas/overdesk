@@ -5,7 +5,7 @@
 use iced::Task;
 use overdeskd::controller::{Command, Phase};
 
-use super::ext::Request;
+use super::ext::{Opaque, Request};
 use super::{
     App, EDITION, EditionReport, Message, SHUTDOWN_GRACE, Screen, background, diag, free_report, login, store_dir, tray,
 };
@@ -147,6 +147,7 @@ impl App {
         match request {
             Request::Status(line) => self.status = line,
             Request::Notice(text) => self.notice = Some(text),
+            Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(Message::Tray(tray::Action::Show)),
             Request::Restart => {
                 self.send(Command::Disconnect);
@@ -181,9 +182,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::{Extension, StatusLine};
+    use crate::ext::{Extension, Opaque, StatusLine};
     use overdeskd::controller::AppState;
     use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
 
     /// An extension that records what the app tells it.
     #[derive(Default)]
@@ -287,5 +289,96 @@ mod tests {
         let state = AppState::new("Me".into(), overdesk_proto::Os::MacOs);
         let _ = app.apply(Message::State(state));
         assert_eq!(*fake.0.lock().unwrap(), ["state"]);
+    }
+
+    /// Screens that record what the app asks of them.
+    #[derive(Default)]
+    struct Screens {
+        /// What reached them, in order.
+        seen: Mutex<Vec<String>>,
+        /// Whether they read typed text.
+        reads: bool,
+    }
+
+    /// A message of the screens' own.
+    #[derive(Debug)]
+    struct Ping(u8);
+    impl crate::ExtMsg for Ping {}
+
+    impl crate::ProUi for Screens {
+        fn update(&self, msg: &dyn std::any::Any, _host: &crate::Host) {
+            if let Some(Ping(n)) = msg.downcast_ref() {
+                self.seen.lock().unwrap().push(format!("ping:{n}"));
+            }
+        }
+        fn connect_text(&self, text: &str, _side: overdeskd::Side) -> bool {
+            self.seen.lock().unwrap().push(format!("text:{text}"));
+            self.reads
+        }
+    }
+
+    /// An extension that has `Screens`.
+    struct WithScreens(Arc<Screens>);
+    impl Extension for WithScreens {
+        fn ui(&self) -> Option<&dyn crate::ProUi> {
+            Some(&*self.0)
+        }
+    }
+
+    /// An app, running with a command channel, whose extension has `screens`.
+    fn app_with(screens: &Arc<Screens>) -> (App, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut app = App::boot().0;
+        app.ext = Some(Arc::new(WithScreens(screens.clone())));
+        app.host = Some(crate::Host::channel().0);
+        app.screen = Screen::Running {
+            commands: tx,
+            state: AppState::new("Me".into(), overdesk_proto::Os::MacOs),
+        };
+        (app, rx)
+    }
+
+    #[test]
+    fn a_message_of_the_screens_comes_back_to_them() {
+        let screens = Arc::new(Screens::default());
+        let (mut app, _rx) = app_with(&screens);
+        let _ = app.apply(Message::Ext(Arc::new(Ping(7))));
+        assert_eq!(*screens.seen.lock().unwrap(), ["ping:7"]);
+    }
+
+    #[test]
+    fn typed_text_the_app_cannot_read_goes_to_the_screens_first_and_to_the_controller_if_they_pass() {
+        let side = overdeskd::Side::Right;
+        for (reads, sent) in [(true, false), (false, true)] {
+            let screens = Arc::new(Screens {
+                reads,
+                ..Screens::default()
+            });
+            let (mut app, mut rx) = app_with(&screens);
+            app.form.address = " [fe80::1] ".into();
+            let _ = app.apply(Message::Connect);
+            assert_eq!(*screens.seen.lock().unwrap(), ["text:[fe80::1]"]);
+            let expected = Command::ConnectText {
+                text: "[fe80::1]".into(),
+                side,
+            };
+            assert_eq!(rx.try_recv().ok(), sent.then_some(expected));
+        }
+        // An address the app reads is never offered to them.
+        let screens = Arc::new(Screens::default());
+        let (mut app, mut rx) = app_with(&screens);
+        app.form.address = "192.168.1.5".into();
+        let _ = app.apply(Message::Connect);
+        assert!(screens.seen.lock().unwrap().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Command::Connect { .. })));
+    }
+
+    #[test]
+    fn the_extension_state_is_kept_for_its_views() {
+        let (mut app, _) = app();
+        assert!(app.ext_state.is_none());
+        let _ = app.apply(Message::Host(Request::State(Opaque(Arc::new(5_u8)))));
+        let kept = app.ext_state.as_deref().and_then(|s| s.downcast_ref::<u8>());
+        assert_eq!(kept, Some(&5));
     }
 }

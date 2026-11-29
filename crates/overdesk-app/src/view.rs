@@ -7,9 +7,8 @@ use std::sync::{Arc, OnceLock};
 use iced::theme::Mode as ThemeMode;
 use iced::widget::{
     Space, button, canvas, column, container, image, pick_list, row, scrollable, stack, text, text_input, toggler,
-    tooltip,
 };
-use iced::{Alignment, Element, Fill, Font, Length, Theme, font};
+use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::{AppState, Command, DeviceKind, FileOffer, NearbyDevice, PeerView, Phase, Placement};
 use overdeskd::gestures::{self, Trigger};
@@ -17,8 +16,9 @@ use overdeskd::gestures::{Desktop, GestureAction};
 use overdeskd::{Mode, Side};
 
 use super::form::Activation;
-use super::{App, EDITION, Edition, INTER, Message, Permission, Screen, backdrop, desk, style};
-use crate::icons::{Icon, Logo};
+use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
+use crate::ext::{Ctx, Msg, Slot};
+use crate::kit::{banner, big, bold, cancel, muted, named, os_word, small, subtitle, tiny, title, wide};
 
 /// Digits in the PIN a remote device shows.
 pub(super) const PIN_DIGITS: usize = 4;
@@ -62,9 +62,11 @@ impl App {
             .into(),
             Screen::Running { state, .. } => {
                 let view = self.running_view(state);
-                let view = match &state.offer {
-                    Some(o) => column![offer_banner(o), Space::new().height(12), view].into(),
-                    None => view,
+                // The extension's banner (the Pro file offer) stands in for the app's own.
+                let view = match (self.ext_view(Slot::Banner, state, None), &state.offer) {
+                    (Some(b), _) => column![b, Space::new().height(12), view].into(),
+                    (None, Some(o)) => column![offer_banner(o), Space::new().height(12), view].into(),
+                    (None, None) => view,
                 };
                 match &state.notice {
                     Some(n) => column![
@@ -133,8 +135,14 @@ impl App {
             .align_x(Alignment::Center)
             .into(),
             Phase::Pairing { peer, code } => self.pairing_view(peer, *code),
-            Phase::EnterPin { name } => self.pin_view(name),
-            Phase::Connected { peers, mode } => self.connected_view(state, peers, *mode),
+            Phase::EnterPin { name } => self
+                .ext_view(Slot::Page, state, None)
+                .unwrap_or_else(|| self.pin_view(name)),
+            Phase::Connected { peers, mode } => {
+                let gestures = self.gestures_mac(peers).map(|mac| self.gestures_section(Some(mac)));
+                self.ext_view(Slot::Page, state, gestures)
+                    .unwrap_or_else(|| self.connected_view(state, peers, *mode))
+            }
             Phase::Lost { peer } => column![
                 title(format!("Lost connection to {peer}")),
                 subtitle(format!("Your keyboard and mouse are back on {me}.")),
@@ -156,6 +164,22 @@ impl App {
             .align_x(Alignment::Center)
             .into(),
         }
+    }
+
+    /// What the build's extension shows in `slot`, if it shows anything there. `gestures` are the page's
+    /// gesture choices, which the extension's page places.
+    fn ext_view<'a>(
+        &'a self,
+        slot: Slot,
+        state: &'a AppState,
+        gestures: Option<Element<'a, Message>>,
+    ) -> Option<Element<'a, Message>> {
+        let ui = self.ext_ui()?;
+        let mut cx = Ctx::new(state, self.ext_state.as_deref(), self.form.side, self.phase);
+        if let Some(g) = gestures {
+            cx = cx.with_gestures(g.map(Msg));
+        }
+        ui.view(slot, &cx).map(|e| e.map(|m| m.0))
     }
 
     /// The pairing code both screens must show, and the user's answer to it.
@@ -427,7 +451,12 @@ impl App {
 
     /// The computers heard on the network, one row each, or a waiting message.
     fn nearby_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        if state.nearby.is_empty() {
+        // The extension lists the remote devices itself, so the app's own rows are the computers.
+        let extra = self.ext_view(Slot::Nearby, state, None);
+        let own = |d: &&NearbyDevice| extra.is_none() || !matches!(d.kind, DeviceKind::Remote { .. });
+        let mut rows: Vec<Element<'a, Message>> = state.nearby.iter().filter(own).map(|d| self.nearby_row(d)).collect();
+        rows.extend(extra);
+        if rows.is_empty() {
             return column![
                 text("Looking for computers on your network…").font(bold()),
                 text("Open Overdesk on your other computer. It will appear here.").style(muted),
@@ -437,9 +466,7 @@ impl App {
             .align_x(Alignment::Center)
             .into();
         }
-        column(state.nearby.iter().map(|d| self.nearby_row(d)))
-            .spacing(10)
-            .into()
+        column(rows).spacing(10).into()
     }
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).
@@ -516,7 +543,7 @@ impl App {
     }
 
     /// The collapsed "Enter an address instead" fallback and, when open, the address field.
-    fn address_view<'a>(&'a self, state: &AppState) -> Element<'a, Message> {
+    fn address_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         let connect = button(text("Connect")).padding([9, 22]).style(style::primary);
         let connect = if self.form.target().is_some() {
             connect.on_press(Message::Connect)
@@ -550,6 +577,7 @@ impl App {
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
+            fallback = fallback.extend(self.ext_view(Slot::Address, state, None));
         }
         fallback.into()
     }
@@ -651,49 +679,6 @@ impl App {
     }
 }
 
-/// An operating system, named for people. A secondary detail: devices are named by their
-/// own computer name, never by a guessed role.
-fn os_word(os: Os) -> &'static str {
-    match os {
-        Os::MacOs => "macOS",
-        Os::Windows => "Windows",
-        Os::Linux => "Linux",
-        Os::Android => "Android TV",
-    }
-}
-
-/// The side of an OS mark: about the cap height of the text beside it.
-const MARK: f32 = 13.0;
-
-/// A device's name with its OS mark before it. The OS is also named in a tooltip, so the mark is
-/// never the only carrier; with no OS known the mark's space stays, so names line up.
-fn named<'a>(kind: DeviceKind, os: Option<Os>, name: iced::widget::Text<'a>) -> Element<'a, Message> {
-    let mark: Element<'a, Message> = match Icon::of(kind, os) {
-        Some(icon) => {
-            let what = match (kind, os) {
-                (DeviceKind::Remote { .. }, _) => "Apple TV",
-                (_, Some(os)) => os_word(os),
-                (_, None) => "",
-            };
-            tooltip(
-                canvas(Logo(icon)).width(MARK).height(MARK),
-                container(text(what).size(12))
-                    .padding([3, 8])
-                    .style(container::rounded_box),
-                tooltip::Position::Bottom,
-            )
-            .into()
-        }
-        None => Space::new().width(MARK).height(MARK).into(),
-    };
-    row![mark, name].spacing(6).align_y(Alignment::Center).into()
-}
-
-/// A screen title: large and semibold.
-fn title<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
-    text(s).size(29).font(bold()).align_x(Alignment::Center)
-}
-
 /// "Report a bug…" and "Save diagnostics file": the tray's items, for desktops with no tray.
 fn help_buttons<'a>() -> Element<'a, Message> {
     let action = |label: &'static str, a| small(label).style(style::secondary).on_press(Message::Tray(a));
@@ -703,31 +688,6 @@ fn help_buttons<'a>() -> Element<'a, Message> {
     ]
     .spacing(8)
     .into()
-}
-
-/// A button with its label at the page's main size; the caller adds style and action.
-fn big<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Button<'a, Message> {
-    button(text(label)).padding([10, 22])
-}
-
-/// [`big`] with the wider padding the pairing screens use.
-fn wide<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Button<'a, Message> {
-    button(text(label)).padding([11, 26])
-}
-
-/// A button for a side action: small label, the style and action left to the caller.
-fn small<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Button<'a, Message> {
-    button(text(label).size(13)).padding([6, 12])
-}
-
-/// The smallest button, for rows of options and banners.
-fn tiny<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Button<'a, Message> {
-    button(text(label).size(13)).padding([4, 10])
-}
-
-/// Makes `b` the secondary button that ends the current attempt or session.
-fn cancel(b: iced::widget::Button<'_, Message>) -> iced::widget::Button<'_, Message> {
-    b.style(style::secondary).on_press(Message::Send(Command::Disconnect))
 }
 
 /// The "Place" and Disconnect rows for each peer, shown only when the Desk can be arranged.
@@ -773,11 +733,6 @@ fn arrange_rows<'a>(state: &'a AppState, peers: &'a [PeerView]) -> Element<'a, M
     .into()
 }
 
-/// Muted supporting text under a title, centred.
-fn subtitle<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
-    text(s).style(muted).align_x(Alignment::Center)
-}
-
 /// The tallest the Nearby list grows before it scrolls: two rows and their spacing.
 const NEARBY_MAX_HEIGHT: f32 = 156.0;
 
@@ -797,21 +752,6 @@ fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
                 .clone(),
             (430, 58),
         )
-    }
-}
-
-/// Inter Semibold, for titles and emphasis.
-fn bold() -> Font {
-    Font {
-        weight: font::Weight::Semibold,
-        ..INTER
-    }
-}
-
-/// Secondary text in the theme's muted ink.
-fn muted(theme: &Theme) -> text::Style {
-    text::Style {
-        color: Some(style::muted(theme)),
     }
 }
 
@@ -867,21 +807,6 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool) -> Element<
     .spacing(10)
     .width(Length::Fill)
     .align_x(Alignment::Center)
-    .into()
-}
-
-/// A dismissible notice strip above the current screen.
-fn banner(text_: &str, dismiss: Message) -> Element<'_, Message> {
-    container(
-        row![
-            text(text_).size(13).style(muted).width(Fill),
-            tiny("Dismiss").style(style::secondary).on_press(dismiss),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding(10)
-    .style(style::panel)
     .into()
 }
 

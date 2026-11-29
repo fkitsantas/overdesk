@@ -11,10 +11,11 @@ mod ext;
 mod form;
 mod host;
 mod icons;
+pub mod kit;
 mod login;
 #[cfg(feature = "preview")]
 mod preview;
-mod style;
+pub mod style;
 mod sys;
 mod tray;
 mod view;
@@ -24,6 +25,7 @@ use form::{Activation, AddressForm};
 use sys::{open_settings, permissions, relaunch, start};
 use view::PIN_DIGITS;
 
+use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -132,6 +134,9 @@ static EXTENSION: OnceLock<Arc<dyn Extension>> = OnceLock::new();
 /// What the extension asked for, drained by the app's subscription once.
 static REQUESTS: Mutex<Option<mpsc::UnboundedReceiver<Request>>> = Mutex::new(None);
 
+/// The extension's way back to the app, kept for the messages of its own screens.
+static HOST: OnceLock<Host> = OnceLock::new();
+
 /// Opens the window as [`run`] does, with a licence row for `edition` and, when given, the
 /// `extension`, if any. The controller is chosen at start-up, so a newly activated key
 /// applies after a restart.
@@ -205,6 +210,7 @@ pub fn run(spawn: Spawn) -> iced::Result {
     if let Some(extension) = EXTENSION.get() {
         let (host, requests) = Host::channel();
         *REQUESTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(requests);
+        let _ = HOST.set(host.clone());
         extension.startup(host); // may end the process
     }
     iced::application(App::boot, App::update, App::view)
@@ -278,6 +284,12 @@ enum Screen {
     },
 }
 
+impl From<Command> for Message {
+    fn from(c: Command) -> Self {
+        Self::Send(c)
+    }
+}
+
 /// The iced application. It renders controller state, plus the little the form and
 /// the animation need, and holds no connection state of its own.
 struct App {
@@ -312,6 +324,10 @@ struct App {
     ext: Option<Arc<dyn Extension>>,
     /// The status line the extension published.
     status: Option<StatusLine>,
+    /// The extension's way back to the app, for the messages of its own screens.
+    host: Option<Host>,
+    /// The state the extension gave [`Host::set_state`], lent to its views.
+    ext_state: Option<Arc<dyn Any + Send + Sync>>,
     /// Whether Overdesk is set to open at login.
     login: bool,
     /// Whether Pro features are on, read when a state or an activation arrives, not on every frame.
@@ -356,6 +372,8 @@ enum Message {
     CreateTray,
     /// The extension asked for something.
     Host(Request),
+    /// A message of the extension's own screens, for [`ProUi::update`].
+    Ext(Arc<dyn ExtMsg>),
     /// The user pressed the button of the extension's status line.
     ExtensionButton,
     /// The user dismissed the app's own notice.
@@ -421,6 +439,8 @@ impl App {
             tray: None,
             ext: EXTENSION.get().cloned(),
             status: None,
+            host: HOST.get().cloned(),
+            ext_state: None,
             login: false,
             pro: EDITION.get().is_some_and(|e| (e.pro)()),
             login_error: None,
@@ -574,15 +594,21 @@ impl App {
                         nearby: None,
                     });
                 } else if !self.form.address.trim().is_empty() {
-                    // Not an address of the open controller: whether another one reads it is its call.
-                    self.send(Command::ConnectText {
-                        text: self.form.address.trim().to_owned(),
-                        side,
-                    });
+                    // Not an address of the open controller: the extension may read it, else the controller decides.
+                    let text = self.form.address.trim().to_owned();
+                    if !self.ext_ui().is_some_and(|ui| ui.connect_text(&text, side)) {
+                        self.send(Command::ConnectText { text, side });
+                    }
                 }
             }
             // Digits only, as many as a PIN has.
             Message::Pin(p) => self.pin = p.chars().filter(char::is_ascii_digit).take(PIN_DIGITS).collect(),
+            Message::Ext(m) => {
+                if let (Some(ui), Some(host)) = (self.ext_ui(), &self.host) {
+                    let any: &dyn Any = &*m;
+                    ui.update(any, host);
+                }
+            }
             Message::Send(c) => {
                 self.answered |= matches!(c, Command::AnswerCode(_) | Command::Answer { .. });
                 self.send(c);
@@ -611,6 +637,11 @@ impl App {
             | Message::ToggleLogin) => return self.apply_host(m),
         }
         Task::none()
+    }
+
+    /// The screens the build's extension adds, if it has any.
+    fn ext_ui(&self) -> Option<&dyn ProUi> {
+        self.ext.as_ref()?.ui()
     }
 
     /// Asks the edition whether Pro is on now (the licence can change while running).
@@ -785,7 +816,7 @@ async fn relay(rx: Option<watch::Receiver<AppState>>, out: &mut iced::futures::c
 }
 
 // Re-exported for the official build, which keeps its licence in the same folder as the identity.
-pub use ext::{Extension, Host, MenuItemSpec, StatusLine};
+pub use ext::{Ctx, ExtMsg, Extension, Host, MenuItemSpec, Msg, ProUi, Slot, StatusLine};
 pub use overdeskd::store_dir;
 
 #[cfg(test)]
