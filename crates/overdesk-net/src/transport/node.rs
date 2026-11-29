@@ -44,6 +44,10 @@ const MAX_HANDSHAKES: usize = 16;
 /// Handshakes in flight allowed from one source IP, so one host cannot fill
 /// [`MAX_HANDSHAKES`] and lock out the device the user is pairing.
 const MAX_HANDSHAKES_PER_IP: usize = 4;
+/// Most handshakes all link-local or unique-local IPv6 sources of one /64 may hold together.
+/// Those addresses count one by one (a LAN shares the /64), and a host can give itself many of
+/// them; this keeps the rest of [`MAX_HANDSHAKES`] for IPv4, the path discovery prefers.
+const MAX_HANDSHAKES_PER_LAN_PREFIX: usize = 12;
 
 /// QUIC transport settings shared by the server and client sides: liveness timers,
 /// tight flow-control windows and small datagram buffers, sized for one control stream
@@ -103,8 +107,17 @@ pub struct Node {
 /// Counts handshakes in flight so [`Node::accept`] can refuse the excess.
 #[derive(Default)]
 struct Admission {
-    /// Handshakes in flight by source address; the total is the sum.
-    in_flight: Mutex<HashMap<IpAddr, usize>>,
+    /// Handshakes in flight: by source key (the total is their sum) and, for local IPv6, by /64.
+    in_flight: Mutex<Counts>,
+}
+
+/// The counters behind [`Admission`].
+#[derive(Default)]
+struct Counts {
+    /// Handshakes by [`source_key`].
+    by_source: HashMap<IpAddr, usize>,
+    /// Handshakes of link-local and unique-local IPv6 sources, by their /64 ([`lan_prefix`]).
+    by_lan_prefix: HashMap<IpAddr, usize>,
 }
 
 /// One admitted handshake; releases its slot on drop, whether setup finished, failed or
@@ -112,8 +125,10 @@ struct Admission {
 struct Slot {
     /// Where the slots are counted.
     admission: Arc<Admission>,
-    /// Source address this slot is charged to.
+    /// Source key this slot is charged to.
     ip: IpAddr,
+    /// The local IPv6 /64 it is also charged to, if any.
+    prefix: Option<IpAddr>,
 }
 
 /// The address a handshake is charged to: IPv4-mapped IPv6 addresses count as their IPv4
@@ -132,34 +147,62 @@ fn source_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The /64 of a link-local or unique-local IPv6 address, which every device on that LAN shares;
+/// `None` for anything else.
+fn lan_prefix(ip: IpAddr) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V6(a) if a.to_ipv4_mapped().is_none() && (a.is_unicast_link_local() || a.is_unique_local()) => {
+            Some(IpAddr::V6((u128::from(a) & !0u128 << 64).into()))
+        }
+        _ => None,
+    }
+}
+
 impl Admission {
-    /// Takes a slot for `ip`, or `None` if the endpoint or that address is at its limit.
+    /// Takes a slot for `ip`, or `None` if the endpoint, that source or its local IPv6 /64
+    /// ([`MAX_HANDSHAKES_PER_LAN_PREFIX`]) is at its limit.
     fn enter(self: &Arc<Self>, ip: IpAddr, total_max: usize, per_ip_max: usize) -> Option<Slot> {
-        let ip = source_key(ip);
-        let mut m = self.in_flight.relock();
-        if m.values().sum::<usize>() >= total_max || m.get(&ip).copied().unwrap_or(0) >= per_ip_max {
+        let (key, prefix) = (source_key(ip), lan_prefix(ip));
+        let mut c = self.in_flight.relock();
+        let count = |m: &HashMap<IpAddr, usize>, k: &IpAddr| m.get(k).copied().unwrap_or(0);
+        if c.by_source.values().sum::<usize>() >= total_max
+            || count(&c.by_source, &key) >= per_ip_max
+            || prefix.is_some_and(|p| count(&c.by_lan_prefix, &p) >= MAX_HANDSHAKES_PER_LAN_PREFIX)
+        {
             return None;
         }
-        *m.entry(ip).or_insert(0) += 1;
+        *c.by_source.entry(key).or_insert(0) += 1;
+        if let Some(p) = prefix {
+            *c.by_lan_prefix.entry(p).or_insert(0) += 1;
+        }
         Some(Slot {
             admission: self.clone(),
-            ip,
+            ip: key,
+            prefix,
         })
+    }
+}
+
+/// Takes one from `key`'s count, dropping the entry at zero.
+fn release(m: &mut HashMap<IpAddr, usize>, key: &IpAddr) {
+    if let Some(n) = m.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            m.remove(key);
+        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut m = self
+        let mut c = self
             .admission
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = m.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                m.remove(&self.ip);
-            }
+        release(&mut c.by_source, &self.ip);
+        if let Some(p) = self.prefix {
+            release(&mut c.by_lan_prefix, &p);
         }
     }
 }
@@ -410,6 +453,32 @@ mod tests {
         let b: IpAddr = "2001:db8::2".parse().unwrap();
         let _s = adm.enter(a, 9, 1).unwrap();
         assert!(adm.enter(b, 9, 1).is_none());
+    }
+
+    #[test]
+    fn local_ipv6_sources_share_a_prefix_cap_that_leaves_room_for_ipv4() {
+        let adm = Arc::new(Admission::default());
+        let lan = |i: u16| IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i));
+        // One host rotating through link-local addresses: each counts apart, but together they stop
+        // at the /64 cap, below the total.
+        let held: Vec<_> = (1..=MAX_HANDSHAKES_PER_LAN_PREFIX as u16)
+            .filter_map(|i| adm.enter(lan(i), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP))
+            .collect();
+        assert_eq!(held.len(), MAX_HANDSHAKES_PER_LAN_PREFIX);
+        assert!(
+            adm.enter(lan(99), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).is_none(),
+            "the /64 is full"
+        );
+        assert!(
+            adm.enter("192.168.1.7".parse().unwrap(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)
+                .is_some(),
+            "IPv4 still gets in"
+        );
+        drop(held);
+        assert!(
+            adm.enter(lan(99), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).is_some(),
+            "freed on drop"
+        );
     }
 
     #[test]
