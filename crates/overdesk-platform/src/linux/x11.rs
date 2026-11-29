@@ -5,7 +5,7 @@
 //! Xorg and XWayland only; `ffi` picks this backend for X11 sessions and the portal backend
 //! for Wayland ones.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -116,6 +116,15 @@ impl Capture {
         } else {
             xtest_devices(&conn)?
         };
+        let absolute = absolute_devices(&conn)?;
+        let screen = conn
+            .setup()
+            .roots
+            .iter()
+            .find(|s| s.root == root)
+            .map_or((1.0, 1.0), |s| {
+                (f64::from(s.width_in_pixels), f64::from(s.height_in_pixels))
+            });
         let wake = conn.generate_id().map_err(x11)?;
         conn.create_window(
             0,
@@ -153,6 +162,9 @@ impl Capture {
             root,
             tx,
             ignore,
+            absolute,
+            screen,
+            last_abs: HashMap::new(),
             chord: EscapeChord::default(),
             motion: Subpixel::default(),
             frozen: None,
@@ -211,6 +223,43 @@ fn xtest_devices(conn: &RustConnection) -> Result<HashSet<u16>, LinuxError> {
         .collect())
 }
 
+/// Absolute pointing devices (usb-tablet of a VM, graphics tablets) by device id, with the
+/// `(min, max)` range of their X and Y valuators: their raw motion is a position, not a delta.
+fn absolute_devices(conn: &RustConnection) -> Result<HashMap<u16, [(f64, f64); 2]>, LinuxError> {
+    let devices = conn
+        .xinput_xi_query_device(xinput::Device::ALL)
+        .map_err(x11)?
+        .reply()
+        .map_err(x11)?;
+    Ok(devices
+        .infos
+        .iter()
+        .filter_map(|d| {
+            let mut axes = [None; 2];
+            for c in &d.classes {
+                if let xinput::DeviceClassData::Valuator(v) = &c.data
+                    && v.mode == xinput::ValuatorMode::ABSOLUTE
+                    && let Some(a) = axes.get_mut(usize::from(v.number))
+                {
+                    *a = Some((fp(&v.min), fp(&v.max)));
+                }
+            }
+            Some((d.deviceid, [axes[0]?, axes[1]?]))
+        })
+        .collect())
+}
+
+/// Where raw absolute value `v` lies on a screen `extent` pixels wide, given the axis `range`.
+fn scaled(v: f64, range: (f64, f64), extent: f64) -> f64 {
+    let span = range.1 - range.0;
+    if span > 0.0 { (v - range.0) / span * extent } else { 0.0 }
+}
+
+/// A 32.32 fixed-point number as a float.
+fn fp(v: &Fp3232) -> f64 {
+    f64::from(v.integral) + f64::from(v.frac) / 4_294_967_296.0
+}
+
 /// Reads `axis` (valuator number) out of a raw event's packed valuators: `mask` says which
 /// axes are present and `values` holds those only, in axis order.
 fn valuator(mask: &[u32], values: &[Fp3232], axis: usize) -> f64 {
@@ -219,9 +268,7 @@ fn valuator(mask: &[u32], values: &[Fp3232], axis: usize) -> f64 {
         return 0.0;
     }
     let index = (0..axis).filter(|&i| present(i)).count();
-    values
-        .get(index)
-        .map_or(0.0, |v| f64::from(v.integral) + f64::from(v.frac) / 4_294_967_296.0)
+    values.get(index).map_or(0.0, fp)
 }
 
 /// Whether `OVERDESK_X11_CAPTURE_XTEST` asks to capture XTest input: only the value `1`
@@ -240,6 +287,12 @@ struct Thread {
     tx: Sink,
     /// Source device ids whose events are ours (XTest) and must not be captured again.
     ignore: HashSet<u16>,
+    /// Absolute source devices and their X and Y valuator ranges (see [`absolute_devices`]).
+    absolute: HashMap<u16, [(f64, f64); 2]>,
+    /// Size of the root window in pixels, to scale absolute positions to.
+    screen: (f64, f64),
+    /// The last screen-scaled position of each absolute source, to turn positions into deltas.
+    last_abs: HashMap<u16, (f64, f64)>,
     /// Failsafe detector for the escape chord.
     chord: EscapeChord,
     /// Carries the fractional part of accelerated motion between events.
@@ -393,10 +446,18 @@ impl Thread {
 
     /// The whole pixels due after raw motion `e`, keeping the fractional rest.
     fn feed(&mut self, e: &xinput::RawMotionEvent) -> (i32, i32) {
-        self.motion.feed(
+        let (mut x, mut y) = (
             valuator(&e.valuator_mask, &e.axisvalues, 0),
             valuator(&e.valuator_mask, &e.axisvalues, 1),
-        )
+        );
+        if let Some(r) = self.absolute.get(&e.sourceid) {
+            // Raw values of a tablet are positions: the delta is the change since its last event
+            // (none on the first, which only says where the device is).
+            let now = (scaled(x, r[0], self.screen.0), scaled(y, r[1], self.screen.1));
+            let last = self.last_abs.insert(e.sourceid, now).unwrap_or(now);
+            (x, y) = (now.0 - last.0, now.1 - last.1);
+        }
+        self.motion.feed(x, y)
     }
 
     /// Reports raw motion of `dx`, `dy` whole pixels. While swallowing the cursor is warped back to its held spot
@@ -787,8 +848,16 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce
 
 #[cfg(test)]
 mod private_tests {
-    use super::{capture_xtest, offers_hint};
+    use super::{capture_xtest, offers_hint, scaled};
     use std::ffi::OsStr;
+
+    #[test]
+    fn absolute_positions_scale_to_the_screen() {
+        assert_eq!(scaled(0.0, (0.0, 32767.0), 1920.0), 0.0);
+        assert_eq!(scaled(32767.0, (0.0, 32767.0), 1920.0), 1920.0);
+        assert_eq!(scaled(50.0, (0.0, 100.0), 200.0), 100.0);
+        assert_eq!(scaled(5.0, (7.0, 7.0), 200.0), 0.0);
+    }
 
     #[test]
     fn xtest_override_needs_exactly_one() {
