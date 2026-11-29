@@ -177,3 +177,9 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **13.2 Input permission revoked mid-session (Mac).** Steps: while the Mac drives the other computer, remove Overdesk from System Settings, Privacy & Security, Input Monitoring (or Accessibility). Expected: control comes back to the Mac at once instead of the other computer staying "driven".
 - [ ] **13.3 Restart after an update (Windows).** Steps: install an update from the tray (or use Restart in the app). Expected: one tray icon afterwards, no ghost icon that vanishes on hover.
 - [ ] **13.4 Login start on a slow session (Linux VM).** Steps: Open at login on, log out and in. Expected: the window (or the tray) appears without a frozen blank window; on a desktop without a tray the window still opens.
+
+## 14. Performance checks (added 2026-11-29, round 5)
+
+- [ ] **14.1 Idle Wayland clipboard (Linux VM, Wayland).** Steps: connect, copy a long text, leave both computers idle for a minute while watching `top`. Expected: Overdesk stays near 0% CPU; copying a new text still reaches the other computer within about a second.
+- [ ] **14.2 Monitor plugged in mid-session (Mac).** Steps: while connected, plug in or unplug a display, or change the resolution, then push the cursor to the shared edge. Expected: the edge follows the new layout within a second.
+- [ ] **14.3 Busy Wayland injector (Linux VM, Wayland).** Steps: drive the VM from the Mac, move the mouse fast in circles for several seconds, then stop and point at a small target. Expected: the cursor lands where it should, with no lasting offset.
