@@ -297,7 +297,7 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         .join(", ");
     log::flush(); // a pending "repeated N times" belongs in what is read
     let logs = read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf));
-    let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), now(), &logs);
+    let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
     let name = file_name(&log::stamp_now());
     let mut dirs: Vec<(PathBuf, bool)> = downloads().map(|d| (d, true)).into_iter().collect();
     dirs.push((store.to_path_buf(), false));
@@ -325,13 +325,6 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         opened,
         url,
     })
-}
-
-/// Seconds since the Unix epoch now.
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

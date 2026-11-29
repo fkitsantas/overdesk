@@ -2,6 +2,7 @@
 //! Clipboard sharing: which local copies go to the peer, how a read is made safe against a
 //! private copy, and the per-session [`ClipboardPump`] that watches, reads and writes it.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,13 +66,23 @@ pub fn clipboard_moved(last: &mut Option<i64>, now: Option<i64>) -> bool {
 /// Room kept below `MAX_FRAME_LEN` for the message tag and the text's length prefix.
 const CLIPBOARD_FRAME_OVERHEAD: usize = 16;
 
+/// A text's 64-bit hash and length: enough to tell copies apart without holding up to 1 MiB each.
+type Digest = (u64, usize);
+
+/// The [`Digest`] of `text`.
+fn digest(text: &str) -> Digest {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    (h.finish(), text.len())
+}
+
 /// Decides which local clipboard changes go to the peer.
 /// The free tier shares plain text only; images and files are Pro.
 pub struct ClipboardSync {
     /// The text seen on the local clipboard at the last check.
-    seen: Option<String>,
+    seen: Option<Digest>,
     /// The text the peer sent that has not yet been replaced locally; never echoed back.
-    remote: Option<String>,
+    remote: Option<Digest>,
     /// Whether the last copy was too large to share and has not been reported yet.
     too_large: bool,
     /// Whether the starting clipboard could not be read cleanly (private, changing, unreadable):
@@ -84,7 +95,7 @@ impl ClipboardSync {
     /// copied earlier is private until the user copies something during the session.
     pub fn new(initial: Option<String>) -> Self {
         Self {
-            seen: initial,
+            seen: initial.as_deref().map(digest),
             remote: None,
             too_large: false,
             baseline_unknown: false,
@@ -105,14 +116,15 @@ impl ClipboardSync {
         if self.baseline_unknown {
             // `None` cannot tell "empty" from "skipped as private", so keep waiting for text.
             self.baseline_unknown = text.is_none();
-            self.seen = text;
+            self.seen = text.as_deref().map(digest);
             return None;
         }
-        if text == self.seen {
+        let now = text.as_deref().map(digest);
+        if now == self.seen {
             return None;
         }
-        self.seen = text.clone();
-        let echo = self.remote.take() == text;
+        self.seen = now;
+        let echo = self.remote.take() == now;
         let sendable = text.filter(|t| !echo && !t.is_empty());
         self.too_large = sendable.as_ref().is_some_and(|t| !fits_frame(t));
         sendable.filter(|t| fits_frame(t))
@@ -126,7 +138,7 @@ impl ClipboardSync {
 
     /// Records text the peer sent, so the change it causes here is not sent back.
     pub fn received(&mut self, text: &str) {
-        self.remote = Some(text.to_owned());
+        self.remote = Some(digest(text));
     }
 }
 

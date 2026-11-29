@@ -172,29 +172,13 @@ pub fn code_to_nx(code: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::keymap_check;
 
     #[test]
     fn tables_are_bijective() {
-        let vks: HashSet<_> = KEYS.iter().map(|k| k.0).collect();
-        let codes: HashSet<_> = KEYS.iter().map(|k| k.1).collect();
-        assert_eq!(vks.len(), KEYS.len(), "duplicate kVK");
-        assert_eq!(codes.len(), KEYS.len(), "duplicate code");
-        for &(vk, code) in KEYS {
-            assert_eq!(vk_to_code(vk), Some(code));
-            assert_eq!(code_to_vk(code), Some(vk));
-        }
-        for &(nx, code) in MEDIA {
-            assert_eq!(nx_to_code(nx), Some(code));
-            assert_eq!(code_to_nx(code), Some(nx));
-        }
-    }
-
-    #[test]
-    fn whole_alphabet_digits_and_function_row_covered() {
-        for usage in (0x04..=0x27).chain(0x3A..=0x45) {
-            assert!(code_to_vk(usage).is_some(), "HID usage {usage:#x} has no kVK");
-        }
+        keymap_check::bijective(KEYS, vk_to_code, code_to_vk);
+        keymap_check::bijective(MEDIA, nx_to_code, code_to_nx);
+        keymap_check::basics_covered(code_to_vk);
     }
 
     #[test]

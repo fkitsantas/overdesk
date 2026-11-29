@@ -52,7 +52,7 @@ const MAX_HANDSHAKES_PER_LAN_PREFIX: usize = 12;
 /// QUIC transport settings shared by the server and client sides: liveness timers,
 /// tight flow-control windows and small datagram buffers, sized for one control stream
 /// and a trickle of motion datagrams. With `transfers`, the peer may also open one
-/// inbound uni stream (see [`LinkTx::open_transfer`]) and the connection window grows to
+/// inbound uni stream (see [`TransferOpener::open_transfer`]) and the connection window grows to
 /// four frames, so a bulk transfer filling its own two-frame stream window still leaves
 /// room for control frames.
 fn transport(transfers: bool) -> Arc<TransportConfig> {

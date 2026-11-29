@@ -48,15 +48,6 @@ impl std::fmt::Display for WinError {
     }
 }
 
-/// Windows needs no permission prompt for hooks or `SendInput` as a standard user.
-pub fn permissions() -> (bool, bool) {
-    (true, true)
-}
-
-/// Does nothing: Windows has no input permissions to request. Exists so both adapters
-/// expose the same API.
-pub fn request_permissions() {}
-
 /// Encodes `s` as a NUL-terminated UTF-16 string for wide (`W`) Win32 APIs.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()

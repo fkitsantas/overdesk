@@ -14,15 +14,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Inverse of [`hex`]. `None` for any length other than `2 * N` or a non-hex character
 /// (so a malformed line never panics on a slice boundary).
 pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    // `from_str_radix` would accept a leading '+', so every byte must be a hex digit.
-    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    unhex_vec(s)?.try_into().ok()
 }
 
 /// Inverse of [`hex`] for any even length. `None` for an odd length or a non-hex character.

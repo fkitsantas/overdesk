@@ -216,7 +216,10 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
     // Announce this listener on the LAN so Overdesk apps list it under Nearby computers.
     // Discovery is a convenience: if multicast is unavailable, listening still works.
     let port = node.local_addr().map_err(|e| e.to_string())?.port();
-    let _advertiser = overdesk_net::discovery::Advertiser::start(peer_id(&id.fingerprint()), &me.name, me.os, port)
+    let _advertiser = overdesk_net::discovery::Mdns::start()
+        .and_then(|mdns| {
+            overdesk_net::discovery::Advertiser::start(&mdns, peer_id(&id.fingerprint()), &me.name, me.os, port)
+        })
         .map_err(|e| log::warn(format_args!("LAN discovery unavailable: {e}")))
         .ok();
     // shortcut: one session at a time (Free tier: 2 devices); others wait for the next accept.

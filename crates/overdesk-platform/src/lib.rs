@@ -67,3 +67,36 @@ pub fn clipboard_is_private() -> bool {
     #[cfg(not(any(target_os = "macos", windows, free_unix)))]
     false
 }
+
+/// Checks every keymap shares: each table is one-to-one and round-trips through its two
+/// lookups, and the letters, digits and function row all have a native key.
+#[cfg(test)]
+mod keymap_check {
+    use std::collections::HashSet;
+    use std::fmt::Debug;
+    use std::hash::Hash;
+
+    /// `pairs` (native key, code) hold no duplicate on either side, and `to_code` and
+    /// `from_code` map every pair both ways.
+    pub fn bijective<K: Copy + Eq + Hash + Debug>(
+        pairs: &[(K, u32)],
+        to_code: impl Fn(K) -> Option<u32>,
+        from_code: impl Fn(u32) -> Option<K>,
+    ) {
+        let keys: HashSet<_> = pairs.iter().map(|p| p.0).collect();
+        let codes: HashSet<_> = pairs.iter().map(|p| p.1).collect();
+        assert_eq!(keys.len(), pairs.len(), "duplicate native key");
+        assert_eq!(codes.len(), pairs.len(), "duplicate code");
+        for &(key, code) in pairs {
+            assert_eq!(to_code(key), Some(code));
+            assert_eq!(from_code(code), Some(key));
+        }
+    }
+
+    /// Every HID usage for letters, digits and the function row has a native key.
+    pub fn basics_covered<K>(from_code: impl Fn(u32) -> Option<K>) {
+        for usage in (0x04..=0x27).chain(0x3A..=0x45) {
+            assert!(from_code(usage).is_some(), "HID usage {usage:#x} has no native key");
+        }
+    }
+}

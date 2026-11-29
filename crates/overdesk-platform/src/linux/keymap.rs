@@ -169,26 +169,13 @@ pub fn code_to_keycode(code: u32) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::keymap_check;
 
     #[test]
     fn table_is_bijective() {
-        let evdevs: HashSet<_> = KEYS.iter().map(|k| k.0).collect();
-        let codes: HashSet<_> = KEYS.iter().map(|k| k.1).collect();
-        assert_eq!(evdevs.len(), KEYS.len(), "duplicate evdev code");
-        assert_eq!(codes.len(), KEYS.len(), "duplicate code");
-        for &(evdev, code) in KEYS {
-            let keycode = u32::from(evdev) + EVDEV_OFFSET;
-            assert_eq!(keycode_to_code(keycode), Some(code));
-            assert_eq!(code_to_keycode(code), Some(keycode as u8));
-        }
-    }
-
-    #[test]
-    fn alphabet_digits_and_function_row_covered() {
-        for usage in (0x04..=0x27).chain(0x3A..=0x45) {
-            assert!(code_to_keycode(usage).is_some(), "HID usage {usage:#x} has no keycode");
-        }
+        let pairs: Vec<_> = KEYS.iter().map(|&(e, c)| (u32::from(e) + EVDEV_OFFSET, c)).collect();
+        keymap_check::bijective(&pairs, keycode_to_code, |c| code_to_keycode(c).map(u32::from));
+        keymap_check::basics_covered(code_to_keycode);
     }
 
     #[test]

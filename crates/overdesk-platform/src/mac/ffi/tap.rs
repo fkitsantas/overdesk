@@ -278,8 +278,13 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     let _ = ready.send(Ok(RunLoop(run_loop.clone())));
 
     // Sleeps in the run loop until `Capture::drop` stops it.
+    // A dead port leaves the loop with no sources, so `run` would return at once forever: end
+    // the thread instead, which drops the sink and so tells the receiver the capture is over.
     while !stop.load(Ordering::Relaxed) {
         CFRunLoop::run();
+        if !port.is_valid() {
+            break;
+        }
     }
     CGEvent::tap_enable(&port, false);
     if ctx.detached.get() {
@@ -559,6 +564,12 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
 /// Reads a trackpad gesture through the public AppKit accessors (`+[NSEvent
 /// eventWithCGEvent:]`, `magnification`, `rotation`, `phase`) and hands it to `out`.
 fn gesture(ev: &CGEvent, out: impl FnOnce(Gesture, Phase)) {
+    // The tap thread has no autorelease pool of its own, so the NSEvent would pile up.
+    objc2::rc::autoreleasepool(|_| gesture_in_pool(ev, out));
+}
+
+/// The body of [`gesture`], run inside its autorelease pool.
+fn gesture_in_pool(ev: &CGEvent, out: impl FnOnce(Gesture, Phase)) {
     let Some(ns) = NSEvent::eventWithCGEvent(ev) else {
         return;
     };

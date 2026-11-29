@@ -140,6 +140,33 @@ pub fn run_with(spawn: Spawn, edition: Edition, extension: Option<Arc<dyn Extens
     run(spawn)
 }
 
+/// The async runtime for the app: two workers instead of one per core, since the app only
+/// waits on a few sockets and timers.
+struct Executor(tokio::runtime::Runtime);
+
+impl iced::Executor for Executor {
+    fn new() -> Result<Self, std::io::Error> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map(Self)
+    }
+
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        drop(self.0.spawn(future));
+    }
+
+    fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.enter();
+        f()
+    }
+}
+
 /// Opens the window: Inter as the default font, the brand theme, and the controller's
 /// state as a subscription. `spawn` starts the controller, so another build can bring its own.
 pub fn run(spawn: Spawn) -> iced::Result {
@@ -159,6 +186,7 @@ pub fn run(spawn: Spawn) -> iced::Result {
         extension.startup(host); // may end the process
     }
     iced::application(App::boot, App::update, App::view)
+        .executor::<Executor>()
         .title("Overdesk")
         .subscription(App::subscription)
         .exit_on_close_request(false) // closing hides the window; the tray menu quits
@@ -316,6 +344,8 @@ enum Message {
     CloseRequested(iced::window::Id),
     /// The window gained (`true`) or lost (`false`) focus.
     Focus(bool),
+    /// Whether the window is minimised, asked when it loses the focus.
+    Minimized(bool),
     /// The address field changed.
     Address(String),
     /// The PIN field changed.
@@ -484,7 +514,14 @@ impl App {
                 self.focused = f;
                 // A focused window is on screen, whatever hid it (the tray cannot always say).
                 self.visible |= f;
+                // Minimising sends no event of its own but takes the focus: ask whether that is why.
+                if !f {
+                    return iced::window::oldest()
+                        .and_then(iced::window::is_minimized)
+                        .map(|m| Message::Minimized(m.unwrap_or(false)));
+                }
             }
+            Message::Minimized(m) => self.visible &= !m, // a hidden window stays hidden
             Message::DismissNotice => self.notice = None,
             Message::Gesture(trigger, action) => {
                 self.gestures.map.set(trigger, action);

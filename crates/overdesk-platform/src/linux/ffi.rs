@@ -75,15 +75,6 @@ pub fn monitors() -> Vec<crate::input::Rect> {
     }
 }
 
-/// Neither backend has a permission prompt the app can drive: X11 needs none, and the
-/// Wayland portals ask for consent themselves when the session starts.
-pub fn permissions() -> (bool, bool) {
-    (true, true)
-}
-
-/// Does nothing; exists so every adapter exposes the same API.
-pub fn request_permissions() {}
-
 /// Reads the selection's offered MIME types over ext-data-control, else wlr-data-control
 /// (KDE, Sway and wlroots, Hyprland). Fails closed (private) when neither protocol exists, as
 /// on GNOME/Mutter, or the compositor can't be asked; an empty clipboard has nothing to leak.

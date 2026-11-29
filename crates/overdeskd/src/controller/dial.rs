@@ -22,9 +22,9 @@ use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
 use crate::{DaemonError, Ended, Platform, Session, establish, run_with};
 
 /// How long to leave a paired device alone after an ordinary failed automatic dial.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long after an automatic dial reached the wrong device (stale or spoofed mDNS).
-const RETRY_AFTER_UNEXPECTED: Duration = Duration::from_secs(60);
+pub const RETRY_AFTER_UNEXPECTED: Duration = Duration::from_secs(60);
 
 /// What the user reads when a VPN is up and a computer cannot be reached.
 pub const VPN_HINT: &str =

@@ -10,7 +10,7 @@ use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceEvent, Ser
 use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 /// DNS-SD service type under which Overdesk devices announce themselves.
@@ -53,27 +53,6 @@ pub enum Change {
     /// An address of this computer was added or removed (Wi-Fi joined, cable plugged, VPN
     /// switched): worth redialing at once. Tunnel interfaces never raise it.
     NetworkChanged,
-}
-
-/// TXT value for an [`Os`].
-fn os_str(os: Os) -> &'static str {
-    match os {
-        Os::MacOs => "macos",
-        Os::Windows => "windows",
-        Os::Linux => "linux",
-        Os::Android => "android",
-    }
-}
-
-/// Parses the TXT `os` value; unknown values are rejected.
-fn os_from_str(s: &str) -> Option<Os> {
-    Some(match s {
-        "macos" => Os::MacOs,
-        "windows" => Os::Windows,
-        "linux" => Os::Linux,
-        "android" => Os::Android,
-        _ => return None,
-    })
 }
 
 /// Whether `ip` is link-local (169.254/16, fe80::/10): often the wrong interface, and an
@@ -208,11 +187,37 @@ fn is_tunnel(i: &if_addrs::Interface) -> bool {
     i.is_p2p() || tunnel_name(&i.name)
 }
 
-/// Keeps tunnels out of `daemon`: not announced on, not listened on, and so not reported as a
-/// network change. A selection, so a tunnel that appears later is excluded too.
-fn without_tunnels(daemon: &ServiceDaemon) -> Result<(), DiscoveryError> {
-    daemon.disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
-    Ok(())
+/// The mDNS engine, shared by the [`Advertiser`], the [`Browser`] and Overdesk Pro's Apple TV
+/// browser: one daemon thread and one set of sockets for all of them. Cloning shares it; the daemon
+/// shuts down when the last clone drops.
+#[derive(Clone)]
+pub struct Mdns(Arc<Engine>);
+
+/// The daemon, shut down on drop.
+struct Engine(ServiceDaemon);
+
+impl Drop for Engine {
+    /// Stops the daemon thread, which closes every event stream.
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+impl Mdns {
+    /// Starts the engine, with tunnels kept out: not announced on, not listened on, and so not
+    /// reported as a network change. A selection, so a tunnel that appears later is excluded too.
+    pub fn start() -> Result<Self, DiscoveryError> {
+        let engine = Engine(ServiceDaemon::new()?);
+        engine
+            .0
+            .disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
+        Ok(Self(Arc::new(engine)))
+    }
+
+    /// The daemon, for browsing or registering a service of its own.
+    pub fn daemon(&self) -> &ServiceDaemon {
+        &self.0.0
+    }
 }
 
 /// An address and prefix length of one of our own LAN interfaces.
@@ -335,7 +340,7 @@ fn clamp_name(name: &str) -> &str {
 fn parse(txt: &[(&str, &str)], addrs: &[IpAddr], port: u16) -> Option<Nearby> {
     let get = |key: &str| txt.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     let id = PeerId::from_hex(get("id")?)?;
-    let os = os_from_str(get("os")?)?;
+    let os = Os::from_id(get("os")?)?;
     if get("v")?.parse::<u16>().ok()? != PROTOCOL_VERSION {
         return None;
     }
@@ -355,8 +360,8 @@ fn parse(txt: &[(&str, &str)], addrs: &[IpAddr], port: u16) -> Option<Nearby> {
 
 /// Publishes this device on the LAN until dropped.
 pub struct Advertiser {
-    /// The mDNS responder thread handle.
-    daemon: ServiceDaemon,
+    /// The shared mDNS engine.
+    mdns: Mdns,
     /// Full DNS name of the registered instance, needed to unregister it.
     fullname: String,
 }
@@ -364,12 +369,13 @@ pub struct Advertiser {
 impl Advertiser {
     /// Registers this device as a [`SERVICE`] instance on `port`, with TXT records `id`,
     /// `name`, `os` and `v`. Addresses are taken from the host's interfaces automatically.
-    pub fn start(id: PeerId, name: &str, os: Os, port: u16) -> Result<Self, DiscoveryError> {
-        Self::start_with(id, name, os, port, &[])
+    pub fn start(mdns: &Mdns, id: PeerId, name: &str, os: Os, port: u16) -> Result<Self, DiscoveryError> {
+        Self::start_with(mdns, id, name, os, port, &[])
     }
 
     /// Like [`Advertiser::start`], with `extra` TXT records appended (Overdesk Pro adds `pro=1`).
     pub fn start_with(
+        mdns: &Mdns,
         id: PeerId,
         name: &str,
         os: Os,
@@ -381,50 +387,44 @@ impl Advertiser {
         let mut txt = vec![
             ("id", hex.as_str()),
             ("name", clamp_name(name)),
-            ("os", os_str(os)),
+            ("os", os.id()),
             ("v", version.as_str()),
         ];
         txt.extend_from_slice(extra);
         let info = ServiceInfo::new(SERVICE, &hex, &format!("{hex}.local."), "", port, &txt[..])?.enable_addr_auto();
         let fullname = info.get_fullname().to_owned();
-        let daemon = ServiceDaemon::new()?;
-        if let Err(e) = without_tunnels(&daemon).and_then(|()| daemon.register(info).map_err(Into::into)) {
-            let _ = daemon.shutdown(); // else the daemon thread outlives the failed start
-            return Err(e);
-        }
-        Ok(Self { daemon, fullname })
+        mdns.daemon().register(info)?;
+        Ok(Self {
+            mdns: mdns.clone(),
+            fullname,
+        })
     }
 }
 
 impl Drop for Advertiser {
-    /// Withdraws the announcement and stops the responder; errors are ignored as the
-    /// daemon may already be gone.
+    /// Withdraws the announcement; errors are ignored as the daemon may already be gone.
     fn drop(&mut self) {
-        let _ = self.daemon.unregister(&self.fullname);
-        let _ = self.daemon.shutdown();
+        let _ = self.mdns.daemon().unregister(&self.fullname);
     }
 }
 
 /// Listens for other Overdesk devices until dropped.
 pub struct Browser {
-    /// The mDNS daemon; shutting it down ends the forwarding thread.
-    daemon: ServiceDaemon,
+    /// The shared mDNS engine; ending the browse ends the forwarding thread.
+    mdns: Mdns,
 }
 
 impl Browser {
     /// Starts browsing for [`SERVICE`]. Devices other than `own_id` that pass validation
     /// are reported on the returned channel; the channel closes when the `Browser` drops.
-    pub fn start(own_id: PeerId) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
-        let daemon = ServiceDaemon::new()?;
-        let started = without_tunnels(&daemon).and_then(|()| {
-            let events = daemon.browse(SERVICE)?;
-            Ok((events, daemon.monitor()?))
-        });
-        let (events, monitor) = match started {
-            Ok(e) => e,
+    pub fn start(mdns: &Mdns, own_id: PeerId) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
+        let daemon = mdns.daemon();
+        let events = daemon.browse(SERVICE)?;
+        let monitor = match daemon.monitor() {
+            Ok(m) => m,
             Err(e) => {
-                let _ = daemon.shutdown();
-                return Err(e);
+                let _ = daemon.stop_browse(SERVICE);
+                return Err(e.into());
             }
         };
         // Bounded: a flood of announcements must not grow memory while the UI is slow.
@@ -448,7 +448,13 @@ impl Browser {
                         let txt: Vec<(&str, &str)> =
                             svc.txt_properties.iter().map(|p| (p.key(), p.val_str())).collect();
                         let addrs: Vec<IpAddr> = svc.addresses.iter().map(|a| a.to_ip_addr()).collect();
-                        parse(&txt, &on_our_lan(&addrs, &own_subnets()), svc.port)
+                        // One address needs no choosing, so skip reading the interfaces.
+                        let addrs = if addrs.len() > 1 {
+                            on_our_lan(&addrs, &own_subnets())
+                        } else {
+                            addrs
+                        };
+                        parse(&txt, &addrs, svc.port)
                             .filter(|n| n.id != own_id)
                             .map(|n| Nearby {
                                 address: with_zone(n.address, &svc.addresses),
@@ -470,7 +476,7 @@ impl Browser {
                 }
             }
         });
-        Ok((Self { daemon }, rx))
+        Ok((Self { mdns: mdns.clone() }, rx))
     }
 }
 
@@ -488,9 +494,10 @@ fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
 }
 
 impl Drop for Browser {
-    /// Stops the daemon, which closes the event stream and ends the forwarding thread.
+    /// Stops the browse, which closes the event stream and ends the forwarding thread; the shared
+    /// engine keeps running for the others.
     fn drop(&mut self) {
-        let _ = self.daemon.shutdown();
+        let _ = self.mdns.daemon().stop_browse(SERVICE);
     }
 }
 
@@ -591,13 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn every_os_round_trips() {
-        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Android] {
-            assert_eq!(os_from_str(os_str(os)), Some(os));
-        }
-    }
-
-    #[test]
     fn wrong_or_garbled_version_is_rejected() {
         assert!(parse(&txt(HEX, "n", "linux", "2"), &[V4], 1).is_none());
         assert!(parse(&txt(HEX, "n", "linux", "x"), &[V4], 1).is_none());
@@ -647,8 +647,9 @@ mod tests {
     #[ignore = "needs multicast"]
     fn advertiser_is_found_by_browser() {
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-        let _adv = Advertiser::start(a, "Loopback Test", Os::Linux, 4433).expect("advertise");
-        let (_browser, rx) = Browser::start(b).expect("browse");
+        let mdns = Mdns::start().expect("engine");
+        let _adv = Advertiser::start(&mdns, a, "Loopback Test", Os::Linux, 4433).expect("advertise");
+        let (_browser, rx) = Browser::start(&mdns, b).expect("browse");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());

@@ -165,25 +165,12 @@ pub fn code_to_scan(code: u32) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::keymap_check;
 
     #[test]
     fn table_is_bijective() {
-        let scans: HashSet<_> = KEYS.iter().map(|k| k.0).collect();
-        let codes: HashSet<_> = KEYS.iter().map(|k| k.1).collect();
-        assert_eq!(scans.len(), KEYS.len(), "duplicate scan code");
-        assert_eq!(codes.len(), KEYS.len(), "duplicate code");
-        for &(scan, code) in KEYS {
-            assert_eq!(scan_to_code(scan), Some(code));
-            assert_eq!(code_to_scan(code), Some(scan));
-        }
-    }
-
-    #[test]
-    fn alphabet_digits_and_function_row_covered() {
-        for usage in (0x04..=0x27).chain(0x3A..=0x45) {
-            assert!(code_to_scan(usage).is_some(), "HID usage {usage:#x} has no scan code");
-        }
+        keymap_check::bijective(KEYS, scan_to_code, code_to_scan);
+        keymap_check::basics_covered(code_to_scan);
     }
 
     #[test]

@@ -780,20 +780,22 @@ fn subtitle<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
 /// The tallest the Nearby list grows before it scrolls: two rows and their spacing.
 const NEARBY_MAX_HEIGHT: f32 = 156.0;
 
+/// Decodes an embedded lockup; the files are 8-bit RGBA PNGs, so a failure is a build defect.
+fn lockup_handle(png: &[u8]) -> image::Handle {
+    let (rgba, w, h) = crate::tray::decode_png(png).expect("embedded lockup PNG");
+    image::Handle::from_rgba(w, h, rgba)
+}
+
 /// The lockup for the current theme and its native size in pixels.
 fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
     if theme == ThemeMode::Dark {
         (
-            LOCKUP_DARK_HANDLE
-                .get_or_init(|| image::Handle::from_bytes(LOCKUP_DARK))
-                .clone(),
+            LOCKUP_DARK_HANDLE.get_or_init(|| lockup_handle(LOCKUP_DARK)).clone(),
             (424, 60),
         )
     } else {
         (
-            LOCKUP_LIGHT_HANDLE
-                .get_or_init(|| image::Handle::from_bytes(LOCKUP_LIGHT))
-                .clone(),
+            LOCKUP_LIGHT_HANDLE.get_or_init(|| lockup_handle(LOCKUP_LIGHT)).clone(),
             (430, 58),
         )
     }

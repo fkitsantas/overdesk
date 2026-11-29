@@ -161,8 +161,8 @@ async fn accept_transfer(conn: &Connection) -> Result<([u8; 16], impl AsyncRead 
 pub struct TransferOpener(Connection);
 
 impl TransferOpener {
-    /// Like [`LinkTx::open_transfer`]. Wrap it in a timeout: a peer that never grants a
-    /// stream (one bound without transfers) leaves it pending.
+    /// Opens a transfer stream. Wrap it in a timeout: a peer that never grants a stream (one
+    /// bound without transfers) leaves it pending.
     ///
     /// # Errors
     ///
@@ -214,16 +214,6 @@ impl LinkTx {
         send_dgram(&self.conn, m)
     }
 
-    /// Opens a transfer stream; see [`LinkTx::open_transfer`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NetError::Closed`] if the link is gone; never completes against a peer
-    /// without transfers.
-    pub async fn open_transfer(&self, id: [u8; 16]) -> Result<TransferWriter, NetError> {
-        open_transfer(&self.conn, id).await
-    }
-
     /// A handle that can close this link from another task.
     pub fn closer(&self) -> Closer {
         Closer(self.conn.clone())
@@ -239,11 +229,6 @@ impl LinkTx {
     /// task writing control messages (datagrams do not use the control stream).
     pub fn motion_sender(&self) -> MotionSender {
         MotionSender(self.conn.clone())
-    }
-
-    /// Closes the whole connection, which also ends the reader half.
-    pub fn close(&self, reason: CloseReason) {
-        self.conn.close(0u32.into(), reason.code());
     }
 }
 

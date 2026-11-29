@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use overdesk_core::engine::Action;
-use overdesk_net::discovery::{Advertiser, Browser, Change};
+use overdesk_net::discovery::{Advertiser, Browser, Change, Mdns};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
@@ -34,7 +34,7 @@ use persist::{load_names, load_oses, load_side};
 use shared::Shared;
 use trust::{Direction, PairingWindow, PinBook};
 
-pub use dial::{VPN_HINT, session_me};
+pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, session_me};
 pub use model::{
     AppState, Command, Config, DeviceKind, FileOffer, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase,
     Placement, ScreenView, Side, StartError, UnknownSide, ends_attempt,
@@ -42,7 +42,7 @@ pub use model::{
 pub use nearby::{apply, auto_target, nearby_list, paired_list};
 
 /// How often the controller looks for a paired device to reconnect to.
-const AUTO_INTERVAL: Duration = Duration::from_secs(2);
+pub const AUTO_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Starts the controller. Returns its command sender and live state.
 pub async fn spawn<P: Platform + Clone + Sync>(
@@ -95,8 +95,10 @@ pub async fn spawn<P: Platform + Clone + Sync>(
     let started = config.discovery.then(|| -> Result<_, String> {
         let port = node.local_addr().map_err(|e| e.to_string())?.port();
         let id = peer_id(&identity.fingerprint());
-        let advertiser = Advertiser::start(id, &shared.me.name, shared.me.os, port).map_err(|e| e.to_string())?;
-        let (browser, changes) = Browser::start(id).map_err(|e| e.to_string())?;
+        let mdns = Mdns::start().map_err(|e| e.to_string())?;
+        let advertiser =
+            Advertiser::start(&mdns, id, &shared.me.name, shared.me.os, port).map_err(|e| e.to_string())?;
+        let (browser, changes) = Browser::start(&mdns, id).map_err(|e| e.to_string())?;
         let shared = shared.clone();
         // Ends when the browser drops with the controller and closes the channel.
         std::thread::spawn(move || {

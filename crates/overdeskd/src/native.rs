@@ -10,18 +10,14 @@ use overdesk_core::engine::Action;
 use overdesk_net::sync::Relock;
 use overdesk_platform::input::{Captured, MoveFilter, Sink, Warnings};
 #[cfg(free_unix)]
-pub use overdesk_platform::linux::ffi::{
-    Capture, Injector, main_display_size, monitors, permissions, request_permissions,
-};
+pub use overdesk_platform::linux::ffi::{Capture, Injector, main_display_size, monitors};
 #[cfg(target_os = "macos")]
 pub use overdesk_platform::mac::ffi::{
     Capture, Injector, main_display_size, monitors, permissions, request_permissions,
 };
 use overdesk_platform::text::{KeyChar, Typist};
 #[cfg(windows)]
-pub use overdesk_platform::win::ffi::{
-    Capture, Injector, main_display_size, monitors, permissions, request_permissions,
-};
+pub use overdesk_platform::win::ffi::{Capture, Injector, main_display_size, monitors};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{Clipboard, Platform};

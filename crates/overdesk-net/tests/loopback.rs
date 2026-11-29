@@ -441,7 +441,7 @@ async fn a_32_mib_transfer_does_not_starve_control() {
     let (_ltx, mut lrx) = p.listener.split().unwrap();
     let incoming = lrx.transfers();
     let id = [7u8; 16];
-    let writer = dtx.open_transfer(id).await.unwrap();
+    let writer = dtx.transfer_opener().open_transfer(id).await.unwrap();
     let sender = tokio::spawn(async move {
         let mut w = writer;
         let chunk = vec![0xA5u8; 64 * 1024];
@@ -484,7 +484,7 @@ async fn a_free_node_refuses_transfer_streams() {
     let p = trusted_with([true, false]).await;
     let (dtx, _drx) = p.dialer.split().unwrap();
     // The dialer allows transfers, the listener is a default (Free) node: it grants no stream credit.
-    let opened = tokio::time::timeout(Duration::from_millis(500), dtx.open_transfer([1; 16])).await;
+    let opened = tokio::time::timeout(Duration::from_millis(500), dtx.transfer_opener().open_transfer([1; 16])).await;
     assert!(opened.is_err(), "a Free node accepted a transfer stream");
 }
 
@@ -546,7 +546,7 @@ async fn a_sender_dropped_mid_transfer_looks_aborted_not_complete() {
         let (dtx, _drx) = p.dialer.split().unwrap();
         let (_ltx, lrx) = p.listener.split().unwrap();
         let incoming = lrx.transfers();
-        let mut w = dtx.open_transfer([9; 16]).await.unwrap();
+        let mut w = dtx.transfer_opener().open_transfer([9; 16]).await.unwrap();
         w.write_all(b"partial").await.unwrap();
         w.flush().await.unwrap();
         let (id, mut r) = incoming.accept().await.unwrap();
@@ -568,7 +568,7 @@ async fn a_shut_down_transfer_reads_as_complete() {
         let (dtx, _drx) = p.dialer.split().unwrap();
         let (_ltx, lrx) = p.listener.split().unwrap();
         let incoming = lrx.transfers();
-        let mut w = dtx.open_transfer([9; 16]).await.unwrap();
+        let mut w = dtx.transfer_opener().open_transfer([9; 16]).await.unwrap();
         w.write_all(b"whole").await.unwrap();
         w.shutdown().await.unwrap();
         drop(w);
