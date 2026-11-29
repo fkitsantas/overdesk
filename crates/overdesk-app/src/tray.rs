@@ -199,21 +199,15 @@ fn status_text(state: &AppState) -> String {
     }
 }
 
-/// Decodes an embedded 8-bit RGBA PNG into its pixels, width and height.
-pub(crate) fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+/// Decodes an embedded 8-bit RGBA PNG into a tray icon.
+fn decode(bytes: &[u8]) -> Result<Icon, String> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
         .map_err(|e| e.to_string())?;
     let mut rgba = vec![0; reader.output_buffer_size().ok_or("tray icon too large")?];
     let frame = reader.next_frame(&mut rgba).map_err(|e| e.to_string())?;
     rgba.truncate(frame.buffer_size());
-    Ok((rgba, frame.width, frame.height))
-}
-
-/// Decodes an embedded 8-bit RGBA PNG into a tray icon.
-fn decode(bytes: &[u8]) -> Result<Icon, String> {
-    let (rgba, width, height) = decode_png(bytes)?;
-    Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())
+    Icon::from_rgba(rgba, frame.width, frame.height).map_err(|e| e.to_string())
 }
 
 /// Streams the user's tray menu picks.

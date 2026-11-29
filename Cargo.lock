@@ -3317,6 +3317,7 @@ version = "0.1.0"
 dependencies = [
  "auto-launch",
  "iced",
+ "image",
  "overdesk-platform",
  "overdesk-proto",
  "overdeskd",
