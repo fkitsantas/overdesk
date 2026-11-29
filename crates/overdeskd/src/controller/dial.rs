@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One connection attempt, from a link to the end of its session.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,9 +14,9 @@ use overdesk_proto::PeerId;
 use overdesk_proto::log::{self, short_id};
 use tokio::time::Instant;
 
-use super::model::{DeviceKind, PeerView, Phase, ScreenView, Side};
+use super::model::{DeskPair, PeerView, Phase, ScreenView, Side};
 use super::persist::save_side;
-use super::shared::{Shared, focus};
+use super::shared::Shared;
 use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
 use crate::{DaemonError, Ended, Platform, Session, establish, run_with};
 
@@ -106,7 +105,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     }
 
     /// Publishes `phase`, with a new Desk view if given.
-    fn set(&self, phase: Phase, desk: Option<Vec<ScreenView>>) {
+    fn set(&self, phase: Phase, desk: Option<DeskPair>) {
         self.shared.set(self.generation, phase, desk);
     }
 
@@ -292,17 +291,15 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         ));
         self.set(
             Phase::Connected {
-                peers: vec![PeerView {
+                peer: PeerView {
                     id: s.peer,
                     name: peer.clone(),
                     os: s.peer_os,
                     features: s.peer_features,
-                    kind: DeviceKind::Computer,
-                    label: None,
-                }],
+                },
                 mode: Mode::Local,
             },
-            Some(desk_view(&s, &shared.me.name)),
+            desk_view(&s, &shared.me.name),
         );
         let watcher = shared.clone();
         let on_mode = move |mode: Mode| {
@@ -314,10 +311,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                 if let Phase::Connected { mode: m, .. } = &mut st.phase {
                     *m = mode;
                 }
-                let at = focus(&st.phase, &st.desk);
-                let changed = st.focus != at || matches!(st.phase, Phase::Connected { .. });
-                st.focus = at;
-                changed
+                matches!(st.phase, Phase::Connected { .. })
             });
         };
         let noticer = shared.clone();
@@ -346,12 +340,12 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             // Only a pinned peer may unpair us (the link was authenticated against the pins when it was set up).
             Ended::Forgotten if shared.pins().contains(peer_fp) => {
                 shared.unpair(peer_id);
-                self.set(Phase::Idle, Some(Vec::new()));
+                self.set(Phase::Idle, None);
                 return shared.notify(format!("{peer} forgot this computer. Pair again to reconnect."));
             }
             Ended::Forgotten | Ended::Lost => {}
         }
-        self.set(Phase::Lost { peer }, Some(Vec::new()));
+        self.set(Phase::Lost { peer }, None);
     }
 }
 
@@ -370,25 +364,22 @@ pub fn session_me(base: &Me, size: Option<(u32, u32)>) -> Me {
     me
 }
 
-/// Turns the session's Desk into screens named for people, looking each owner up among
-/// this device and its peers (an unknown owner falls back to its hex id).
-fn desk_view(s: &Session, my_name: &str) -> Vec<ScreenView> {
-    let names = BTreeMap::from([(s.me, my_name.to_string()), (s.peer, s.peer_name.clone())]);
-    s.desk
-        .screens
-        .iter()
-        .map(|d| ScreenView {
-            id: d.peer,
-            name: names.get(&d.peer).cloned().unwrap_or_else(|| d.peer.to_hex()),
+/// Turns the session's Desk into the two screens named for people; `None` if either is missing.
+fn desk_view(s: &Session, my_name: &str) -> Option<DeskPair> {
+    let screen = |id, name: &str| {
+        let d = s.desk.screens.iter().find(|d| d.peer == id)?;
+        Some(ScreenView {
+            name: name.to_owned(),
             x: d.x,
             y: d.y,
             w: d.w,
             h: d.h,
-            me: d.peer == s.me,
-            online: true,
-            kind: DeviceKind::Computer,
         })
-        .collect()
+    };
+    Some(DeskPair {
+        me: screen(s.me, my_name)?,
+        peer: screen(s.peer, &s.peer_name)?,
+    })
 }
 
 #[cfg(test)]

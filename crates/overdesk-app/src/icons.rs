@@ -12,7 +12,6 @@ use std::sync::OnceLock;
 use iced::widget::canvas::{Cache, Geometry, Path, Program};
 use iced::{Point, Rectangle, Renderer, Theme, mouse};
 use overdesk_proto::Os;
-use overdeskd::controller::DeviceKind;
 
 use crate::style::{ink, is_dark};
 
@@ -28,7 +27,7 @@ const ANDROID: &str = r#"M18.4395 5.5586c-.675 1.1664-1.352 2.3318-2.0274 3.498-
 /// Which mark to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
-    /// Apple: a Mac, and an Apple TV.
+    /// Apple: a Mac.
     Apple,
     /// The Windows flag.
     Windows,
@@ -39,18 +38,15 @@ pub enum Icon {
 }
 
 impl Icon {
-    /// The mark for a device: a remote device (Pro lists Apple TVs) is Apple whatever OS its
-    /// placeholder carries; a computer follows its OS; no OS, no mark. The BSDs have no
-    /// [`Os`] of their own, so they keep whatever the build reports.
-    pub fn of(kind: DeviceKind, os: Option<Os>) -> Option<Self> {
-        match (kind, os) {
-            (DeviceKind::Remote { .. }, _) => Some(Self::Apple),
-            (DeviceKind::Computer, Some(Os::MacOs)) => Some(Self::Apple),
-            (DeviceKind::Computer, Some(Os::Windows)) => Some(Self::Windows),
-            (DeviceKind::Computer, Some(Os::Linux)) => Some(Self::Linux),
-            (DeviceKind::Computer, Some(Os::Android)) => Some(Self::Android),
-            (DeviceKind::Computer, None) => None,
-        }
+    /// The mark for an operating system; none if it is not known. The BSDs have no [`Os`] of their
+    /// own, so they keep whatever the build reports.
+    pub fn of(os: Option<Os>) -> Option<Self> {
+        Some(match os? {
+            Os::MacOs => Self::Apple,
+            Os::Windows => Self::Windows,
+            Os::Linux => Self::Linux,
+            Os::Android => Self::Android,
+        })
     }
 
     /// The parsed path, built on first use.
@@ -560,17 +556,10 @@ mod tests {
 
     #[test]
     fn icon_for_device() {
-        let c = DeviceKind::Computer;
-        assert_eq!(Icon::of(c, Some(Os::MacOs)), Some(Icon::Apple));
-        assert_eq!(Icon::of(c, Some(Os::Windows)), Some(Icon::Windows));
-        assert_eq!(Icon::of(c, Some(Os::Linux)), Some(Icon::Linux));
-        assert_eq!(Icon::of(c, Some(Os::Android)), Some(Icon::Android));
-        assert_eq!(Icon::of(c, None), None);
-        // A remote device (an Apple TV) is Apple, whatever its placeholder OS.
-        for locked in [false, true] {
-            let r = DeviceKind::Remote { locked };
-            assert_eq!(Icon::of(r, Some(Os::Linux)), Some(Icon::Apple));
-            assert_eq!(Icon::of(r, None), Some(Icon::Apple));
-        }
+        assert_eq!(Icon::of(Some(Os::MacOs)), Some(Icon::Apple));
+        assert_eq!(Icon::of(Some(Os::Windows)), Some(Icon::Windows));
+        assert_eq!(Icon::of(Some(Os::Linux)), Some(Icon::Linux));
+        assert_eq!(Icon::of(Some(Os::Android)), Some(Icon::Android));
+        assert_eq!(Icon::of(None), None);
     }
 }

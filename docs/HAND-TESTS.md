@@ -80,9 +80,6 @@ Setup: a laptop screen beside a taller external display, so there are empty area
 
 ## 5. Desk map
 
-- [ ] **5.1 Drag to arrange (Pro only; skip in the Free app, where the map is read-only).** Steps: drag a screen on the map to a different side of the other. Expected: layout changes and crossing now uses the new side. If it fails, record: start and end sides.
-- [ ] **5.2 Click without moving.** Steps: click a screen without moving the mouse. Expected: nothing is rearranged.
-- [ ] **5.3 Release off the map.** Steps: start a drag, release outside the map. Expected: the drag is cancelled; layout unchanged.
 - [ ] **5.4 Long names.** Setup: rename a computer to a 60-character name. Steps: look at the map and the lists. Expected: the name is cut with "…" and never overflows its box. If it fails, record: screenshot.
 
 ## 6. FreeBSD and OpenBSD

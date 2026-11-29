@@ -8,7 +8,7 @@
 use iced::widget::{Button, Space, button, canvas, container, row, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Theme, font};
 use overdesk_proto::Os;
-use overdeskd::controller::{Command, DeviceKind};
+use overdeskd::controller::Command;
 
 use crate::INTER;
 
@@ -31,23 +31,21 @@ pub fn os_word(os: Os) -> &'static str {
 
 /// A device's name with its OS mark before it. The OS is also named in a tooltip, so the mark is
 /// never the only carrier; with no OS known the mark's space stays, so names line up.
-pub fn named<'a, M: 'a>(kind: DeviceKind, os: Option<Os>, name: text::Text<'a>) -> Element<'a, M> {
-    let mark: Element<'a, M> = match Icon::of(kind, os) {
-        Some(icon) => {
-            let what = match (kind, os) {
-                (DeviceKind::Remote { .. }, _) => "Apple TV",
-                (_, Some(os)) => os_word(os),
-                (_, None) => "",
-            };
-            tooltip(
-                canvas(Logo(icon)).width(MARK).height(MARK),
-                container(text(what).size(12))
-                    .padding([3, 8])
-                    .style(container::rounded_box),
-                tooltip::Position::Bottom,
-            )
-            .into()
-        }
+pub fn named<'a, M: 'a>(os: Option<Os>, name: text::Text<'a>) -> Element<'a, M> {
+    marked(Icon::of(os), os.map_or("", os_word), name)
+}
+
+/// A name with `icon` before it and `what` in the tooltip of the mark; with no icon the mark's space stays.
+pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>) -> Element<'a, M> {
+    let mark: Element<'a, M> = match icon {
+        Some(icon) => tooltip(
+            canvas(Logo(icon)).width(MARK).height(MARK),
+            container(text(what).size(12))
+                .padding([3, 8])
+                .style(container::rounded_box),
+            tooltip::Position::Bottom,
+        )
+        .into(),
         None => Space::new().width(MARK).height(MARK).into(),
     };
     row![mark, name].spacing(6).align_y(Alignment::Center).into()

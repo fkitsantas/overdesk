@@ -35,8 +35,8 @@ use trust::{Direction, PairingWindow, PinBook};
 
 pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, session_me};
 pub use model::{
-    AppState, Command, Config, DeviceKind, FileOffer, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase,
-    Placement, ScreenView, Side, StartError, UnknownSide, ends_attempt,
+    AppState, Command, Config, DeskPair, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, ScreenView, Side,
+    StartError, UnknownSide, ends_attempt,
 };
 pub use nearby::{apply, auto_target, nearby_list, paired_list};
 
@@ -199,9 +199,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     fn command(&mut self, cmd: Command) {
         let shared = &self.shared;
         match cmd {
-            Command::Connect {
-                address, side, expect, ..
-            } if !self.busy() => {
+            Command::Connect { address, side, expect } if !self.busy() => {
                 self.suppressed = false;
                 shared.left.relock().clear();
                 self.aimed = expect;
@@ -210,11 +208,6 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
             Command::Connect { .. } => {}
-            // With one peer there is nothing to place: the dialer chose the side when it connected.
-            Command::Place { .. }
-            | Command::AcceptFiles { .. }
-            | Command::SubmitPin(_)
-            | Command::ConnectText { .. } => {}
             Command::AnswerCode(matches) => {
                 shared.window.answer(None, matches);
             }
@@ -239,10 +232,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             Command::DismissNotice => {
                 shared.state.send_if_modified(|s| s.notice.take().is_some());
             }
-            // Only one peer here: naming any other computer is a stale click.
-            Command::DisconnectPeer(p) if !matches!(&shared.state.borrow().phase, Phase::Connected { peers, .. } if peers.iter().any(|v| v.id == p)) =>
-                {}
-            Command::Disconnect | Command::DisconnectPeer(_) => {
+            Command::Disconnect => {
                 log::info("disconnect requested by the user");
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
             }
@@ -347,7 +337,7 @@ async fn control<P: Platform + Clone + Sync>(
 /// peer. `busy` is whether an attempt or session is running at all.
 fn forgetting_ends(phase: &Phase, busy: bool, aimed: Option<PeerId>, peer: PeerId) -> bool {
     match phase {
-        Phase::Connected { peers, .. } => peers.iter().any(|v| v.id == peer),
+        Phase::Connected { peer: p, .. } => p.id == peer,
         p => ends_attempt(p) && busy && aimed.is_none_or(|t| t == peer),
     }
 }
@@ -432,7 +422,7 @@ fn spawn_session<P: Platform + Clone + Sync>(
             shared.set(
                 generation,
                 Phase::Error("Something went wrong inside Overdesk. Please connect again.".into()),
-                Some(Vec::new()),
+                None,
             );
         }
     })
@@ -448,21 +438,19 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::atomic::Ordering;
 
-    use super::model::{DeviceKind, PeerView};
+    use super::model::PeerView;
 
     const ME: PeerId = PeerId([1; 16]);
     const OTHER: PeerId = PeerId([2; 16]);
 
     fn connected_to(id: PeerId) -> Phase {
         Phase::Connected {
-            peers: vec![PeerView {
+            peer: PeerView {
                 id,
                 name: "peer".into(),
                 os: Os::Linux,
                 features: 0,
-                kind: DeviceKind::Computer,
-                label: None,
-            }],
+            },
             mode: Mode::Local,
         }
     }
@@ -532,7 +520,7 @@ mod tests {
         assert_eq!(rx.borrow().phase, Phase::Error("first".into()));
         let new = shared.begin(Phase::Idle);
         assert_ne!(old, new);
-        shared.set(old, Phase::Error("stale".into()), Some(Vec::new()));
+        shared.set(old, Phase::Error("stale".into()), None);
         assert_eq!(
             rx.borrow().phase,
             Phase::Idle,
@@ -572,7 +560,6 @@ mod tests {
     fn backing_off(name: &str, phase: Phase) -> (Supervisor<Silent>, watch::Receiver<AppState>) {
         let (shared, rx) = shared(name);
         let peer = NearbyDevice {
-            kind: DeviceKind::Computer,
             name: "peer".into(),
             os: Os::Linux,
             address: "127.0.0.1:9".parse().unwrap(),

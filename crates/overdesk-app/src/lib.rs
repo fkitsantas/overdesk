@@ -23,7 +23,6 @@ mod view;
 use ext::Request;
 use form::{Activation, AddressForm};
 use sys::{open_settings, permissions, relaunch, start};
-use view::PIN_DIGITS;
 
 use std::any::Any;
 use std::future::Future;
@@ -308,8 +307,6 @@ struct App {
     /// Whether the user has answered the pairing code and is waiting for the peer.
     /// Reset whenever the phase leaves [`Phase::Pairing`].
     answered: bool,
-    /// The PIN being typed while a remote device shows one ([`Phase::EnterPin`]).
-    pin: String,
     /// Whether the "Paired devices" section is expanded.
     show_paired: bool,
     /// The paired device whose Forget is waiting for the user's confirmation.
@@ -390,8 +387,6 @@ enum Message {
     Minimized(bool),
     /// The address field changed.
     Address(String),
-    /// The PIN field changed.
-    Pin(String),
     /// The user picked which side the other device is on.
     Side(Side),
     /// The user asked to connect to the typed address.
@@ -432,7 +427,6 @@ impl App {
             epoch: Instant::now(),
             visible: !background(),
             answered: false,
-            pin: String::new(),
             show_paired: false,
             confirm_forget: None,
             focused: false,
@@ -591,18 +585,15 @@ impl App {
                         address,
                         side,
                         expect: None, // a typed address has no earlier identity to hold it to
-                        nearby: None,
                     });
                 } else if !self.form.address.trim().is_empty() {
-                    // Not an address of the open controller: the extension may read it, else the controller decides.
+                    // Not an address this app reads: only an extension may.
                     let text = self.form.address.trim().to_owned();
-                    if !self.ext_ui().is_some_and(|ui| ui.connect_text(&text, side)) {
-                        self.send(Command::ConnectText { text, side });
+                    if let Some(ui) = self.ext_ui() {
+                        ui.connect_text(&text, side);
                     }
                 }
             }
-            // Digits only, as many as a PIN has.
-            Message::Pin(p) => self.pin = p.chars().filter(char::is_ascii_digit).take(PIN_DIGITS).collect(),
             Message::Ext(m) => {
                 if let (Some(ui), Some(host)) = (self.ext_ui(), &self.host) {
                     let any: &dyn Any = &*m;
@@ -668,10 +659,8 @@ impl App {
     /// Remembers a connected Mac that reports a pointing device, so its gesture choices stay
     /// listed after it leaves.
     fn remember_gesture_mac(&mut self, phase: &Phase) {
-        let Phase::Connected { peers, .. } = phase else { return };
-        let mac = peers
-            .iter()
-            .find(|p| overdeskd::gestures::reports_pointing(p.os, p.features));
+        let Phase::Connected { peer, .. } = phase else { return };
+        let mac = Some(peer).filter(|p| overdeskd::gestures::reports_pointing(p.os, p.features));
         if let Some(mac) = mac.filter(|m| self.gestures.seen.as_deref() != Some(m.name.as_str())) {
             self.gestures.seen = Some(mac.name.clone());
             self.save_gestures();
@@ -689,9 +678,6 @@ impl App {
     fn drop_stale(&mut self, phase: &Phase, paired: &[PairedDevice]) {
         if !matches!(phase, Phase::Pairing { .. }) {
             self.answered = false;
-        }
-        if !matches!(phase, Phase::EnterPin { .. }) {
-            self.pin.clear();
         }
         // A device that is gone (forgotten here or by the other side) has nothing left to confirm.
         if self.confirm_forget.is_some_and(|id| !paired.iter().any(|d| d.id == id)) {
@@ -823,7 +809,6 @@ pub use overdeskd::store_dir;
 mod tests {
     use super::*;
     use overdesk_proto::Os;
-    use overdeskd::controller::DeviceKind;
 
     /// A peer id made of one repeated byte.
     fn id_of(n: u8) -> PeerId {
@@ -858,7 +843,6 @@ mod tests {
             paired: vec![overdeskd::controller::PairedDevice {
                 id,
                 name: "PC".into(),
-                kind: DeviceKind::Computer,
                 online: true,
                 os: None,
             }],
@@ -922,14 +906,5 @@ mod tests {
         assert!(!app.visible);
         let _ = app.apply(Message::Focus(true));
         assert!(app.visible);
-    }
-
-    #[test]
-    fn the_pin_field_takes_only_digits_and_no_more_than_a_pin_has() {
-        let mut app = App::boot().0;
-        let _ = app.apply(Message::Pin("12a3-45 6789".into()));
-        assert_eq!(app.pin, "1234");
-        let _ = app.apply(Message::Pin(String::new()));
-        assert_eq!(app.pin, "");
     }
 }

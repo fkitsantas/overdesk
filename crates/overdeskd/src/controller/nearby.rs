@@ -10,7 +10,7 @@ use overdesk_proto::log::{self, short_id};
 use overdesk_proto::{Os, PeerId};
 use tokio::time::Instant;
 
-use super::model::{DeviceKind, NearbyDevice, PairedDevice};
+use super::model::{NearbyDevice, PairedDevice};
 use super::persist::clean_name;
 
 /// How many devices that are not paired are remembered from the network at once.
@@ -28,7 +28,7 @@ pub fn auto_target(
 ) -> Option<NearbyDevice> {
     nearby
         .iter()
-        .filter(|d| d.kind == DeviceKind::Computer && d.paired && d.id > me && !left.contains(&d.id))
+        .filter(|d| d.paired && d.id > me && !left.contains(&d.id))
         .filter(|d| retry_after.get(&d.id).is_none_or(|t| now >= *t))
         .min_by_key(|d| d.id)
         .cloned()
@@ -94,7 +94,6 @@ pub fn nearby_list(found: &BTreeMap<PeerId, Nearby>, pins: &BTreeSet<Fingerprint
     let mut list: Vec<_> = found
         .values()
         .map(|n| NearbyDevice {
-            kind: DeviceKind::Computer,
             name: n.name.clone(),
             os: n.os,
             address: n.address,
@@ -136,7 +135,6 @@ pub fn paired_list(
         .map(|id| PairedDevice {
             id,
             name: names.get(&id).cloned().unwrap_or_else(|| id.to_hex()[..8].to_owned()),
-            kind: DeviceKind::Computer,
             online: nearby.iter().any(|d| d.id == id),
             os: oses
                 .get(&id)
@@ -196,7 +194,6 @@ mod tests {
     /// A nearby device with a one-byte id.
     fn dev(n: u8, paired: bool) -> NearbyDevice {
         NearbyDevice {
-            kind: DeviceKind::Computer,
             name: format!("D{n}"),
             os: Os::Windows,
             address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 24801),
@@ -245,20 +242,6 @@ mod tests {
         assert_eq!(t.map(|d| d.id), Some(PeerId([7; 16])));
         // The higher side never dials.
         assert!(auto_target(PeerId([9; 16]), &nearby, &none, &left, now).is_none());
-    }
-
-    #[test]
-    fn a_remote_device_is_never_dialed_automatically() {
-        let mut remote = dev(7, true);
-        remote.kind = DeviceKind::Remote { locked: false };
-        let t = auto_target(
-            PeerId([3; 16]),
-            &[remote],
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            Instant::now(),
-        );
-        assert!(t.is_none());
     }
 
     #[test]

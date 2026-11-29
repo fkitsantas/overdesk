@@ -14,7 +14,7 @@ use overdesk_net::store::Store;
 use overdesk_net::transport::{Identity, Node};
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
-use overdeskd::controller::{AppState, Command, Config, DeviceKind, PeerView, Phase, spawn};
+use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, spawn};
 use overdeskd::testing::Silent;
 use overdeskd::{Clipboard, DaemonError, Platform, Side};
 use tokio::sync::watch;
@@ -70,7 +70,6 @@ async fn pair_connect_and_lose_a_peer() {
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     let pa = wait(&mut a, "A pairing code", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -87,22 +86,23 @@ async fn pair_connect_and_lose_a_peer() {
     assert_eq!(
         sa.phase,
         Phase::Connected {
-            peers: vec![PeerView {
-                id: sa.desk.iter().find(|d| !d.me).unwrap().id,
+            peer: PeerView {
+                id: id_of("pc"),
                 name: "pc".into(),
                 os: Os::Windows,
                 features: overdeskd::native::input_features(), // both peers announce what this host has
-                kind: DeviceKind::Computer,
-                label: None,
-            }],
+            },
             mode: Mode::Local
         }
     );
-    assert!(matches!(sb.phase, Phase::Connected { ref peers, .. } if peers[0].name == "mac"));
-    let names: Vec<_> = sa.desk.iter().map(|s| (s.name.as_str(), s.me, s.x)).collect();
+    assert!(matches!(sb.phase, Phase::Connected { ref peer, .. } if peer.name == "mac"));
+    let desk = sa.desk.as_ref().unwrap();
     assert_eq!(
-        names,
-        vec![("mac", true, 0), ("pc", false, 1440)],
+        [
+            (desk.me.name.as_str(), desk.me.x),
+            (desk.peer.name.as_str(), desk.peer.x)
+        ],
+        [("mac", 0), ("pc", 1440)],
         "Desk uses device names, PC on the right"
     );
 
@@ -112,10 +112,7 @@ async fn pair_connect_and_lose_a_peer() {
     let sides = std::fs::read_to_string(dir.join("sides.txt")).unwrap();
     assert!(sides.trim_end().ends_with(" right"), "saved side: {sides:?}");
 
-    // Naming the connected peer ends the session like Disconnect; naming a stranger does nothing.
-    let peer = sa.desk.iter().find(|d| !d.me).unwrap().id;
-    a_cmd.send(Command::DisconnectPeer(PeerId([9; 16]))).unwrap();
-    a_cmd.send(Command::DisconnectPeer(peer)).unwrap();
+    a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
     wait(&mut b, "B lost", |p| matches!(p, Phase::Lost { peer } if peer == "mac")).await;
 }
@@ -131,7 +128,6 @@ async fn android_tv_needs_pro() {
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -153,7 +149,6 @@ async fn declined_pairing_returns_to_idle_with_a_reason() {
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -175,7 +170,6 @@ async fn unknown_device_cannot_prompt_unless_pairing_is_open() {
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A refused", |p| matches!(p, Phase::Error(_))).await;
@@ -192,7 +186,6 @@ async fn repeated_failed_pairings_back_off_even_with_the_window_open() {
         address: b_addr,
         side: Side::Right,
         expect: None,
-        nearby: None,
     };
     for _ in 0..3 {
         a_cmd.send(dial()).unwrap();
@@ -246,7 +239,6 @@ async fn connect_pair(
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     wait(a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -275,7 +267,6 @@ async fn expecting_a_different_device_errors_and_never_pairs() {
             address: b_addr,
             side: Side::Right,
             expect: Some(PeerId([7; 16])),
-            nearby: None,
         })
         .unwrap();
     let got = wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
@@ -300,7 +291,6 @@ async fn expecting_the_pinned_device_reconnects() {
             address: b.borrow().address.unwrap(),
             side: Side::Right,
             expect: Some(id_of("rec-b")),
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
@@ -344,7 +334,6 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
             address: addr,
             side: Side::Right,
             expect: Some(id_of("fd-b")),
-            nearby: None,
         })
         .unwrap();
     a_cmd.send(Command::Forget(id_of("fd-b"))).unwrap();
@@ -371,7 +360,6 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
             address: addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     for _ in 0..40 {
@@ -461,7 +449,6 @@ async fn connect_while_connected_leaves_the_session_alone() {
             address: addr,
             side: Side::Left,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     // The live session's screen must survive a stray Connect.
@@ -536,7 +523,6 @@ async fn a_panicking_session_shows_an_error_and_hands_input_back() {
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. })).await;
@@ -558,7 +544,6 @@ async fn an_answer_to_an_old_code_is_ignored() {
             address: b_addr,
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     let Phase::Pairing { code, .. } = wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. }))
@@ -595,7 +580,6 @@ async fn dismissing_an_error_does_not_switch_off_reconnecting() {
             address: "127.0.0.1:9".parse().unwrap(),
             side: Side::Right,
             expect: None,
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
@@ -613,10 +597,7 @@ async fn a_paired_device_that_is_not_nearby_is_listed_and_can_be_forgotten() {
     let (cmd, a) = spawn(cfg, Silent).await.unwrap();
     let listed = a.borrow().paired.clone();
     assert_eq!(listed.len(), 1);
-    assert_eq!(
-        (listed[0].id, listed[0].kind, listed[0].online),
-        (id, DeviceKind::Computer, false)
-    );
+    assert_eq!((listed[0].id, listed[0].online), (id, false));
     assert_eq!(listed[0].name.len(), 8, "named by the start of its id until heard");
     drop(cmd);
     // A saved name (control characters stripped on the way in) names it at the next start.
@@ -688,7 +669,7 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
         .unwrap();
     let (b_cmd, mut b) = spawn(config("rs-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
-    let mine = |s: &AppState| s.desk.iter().find(|d| d.me).map(|d| d.w);
+    let mine = |s: &AppState| s.desk.as_ref().map(|d| d.me.w);
     assert_eq!(mine(&a.borrow()), Some(1440), "not the 1 pixel it started with");
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
@@ -699,17 +680,12 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
             address: b.borrow().address.unwrap(),
             side: Side::Right,
             expect: Some(id_of("rs-b")),
-            nearby: None,
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
     assert_eq!(mine(&a.borrow()), Some(1000));
     let wb = wait(&mut b, "B reconnected", |p| matches!(p, Phase::Connected { .. })).await;
-    assert_eq!(
-        wb.desk.iter().find(|d| !d.me).map(|d| d.w),
-        Some(1000),
-        "B sees the new size"
-    );
+    assert_eq!(wb.desk.as_ref().map(|d| d.peer.w), Some(1000), "B sees the new size");
 }
 
 #[tokio::test]

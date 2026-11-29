@@ -91,13 +91,7 @@ impl App {
     /// file manager, and reports back as [`Message::Diagnosed`].
     fn diagnose(&self, report: bool) -> Task<Message> {
         let (state, links) = match &self.screen {
-            Screen::Running { state, .. } => (
-                Some(state),
-                match &state.phase {
-                    Phase::Connected { peers, .. } => peers.len(),
-                    _ => 0,
-                },
-            ),
+            Screen::Running { state, .. } => (Some(state), usize::from(matches!(state.phase, Phase::Connected { .. }))),
             _ => (None, 0),
         };
         let edition = self.edition_report(links);
@@ -347,23 +341,13 @@ mod tests {
     }
 
     #[test]
-    fn typed_text_the_app_cannot_read_goes_to_the_screens_first_and_to_the_controller_if_they_pass() {
-        let side = overdeskd::Side::Right;
-        for (reads, sent) in [(true, false), (false, true)] {
-            let screens = Arc::new(Screens {
-                reads,
-                ..Screens::default()
-            });
-            let (mut app, mut rx) = app_with(&screens);
-            app.form.address = " [fe80::1] ".into();
-            let _ = app.apply(Message::Connect);
-            assert_eq!(*screens.seen.lock().unwrap(), ["text:[fe80::1]"]);
-            let expected = Command::ConnectText {
-                text: "[fe80::1]".into(),
-                side,
-            };
-            assert_eq!(rx.try_recv().ok(), sent.then_some(expected));
-        }
+    fn typed_text_the_app_cannot_read_goes_to_the_screens_only() {
+        let screens = Arc::new(Screens::default());
+        let (mut app, mut rx) = app_with(&screens);
+        app.form.address = " [fe80::1] ".into();
+        let _ = app.apply(Message::Connect);
+        assert_eq!(*screens.seen.lock().unwrap(), ["text:[fe80::1]"]);
+        assert!(rx.try_recv().is_err(), "the controller is never asked to read it");
         // An address the app reads is never offered to them.
         let screens = Arc::new(Screens::default());
         let (mut app, mut rx) = app_with(&screens);

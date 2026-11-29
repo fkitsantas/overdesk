@@ -46,7 +46,7 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
     // A paired device's OS: live while connected, else as saved from its last session or announced.
     let os_of = |id| {
         let live = match &state.phase {
-            Phase::Connected { peers, .. } => peers.iter().find(|p| p.id == id).map(|p| p.os),
+            Phase::Connected { peer, .. } if peer.id == id => Some(peer.os),
             _ => None,
         };
         live.or_else(|| state.paired.iter().find(|p| p.id == id).and_then(|p| p.os))
@@ -56,8 +56,7 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
         Phase::Idle => "idle".to_owned(),
         Phase::Connecting { .. } => "connecting".into(),
         Phase::Pairing { .. } => "pairing".into(),
-        Phase::EnterPin { .. } => "waiting for a PIN".into(),
-        Phase::Connected { peers, mode } => format!("connected to {} (cursor: {mode:?})", peers.len()),
+        Phase::Connected { mode, .. } => format!("connected (cursor: {mode:?})"),
         Phase::Lost { .. } => "lost the connection".into(),
         Phase::Error(_) => "error".into(), // the text may carry an address or a path
     };
@@ -84,20 +83,13 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
             .filter(|n| !n.paired)
             .map(|n| format!("nearby: {} {}", log::short_id(&n.id), n.os.id())),
     );
-    lines.extend(state.desk.iter().map(|s| {
-        format!(
-            "screen: {} {}x{} at {},{}",
-            if s.me {
-                "this computer".into()
-            } else {
-                log::short_id(&s.id)
-            },
-            s.w,
-            s.h,
-            s.x,
-            s.y
-        )
-    }));
+    lines.extend(
+        state
+            .desk
+            .iter()
+            .flat_map(|d| [("this computer", &d.me), ("peer", &d.peer)])
+            .map(|(who, s)| format!("screen: {who} {}x{} at {},{}", s.w, s.h, s.x, s.y)),
+    );
     let peers = state
         .paired
         .iter()
@@ -341,7 +333,7 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
 mod tests {
     use super::*;
     use overdesk_proto::{Os, PeerId};
-    use overdeskd::controller::{DeviceKind, NearbyDevice, PairedDevice};
+    use overdeskd::controller::{NearbyDevice, PairedDevice};
 
     fn report(lines: &[&str]) -> EditionReport {
         EditionReport {
@@ -490,12 +482,10 @@ mod tests {
             paired: vec![PairedDevice {
                 id,
                 name: "Ada's private laptop".into(),
-                kind: DeviceKind::Computer,
                 online: true,
                 os: Some(Os::Windows),
             }],
             nearby: vec![NearbyDevice {
-                kind: DeviceKind::Computer,
                 name: "Ada's private laptop".into(),
                 os: Os::Windows,
                 address: "10.0.0.2:24801".parse().unwrap(),
@@ -514,7 +504,6 @@ mod tests {
             paired: vec![PairedDevice {
                 id,
                 name: "Ada's private laptop".into(),
-                kind: DeviceKind::Computer,
                 online: false,
                 os: Some(Os::Linux),
             }],
@@ -527,13 +516,6 @@ mod tests {
         for secret in ["123456", "Ada"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
-        let pin = AppState {
-            phase: Phase::EnterPin {
-                name: "Living room TV".into(),
-            },
-            ..state
-        };
-        assert!(!facts(Some(&pin), report(&[])).lines.join("\n").contains("TV"));
         // No address, nor free text, whatever the phase.
         assert!(!text.contains("10.0.0.2"), "{text}");
         for phase in [

@@ -43,8 +43,8 @@ message.
 Layout, peers and settings live on **every** peer as one versioned document:
 
 - An edit bumps the version and broadcasts on the control lane. The open core never edits it
-  after a session starts: the dialer authors the two-screen Desk once. Rearranging screens,
-  by dragging on the Desk map, is a Pro feature (`AppState::can_arrange`).
+  after a session starts: the dialer authors the two-screen Desk once, and the map shows exactly
+  those two screens.
 - Peers keep the highest `(version, author)`.
 - There is no master configuration file.
 

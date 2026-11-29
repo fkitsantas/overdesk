@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use overdesk_core::engine::Mode;
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::Fingerprint;
 use overdesk_net::session::Me;
@@ -17,7 +16,7 @@ use overdesk_proto::{Os, PeerId};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
-use super::model::{AppState, Phase, ScreenView};
+use super::model::{AppState, DeskPair, Phase};
 use super::nearby::{apply_capped, nearby_list, paired_list, remember_names};
 use super::persist::{forget_name, forget_os, learn_name, learn_os, save_names};
 use super::trust::{PairingWindow, PinBook};
@@ -183,50 +182,29 @@ impl<P> Shared<P> {
         });
     }
 
-    /// Publishes a new phase and, if given, a new Desk view, unless `generation` is stale.
-    pub(super) fn set(&self, generation: u64, phase: Phase, desk: Option<Vec<ScreenView>>) {
+    /// Publishes a new phase and Desk, unless `generation` is stale.
+    pub(super) fn set(&self, generation: u64, phase: Phase, desk: Option<DeskPair>) {
         self.state.send_if_modified(|s| {
             // Checked under the state lock, so it is atomic with `begin`.
             if self.generation.load(Ordering::SeqCst) != generation {
                 return false;
             }
-            let mut changed = s.phase != phase;
-            s.phase = phase;
-            if let Some(d) = desk {
-                changed |= s.desk != d;
-                s.desk = d;
-            }
-            let at = focus(&s.phase, &s.desk);
-            changed |= s.focus != at;
-            s.focus = at;
+            let changed = s.phase != phase || s.desk != desk;
+            (s.phase, s.desk) = (phase, desk);
             changed
         });
     }
 
-    /// Invalidates every running session, publishes `phase` with an empty Desk, and
+    /// Invalidates every running session, publishes `phase` with no Desk, and
     /// returns the new generation for the session (if any) that follows.
     pub(super) fn begin(&self, phase: Phase) -> u64 {
         let mut generation = 0;
         self.state.send_if_modified(|s| {
             generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let changed = s.phase != phase || !s.desk.is_empty() || s.focus.is_some();
-            s.phase = phase;
-            s.desk = Vec::new();
-            s.focus = None;
+            let changed = s.phase != phase || s.desk.is_some();
+            (s.phase, s.desk) = (phase, None);
             changed
         });
         generation
-    }
-}
-
-/// Which device's screen has the cursor: the peer being driven, else this device's own
-/// (it is local or is being driven). `None` unless connected.
-pub(super) fn focus(phase: &Phase, desk: &[ScreenView]) -> Option<PeerId> {
-    match phase {
-        Phase::Connected {
-            mode: Mode::Driving(p), ..
-        } => Some(*p),
-        Phase::Connected { .. } => desk.iter().find(|d| d.me).map(|d| d.id),
-        _ => None,
     }
 }

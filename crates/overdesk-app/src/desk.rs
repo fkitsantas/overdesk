@@ -2,74 +2,51 @@
 //! The Desk map: real screens to scale, joined by the brand ribbon. The screen with the
 //! cursor glows teal; while crossing, light flows along the ribbon toward it.
 
-use iced::Event;
-use iced::mouse::{self, Cursor};
+use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke, Text, gradient::Linear};
 use iced::{Point, Rectangle, Renderer, Size, Theme, alignment};
-use overdesk_proto::PeerId;
 use overdeskd::Mode;
-use overdeskd::controller::{Command, DeviceKind, Placement, ScreenView};
+use overdeskd::controller::{DeskPair, ScreenView};
 
 use crate::Message;
 
 use crate::style::{INDIGO, INK, TEAL, VIOLET, alpha, hairline, ink, is_dark, muted};
 
-/// The Desk map widget: draws the shared Desk's screens, scaled to fit, on a canvas.
+/// The Desk map widget: draws the two screens of a session, scaled to fit, on a canvas.
 pub struct DeskMap<'a> {
-    /// The screens to draw, in Desk coordinates.
-    pub screens: &'a [ScreenView],
-    /// The device whose screen has the cursor, which decides the teal screen.
-    pub focus: Option<PeerId>,
-    /// Where the cursor is, which decides the ribbon's flow.
+    /// The screens to draw, in Desk coordinates; nothing when `None`.
+    pub desk: Option<&'a DeskPair>,
+    /// Where the cursor is, which decides the teal screen and the ribbon's flow.
     pub mode: Mode,
     /// 0.0..1.0, advanced by animation frames while the cursor is away.
     pub phase: f32,
-    /// Whether screens may be dragged to rearrange the Desk.
-    pub can_arrange: bool,
 }
 
-/// A screen being dragged: whose it is, and where the cursor is on the canvas.
-#[derive(Debug, Clone, Copy)]
-pub struct Drag {
-    /// The dragged screen's device.
-    peer: PeerId,
-    /// Where the press happened, relative to the canvas.
-    from: Point,
-    /// The cursor, relative to the canvas.
-    at: Point,
-}
-
-/// What a drawing was made from (the screens, focus, darkness and size) and what was worked
-/// out from it, so the layout and the ribbons are computed again only when an input changes.
-struct Drawn {
-    /// The screens drawn.
-    screens: Vec<ScreenView>,
-    /// The focused device.
-    focus: Option<PeerId>,
-    /// Whether the theme was dark.
-    dark: bool,
-    /// The canvas size.
-    size: Size,
-    /// Each screen's rectangle on the canvas, in the order of `screens`.
-    rects: Vec<Rectangle>,
-    /// The ribbons joining touching screens.
-    ribbons: Vec<Ribbon>,
-}
-
-/// What the map keeps between frames: a drag in progress, and the drawn screens and ribbons
-/// with the inputs they were drawn from.
+/// What the map keeps between frames: the drawn screens and ribbon with the inputs they were drawn from.
 #[derive(Default)]
 pub struct DeskState {
-    /// The screen being dragged, if any.
-    drag: Option<Drag>,
-    /// The drawn screens and ribbons; redrawn when [`DeskState::key`] changes or the size does.
+    /// The drawn screens and ribbon; redrawn when [`DeskState::key`] changes or the size does.
     cache: canvas::Cache,
     /// What the cache was drawn from, with the layout worked out from it.
     key: std::cell::RefCell<Option<Drawn>>,
 }
 
-/// How far the cursor must travel before a press counts as a drag, not a click.
-const DRAG_SLOP: f32 = 4.0;
+/// What a drawing was made from (the screens, whether this device has the cursor, darkness and size)
+/// and what was worked out from it, so the layout and the ribbon are computed again only when an input changes.
+struct Drawn {
+    /// The screens drawn.
+    desk: DeskPair,
+    /// Whether this device's screen had the cursor.
+    on_me: bool,
+    /// Whether the theme was dark.
+    dark: bool,
+    /// The canvas size.
+    size: Size,
+    /// This device's rectangle on the canvas, then the peer's.
+    rects: [Rectangle; 2],
+    /// The ribbon joining them, if they touch side by side.
+    ribbon: Option<Ribbon>,
+}
 
 /// The space between neighbouring screens, in pixels.
 const GAP: f32 = 24.0;
@@ -79,76 +56,6 @@ const PAD: f32 = 20.0;
 impl Program<Message> for DeskMap<'_> {
     type State = DeskState;
 
-    fn update(
-        &self,
-        state: &mut DeskState,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        let state = &mut state.drag;
-        if !self.can_arrange {
-            *state = None; // arranging was switched off mid-drag
-            return None;
-        }
-        // A drag cannot survive losing the window: its release would never arrive.
-        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
-            *state = None;
-            return Some(canvas::Action::request_redraw());
-        }
-        let Event::Mouse(event) = event else { return None };
-        match event {
-            mouse::Event::CursorLeft => {
-                *state = None;
-                Some(canvas::Action::request_redraw())
-            }
-            mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                // A press starts afresh, whatever an earlier drag left behind.
-                *state = None;
-                let at = cursor.position_in(bounds)?;
-                let rects = layout(self.screens, bounds.width, bounds.height)?;
-                let hit = rects.iter().zip(self.screens).find(|(r, _)| r.contains(at))?.1;
-                // The anchor is this device's screen; it never moves.
-                if !hit.me {
-                    *state = Some(Drag {
-                        peer: hit.id,
-                        from: at,
-                        at,
-                    });
-                }
-                Some(canvas::Action::request_redraw().and_capture())
-            }
-            mouse::Event::CursorMoved { .. } if state.is_some() => {
-                // Off the canvas the last position stands, so the ghost stays put.
-                if let (Some(d), Some(at)) = (state.as_mut(), cursor.position_in(bounds)) {
-                    d.at = at;
-                }
-                Some(canvas::Action::request_redraw())
-            }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                let d = state.take()?;
-                // A release off the map cancels; a click without a drag, or a screen that
-                // left meanwhile, moves nothing.
-                let at = cursor.position_in(bounds)?;
-                if at.distance(d.from) < DRAG_SLOP || !self.screens.iter().any(|s| s.id == d.peer) {
-                    return Some(canvas::Action::request_redraw());
-                }
-                let rects = layout(self.screens, bounds.width, bounds.height)?;
-                let (anchor, rect) = self.screens.iter().zip(&rects).find(|(s, _)| s.me)?;
-                let side = placement_for(*rect, at);
-                Some(
-                    canvas::Action::publish(Message::Send(Command::Place {
-                        peer: d.peer,
-                        anchor: anchor.id,
-                        side,
-                    }))
-                    .and_capture(),
-                )
-            }
-            _ => None,
-        }
-    }
-
     fn draw(
         &self,
         state: &DeskState,
@@ -157,40 +64,40 @@ impl Program<Message> for DeskMap<'_> {
         bounds: Rectangle,
         _: Cursor,
     ) -> Vec<Geometry> {
+        let Some(desk) = self.desk else { return Vec::new() };
         let dark = is_dark(theme);
-        // The screens and ribbons change only with the Desk, the focus, the theme or the size:
-        // neither they nor their layout are redone 30 times a second for the light that flows along them.
+        let on_me = !matches!(self.mode, Mode::Driving(_));
+        // The screens and ribbon change only with the Desk, the cursor, the theme or the size: neither
+        // they nor their layout are redone 30 times a second for the light that flows along them.
         let mut memo = state.key.borrow_mut();
         let size = bounds.size();
         if !memo
             .as_ref()
-            .is_some_and(|m| m.screens == self.screens && m.focus == self.focus && m.dark == dark && m.size == size)
+            .is_some_and(|m| m.desk == *desk && m.on_me == on_me && m.dark == dark && m.size == size)
         {
-            // An empty or degenerate Desk has nothing to scale; draw nothing rather than divide by zero.
-            let Some(rects) = layout(self.screens, bounds.width, bounds.height) else {
+            // A degenerate Desk has nothing to scale; draw nothing rather than divide by zero.
+            let Some(rects) = layout(desk, bounds.width, bounds.height) else {
                 *memo = None;
                 return Vec::new();
             };
-            let pairs: Vec<(Rectangle, &ScreenView)> = rects.iter().copied().zip(self.screens).collect();
-            let ribbons = ribbons(&pairs);
+            let ribbon = ribbon(rects, desk);
             state.cache.clear();
             *memo = Some(Drawn {
-                screens: self.screens.to_vec(),
-                focus: self.focus,
+                desk: desk.clone(),
+                on_me,
                 dark,
                 size,
                 rects,
-                ribbons,
+                ribbon,
             });
         }
-        let Some(Drawn { rects, ribbons, .. }) = memo.as_ref() else {
+        let Some(Drawn { rects, ribbon, .. }) = memo.as_ref() else {
             return Vec::new();
         };
         let fixed = state.cache.draw(renderer, bounds.size(), |frame| {
-            for (r, s) in rects.iter().zip(self.screens) {
-                draw_screen(frame, theme, *r, s, self.focus == Some(s.id));
-            }
-            for ribbon in ribbons {
+            draw_screen(frame, theme, rects[0], &desk.me, on_me, true);
+            draw_screen(frame, theme, rects[1], &desk.peer, !on_me, false);
+            if let Some(ribbon) = ribbon {
                 frame.stroke(
                     &ribbon.path,
                     Stroke {
@@ -208,51 +115,34 @@ impl Program<Message> for DeskMap<'_> {
             }
         });
         let mut frame = Frame::new(renderer, bounds.size());
-        // Light flows toward whichever screen has the cursor, on the ribbons that reach it.
-        if self.mode != Mode::Local {
-            for ribbon in ribbons {
-                let Some(dir) = ribbon.toward(self.focus) else { continue };
-                frame.stroke(
-                    &ribbon.path,
-                    Stroke {
-                        style: canvas::Style::Solid(alpha(iced::Color::WHITE, 0.9)),
-                        width: 2.5,
-                        line_cap: canvas::LineCap::Round,
-                        line_dash: canvas::LineDash {
-                            segments: &[6.0, 14.0],
-                            // Shifting the dash offset each frame makes the light travel; the sign sets its direction.
-                            offset: (-dir * self.phase * 20.0).rem_euclid(20.0) as usize,
-                        },
-                        ..Stroke::default()
-                    },
-                );
-            }
-        }
-        if let Some(d) = &state.drag
-            && let Some((r, _)) = rects.iter().zip(self.screens).find(|(_, s)| s.id == d.peer)
+        // Light flows toward whichever screen has the cursor.
+        if self.mode != Mode::Local
+            && let Some(ribbon) = ribbon
         {
-            let ghost = Path::rounded_rectangle(
-                Point::new(d.at.x - r.width / 2.0, d.at.y - r.height / 2.0),
-                r.size(),
-                12.0.into(),
+            // The ribbon runs from the left-hand screen to the right-hand one.
+            let toward_right = (rects[1].x > rects[0].x) == !on_me;
+            let dir = if toward_right { 1.0 } else { -1.0 };
+            frame.stroke(
+                &ribbon.path,
+                Stroke {
+                    style: canvas::Style::Solid(alpha(iced::Color::WHITE, 0.9)),
+                    width: 2.5,
+                    line_cap: canvas::LineCap::Round,
+                    line_dash: canvas::LineDash {
+                        segments: &[6.0, 14.0],
+                        // Shifting the dash offset each frame makes the light travel; the sign sets its direction.
+                        offset: (-dir * self.phase * 20.0).rem_euclid(20.0) as usize,
+                    },
+                    ..Stroke::default()
+                },
             );
-            frame.fill(&ghost, alpha(TEAL, 0.25));
-            frame.stroke(&ghost, Stroke::default().with_color(TEAL).with_width(2.0));
         }
         vec![fixed, frame.into_geometry()]
     }
-
-    fn mouse_interaction(&self, state: &DeskState, _: Rectangle, _: Cursor) -> mouse::Interaction {
-        if state.drag.is_some() {
-            mouse::Interaction::Grabbing
-        } else {
-            mouse::Interaction::default()
-        }
-    }
 }
 
-/// One screen: depth, bezel, glow when it has the cursor, face and its labels.
-fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool) {
+/// One screen: depth, bezel, glow when it has the cursor, face and its labels; `mine` is this device's.
+fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
     let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
     // Depth: a soft shadow below, then a slightly larger bezel behind the face.
     for i in 0..4 {
@@ -295,12 +185,12 @@ fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, o
             .with_color(if on { TEAL } else { hairline(theme) })
             .with_width(if on { 2.0 } else { 1.0 }),
     );
-    draw_labels(frame, theme, r, s);
+    draw_labels(frame, theme, r, s, mine);
 }
 
-/// The name, size and (for a television) glyph of a screen. Labels shrink, shorten or drop so
+/// The name and size of a screen. Labels shrink, shorten or drop so
 /// they always stay inside their screen.
-fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView) {
+fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, mine: bool) {
     let pad = (r.width * 0.08).clamp(6.0, 14.0);
     let room = r.width - 2.0 * pad;
     let name_size = if r.height >= 44.0 { 14.0 } else { 11.0 };
@@ -308,8 +198,7 @@ fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView) {
         weight: iced::font::Weight::Semibold,
         ..iced::Font::with_name("Inter")
     };
-    // A screen whose device is away is dimmed.
-    let colour = if s.online { ink(theme) } else { muted(theme) };
+    let colour = ink(theme);
     if r.height >= name_size + 2.0 * 6.0 {
         frame.fill_text(Text {
             content: fit(&s.name, room, name_size, name_font),
@@ -321,27 +210,9 @@ fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView) {
             ..Text::default()
         });
     }
-    // A television gets a small TV glyph in its corner.
-    if matches!(s.kind, DeviceKind::Remote { .. }) && r.height >= 58.0 && room >= 80.0 {
-        let tv = Rectangle::new(
-            Point::new(r.x + r.width - pad - 22.0, r.y + pad.min(14.0)),
-            Size::new(22.0, 15.0),
-        );
-        frame.stroke(
-            &Path::rounded_rectangle(tv.position(), tv.size(), 3.0.into()),
-            Stroke::default().with_color(colour).with_width(1.5),
-        );
-        let foot = Path::line(
-            Point::new(tv.x + 5.0, tv.y + tv.height + 3.0),
-            Point::new(tv.x + tv.width - 5.0, tv.y + tv.height + 3.0),
-        );
-        frame.stroke(&foot, Stroke::default().with_color(colour).with_width(1.5));
-    }
     if r.height >= 58.0 {
-        let detail = if s.me {
+        let detail = if mine {
             "This device".to_string()
-        } else if !s.online {
-            "Offline".to_string()
         } else {
             format!("{} × {}", s.w, s.h)
         };
@@ -356,106 +227,52 @@ fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView) {
     }
 }
 
-/// A ribbon across an edge two screens share.
+/// A ribbon across the edge the two screens share.
 struct Ribbon {
-    /// The curve from the first screen to the second.
+    /// The curve from the left-hand screen to the right-hand one.
     path: Path,
     /// Where it starts.
     start: Point,
     /// Where it ends.
     end: Point,
-    /// The screen it starts in: the left-hand or upper one.
-    from: PeerId,
-    /// The screen it ends in: the right-hand or lower one.
-    to: PeerId,
 }
 
-impl Ribbon {
-    /// Which way light flows when `focus` has the cursor: 1 toward `to`, -1 toward `from`,
-    /// `None` for a ribbon that does not reach the focus.
-    fn toward(&self, focus: Option<PeerId>) -> Option<f32> {
-        match focus {
-            Some(f) if f == self.to => Some(1.0),
-            Some(f) if f == self.from => Some(-1.0),
-            _ => None,
-        }
+/// The ribbon between the screens at `rects` (this device's first), if they sit side by side and touch.
+fn ribbon(rects: [Rectangle; 2], desk: &DeskPair) -> Option<Ribbon> {
+    if !touch(&desk.me, &desk.peer) {
+        return None;
     }
+    // Ordered left to right.
+    let [a, b] = if rects[1].x < rects[0].x {
+        [rects[1], rects[0]]
+    } else {
+        rects
+    };
+    // Starts low in the first screen and ends low in the second, clear of the labels: never above
+    // the name and size labels (they end 46 px down), never past the bottom edge.
+    let low = |r: &Rectangle, frac: f32| (r.y + r.height * frac).max(r.y + 56.0).min(r.y + r.height - 8.0);
+    let start = Point::new(a.x + a.width * 0.5, low(&a, 0.82));
+    let end = Point::new(b.x + b.width * 0.5, low(&b, 0.72));
+    let mid = (a.x + a.width + b.x) / 2.0;
+    let path = Path::new(|p| {
+        p.move_to(start);
+        p.bezier_curve_to(Point::new(mid, start.y), Point::new(mid, end.y), end);
+    });
+    Some(Ribbon { path, start, end })
 }
 
-/// A ribbon across every edge two screens share.
-fn ribbons(rects: &[(Rectangle, &ScreenView)]) -> Vec<Ribbon> {
-    let mut out = Vec::new();
-    for (i, (a, sa)) in rects.iter().enumerate() {
-        for (b, sb) in &rects[i + 1..] {
-            if !touch(sa, sb) {
-                continue;
-            }
-            // Ordered left to right, or top to bottom, so `b` is the right-hand or lower screen.
-            let horizontal = sa.x + sa.w as i32 == sb.x || sb.x + sb.w as i32 == sa.x;
-            let ((a, sa), (b, sb)) = if (horizontal && sb.x < sa.x) || (!horizontal && sb.y < sa.y) {
-                ((b, sb), (a, sa))
-            } else {
-                ((a, sa), (b, sb))
-            };
-            // Starts low in the first screen and ends low in the second, clear of the labels.
-            // A stacked pair keeps to the left and right, away from any side-by-side ribbon.
-            let (sx, ex) = if horizontal { (0.5, 0.5) } else { (0.2, 0.8) };
-            // Never above the name and size labels (they end 46 px down), never past the bottom edge.
-            let low = |r: &Rectangle, frac: f32| (r.y + r.height * frac).max(r.y + 56.0).min(r.y + r.height - 8.0);
-            let start = Point::new(a.x + a.width * sx, low(a, 0.82));
-            let end = Point::new(b.x + b.width * ex, low(b, 0.72));
-            let path = Path::new(|p| {
-                p.move_to(start);
-                if horizontal {
-                    let mid = (a.x + a.width + b.x) / 2.0;
-                    p.bezier_curve_to(Point::new(mid, start.y), Point::new(mid, end.y), end);
-                } else {
-                    let mid = (a.y + a.height + b.y) / 2.0;
-                    p.bezier_curve_to(Point::new(start.x, mid), Point::new(end.x, mid), end);
-                }
-            });
-            out.push(Ribbon {
-                path,
-                start,
-                end,
-                from: sa.id,
-                to: sb.id,
-            });
-        }
-    }
-    out
-}
-
-/// Which side of the `anchor` screen a drop at `at` lands on: the axis the drop is furthest along,
-/// measured in half-screens so wide and tall screens both get fair quadrants.
-fn placement_for(anchor: Rectangle, at: Point) -> Placement {
-    let c = anchor.center();
-    let (dx, dy) = (
-        (at.x - c.x) / anchor.width.max(1.0),
-        (at.y - c.y) / anchor.height.max(1.0),
-    );
-    match (dx.abs() >= dy.abs(), dx < 0.0, dy < 0.0) {
-        (true, true, _) => Placement::Left,
-        (true, false, _) => Placement::Right,
-        (false, _, true) => Placement::Above,
-        (false, _, false) => Placement::Below,
-    }
-}
-
-/// Whether two screens share an edge segment in Desk coordinates (corners alone don't count).
+/// Whether two screens sit side by side and share an edge segment in Desk coordinates.
 fn touch(a: &ScreenView, b: &ScreenView) -> bool {
     let (ax, ay, bx, by) = (i64::from(a.x), i64::from(a.y), i64::from(b.x), i64::from(b.y));
     let (aw, ah, bw, bh) = (i64::from(a.w), i64::from(a.h), i64::from(b.w), i64::from(b.h));
-    let overlap = |p: i64, pl: i64, q: i64, ql: i64| p.max(q) < (p + pl).min(q + ql);
-    let side = (ax + aw == bx || bx + bw == ax) && overlap(ay, ah, by, bh);
-    let stacked = (ay + ah == by || by + bh == ay) && overlap(ax, aw, bx, bw);
-    side || stacked
+    (ax + aw == bx || bx + bw == ax) && ay.max(by) < (ay + ah).min(by + bh)
 }
 
-/// Each screen's rectangle on a canvas of the given size, in the order given: the Desk scaled
+/// Each screen's rectangle on a canvas of the given size, this device's first: the Desk scaled
 /// to fit inside the padding, every screen inset by half the gap so neighbours stay `GAP`
 /// apart. `None` when the Desk has no area.
-fn layout(screens: &[ScreenView], width: f32, height: f32) -> Option<Vec<Rectangle>> {
+fn layout(desk: &DeskPair, width: f32, height: f32) -> Option<[Rectangle; 2]> {
+    let screens = [&desk.me, &desk.peer];
     let min_x = screens.iter().map(|s| s.x as f32).fold(f32::INFINITY, f32::min);
     let min_y = screens.iter().map(|s| s.y as f32).fold(f32::INFINITY, f32::min);
     let max_x = screens
@@ -477,20 +294,15 @@ fn layout(screens: &[ScreenView], width: f32, height: f32) -> Option<Vec<Rectang
         .max(0.0);
     let (ox, oy) = ((width - dx * scale) / 2.0, (height - dy * scale) / 2.0);
     let half = GAP / 2.0;
-    Some(
-        screens
-            .iter()
-            .map(|s| {
-                Rectangle::new(
-                    Point::new(
-                        ox + (s.x as f32 - min_x) * scale + half,
-                        oy + (s.y as f32 - min_y) * scale + half,
-                    ),
-                    Size::new((s.w as f32 * scale - GAP).max(0.0), (s.h as f32 * scale - GAP).max(0.0)),
-                )
-            })
-            .collect(),
-    )
+    Some(screens.map(|s| {
+        Rectangle::new(
+            Point::new(
+                ox + (s.x as f32 - min_x) * scale + half,
+                oy + (s.y as f32 - min_y) * scale + half,
+            ),
+            Size::new((s.w as f32 * scale - GAP).max(0.0), (s.h as f32 * scale - GAP).max(0.0)),
+        )
+    }))
 }
 
 /// Width in pixels of `text` on one line in `font` at `size`, as the renderer will lay it out.
@@ -566,81 +378,49 @@ mod tests {
 
     fn screen(x: i32, y: i32, w: u32, h: u32) -> ScreenView {
         ScreenView {
-            id: PeerId([0; 16]),
             name: String::new(),
             x,
             y,
             w,
             h,
-            me: false,
-            online: true,
-            kind: overdeskd::controller::DeviceKind::Computer,
         }
     }
 
-    /// An arrangeable map with no screens, enough to feed `update` events.
-    fn map() -> DeskMap<'static> {
-        DeskMap {
-            screens: &[],
-            focus: None,
-            mode: Mode::Local,
-            phase: 0.0,
-            can_arrange: true,
-        }
+    /// Two screens, this device's first.
+    fn pair(me: ScreenView, peer: ScreenView) -> DeskPair {
+        DeskPair { me, peer }
     }
 
     #[test]
-    fn a_drag_ends_when_the_cursor_leaves_or_the_window_loses_focus() {
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 100.0));
-        let drag = Drag {
-            peer: PeerId([1; 16]),
-            from: Point::ORIGIN,
-            at: Point::ORIGIN,
-        };
-        let events = [
-            Event::Mouse(mouse::Event::CursorLeft),
-            Event::Window(iced::window::Event::Unfocused),
-            // A press that hits nothing still starts afresh.
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        ];
-        for event in events {
-            let mut state = DeskState {
-                drag: Some(drag),
-                ..DeskState::default()
-            };
-            map().update(&mut state, &event, bounds, Cursor::Unavailable);
-            assert!(state.drag.is_none(), "{event:?}");
-        }
-    }
-
-    #[test]
-    fn touching_needs_a_shared_edge_segment() {
+    fn touching_needs_side_by_side_screens_with_a_shared_edge_segment() {
         let a = screen(0, 0, 100, 100);
         assert!(touch(&a, &screen(100, 20, 50, 50)), "right-hand neighbour");
         assert!(touch(&a, &screen(-50, 90, 50, 50)), "left, overlapping by 10");
-        assert!(touch(&a, &screen(10, 100, 50, 50)), "below");
+        assert!(!touch(&a, &screen(10, 100, 50, 50)), "below is not side by side");
         assert!(!touch(&a, &screen(100, 100, 50, 50)), "corner only");
         assert!(!touch(&a, &screen(150, 0, 50, 50)), "a gap apart");
     }
 
     #[test]
     fn inset_keeps_neighbours_a_gap_apart_inside_the_padding() {
-        let screens = [screen(0, 0, 200, 100), screen(200, 0, 200, 100)];
-        let r = layout(&screens, 400.0, 300.0).unwrap();
+        let desk = pair(screen(0, 0, 200, 100), screen(200, 0, 200, 100));
+        let r = layout(&desk, 400.0, 300.0).unwrap();
         assert!((r[1].x - (r[0].x + r[0].width) - GAP).abs() < 0.01);
         assert!(r[0].x >= PAD - 0.01 && r[1].x + r[1].width <= 400.0 - PAD + 0.01);
-        assert!(layout(&[screen(0, 0, 0, 10)], 400.0, 300.0).is_none());
+        assert!(layout(&pair(screen(0, 0, 0, 10), screen(0, 0, 0, 10)), 400.0, 300.0).is_none());
     }
 
     #[test]
-    fn drop_side_follows_the_dominant_axis_from_the_anchor_centre() {
-        let a = Rectangle::new(Point::new(100.0, 100.0), Size::new(200.0, 100.0));
-        assert_eq!(placement_for(a, Point::new(0.0, 150.0)), Placement::Left);
-        assert_eq!(placement_for(a, Point::new(400.0, 140.0)), Placement::Right);
-        assert_eq!(placement_for(a, Point::new(210.0, 0.0)), Placement::Above);
-        assert_eq!(placement_for(a, Point::new(190.0, 300.0)), Placement::Below);
-        // 140 px right but 90 px down: the drop is further along the vertical in screen-sizes.
-        assert_eq!(placement_for(a, Point::new(340.0, 240.0)), Placement::Below);
+    fn the_ribbon_joins_neighbours_whichever_side_the_peer_is_on() {
+        let right = pair(screen(0, 0, 200, 100), screen(200, 0, 200, 100));
+        let left = pair(screen(200, 0, 200, 100), screen(0, 0, 200, 100));
+        for desk in [&right, &left] {
+            let rects = layout(desk, 400.0, 300.0).unwrap();
+            let r = ribbon(rects, desk).expect("neighbours are joined");
+            assert!(r.start.x < r.end.x, "from the left-hand screen to the right-hand one");
+        }
+        let apart = pair(screen(0, 0, 100, 100), screen(300, 0, 100, 100));
+        assert!(ribbon(layout(&apart, 400.0, 300.0).unwrap(), &apart).is_none());
     }
 
     #[test]

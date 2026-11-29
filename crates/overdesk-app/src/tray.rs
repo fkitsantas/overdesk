@@ -133,7 +133,7 @@ impl Tray {
 
     /// Reflects the controller's state in the status line, tooltip and Disconnect item.
     pub fn sync(&self, state: &AppState) {
-        // Also while an attempt is live, so a stuck Connecting or an open PIN prompt can be ended.
+        // Also while an attempt is live, so a stuck Connecting can be ended.
         let now = (status_text(state), ends_attempt(&state.phase));
         let mut shown = self.shown.borrow_mut();
         if shown.as_ref() == Some(&now) {
@@ -174,22 +174,20 @@ fn host_present() -> bool {
     rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
 }
 
-/// The status line for a state: "Not connected", "Connecting…", "Pairing…", "Waiting for the PIN
-/// from {name}", "Couldn't connect" after an error, "Lost connection
+/// The status line for a state: "Not connected", "Connecting…", "Pairing…", "Couldn't connect" after an error, "Lost connection
 /// to {peer}", "Connected to {peer}", "Using {peer}" while driving, or "{peer} is using
 /// {this computer}" while driven.
 fn status_text(state: &AppState) -> String {
-    let Phase::Connected { peers, mode } = &state.phase else {
+    let Phase::Connected { peer, mode } = &state.phase else {
         return match &state.phase {
             Phase::Connecting { .. } => "Connecting…".into(),
             Phase::Pairing { .. } => "Pairing…".into(),
-            Phase::EnterPin { name } => format!("Waiting for the PIN from {name}"),
             Phase::Error(_) => "Couldn't connect".into(),
             Phase::Lost { peer } => format!("Lost connection to {peer}"),
             _ => "Not connected".into(),
         };
     };
-    let peer = peers.first().map_or("", |p| p.name.as_str());
+    let peer = peer.name.as_str();
     match mode {
         Mode::Local => format!("Connected to {peer}"),
         Mode::Driving(_) => format!("Using {peer}"),
@@ -253,10 +251,6 @@ mod tests {
         let text = |p| status_text(&state(p));
         assert_eq!(text(Phase::Idle), "Not connected");
         assert_eq!(text(Phase::Error("x".into())), "Couldn't connect");
-        assert_eq!(
-            text(Phase::EnterPin { name: "TV".into() }),
-            "Waiting for the PIN from TV"
-        );
         assert_eq!(
             text(Phase::Connecting {
                 host: "10.0.0.1".into()

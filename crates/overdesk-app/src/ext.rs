@@ -147,15 +147,15 @@ impl From<Command> for Msg {
 /// The places in the window where [`ProUi::view`] may add or replace a screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
-    /// The whole page of a connected session or a PIN prompt; when it is `Some` it replaces the app's own.
+    /// The whole page of whatever the app is doing (idle, connecting, pairing, connected, lost, failed);
+    /// when it is `Some` it replaces the app's own.
     Page,
     /// A strip above the running page, under the app's own notices.
     Banner,
-    /// Rows added to the list of nearby devices; the app then leaves out the remote devices (see
-    /// [`DeviceKind::Remote`](overdeskd::controller::DeviceKind)) it would have listed itself.
+    /// Rows added to the list of nearby devices, after the app's own.
     Nearby,
-    /// Below the address field, when it is open. Typed text the app cannot read goes to
-    /// [`ProUi::connect_text`].
+    /// Below the address field, when it is open. Typed text the app cannot read as an address goes
+    /// to [`ProUi::connect_text`].
     Address,
 }
 
@@ -217,7 +217,7 @@ pub trait ProUi: Send + Sync {
     /// A message made with [`Msg::ext`] came back from a view.
     fn update(&self, _msg: &dyn Any, _host: &Host) {}
     /// The user asked to connect to `text`, which the app could not read as an address. `true` if the
-    /// extension reads it (and dials it); otherwise the app passes it on to the controller.
+    /// extension reads it and dials it; otherwise nothing happens.
     fn connect_text(&self, _text: &str, _side: Side) -> bool {
         false
     }

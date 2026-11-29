@@ -10,7 +10,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
-use overdeskd::controller::{AppState, Command, DeviceKind, FileOffer, NearbyDevice, PeerView, Phase, Placement};
+use overdeskd::controller::{AppState, Command, NearbyDevice, PeerView, Phase};
 use overdeskd::gestures::{self, Trigger};
 use overdeskd::gestures::{Desktop, GestureAction};
 use overdeskd::{Mode, Side};
@@ -18,10 +18,7 @@ use overdeskd::{Mode, Side};
 use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
-use crate::kit::{banner, big, bold, cancel, muted, named, os_word, small, subtitle, tiny, title, wide};
-
-/// Digits in the PIN a remote device shows.
-pub(super) const PIN_DIGITS: usize = 4;
+use crate::kit::{banner, big, bold, cancel, muted, named, os_word, small, subtitle, title, wide};
 
 /// The wordmark lockup for light backdrops, cut from `04_light_lockup.png` with its card
 /// background removed (`assets/brand/lockup-light.png`).
@@ -62,11 +59,9 @@ impl App {
             .into(),
             Screen::Running { state, .. } => {
                 let view = self.running_view(state);
-                // The extension's banner (the Pro file offer) stands in for the app's own.
-                let view = match (self.ext_view(Slot::Banner, state, None), &state.offer) {
-                    (Some(b), _) => column![b, Space::new().height(12), view].into(),
-                    (None, Some(o)) => column![offer_banner(o), Space::new().height(12), view].into(),
-                    (None, None) => view,
+                let view = match self.ext_view(Slot::Banner, state, None) {
+                    Some(b) => column![b, Space::new().height(12), view].into(),
+                    None => view,
                 };
                 match &state.notice {
                     Some(n) => column![
@@ -123,6 +118,16 @@ impl App {
     /// The screen for each controller phase.
     fn running_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         let me = &state.name;
+        // The page of a connected session carries the gesture choices; no other page has them.
+        let gestures = match &state.phase {
+            Phase::Connected { peer, .. } => self
+                .gestures_mac(Some(peer))
+                .map(|mac| self.gestures_section(Some(mac))),
+            _ => None,
+        };
+        if let Some(page) = self.ext_view(Slot::Page, state, gestures) {
+            return page;
+        }
         match &state.phase {
             Phase::Idle => self.idle_view(state),
             Phase::Connecting { host } => column![
@@ -135,14 +140,7 @@ impl App {
             .align_x(Alignment::Center)
             .into(),
             Phase::Pairing { peer, code } => self.pairing_view(peer, *code),
-            Phase::EnterPin { name } => self
-                .ext_view(Slot::Page, state, None)
-                .unwrap_or_else(|| self.pin_view(name)),
-            Phase::Connected { peers, mode } => {
-                let gestures = self.gestures_mac(peers).map(|mac| self.gestures_section(Some(mac)));
-                self.ext_view(Slot::Page, state, gestures)
-                    .unwrap_or_else(|| self.connected_view(state, peers, *mode))
-            }
+            Phase::Connected { peer, mode } => self.connected_view(state, peer, *mode),
             Phase::Lost { peer } => column![
                 title(format!("Lost connection to {peer}")),
                 subtitle(format!("Your keyboard and mouse are back on {me}.")),
@@ -217,73 +215,34 @@ impl App {
         .into()
     }
 
-    /// The PIN field for a remote device that shows a PIN.
-    fn pin_view<'a>(&'a self, name: &str) -> Element<'a, Message> {
-        let full = self.pin.len() == PIN_DIGITS;
-        let submit = Message::Send(Command::SubmitPin(self.pin.clone()));
-        let go = wide("Pair").style(style::primary);
-        column![
-            title("Enter the PIN"),
-            subtitle(format!("{name} is showing a {PIN_DIGITS}-digit PIN on its screen.")),
-            Space::new().height(18),
-            {
-                let field = text_input("PIN", &self.pin)
-                    .on_input(Message::Pin)
-                    .padding(12)
-                    .size(28)
-                    .width(160)
-                    .style(style::field);
-                if full { field.on_submit(submit.clone()) } else { field }
-            },
-            Space::new().height(12),
-            row![if full { go.on_press(submit) } else { go }, cancel(wide("Cancel"))].spacing(10),
-        ]
-        .spacing(6)
-        .align_x(Alignment::Center)
-        .into()
-    }
-
-    /// The Desk map with its status line, the arrange rows (Pro) and Disconnect.
-    fn connected_view<'a>(&'a self, state: &'a AppState, peers: &'a [PeerView], mode: Mode) -> Element<'a, Message> {
+    /// The Desk map with its status line and Disconnect.
+    fn connected_view<'a>(&'a self, state: &'a AppState, peer: &'a PeerView, mode: Mode) -> Element<'a, Message> {
         let me = &state.name;
-        let first = peers.first();
-        let peer = first.map_or("", |p| p.name.as_str());
-        let peer_word = first.map_or("Windows", |p| match (&p.label, p.kind) {
-            (Some(label), _) => label.as_str(),
-            (None, DeviceKind::Remote { .. }) => "Remote device",
-            (None, DeviceKind::Computer) => os_word(p.os),
-        });
+        let name = peer.name.as_str();
         let status = match mode {
             Mode::Local => format!("Cursor is on {me}"),
-            Mode::Driving(_) => format!("Cursor is on {peer}"),
-            Mode::Driven(_) => format!("{peer} is using {me}"),
+            Mode::Driving(_) => format!("Cursor is on {name}"),
+            Mode::Driven(_) => format!("{name} is using {me}"),
         };
         let hint = match mode {
             Mode::Driving(_) => format!(
                 "Press {} to take back control at any time.",
                 overdeskd::escape_chord(state.os)
             ),
-            Mode::Driven(_) => format!("{peer} is controlling {me}."),
-            Mode::Local => format!("Move the cursor across the screen edge to use {peer}."),
+            Mode::Driven(_) => format!("{name} is controlling {me}."),
+            Mode::Local => format!("Move the cursor across the screen edge to use {name}."),
         };
-        let mac = self.gestures_mac(peers);
+        let mac = self.gestures_mac(Some(peer));
         column![
             container(
                 canvas(desk::DeskMap {
-                    screens: &state.desk,
-                    focus: state.focus,
+                    desk: state.desk.as_ref(),
                     mode,
                     phase: self.phase,
-                    can_arrange: state.can_arrange
                 })
                 .width(Fill)
-                // Leaves room for the arrange rows and the gesture choices.
-                .height(match (state.can_arrange, mac.is_some()) {
-                    (true, true) => 110,
-                    (false, true) => 150,
-                    (true, false) => 170,
-                    (false, false) => 250,
-                })
+                // Leaves room for the gesture choices.
+                .height(if mac.is_some() { 150 } else { 250 })
             )
             .padding(6)
             .style(style::panel),
@@ -291,21 +250,16 @@ impl App {
             text(status).size(17).font(bold()),
             text(hint).style(muted),
             Space::new().height(12),
-            arrange_rows(state, peers),
             self.gestures_section(mac),
             Space::new().height(6),
             row![
                 column![
-                    named(
-                        first.map_or(DeviceKind::Computer, |p| p.kind),
-                        first.map(|p| p.os),
-                        text(peer).font(bold())
-                    ),
+                    named(Some(peer.os), text(name).font(bold())),
                     row![
                         text("●").size(11).style(|t: &Theme| text::Style {
                             color: Some(style::teal_text(t))
                         }),
-                        text(format!("{peer_word}, connected")).style(muted)
+                        text(format!("{}, connected", os_word(peer.os))).style(muted)
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -321,10 +275,9 @@ impl App {
     }
 
     /// The Mac the gesture choices are about, if the section shows now.
-    fn gestures_mac<'a>(&'a self, peers: &'a [PeerView]) -> Option<&'a str> {
-        let connected = peers
-            .iter()
-            .find(|p| gestures::reports_pointing(p.os, p.features))
+    fn gestures_mac<'a>(&'a self, peer: Option<&'a PeerView>) -> Option<&'a str> {
+        let connected = peer
+            .filter(|p| gestures::reports_pointing(p.os, p.features))
             .map(|p| p.name.as_str());
         // As `gestures::section_mac`, which would copy the name every frame.
         gestures::has_picker()
@@ -340,7 +293,6 @@ impl App {
         };
         // The picker exists only for a Mac's gestures, so the mark is Apple's.
         let title = named(
-            DeviceKind::Computer,
             Some(Os::MacOs),
             text(format!("Gestures from {mac}")).size(14).font(bold()),
         );
@@ -442,7 +394,7 @@ impl App {
             settings = settings.push(text(e.as_str()).size(13).style(muted));
         }
         page = page.push(Space::new().height(8)).push(settings);
-        page = page.push(self.gestures_section(self.gestures_mac(&[])));
+        page = page.push(self.gestures_section(self.gestures_mac(None)));
         if let Some(edition) = EDITION.get() {
             page = page.push(self.licence_view(edition));
         }
@@ -451,11 +403,8 @@ impl App {
 
     /// The computers heard on the network, one row each, or a waiting message.
     fn nearby_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        // The extension lists the remote devices itself, so the app's own rows are the computers.
-        let extra = self.ext_view(Slot::Nearby, state, None);
-        let own = |d: &&NearbyDevice| extra.is_none() || !matches!(d.kind, DeviceKind::Remote { .. });
-        let mut rows: Vec<Element<'a, Message>> = state.nearby.iter().filter(own).map(|d| self.nearby_row(d)).collect();
-        rows.extend(extra);
+        let mut rows: Vec<Element<'a, Message>> = state.nearby.iter().map(|d| self.nearby_row(d)).collect();
+        rows.extend(self.ext_view(Slot::Nearby, state, None));
         if rows.is_empty() {
             return column![
                 text("Looking for computers on your network…").font(bold()),
@@ -471,51 +420,31 @@ impl App {
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).
     fn nearby_row<'a>(&'a self, d: &'a NearbyDevice) -> Element<'a, Message> {
-        let remote = matches!(d.kind, DeviceKind::Remote { .. });
-        let locked = matches!(d.kind, DeviceKind::Remote { locked: true });
         let confirming = self.confirm_forget == Some(d.id);
         let go = button(text(if d.paired { "Connect" } else { "Pair" }))
             .padding([8, 20])
-            .style(style::primary);
-        // A locked remote stays visible, but its button does nothing.
-        let go = if locked {
-            go
-        } else {
-            go.on_press(Message::Send(Command::Connect {
+            .style(style::primary)
+            .on_press(Message::Send(Command::Connect {
                 address: d.address,
                 side: self.form.side,
-                // Hold a paired device to its pinned identity; a first pairing has none. A
-                // remote device is always named: the controller pairs it if it must.
-                expect: (d.paired || remote).then_some(d.id),
-                nearby: Some(d.id),
-            }))
-        };
+                // Hold a paired device to its pinned identity; a first pairing has none.
+                expect: d.paired.then_some(d.id),
+            }));
         // A paired device can be forgotten: unpaired and taken off the Desk.
-        let forget: Element<'a, Message> = if d.paired && !locked {
+        let forget: Element<'a, Message> = if d.paired {
             forget_control(&d.name, d.id, confirming)
         } else {
             Space::new().into()
         };
-        let mut info = row![
-            text(if locked {
-                "Needs Overdesk Pro"
-            } else if remote {
-                "Remote device"
-            } else {
-                os_word(d.os)
-            })
-            .style(muted)
-        ]
-        .spacing(8);
+        let mut info = row![text(os_word(d.os)).style(muted)].spacing(8);
         if d.paired {
             info = info.push(text("Paired").style(|t: &Theme| text::Style {
                 color: Some(style::teal_text(t)),
             }));
         }
-        let initial = match (remote, d.os) {
-            (true, _) => 'T',
-            (_, Os::Windows) => 'W',
-            (_, Os::MacOs) => 'M',
+        let initial = match d.os {
+            Os::Windows => 'W',
+            Os::MacOs => 'M',
             _ => d.name.chars().next().map_or(' ', |c| c.to_ascii_uppercase()),
         };
         container(
@@ -523,7 +452,7 @@ impl App {
                 container(text(initial.to_string()).size(15).font(bold()))
                     .center(38)
                     .style(style::glyph),
-                column![named(d.kind, Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
+                column![named(Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
                 Space::new().width(Fill),
                 forget,
                 // Asking first: the row offers only the answer to the question.
@@ -587,7 +516,7 @@ impl App {
     /// "Paired devices": the paired ones that are neither nearby nor connected, collapsed by
     /// default, each with a Forget that asks first. Empty when there are none.
     fn paired_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        let connected = |id| matches!(&state.phase, Phase::Connected { peers, .. } if peers.iter().any(|p| p.id == id));
+        let connected = |id| matches!(&state.phase, Phase::Connected { peer, .. } if peer.id == id);
         let away: Vec<_> = state.paired.iter().filter(|d| !d.online && !connected(d.id)).collect();
         if away.is_empty() {
             return Space::new().into();
@@ -606,7 +535,7 @@ impl App {
                 section = section.push(
                     container(
                         row![
-                            named(d.kind, d.os, text(d.name.as_str()).font(bold())),
+                            named(d.os, text(d.name.as_str()).font(bold())),
                             Space::new().width(Fill),
                             action
                         ]
@@ -690,49 +619,6 @@ fn help_buttons<'a>() -> Element<'a, Message> {
     .into()
 }
 
-/// The "Place" and Disconnect rows for each peer, shown only when the Desk can be arranged.
-/// Buttons, and dragging a screen on the map, both send `Place`; the buttons also work
-/// without a pointer.
-fn arrange_rows<'a>(state: &'a AppState, peers: &'a [PeerView]) -> Element<'a, Message> {
-    let anchor = state.desk.iter().find(|s| s.me).map(|s| s.id);
-    column(
-        peers
-            .iter()
-            .filter(|_| state.can_arrange)
-            .filter_map(|p| anchor.map(|a| (p, a)))
-            .map(|(p, a)| {
-                let at = |label: &'static str, side| {
-                    tiny(label)
-                        .style(style::secondary)
-                        .on_press(Message::Send(Command::Place {
-                            peer: p.id,
-                            anchor: a,
-                            side,
-                        }))
-                };
-                row![
-                    text(format!("Place {}", p.name)).size(13).style(muted),
-                    Space::new().width(Fill),
-                    at("Left", Placement::Left),
-                    at("Right", Placement::Right),
-                    at("Above", Placement::Above),
-                    at("Below", Placement::Below),
-                ]
-                .extend((peers.len() > 1).then(|| {
-                    tiny("Disconnect")
-                        .style(style::secondary)
-                        .on_press(Message::Send(Command::DisconnectPeer(p.id)))
-                        .into()
-                }))
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into()
-            }),
-    )
-    .spacing(4)
-    .into()
-}
-
 /// The tallest the Nearby list grows before it scrolls: two rows and their spacing.
 const NEARBY_MAX_HEIGHT: f32 = 156.0;
 
@@ -810,50 +696,6 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool) -> Element<
     .into()
 }
 
-/// "12 MB", "3.4 KB": a size for people, in decimal units.
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let (mut n, mut unit) = (bytes as f64, 0);
-    while n >= 1000.0 && unit < UNITS.len() - 1 {
-        n /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 || n >= 10.0 {
-        format!("{n:.0} {}", UNITS[unit])
-    } else {
-        format!("{n:.1} {}", UNITS[unit])
-    }
-}
-
-/// The question "Accept 3 files (12 MB) from MacBook?" with its two answers.
-fn offer_text(o: &FileOffer) -> String {
-    let files = if o.count == 1 { "file" } else { "files" };
-    format!(
-        "Accept {} {files} ({}) from {}?",
-        o.count,
-        human_bytes(o.bytes),
-        o.from_name
-    )
-}
-
-/// A strip asking whether to receive the files another computer offers.
-fn offer_banner(o: &FileOffer) -> Element<'_, Message> {
-    // The answer names the offer the banner shows, so a click on an older banner answers nothing.
-    let answer = |accept| Message::Send(Command::AcceptFiles { id: o.id, accept });
-    container(
-        row![
-            text(offer_text(o)).size(13).style(muted).width(Fill),
-            tiny("Decline").style(style::secondary).on_press(answer(false)),
-            tiny("Accept").on_press(answer(true)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding(10)
-    .style(style::panel)
-    .into()
-}
-
 /// A Forget button, or once `confirming` the question with its Forget and Cancel: one flow for
 /// the nearby list and the paired list.
 fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, Message> {
@@ -891,11 +733,6 @@ fn forget_prompt(name: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A peer id made of one repeated byte.
-    fn id_of(n: u8) -> PeerId {
-        PeerId([n; 16])
-    }
-
     #[test]
     fn the_address_to_type_uses_the_lan_ip_when_listening_everywhere() {
         let lan = Some("192.168.1.5".parse().unwrap());
@@ -908,21 +745,6 @@ mod tests {
         let bound = Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 7));
         assert_eq!(address_line(bound, lan).as_deref(), Some("This computer: 10.0.0.2:7"));
         assert_eq!(address_line(None, lan), None);
-    }
-
-    #[test]
-    fn the_file_offer_reads_as_a_question() {
-        let o = |count, bytes| FileOffer {
-            from: id_of(1),
-            id: [7; 16],
-            from_name: "MacBook".into(),
-            count,
-            bytes,
-        };
-        assert_eq!(offer_text(&o(3, 12_000_000)), "Accept 3 files (12 MB) from MacBook?");
-        assert_eq!(offer_text(&o(1, 2_500)), "Accept 1 file (2.5 KB) from MacBook?");
-        assert_eq!(human_bytes(999), "999 B");
-        assert_eq!(human_bytes(0), "0 B");
     }
 
     #[test]
