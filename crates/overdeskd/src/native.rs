@@ -72,9 +72,37 @@ fn denied<E>(_: &E) -> bool {
     false
 }
 
-/// What the platform backends report, logged.
+/// What the platform backends report: logged, and the ones the user must know about published on
+/// [`notices`].
 fn warnings() -> Warnings {
-    Warnings::new(overdesk_proto::log::warn)
+    Warnings::new(|w| {
+        if let Some(text) = user_text(&w) {
+            NOTICES.send_replace(Some(text));
+        }
+        overdesk_proto::log::warn(w);
+    })
+}
+
+/// The sentence a warning shows in the window, for the warnings that explain why input did not move.
+fn user_text(w: &overdesk_platform::input::Warning) -> Option<&'static str> {
+    use overdesk_platform::input::Warning;
+    match w {
+        Warning::SecureInputActive => Some(
+            "Your keyboard stays on this Mac while a password field or Secure Keyboard Entry is active. Close it, then move \
+             to the other computer again.",
+        ),
+        Warning::GrabRefused => Some("Another app is holding the keyboard or mouse, so they stay on this computer."),
+        _ => None,
+    }
+}
+
+/// The latest platform notice, process-wide: every controller forwards it to its window.
+static NOTICES: std::sync::LazyLock<tokio::sync::watch::Sender<Option<&'static str>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+/// Platform notices the user should see (the sentences of `user_text`), as they are raised.
+pub fn notices() -> tokio::sync::watch::Receiver<Option<&'static str>> {
+    NOTICES.subscribe()
 }
 
 /// Captured input goes to whichever session asked for it last.
@@ -336,6 +364,19 @@ impl Platform for NativePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secure_input_warning_reaches_the_window_and_others_only_the_log() {
+        use overdesk_platform::input::Warning;
+        let mut seen = notices();
+        warnings().raise(Warning::SecureInputActive);
+        assert!(seen.has_changed().unwrap());
+        assert!(
+            seen.borrow_and_update()
+                .is_some_and(|t| t.contains("Secure Keyboard Entry"))
+        );
+        assert!(user_text(&Warning::RestoreTokenNotSaved("x".into())).is_none());
+    }
 
     fn mv(x: i32) -> Action {
         Action::InjectMove { x, y: 0 }

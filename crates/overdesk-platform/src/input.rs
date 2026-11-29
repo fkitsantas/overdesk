@@ -257,6 +257,9 @@ pub enum Warning {
     },
     /// The Wayland portal's restore token could not be saved, so the consent dialog returns.
     RestoreTokenNotSaved(String),
+    /// macOS Secure Event Input is on (a password field or Terminal's Secure Keyboard Entry),
+    /// so keys cannot be captured and the handoff to the peer was refused or ended.
+    SecureInputActive,
 }
 
 impl std::fmt::Display for Warning {
@@ -269,6 +272,9 @@ impl std::fmt::Display for Warning {
                 f.write_str("X11: another client holds the pointer or keyboard grab; staying on local input")
             }
             Self::PortalEnded { what, error } => write!(f, "Wayland {what} ended: {error}"),
+            Self::SecureInputActive => f.write_str(
+                "macOS Secure Event Input is on (password field or Secure Keyboard Entry); input stays on this Mac",
+            ),
             Self::RestoreTokenNotSaved(e) => write!(f, "Wayland: could not save the restore token: {e}"),
         }
     }

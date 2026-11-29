@@ -19,7 +19,7 @@ fn read() -> Option<String> {
         .ok()
         .and_then(|text| pretty_name(&text));
     #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-    return std::process::Command::new("uname")
+    return std::process::Command::new("/usr/bin/uname")
         .arg("-sr")
         .output()
         .ok()

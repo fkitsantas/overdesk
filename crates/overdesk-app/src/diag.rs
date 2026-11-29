@@ -127,6 +127,38 @@ fn read_logs(dir: &Path) -> String {
     text + &read(log::FILE)
 }
 
+/// `text` with each of `prefixes` (the store and home folders, which carry the user's name) as `~`
+/// and every IP address, with or without a port, as `<ip>`: the log names peers and paths a
+/// support file should not.
+fn scrub(text: &str, prefixes: &[&Path]) -> String {
+    let mut text = text.to_owned();
+    for p in prefixes.iter().map(|p| p.to_string_lossy()).filter(|p| p.len() > 1) {
+        text = text.replace(&*p, "~");
+    }
+    let is_ip = |t: &str| {
+        t.parse::<std::net::IpAddr>().is_ok()
+            || t.rsplit_once(':')
+                .is_some_and(|(ip, port)| !port.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_ok())
+    };
+    let mut out = String::with_capacity(text.len());
+    // Candidate tokens: runs of the characters an address is written with.
+    for token in text.split_inclusive(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.')) {
+        let (body, sep) = match token.char_indices().last() {
+            Some((at, c)) if !(c.is_ascii_hexdigit() || c == ':' || c == '.') => token.split_at(at),
+            _ => (token, ""),
+        };
+        let core = body.trim_end_matches(['.', ':']);
+        if is_ip(core) {
+            out.push_str("<ip>");
+            out.push_str(&body[core.len()..]);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(sep);
+    }
+    out
+}
+
 /// The user's Downloads folder from the environment: `XDG_DOWNLOAD_DIR` when absolute, else
 /// `Downloads` in the home folder (`USERPROFILE` on Windows, `HOME` elsewhere).
 fn downloads_from(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -298,7 +330,11 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         .collect::<Vec<_>>()
         .join(", ");
     log::flush(); // a pending "repeated N times" belongs in what is read
-    let logs = read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf));
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let logs = scrub(
+        &read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf)),
+        &[store, home.as_deref().unwrap_or(Path::new(""))],
+    );
     let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
     let name = file_name(&log::stamp_now());
     let mut dirs: Vec<(PathBuf, bool)> = downloads().map(|d| (d, true)).into_iter().collect();
@@ -418,6 +454,19 @@ mod tests {
     #[test]
     fn the_architecture_is_arm64_or_as_rust_names_it() {
         assert_eq!((arch_id("aarch64"), arch_id("x86_64")), ("arm64", "x86_64"));
+    }
+
+    #[test]
+    fn the_log_tail_loses_addresses_and_the_user_folder() {
+        let home = Path::new("/home/ada");
+        let store = Path::new("/srv/ov");
+        let logs = "incoming connection from 192.168.1.20:24801.\nto [fe80::1]:7 and 2001:db8::5, v1.2.3\n\
+                    could not start: open /home/ada/.overdesk/x and /srv/ov/id\nat 12:30:45 ok\n";
+        assert_eq!(
+            scrub(logs, &[store, home, Path::new("")]),
+            "incoming connection from <ip>.\nto [<ip>]:7 and <ip>, v1.2.3\n\
+             could not start: open ~/.overdesk/x and ~/id\nat 12:30:45 ok\n"
+        );
     }
 
     #[test]

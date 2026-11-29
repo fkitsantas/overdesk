@@ -686,14 +686,16 @@ async fn inject_session(
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
+    // A partial grant must not be kept: it would restore silently and fail on every start.
+    if !started.devices().contains(wanted) {
+        let _ = std::fs::remove_file(token_path(dir));
+        return Err("consent was given without keyboard and pointer control".into());
+    }
     // Single use: the token just spent is dead, so keep the fresh one.
     if let Some(t) = started.restore_token()
         && let Err(e) = save_token(dir, t)
     {
         warnings.raise(Warning::RestoreTokenNotSaved(e.to_string()));
-    }
-    if !started.devices().contains(wanted) {
-        return Err("consent was given without keyboard and pointer control".into());
     }
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));

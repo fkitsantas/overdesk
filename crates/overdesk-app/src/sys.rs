@@ -5,6 +5,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::PoisonError;
 
+use overdesk_net::text::sanitize_name;
 use overdeskd::controller::{self, AppState, Command, StartError};
 use overdeskd::native::{self, NativePlatform};
 use overdeskd::{Me, store_dir};
@@ -57,8 +58,8 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
 
 /// What a person should read when the controller could not start, in place of the raw error.
 pub(super) fn start_error_text(e: &StartError) -> String {
-    overdesk_proto::log::warn(format_args!("could not start: {e}"));
-    match e {
+    // Only the sentence is logged: the raw error can carry a path with the user's name.
+    let text = match e {
         StartError::Bind(_) => format!(
             "Overdesk couldn't open its network port ({PORT}). Another copy of Overdesk may already be \
              running. Close it and try again."
@@ -77,7 +78,9 @@ pub(super) fn start_error_text(e: &StartError) -> String {
              connected, then try again."
                 .into()
         }
-    }
+    };
+    overdesk_proto::log::warn(format_args!("could not start: {text}"));
+    text
 }
 
 /// What `program` prints on success, trimmed; `None` if it fails or prints nothing.
@@ -88,9 +91,25 @@ pub(super) fn command_output(program: &str, args: &[&str]) -> Option<String> {
     (out.status.success() && !name.is_empty()).then_some(name)
 }
 
-/// This device's name as people know it: the macOS computer name, the Windows one, or the
-/// Linux or BSD hostname.
+/// [`raw_device_name`] cleaned of control and direction-changing characters and cut short, since it
+/// goes to the tray, the map and the network; "This computer" when nothing is left.
 pub(super) fn device_name() -> String {
+    clean_name(&raw_device_name())
+}
+
+/// `raw` through [`sanitize_name`], or "This computer" when that leaves nothing.
+fn clean_name(raw: &str) -> String {
+    let name = sanitize_name(raw);
+    if name.trim().is_empty() {
+        "This computer".into()
+    } else {
+        name
+    }
+}
+
+/// This device's name as people know it: the macOS computer name, the Windows one, or the
+/// Linux or BSD hostname. Unsanitised.
+fn raw_device_name() -> String {
     #[cfg(target_os = "macos")]
     if let Some(name) = command_output("scutil", &["--get", "ComputerName"]) {
         return name;
@@ -137,7 +156,8 @@ pub(super) fn open_settings(which: Permission) {
             .arg(format!(
                 "x-apple.systempreferences:com.apple.preference.security?{pane}"
             ))
-            .spawn();
+            .spawn()
+            .map(reap);
     }
     // Other platforms have no settings pane to open.
     let _ = which;
@@ -163,24 +183,63 @@ pub(super) fn open(target: &str) -> std::io::Result<()> {
     } else {
         Command::new("xdg-open")
     };
-    opener.arg(target).spawn().map(drop)
+    opener.arg(target).spawn().map(reap)
 }
 
 /// Shows `file` in the file manager: selected in Finder or Explorer, or its folder on Linux and the BSDs.
 pub(super) fn reveal(file: &std::path::Path) -> std::io::Result<()> {
     use std::process::Command;
     #[cfg(target_os = "macos")]
-    return Command::new("open").arg("-R").arg(file).spawn().map(drop);
+    return Command::new("open").arg("-R").arg(file).spawn().map(reap);
     // Raw, since std would quote `/select,<path>` as one word, which Explorer misreads.
     #[cfg(windows)]
     return std::os::windows::process::CommandExt::raw_arg(&mut Command::new("explorer"), select_arg(file))
         .spawn()
-        .map(drop);
+        .map(reap);
     #[cfg(not(any(target_os = "macos", windows)))]
     Command::new("xdg-open")
         .arg(file.parent().unwrap_or(file))
         .spawn()
-        .map(drop)
+        .map(reap)
+}
+
+/// Waits for an opener on a short-lived thread, so it does not stay a zombie once it exits.
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// Takes the one-per-user lock in the store folder and keeps it until the process ends. `false`
+/// when another copy holds it. It retries for a second, since a relaunch starts the new copy
+/// while the old one is still exiting. Anything else going wrong counts as taken: this guard
+/// must not stop Overdesk from starting.
+pub(super) fn single_instance() -> bool {
+    lock_in(&store_dir())
+}
+
+/// [`single_instance`] with the folder given.
+fn lock_in(dir: &std::path::Path) -> bool {
+    static LOCK: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+    let dir = dir.to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("overdesk.lock"))
+    else {
+        return true;
+    };
+    for _ in 0..10 {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => {
+                LOCK.lock().unwrap_or_else(PoisonError::into_inner).push(file);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Explorer's argument that selects `file`: `/select,` then the path in quotes on its own, so spaces
@@ -278,6 +337,24 @@ mod tests {
             "the port in use is named: {}",
             texts[0]
         );
+    }
+
+    #[test]
+    fn a_device_name_is_cleaned_and_never_empty() {
+        assert_eq!(clean_name("Ada\u{202e}'s\nMac\u{0}"), "Ada'sMac");
+        assert_eq!(clean_name(&"x".repeat(500)).chars().count(), 64);
+        assert_eq!(clean_name(""), "This computer");
+        assert_eq!(clean_name("\u{202e}\n \u{200b}"), "This computer");
+    }
+
+    #[test]
+    fn a_second_copy_does_not_get_the_lock() {
+        let dir = std::env::temp_dir().join(format!("overdesk-lock-{}", std::process::id()));
+        assert!(lock_in(&dir));
+        assert!(!lock_in(&dir), "a second try in the same process is refused too");
+        let other = std::fs::File::open(dir.join("overdesk.lock")).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

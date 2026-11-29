@@ -115,12 +115,12 @@ impl Platform for Headless {
 /// The prompt waiting for the user's line: the window to answer and the code it shows.
 static PROMPT: Mutex<Option<(Arc<PairingWindow>, u32)>> = Mutex::new(None);
 
-/// Shows the pairing code; the user's yes or no is read from stdin by one reader that lives as
+/// Shows who is asking (`peer`) and the pairing code; the user's yes or no is read from stdin by one reader that lives as
 /// long as the process, so an unanswered prompt cannot swallow the answer to the next one.
-fn ask(window: &Arc<PairingWindow>, code: u32) {
+fn ask(window: &Arc<PairingWindow>, peer: &str, code: u32) {
     static READER: Once = Once::new();
     println!(
-        "Pairing code: {:03} {:03}. Does the other screen show the same? [y/N]",
+        "Pairing request from {peer}. Code: {:03} {:03}. Does the other screen show the same? [y/N]",
         code / 1000,
         code % 1000
     );
@@ -174,12 +174,18 @@ async fn session<P: Platform + Sync>(mut link: Link, direction: Direction, setup
             return Err("Unknown device; re-run with --pair to pair it.".into());
         }
         let show = |phase: Phase| {
-            if let Phase::Pairing { code, .. } = phase {
-                ask(window, code);
+            if let Phase::Pairing { peer, code } = phase {
+                ask(window, &peer, code);
             }
         };
         match pair_with_user(&mut link, direction, book, window, show, || ()).await {
-            Ok(()) => println!("Paired."),
+            Ok(()) => {
+                println!("Paired.");
+                // The window was opened for one pairing, not for as long as the process runs.
+                if direction == Direction::Inbound {
+                    window.set(None);
+                }
+            }
             Err(Unpaired::Refused) => return Err("Pairing is not open right now.".into()),
             Err(Unpaired::Failed(why)) => return Err(why),
         }

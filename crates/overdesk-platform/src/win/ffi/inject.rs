@@ -43,17 +43,18 @@ fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
 }
 
 /// Injects `inputs` in one `SendInput` call, so Windows keeps them together and in
-/// order. The return count is ignored: a blocked injection (for example into an
-/// elevated window, under UIPI) cannot be retried usefully.
-fn send_inputs(inputs: &[INPUT]) {
+/// order. True only when every record was injected; a blocked injection (for example into an
+/// elevated window, under UIPI) returns 0, so callers keep a failed release tracked.
+fn send_inputs(inputs: &[INPUT]) -> bool {
     // SAFETY: `inputs` is a valid slice of INPUT structs for the duration of the call.
-    unsafe {
+    let sent = unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         )
     };
+    sent as usize == inputs.len()
 }
 
 impl Injector {
@@ -77,7 +78,7 @@ impl Injector {
     pub fn pointer(&mut self, x: f64, y: f64) {
         let Rect { w, h, .. } = virtual_screen(); // live: survives monitor hot-plug
         let (ax, ay) = absolute(x as i32, y as i32, w, h);
-        send_inputs(&[mouse_input(
+        let _ = send_inputs(&[mouse_input(
             ax,
             ay,
             0,
@@ -98,15 +99,16 @@ impl Injector {
             (Button::Back, p) => (if p { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON1),
             (Button::Forward, p) => (if p { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2),
         };
-        self.buttons.set(button, pressed);
-        // Windows counts double-clicks itself from timing and position.
-        send_inputs(&[mouse_input(0, 0, data, flags)]);
+        // Windows counts double-clicks itself from timing and position. Tracked only once
+        // sent, so a failed release stays held and `release_all` retries it.
+        if send_inputs(&[mouse_input(0, 0, data, flags)]) {
+            self.buttons.set(button, pressed);
+        }
     }
 
     /// Returns `false` for codes Windows has no key for (e.g. Fn/Globe).
     pub fn key(&mut self, code: u32, pressed: bool) -> bool {
         let Some(scan) = code_to_scan(code) else { return false };
-        self.keys.set(code, pressed);
         // Inject the scan code rather than a virtual key, so the active layout maps it
         // exactly as it would a physical key; the `0xE0` prefix becomes a flag.
         let mut flags = KEYEVENTF_SCANCODE;
@@ -128,7 +130,10 @@ impl Injector {
                 },
             },
         };
-        send_inputs(&[input]);
+        // Tracked only once sent, so a failed release stays held and `release_all` retries it.
+        if send_inputs(&[input]) {
+            self.keys.set(code, pressed);
+        }
         true
     }
 
@@ -142,7 +147,7 @@ impl Injector {
         if dx != 0 {
             inputs.push(mouse_input(0, 0, to_units(dx, unit) as u32, MOUSEEVENTF_HWHEEL));
         }
-        send_inputs(&inputs);
+        let _ = send_inputs(&inputs);
     }
 
     /// Replays a pinch as Ctrl+mouse wheel, the zoom shortcut of browsers, editors and

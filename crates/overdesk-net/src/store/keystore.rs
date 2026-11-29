@@ -309,7 +309,9 @@ mod imp {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let ss = SecretService::connect(EncryptionType::Dh).ok()?;
-                let col = ss.get_any_collection().ok()?;
+                // Never `get_any_collection`: it falls back to the volatile `session` collection, whose
+                // key vanishes at logout after the 0600 file was already deleted.
+                let col = ss.get_default_collection().ok()?;
                 if col.is_locked().ok()? {
                     return None;
                 }

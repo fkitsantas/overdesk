@@ -15,9 +15,21 @@ fn main() {
     use overdesk_proto::{Button, Phase, ScrollUnit};
     use std::time::{Duration, Instant};
 
-    /// Where the Wayland restore token is kept: the store folder, or the temp folder.
+    /// Where the Wayland restore token is kept: `OVERDESK_HOME`, else a fresh owner-only folder
+    /// (never an existing one: the temp folder is world-writable).
     fn dir() -> std::path::PathBuf {
-        std::env::var_os("OVERDESK_HOME").map_or_else(std::env::temp_dir, Into::into)
+        use std::os::unix::fs::DirBuilderExt;
+        std::env::var_os("OVERDESK_HOME").map_or_else(
+            || {
+                let d = std::env::temp_dir().join(format!("overdesk-probe-{}", std::process::id()));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&d)
+                    .expect("private probe folder");
+                d
+            },
+            Into::into,
+        )
     }
 
     /// Draws the square, a click, a scroll and a Shift tap with `inj`.

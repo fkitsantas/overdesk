@@ -11,6 +11,7 @@ use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
 /// DNS-SD service type under which Overdesk devices announce themselves.
@@ -228,6 +229,9 @@ impl Mdns {
     }
 }
 
+/// How long a read of [`own_subnets`] is reused; the scan is a system call per interface.
+const SUBNET_TTL: Duration = Duration::from_secs(5);
+
 /// An address and prefix length of one of our own LAN interfaces.
 type Subnet = (Ipv4Addr, u8);
 
@@ -443,14 +447,22 @@ impl Browser {
             }
         });
         std::thread::spawn(move || {
+            let mut subnets = (Instant::now() - SUBNET_TTL * 2, Vec::new());
             while let Ok(event) = events.recv() {
                 let change = match event {
                     ServiceEvent::ServiceResolved(svc) => {
                         let txt: Vec<(&str, &str)> =
                             svc.txt_properties.iter().map(|p| (p.key(), p.val_str())).collect();
                         let addrs = ipv4_only(svc.addresses.iter().map(|a| a.to_ip_addr()));
-                        parse(&txt, &on_our_lan(&addrs, &own_subnets()), svc.port)
+                        // Invalid announcements are dropped before the interface scan.
+                        parse(&txt, &addrs, svc.port)
                             .filter(|n| n.id != own_id)
+                            .and_then(|_| {
+                                if subnets.0.elapsed() > SUBNET_TTL {
+                                    subnets = (Instant::now(), own_subnets());
+                                }
+                                parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port)
+                            })
                             .map(Change::Found)
                     }
                     // The instance name is the hex id, so removal needs no cached state.

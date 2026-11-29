@@ -6,18 +6,21 @@
 //! for Wayland ones.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xinput::{self, ConnectionExt as _, Fp3232, XIEventMask};
 use x11rb::protocol::xproto::{
-    self, AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus,
-    WindowClass,
+    self, AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, GrabMode,
+    GrabStatus, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -35,11 +38,11 @@ use crate::input::{
 /// Most wheel clicks one scroll event may inject, so a runaway remote delta cannot flood
 /// the server.
 const MAX_CLICKS: i32 = 64;
-/// `CLIENT_MESSAGE` data word telling the capture thread to start grabbing local input.
+/// Command telling the capture thread to start grabbing local input.
 const CMD_GRAB: u32 = 1;
-/// `CLIENT_MESSAGE` data word telling the capture thread to release the grab.
+/// Command telling the capture thread to release the grab.
 const CMD_UNGRAB: u32 = 2;
-/// `CLIENT_MESSAGE` data word telling the capture thread to exit.
+/// Command telling the capture thread to exit.
 const CMD_QUIT: u32 = 3;
 
 /// Wraps any X11 error as [`LinuxError::X11`].
@@ -95,9 +98,12 @@ pub fn monitors() -> Vec<Rect> {
 pub struct Capture {
     /// The capture thread's connection, shared so [`Capture::set_swallow`] can send it commands.
     conn: Arc<RustConnection>,
-    /// Hidden window owned by the capture thread; commands are client messages sent to it,
-    /// which wakes the thread out of its blocking wait.
+    /// Hidden window owned by the capture thread; a client message sent to it only wakes the
+    /// thread out of its blocking wait. Commands travel in `cmds`, never in the X event, so a
+    /// forged message from another X client does nothing.
     wake: xproto::Window,
+    /// Commands for the capture thread, read when it is woken.
+    cmds: Sender<u32>,
     /// The capture thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
 }
@@ -165,8 +171,10 @@ impl Capture {
         let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         // Best effort: without XFixes the cursor merely stays visible while swallowing.
         let _ = conn.xfixes_query_version(4, 0).map(|c| c.reply());
+        let (cmds, inbox) = mpsc::channel();
         let mut state = Thread {
             conn: conn.clone(),
+            inbox,
             root,
             tx,
             keep_xtest,
@@ -186,6 +194,7 @@ impl Capture {
         Ok(Self {
             conn,
             wake,
+            cmds,
             thread: Some(thread),
         })
     }
@@ -199,10 +208,16 @@ impl Capture {
         self.command(if on { CMD_GRAB } else { CMD_UNGRAB });
     }
 
-    /// Sends `cmd` to the capture thread as a client message to its hidden window.
+    /// False once the capture thread has ended (the X connection died or the engine hung up).
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Queues `cmd` for the capture thread and wakes it with a client message to its window.
     fn command(&self, cmd: u32) {
+        // A failed send means the thread is gone, and with it the grabs.
+        let _ = self.cmds.send(cmd);
         let msg = ClientMessageEvent::new(32, self.wake, AtomEnum::CARDINAL, [cmd, 0, 0, 0, 0]);
-        // A failed send means the connection is gone, and with it the grabs.
         let _ = self.conn.send_event(false, self.wake, EventMask::NO_EVENT, msg);
         let _ = self.conn.flush();
     }
@@ -298,6 +313,8 @@ fn capture_xtest(v: Option<&std::ffi::OsStr>) -> bool {
 struct Thread {
     /// Shared with [`Capture`], which only sends it client messages.
     conn: Arc<RustConnection>,
+    /// Commands from [`Capture`]; read on every wake-up, whoever sent the X event.
+    inbox: Receiver<u32>,
     /// Root window of the default screen.
     root: xproto::Window,
     /// Where captured input goes; the receiving end belongs to the engine.
@@ -330,7 +347,7 @@ impl Thread {
         let mut carried = None;
         while let Some(event) = carried.take().or_else(|| self.conn.wait_for_event().ok()) {
             let proceed = match event {
-                Event::ClientMessage(m) => self.command(m.data.as_data32()[0]),
+                Event::ClientMessage(_) => self.drain(),
                 Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
                     // A burst of motions costs one pointer query, not one each.
                     let (mut dx, mut dy) = self.feed(&e);
@@ -393,6 +410,17 @@ impl Thread {
     /// Sends `c` to the engine; `false` when nobody listens any more.
     fn send(&self, c: Captured) -> bool {
         self.tx.send(c).is_ok()
+    }
+
+    /// Runs the queued commands in order; `false` ends the thread. A forged wake-up finds the
+    /// queue empty and changes nothing.
+    fn drain(&mut self) -> bool {
+        while let Ok(cmd) = self.inbox.try_recv() {
+            if !self.command(cmd) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Runs one command from [`Capture::set_swallow`] or drop; `false` ends the thread.
@@ -778,48 +806,31 @@ impl Probe {
 
     /// Asks the CLIPBOARD owner for its `TARGETS` and reports whether it offers
     /// `x-kde-passwordManagerHint`; `None` when the owner did not answer in time or refused.
-    fn query(&mut self) -> Result<Option<bool>, LinuxError> {
+    fn query(&mut self) -> Result<Option<bool>, ReplyError> {
         let (conn, win) = (&self.conn, self.win);
         // Absent atom (0) means nobody on this server ever used the hint, so nothing is private;
         // look again each time until it exists, then keep it.
         if self.hint == 0 {
-            self.hint = conn
-                .intern_atom(true, b"x-kde-passwordManagerHint")
-                .map_err(x11)?
-                .reply()
-                .map_err(x11)?
-                .atom;
+            self.hint = conn.intern_atom(true, b"x-kde-passwordManagerHint")?.reply()?.atom;
         }
         let (clipboard, targets, hint) = (self.clipboard, self.targets, self.hint);
-        if conn
-            .get_selection_owner(clipboard)
-            .map_err(x11)?
-            .reply()
-            .map_err(x11)?
-            .owner
-            == NONE
-        {
+        if conn.get_selection_owner(clipboard)?.reply()?.owner == NONE {
             return Ok(Some(false));
         }
-        conn.convert_selection(win, clipboard, targets, targets, CURRENT_TIME)
-            .map_err(x11)?;
-        conn.flush().map_err(x11)?;
+        conn.convert_selection(win, clipboard, targets, targets, CURRENT_TIME)?;
+        conn.flush()?;
         let deadline = std::time::Instant::now() + TARGETS_TIMEOUT;
         while std::time::Instant::now() < deadline {
-            if let Some(Event::SelectionNotify(n)) = conn.poll_for_event().map_err(x11)? {
+            if let Some(Event::SelectionNotify(n)) = conn.poll_for_event()? {
                 if n.requestor != win || n.property == NONE {
                     return Ok(None); // refused: cannot tell
                 }
                 let reply = conn
-                    .get_property(true, win, n.property, AtomEnum::ATOM, 0, 4096)
-                    .map_err(x11)?
-                    .reply()
-                    .map_err(x11)?;
+                    .get_property(true, win, n.property, AtomEnum::ATOM, 0, 4096)?
+                    .reply()?;
                 // Presence of the target is the convention (Klipper, KeePassXC, Bitwarden set it
                 // with the value "secret"); a copy that offers the target at all is not shared.
-                return Ok(Some(
-                    reply.value32().is_some_and(|mut v| v.any(|a| offers_hint(&[a], hint))),
-                ));
+                return Ok(Some(targets_private(&reply, hint)));
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -834,7 +845,8 @@ impl Probe {
 /// the copy cannot be proven harmless, so this returns `true` and the copy is skipped; the
 /// next 500 ms tick tries again. When the X server itself is unreachable it returns `false`:
 /// the input adapter is dead then too, and failing closed would silently disable sharing
-/// forever.
+/// forever. An X protocol error or a malformed reply is a live server's answer, so it counts as
+/// private.
 pub fn clipboard_is_private() -> bool {
     /// The connection the check keeps between its 500 ms ticks, dropped when it fails.
     static CONN: Mutex<Option<Probe>> = Mutex::new(None);
@@ -853,10 +865,25 @@ pub fn clipboard_is_private() -> bool {
     match probe.query() {
         Ok(Some(private)) => private,
         Ok(None) => true,
-        Err(_) => {
+        Err(e) => {
             *slot = None; // reconnect on the next tick
-            false
+            !connection_dead(&e)
         }
+    }
+}
+
+/// Whether `e` means the X connection is gone. An X protocol error (`BadWindow`, `BadAtom`)
+/// is an answer from a live server, so it must not read as "not private".
+fn connection_dead(e: &ReplyError) -> bool {
+    matches!(e, ReplyError::ConnectionError(_))
+}
+
+/// Whether a `TARGETS` reply marks the copy private: it offers the hint, or it is not the
+/// list of atoms (format 32, type ATOM) a well-behaved owner sends, so it cannot be proven safe.
+fn targets_private(reply: &GetPropertyReply, hint: u32) -> bool {
+    match reply.value32() {
+        Some(mut v) if reply.type_ == u32::from(AtomEnum::ATOM) => v.any(|a| offers_hint(&[a], hint)),
+        _ => true,
     }
 }
 
@@ -889,20 +916,24 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce
         .ok()?;
     conn.flush().ok()?;
     let reader = conn.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     let thread = std::thread::Builder::new()
         .name("overdesk-x11-clipboard".into())
         .spawn(move || {
             while let Ok(event) = reader.wait_for_event() {
                 match event {
                     Event::XfixesSelectionNotify(_) => on_change(),
-                    Event::ClientMessage(_) => break,
+                    // Only our own flag stops us; any X client can send a client message.
+                    Event::ClientMessage(_) if stopped.load(Ordering::Acquire) => break,
                     _ => {}
                 }
             }
         })
         .ok()?;
     Some(Box::new(move || {
-        let msg = ClientMessageEvent::new(32, win, AtomEnum::CARDINAL, [CMD_QUIT, 0, 0, 0, 0]);
+        stop.store(true, Ordering::Release);
+        let msg = ClientMessageEvent::new(32, win, AtomEnum::CARDINAL, [0; 5]);
         let _ = conn.send_event(false, win, EventMask::NO_EVENT, msg);
         let _ = conn.flush();
         let _ = thread.join();
@@ -911,8 +942,10 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce
 
 #[cfg(test)]
 mod private_tests {
-    use super::{capture_xtest, offers_hint, scaled};
+    use super::{capture_xtest, connection_dead, offers_hint, scaled, targets_private};
     use std::ffi::OsStr;
+    use x11rb::errors::{ConnectionError, ReplyError};
+    use x11rb::protocol::xproto::{AtomEnum, GetPropertyReply};
 
     #[test]
     fn absolute_positions_scale_to_the_screen() {
@@ -935,5 +968,34 @@ mod private_tests {
         assert!(offers_hint(&[10, 42, 7], 42));
         assert!(!offers_hint(&[10, 7], 42));
         assert!(!offers_hint(&[0, 7], 0)); // atom 0 = never interned
+    }
+
+    fn reply(format: u8, type_: u32, atoms: &[u32]) -> GetPropertyReply {
+        GetPropertyReply {
+            format,
+            sequence: 0,
+            length: 0,
+            type_,
+            bytes_after: 0,
+            value_len: atoms.len() as u32,
+            value: atoms.iter().flat_map(|a| a.to_ne_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn malformed_targets_replies_read_as_private() {
+        let atom = u32::from(AtomEnum::ATOM);
+        assert!(targets_private(&reply(32, atom, &[10, 42]), 42));
+        assert!(!targets_private(&reply(32, atom, &[10, 7]), 42));
+        assert!(targets_private(&reply(8, atom, &[]), 42)); // wrong format
+        assert!(targets_private(&reply(32, u32::from(AtomEnum::STRING), &[10]), 42)); // wrong type
+        assert!(targets_private(&reply(0, 0, &[]), 42)); // property missing
+    }
+
+    #[test]
+    fn only_a_dead_connection_fails_open() {
+        assert!(connection_dead(&ReplyError::ConnectionError(
+            ConnectionError::UnknownError
+        )));
     }
 }

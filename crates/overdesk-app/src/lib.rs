@@ -205,6 +205,12 @@ pub fn run(spawn: Spawn) -> iced::Result {
         overdeskd::os_version(),
         std::env::consts::ARCH
     ));
+    // One copy per user: a second would install its own capture hook and tray icon before failing on the port.
+    #[cfg(not(feature = "preview"))]
+    if !sys::single_instance() {
+        overdesk_proto::log::warn("another copy of Overdesk is already running; exiting");
+        return Ok(());
+    }
     let _ = SPAWN.set(spawn);
     if let Some(extension) = EXTENSION.get() {
         let (host, requests) = Host::channel();

@@ -129,11 +129,25 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         None => None,
     };
     let (commands, rx) = mpsc::unbounded_channel();
+    tokio::spawn(forward_notices(Arc::downgrade(&shared)));
     tokio::spawn(async move {
         control(Arc::new(node), shared, rx, peer_id(&identity.fingerprint())).await;
         drop(discovery); // announced and browsing for exactly as long as the controller runs
     });
     Ok((commands, state_rx))
+}
+
+/// Shows each platform notice (see [`crate::native::notices`]) in the window, while the controller lives.
+async fn forward_notices<P>(shared: std::sync::Weak<Shared<P>>) {
+    let mut notices = crate::native::notices();
+    while notices.changed().await.is_ok() {
+        let text = *notices.borrow_and_update();
+        match (shared.upgrade(), text) {
+            (None, _) => return,
+            (Some(shared), Some(text)) => shared.notify(text.into()),
+            (Some(_), None) => {}
+        }
+    }
 }
 
 /// The controller's main loop state: at most one session task runs at a time.

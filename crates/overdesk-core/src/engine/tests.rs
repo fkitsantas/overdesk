@@ -446,3 +446,28 @@ fn takeover_distance_does_not_overflow_on_extreme_deltas() {
     assert_eq!(e.mode(), Mode::Local);
     assert!(out.contains(&Action::ReleaseAll));
 }
+
+#[test]
+fn a_peer_cannot_refocus_right_after_a_local_press_or_takeover() {
+    let key = Event::LocalKey { code: 4, pressed: true };
+    // A press in Local mode: Focus{me} is ignored inside the cooldown, accepted after it.
+    let mut e = engine(PC);
+    e.handle(key.clone(), 5000);
+    assert_eq!(e.handle(focus(PC, 0, 450, 1), 5000 + REFOCUS_COOLDOWN_MS - 1), vec![]);
+    assert_eq!(e.mode(), Mode::Local);
+    e.handle(focus(PC, 0, 450, 2), 5000 + REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven(MAC));
+    // A takeover by motion starts the cooldown too.
+    e.handle(mv(9, 0, 5, 5), 7000);
+    assert_eq!(e.mode(), Mode::Local);
+    assert_eq!(e.handle(focus(PC, 0, 450, 3), 7500), vec![]);
+    assert_eq!(e.mode(), Mode::Local);
+}
+
+#[test]
+fn normal_edge_handover_still_works_without_local_presses() {
+    let mut e = engine(PC);
+    e.handle(mv(1, 1, 5, 5), 0); // motion alone is not a press
+    e.handle(focus(PC, 0, 450, 1), 10);
+    assert_eq!(e.mode(), Mode::Driven(MAC));
+}

@@ -48,6 +48,9 @@ pub struct Link {
     trusted: bool,
     /// The connection receive window a trusted peer gets; an untrusted one has [`PRE_TRUST_WINDOW`].
     trusted_window: u32,
+    /// An admission slot the accepting endpoint charges until trust is granted; dropped by a
+    /// successful [`Link::trust`] or with the link.
+    held: Option<Box<dyn Send>>,
 }
 
 impl Link {
@@ -100,10 +103,21 @@ impl Link {
             role,
             trusted: false,
             trusted_window: trusted_window(transfers),
+            held: None,
             conn,
             send,
             recv,
         })
+    }
+
+    /// Keeps `guard` (an endpoint's admission slot) alive until [`Link::trust`] succeeds or the
+    /// link drops, so authenticated-but-unpaired links still count against the endpoint's caps.
+    /// Not part of the stable API; Overdesk Pro's endpoint uses it too.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold(mut self, guard: impl Send + 'static) -> Self {
+        self.held = Some(Box::new(guard));
+        self
     }
 
     /// The fingerprint of the certificate the peer proved it holds the key for.
@@ -142,6 +156,9 @@ impl Link {
             PRE_TRUST_WINDOW
         };
         self.conn.set_receive_window(window.into());
+        if self.trusted {
+            self.held = None;
+        }
         if self.trusted { Ok(()) } else { Err(NetError::Untrusted) }
     }
 

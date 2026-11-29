@@ -135,10 +135,10 @@ impl Capture {
     }
 
     /// False once the backend has ended on its own (Wayland portal or EIS failure); build a new
-    /// capture then. X11 reports true: its thread ends only with this value.
+    /// capture then.
     pub fn is_alive(&self) -> bool {
         match self {
-            Self::X11(_) => true,
+            Self::X11(c) => c.is_alive(),
             Self::Wayland(c) => c.is_alive(),
         }
     }

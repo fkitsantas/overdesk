@@ -134,8 +134,10 @@ fn clipboard_dword(format: u32) -> Option<u32> {
 pub fn clipboard_is_private() -> bool {
     use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
     /// Marker format name, and whether its DWORD (rather than presence) decides.
-    const MARKERS: [(&str, bool); 3] = [
+    const MARKERS: [(&str, bool); 4] = [
         ("ExcludeClipboardContentFromMonitorProcessing", false),
+        // KeePass's legacy format, which other password managers copied; presence-only.
+        ("Clipboard Viewer Ignore", false),
         ("CanIncludeInClipboardHistory", true),
         ("CanUploadToCloudClipboard", true),
     ];

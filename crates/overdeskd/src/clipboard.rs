@@ -6,7 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::watch;
 
 use overdesk_net::sync::Relock;
 
@@ -156,10 +157,28 @@ impl ClipboardSync {
         std::mem::take(&mut self.too_large)
     }
 
+    /// Feeds a reading of a copy too large to share, known only by its `digest`: reported once.
+    fn local_too_large(&mut self, digest: Digest) {
+        let was_baseline = std::mem::take(&mut self.baseline_unknown);
+        if self.seen != Some(digest) {
+            self.seen = Some(digest);
+            self.too_large = !was_baseline;
+        }
+    }
+
     /// Records text the peer sent, so the change it causes here is not sent back.
     pub fn received(&mut self, text: &str) {
         self.remote = Some(digest(text));
     }
+}
+
+/// One reading of the local clipboard. Text too large to share is never kept: only its digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The text, or `None` when there is none or the read was skipped (private, changing, failed).
+    Text(Option<String>),
+    /// A copy over the frame limit, dropped right after the read; this is its digest.
+    TooLarge(Digest),
 }
 
 /// Whether clipboard `text` fits one frame.
@@ -172,31 +191,36 @@ const CLIPBOARD_TOO_LARGE: &str = "Clipboard text too large to share (over 1 MB)
 
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input.
-async fn read_text<P: Clipboard + Sync>(p: Arc<P>) -> Option<String> {
-    read_clean(p).await.flatten()
+async fn read_text<P: Clipboard + Sync>(p: Arc<P>) -> Reading {
+    read_clean(p).await.unwrap_or(Reading::Text(None))
 }
 
 /// [`read_text`], but `None` when the read was not clean (private, changing, failed), as
-/// opposed to `Some(None)` for a clean read of no text.
-async fn read_clean<P: Clipboard + Sync>(p: Arc<P>) -> Option<Option<String>> {
+/// opposed to `Some(Reading::Text(None))` for a clean read of no text. An oversize text is
+/// dropped here, right after the read.
+async fn read_clean<P: Clipboard + Sync>(p: Arc<P>) -> Option<Reading> {
     tokio::task::spawn_blocking(move || {
         read_checked_unless(
             &*p,
             |q: &P| q.clipboard_text(),
             |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
         )
+        .map(|t| match t {
+            Some(t) if !fits_frame(&t) => Reading::TooLarge(digest(&t)),
+            t => Reading::Text(t),
+        })
     })
     .await
     .unwrap_or(None)
 }
 
-/// Sends a reading of the local clipboard to `readings` whenever it may have changed: on the
+/// Publishes a reading of the local clipboard to `readings`, a latest-wins slot, whenever it may have changed: on the
 /// watcher's notification (`watch` is held here so it stops with the task), else by polling.
 async fn watch_clipboard<P: Clipboard + Sync>(
     platform: Arc<P>,
     watch: Option<Box<dyn Send>>,
     mut wake: UnboundedReceiver<()>,
-    readings: UnboundedSender<Option<String>>,
+    readings: watch::Sender<Reading>,
 ) {
     if watch.is_some() {
         while wake.recv().await.is_some() {
@@ -287,8 +311,9 @@ pub(crate) struct ClipboardPump {
     writes: ClipboardWriter,
     /// Watches or polls the local clipboard; aborted on drop.
     _poll: AbortOnDrop,
-    /// Readings of the local clipboard, from [`watch_clipboard`].
-    readings: UnboundedReceiver<Option<String>>,
+    /// The newest reading of the local clipboard, from [`watch_clipboard`]; a newer one replaces
+    /// one not yet taken, so memory stays at one text.
+    readings: watch::Receiver<Reading>,
     /// Decides which readings go to the peer.
     sync: ClipboardSync,
 }
@@ -302,10 +327,15 @@ impl ClipboardPump {
         let watch = platform.watch_clipboard(Box::new(move || {
             let _ = wake_tx.send(());
         }));
-        let sync = read_clean(platform.clone())
-            .await
-            .map_or_else(ClipboardSync::unknown, ClipboardSync::new);
-        let (readings_tx, readings) = unbounded_channel::<Option<String>>();
+        let sync = match read_clean(platform.clone()).await {
+            None => ClipboardSync::unknown(),
+            Some(Reading::Text(t)) => ClipboardSync::new(t),
+            Some(Reading::TooLarge(d)) => ClipboardSync {
+                seen: Some(d),
+                ..ClipboardSync::new(None)
+            },
+        };
+        let (readings_tx, readings) = watch::channel(Reading::Text(None));
         let poll = AbortOnDrop(tokio::spawn(watch_clipboard(
             platform.clone(),
             watch,
@@ -322,14 +352,21 @@ impl ClipboardPump {
     }
 
     /// The next reading of the local clipboard; `None` once the watcher is gone. Cancel-safe.
-    pub(crate) async fn next_reading(&mut self) -> Option<Option<String>> {
-        self.readings.recv().await
+    pub(crate) async fn next_reading(&mut self) -> Option<Reading> {
+        self.readings.changed().await.ok()?;
+        Some(self.readings.borrow_and_update().clone())
     }
 
     /// Feeds one reading. Returns the text to send to the peer if it is a new, sendable copy;
     /// `on_notice` hears when a copy is too large to share.
-    pub(crate) fn on_reading(&mut self, now: Option<String>, on_notice: &mut impl FnMut(String)) -> Option<String> {
-        let to_send = self.sync.local_changed(now);
+    pub(crate) fn on_reading(&mut self, now: Reading, on_notice: &mut impl FnMut(String)) -> Option<String> {
+        let to_send = match now {
+            Reading::Text(t) => self.sync.local_changed(t),
+            Reading::TooLarge(d) => {
+                self.sync.local_too_large(d);
+                None
+            }
+        };
         if self.sync.take_too_large() {
             on_notice(CLIPBOARD_TOO_LARGE.into());
         }
@@ -502,6 +539,40 @@ mod tests {
         let max = overdesk_proto::MAX_FRAME_LEN - CLIPBOARD_FRAME_OVERHEAD;
         assert_eq!(c.local_changed(Some("x".repeat(max + 1))), None);
         assert!(c.local_changed(Some("y".repeat(max))).is_some());
+    }
+
+    #[test]
+    fn an_oversize_reading_is_a_digest_reported_once() {
+        let mut c = ClipboardSync::new(None);
+        let d = (7, 2_000_000);
+        c.local_too_large(d);
+        assert!(c.take_too_large());
+        c.local_too_large(d);
+        assert!(!c.take_too_large(), "the same copy read again is not new");
+        // As the starting clipboard it is a baseline, not news.
+        let mut c = ClipboardSync::unknown();
+        c.local_too_large(d);
+        assert!(!c.take_too_large());
+        assert_eq!(c.local_changed(some("ok")), some("ok"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_read_keeps_a_digest_not_the_text() {
+        let big = "x".repeat(overdesk_proto::MAX_FRAME_LEN);
+        let p = held(big.clone());
+        assert_eq!(read_text(p).await, Reading::TooLarge(digest(&big)));
+    }
+
+    #[tokio::test]
+    async fn readings_are_latest_wins() {
+        let (tx, mut rx) = watch::channel(Reading::Text(None));
+        for i in 0..1000 {
+            tx.send(Reading::Text(Some(format!("t{i}")))).unwrap();
+        }
+        rx.changed().await.unwrap();
+        assert_eq!(*rx.borrow_and_update(), Reading::Text(Some("t999".into())));
+        drop(tx);
+        assert!(rx.changed().await.is_err(), "ends with the watcher");
     }
 
     #[test]

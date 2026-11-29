@@ -18,6 +18,9 @@ use crate::{LayoutError, Move, Rect, Switcher, desk_pair, exit_push, remap_key, 
 /// After the source of input changes, it holds for this long, so two people bumping
 /// two mice don't fight over the cursor.
 pub(crate) const TAKEOVER_HOLD_MS: u64 = 300;
+/// After a local key or button press, or a local takeover, a peer's `Focus` naming this device is
+/// ignored for this long, so a peer cannot re-grab focus right after the user takes it back.
+pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
 /// Local motion smaller than this (|dx| + |dy|) while driven is jitter, not a takeover.
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
 
@@ -178,6 +181,8 @@ pub struct Engine {
     /// `now_ms` when this device last entered `Driving` or `Driven`; the takeover hold
     /// ([`TAKEOVER_HOLD_MS`]) counts from here.
     mode_since_ms: u64,
+    /// When the user last pressed a key or button, or took focus back; `None` before any.
+    last_local_ms: Option<u64>,
 }
 
 impl Engine {
@@ -202,6 +207,7 @@ impl Engine {
             seq: 0,
             gate: SeqGate::default(),
             mode_since_ms: 0,
+            last_local_ms: None,
         })
     }
 
@@ -242,6 +248,12 @@ impl Engine {
         // while driven, which takes over, still holds the drag guard until it is released.
         if let Event::LocalButton { button, pressed } = event {
             Self::toggle(&mut self.local_buttons, button, pressed);
+        }
+        if matches!(
+            event,
+            Event::LocalKey { pressed: true, .. } | Event::LocalButton { pressed: true, .. }
+        ) {
+            self.last_local_ms = Some(now_ms);
         }
         match self.mode {
             Mode::Local => self.local(event, now_ms, out),
@@ -340,7 +352,13 @@ impl Engine {
                 }
             }
             Event::Peer(Control::Focus { peer, x, y, seq }) if peer == self.me => {
-                self.enter_driven(x, y, seq, now_ms, out);
+                // Saturating: a clock that steps backwards must not underflow.
+                let cooling = self
+                    .last_local_ms
+                    .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_COOLDOWN_MS);
+                if !cooling {
+                    self.enter_driven(x, y, seq, now_ms, out);
+                }
             }
             _ => {}
         }
@@ -445,6 +463,7 @@ impl Engine {
         // Local input wins: release everything injected and tell the peer focus is here.
         let takeover = |me: &mut Self, x: i32, y: i32, out: &mut Vec<Action>| {
             me.mode = Mode::Local;
+            me.last_local_ms = Some(now_ms);
             me.switcher.set_mine(x, y);
             out.push(Action::ReleaseAll);
             me.send_focus(me.me, x, y, out);

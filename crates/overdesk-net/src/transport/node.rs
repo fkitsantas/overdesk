@@ -279,8 +279,9 @@ impl Node {
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
     /// Setup (handshake, control stream, preamble) is bounded by [`SETUP_TIMEOUT`].
     /// At most 16 setups are in flight per node and 4 per source IP; the excess is refused
-    /// outright. A slot is held from here until the future finishes (or is dropped), so
-    /// spawn it promptly. `None` once the endpoint is closed.
+    /// outright. A slot is held from here until the future is dropped, or, for a link it
+    /// returns, until [`Link::trust`] succeeds or the link drops, so authenticated-but-untrusted
+    /// links count against the caps too; spawn it promptly and trust or drop each link. `None` once the endpoint is closed.
     pub async fn accept(&self) -> Option<impl Future<Output = Result<Link, NetError>> + use<>> {
         let (incoming, slot) = loop {
             let incoming = self.endpoint.accept().await?;
@@ -303,7 +304,6 @@ impl Node {
         };
         let (local, transfers) = (self.local, self.transfers);
         Some(async move {
-            let _slot = slot;
             // Dropping the timed-out setup drops the connection, which closes it.
             tokio::time::timeout(SETUP_TIMEOUT, async {
                 let conn = incoming.await.map_err(closed)?;
@@ -311,6 +311,8 @@ impl Node {
             })
             .await
             .map_err(|_| closed("setup timed out"))?
+            // The slot stays charged until the link is trusted, so unpaired links count too.
+            .map(|link| link.hold(slot))
         })
     }
 }
@@ -350,6 +352,32 @@ mod tests {
         assert!(adm.enter(b, 3, 2).is_none(), "total cap");
         drop(held);
         assert!(adm.enter(a, 3, 2).is_some(), "slots free on drop");
+    }
+
+    #[tokio::test]
+    async fn untrusted_links_keep_their_slot_until_trusted() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (_, client) = node();
+        let held = |s: &Node| s.admission.in_flight.relock().values().sum::<usize>();
+        let (dialed, link) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+        let (_dialed, mut link) = (dialed.unwrap(), link.unwrap());
+        assert_eq!(held(&server), 1, "untrusted link still counts");
+        assert!(link.trust(|_| false).is_err());
+        assert_eq!(held(&server), 1, "a rejection keeps the slot");
+        link.trust(|_| true).unwrap();
+        assert_eq!(held(&server), 0, "trusted link is released");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_untrusted_link_frees_its_slot() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (_, client) = node();
+        let (dialed, link) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+        let _dialed = dialed.unwrap();
+        drop(link.unwrap());
+        assert!(server.admission.in_flight.relock().is_empty());
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use overdesk_proto::Control;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 use tokio::sync::oneshot;
 
-use crate::clipboard::ClipboardPump;
+use crate::clipboard::{ClipboardPump, Reading};
 use crate::redact::{redact_action, redact_event};
 use crate::task::AbortOnDrop;
 use crate::{Platform, Session};
@@ -235,7 +235,7 @@ enum Step {
     /// Feed this event to the engine.
     Event(Event),
     /// A reading of the local clipboard to consider sending.
-    Reading(Option<String>),
+    Reading(Reading),
     /// Nothing to act on; wait again.
     Skip,
     /// Every source of events is gone.

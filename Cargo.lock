@@ -3318,6 +3318,7 @@ dependencies = [
  "auto-launch",
  "iced",
  "image",
+ "overdesk-net",
  "overdesk-platform",
  "overdesk-proto",
  "overdeskd",

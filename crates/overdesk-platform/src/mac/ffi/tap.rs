@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
 use objc2_core_foundation::{
@@ -23,7 +23,7 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 use super::display::{DisplayWatch, desktop_bounds};
 use super::{Captured, INJECTED_TAG, MacError, permissions};
-use crate::input::{EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, to_local};
+use crate::input::{EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, to_local};
 use crate::mac::events::{DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, modifier_change, phase_from_cg};
 use crate::mac::keymap::vk_to_code;
 
@@ -49,8 +49,44 @@ struct TapCtx {
     cursor: HiddenCursor,
     /// Folds a Dock swipe's events into one gesture.
     dock: RefCell<DockSwipe>,
+    /// When Secure Event Input was last checked while swallowing.
+    secure_checked: Cell<Instant>,
     /// Logs the raw fields of gesture events (`OVERDESK_GESTURE_PROBE`), to confirm them on hardware.
     probe: bool,
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    /// Whether any app holds Secure Event Input (a password field, Terminal's Secure
+    /// Keyboard Entry): while it does, key events never reach an event tap.
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+/// How often the tap re-checks Secure Event Input while swallowing.
+const SECURE_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether the swallow flag has to be cleared: input is (or is about to be) swallowed while
+/// Secure Event Input hides the keys from the tap, so they would land in the local field.
+fn secure_input_blocks(swallowing: bool, secure: bool) -> bool {
+    swallowing && secure
+}
+
+/// Ends a swallow that Secure Event Input makes unsafe: clears `swallow`, warns, and sends
+/// [`Captured::Escape`] so the engine takes input back. Returns whether it did.
+fn end_swallow_if_secure(tx: &Sink, swallow: &AtomicBool, secure: bool) -> bool {
+    if !secure_input_blocks(swallow.load(Ordering::Relaxed), secure) {
+        return false;
+    }
+    swallow.store(false, Ordering::Relaxed);
+    tx.warnings().raise(Warning::SecureInputActive);
+    let _ = tx.send(Captured::Escape);
+    true
+}
+
+/// Whether Secure Event Input is on now.
+fn secure_input_enabled() -> bool {
+    // SAFETY: a plain query with no arguments and no preconditions; callable from any thread.
+    unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 unsafe extern "C" {
@@ -168,6 +204,8 @@ pub struct Capture {
     run_loop: RunLoop,
     /// Shared with the tap callback; see [`Capture::set_swallow`].
     swallow: Arc<AtomicBool>,
+    /// Where the escape and warning go when a swallow is refused.
+    tx: Sink,
     /// The tap thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
     /// Keeps the desktop bounds live for the tap's lifetime.
@@ -188,10 +226,10 @@ impl Capture {
         let (ready_tx, ready_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let swallow = Arc::new(AtomicBool::new(false));
-        let (stop_t, swallow_t) = (stop.clone(), swallow.clone());
+        let (stop_t, swallow_t, tx_t) = (stop.clone(), swallow.clone(), tx.clone());
         let thread = std::thread::Builder::new()
             .name("overdesk-mac-tap".into())
-            .spawn(move || run_tap(tx, swallow_t, stop_t, ready_tx))
+            .spawn(move || run_tap(tx_t, swallow_t, stop_t, ready_tx))
             .map_err(|_| MacError::TapCreateFailed)?;
         // Wait for the thread to report: the outer `?` covers a thread that died before
         // answering, the inner one a tap it could not create.
@@ -200,14 +238,22 @@ impl Capture {
             stop,
             run_loop,
             swallow,
+            tx,
             thread: Some(thread),
             _watch: watch,
         })
     }
 
     /// While on, captured input is consumed instead of reaching local apps
-    /// (focus is on another peer).
+    /// (focus is on another peer). Refused, with a warning and [`Captured::Escape`], while
+    /// Secure Event Input is on, since the peer's keys would then land in a local field.
     pub fn set_swallow(&self, on: bool) {
+        if on {
+            self.swallow.store(true, Ordering::Relaxed);
+            if end_swallow_if_secure(&self.tx, &self.swallow, secure_input_enabled()) {
+                return;
+            }
+        }
         // The tap hides or shows the cursor on its next event, keeping the counts balanced.
         self.swallow.store(on, Ordering::Relaxed);
     }
@@ -275,6 +321,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         chord: RefCell::new(EscapeChord::default()),
         cursor: HiddenCursor::default(),
         dock: RefCell::new(DockSwipe::default()),
+        secure_checked: Cell::new(Instant::now()),
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
     });
     let ctx_ptr = &*ctx as *const TapCtx as *mut c_void;
@@ -400,6 +447,10 @@ fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mu
         // Failsafe: give input back to this Mac before anything else can go wrong.
         ctx.swallow.store(false, Ordering::Relaxed);
         let _ = ctx.tx.send(Captured::Escape);
+    }
+    if ctx.swallow.load(Ordering::Relaxed) && ctx.secure_checked.get().elapsed() >= SECURE_CHECK_EVERY {
+        ctx.secure_checked.set(Instant::now());
+        end_swallow_if_secure(&ctx.tx, &ctx.swallow, secure_input_enabled());
     }
     let swallowing = ctx.swallow.load(Ordering::Relaxed);
     // Reconciled here so every path that ends swallowing (engine, escape chord, dead
@@ -645,9 +696,26 @@ mod tests {
             chord: RefCell::new(EscapeChord::default()),
             cursor: HiddenCursor::default(),
             dock: RefCell::new(DockSwipe::default()),
+            secure_checked: Cell::new(Instant::now()),
             probe: false,
         };
         (ctx, rx)
+    }
+
+    #[test]
+    fn secure_input_ends_a_swallow_with_a_warning_and_an_escape() {
+        assert!(secure_input_blocks(true, true));
+        assert!(!secure_input_blocks(true, false));
+        assert!(!secure_input_blocks(false, true));
+        let (ctx, rx) = ctx(true);
+        assert!(!end_swallow_if_secure(&ctx.tx, &ctx.swallow, false));
+        assert!(ctx.swallow.load(Ordering::Relaxed));
+        assert!(end_swallow_if_secure(&ctx.tx, &ctx.swallow, true));
+        assert!(!ctx.swallow.load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv(), Ok(Captured::Escape));
+        // Not swallowing: nothing to refuse.
+        assert!(!end_swallow_if_secure(&ctx.tx, &ctx.swallow, true));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
