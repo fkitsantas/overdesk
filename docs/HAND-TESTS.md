@@ -160,3 +160,13 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **11.5 Password managers stay private (X11).** Steps: copy a password from a password manager, then ordinary text. Expected: the password never reaches the Mac; the text does.
 - [ ] **11.6 Login item with a space in the path.** Steps: run the AppImage from a folder with a space in its name (e.g. `~/My Apps`), turn on Open at login, log out and in. Expected: Overdesk starts.
 
+## 12. Security checks (added 2026-11-29, round 3)
+
+- [ ] **12.1 macOS secure input (Mac).** Steps: turn on Terminal, Secure Keyboard Entry (or focus a password field), then move the cursor to the other computer. Expected: input stays on the Mac and the window says why; turning Secure Keyboard Entry on while the other computer has input ends the handoff within a second.
+- [ ] **12.2 Stuck keys with an administrator window (Windows).** Steps: drive the PC from the Mac; hold Ctrl while an elevated window (e.g. Task Manager) is in front; release Ctrl; click a normal window. Expected: Ctrl is not stuck afterwards.
+- [ ] **12.3 Forged X11 messages (Linux VM, X11).** Steps: while connected, from another X program send a ClientMessage with data 3, then 1, to Overdesk's hidden capture window (e.g. `xdotool` or a small script). Expected: capture keeps working, nothing grabs or quits.
+- [ ] **12.4 Wayland partial consent (Linux VM, Wayland).** Steps: in the portal dialog grant only the keyboard. Expected: an error, no saved token; the next start asks again; a full grant is remembered.
+- [ ] **12.5 Keyring without a default collection (Linux VM).** Steps: in a session whose keyring has no default (login) collection, start Overdesk, pair, log out and in. Expected: the pairing still works (the key fell back to the private file, never the session keyring).
+- [ ] **12.6 A second launch (Windows, Linux).** Steps: with Overdesk running (window or tray), start it again. Expected: no second tray icon or input hook. (Today nothing visible happens; bringing the first window forward is an open follow-up.)
+- [ ] **12.7 Taking control back.** Steps: while the other computer drives this one, press a key here. Expected: this computer takes over and the other one cannot pull control back for about a second, even if its cursor is still at the edge.
+
