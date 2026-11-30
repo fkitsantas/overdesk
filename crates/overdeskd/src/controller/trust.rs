@@ -29,6 +29,9 @@ const FREE_PAIRING_FAILURES: u32 = 3;
 
 /// How long inbound pairing is refused after `failures` consecutive failures:
 /// nothing for the first few, then 10 s, 30 s and a 60 s cap.
+/// Declined pairing codes allowed before each further one delays the next pairing.
+const FREE_DECLINES: u32 = 5;
+
 fn pairing_backoff(failures: u32) -> Duration {
     Duration::from_secs(match failures {
         0..FREE_PAIRING_FAILURES => 0,
@@ -44,6 +47,9 @@ fn pairing_backoff(failures: u32) -> Duration {
 pub(super) struct Backoff {
     /// Failures since the last successful pairing.
     failures: u32,
+    /// Prompts declined since the last successful pairing: past [`FREE_DECLINES`] each counts as a
+    /// failure, so a stranger cannot keep putting codes in front of the user until one is accepted.
+    declined: u32,
     /// Inbound pairing is refused until then.
     until: Option<Instant>,
 }
@@ -291,13 +297,22 @@ impl PairingWindow {
     }
 
     /// Records how an inbound pairing ended: a success clears the backoff, a broken pairing protocol
-    /// extends it. A transport failure, a timeout or the user saying no says nothing about an attacker
-    /// (a real device would hit them too), so they leave the backoff alone and cannot lock it out.
+    /// extends it, and so does every declined code past the first [`FREE_DECLINES`] (each one showed the
+    /// user a prompt). A transport failure or a timeout shows nothing and says nothing about an attacker
+    /// (a real device would hit them too), so it leaves the backoff alone and cannot lock it out.
     pub fn record(&self, result: &Result<Fingerprint, SessionError>) {
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
             Err(SessionError::Pairing(_)) => b.fail(Instant::now()),
+            Err(SessionError::Declined) => {
+                b.declined = b.declined.saturating_add(1);
+                if b.declined > FREE_DECLINES {
+                    // The free declines were the grace: from here each one waits.
+                    b.failures = b.failures.max(FREE_PAIRING_FAILURES - 1);
+                    b.fail(Instant::now());
+                }
+            }
             Err(_) => {}
         }
     }
@@ -529,18 +544,27 @@ mod tests {
     }
 
     #[test]
-    fn only_a_broken_pairing_protocol_counts_against_the_next_pairing() {
+    fn broken_protocols_and_repeated_declines_count_against_the_next_pairing() {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..10 {
-            w.record(&Err(SessionError::Declined));
             w.record(&Err(SessionError::TimedOut));
             w.record(&Err(SessionError::Net(NetError::Closed("gone".into()))));
         }
+        for _ in 0..FREE_DECLINES {
+            w.record(&Err(SessionError::Declined));
+        }
         assert!(
             w.allowed(),
-            "declines, timeouts and dropped links never lock the real device out"
+            "timeouts, dropped links and a few declines never lock the real device out"
         );
+        w.record(&Err(SessionError::Declined));
+        assert!(
+            !w.allowed(),
+            "a stranger cannot keep showing codes until one is accepted"
+        );
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
         w.record(&Err(SessionError::Pairing(PairError::Unexpected)));
         w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
         w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
