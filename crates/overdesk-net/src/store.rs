@@ -316,19 +316,26 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Io`] if the file cannot be read or any line is not a valid
-    /// fingerprint. A corrupt file is reported rather than skipped, so a damaged pin
-    /// list never silently changes who is trusted.
+    /// Returns [`NetError::Io`] if the file cannot be read. A malformed line is logged and
+    /// skipped (an unreadable pin is simply not trusted), so one bad line never blocks
+    /// [`Store::pin`] and [`Store::unpin`].
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
         let text = match std::fs::read_to_string(self.dir.join("pins.txt")) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
             Err(e) => return Err(io(e)),
         };
-        text.lines()
+        Ok(text
+            .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| unhex(l.trim()).ok_or_else(|| io(format!("bad pin line: {l:?}"))))
-            .collect()
+            .filter_map(|l| {
+                let pin = unhex(l.trim());
+                if pin.is_none() {
+                    overdesk_proto::log::warn(format!("ignoring a malformed line in pins.txt ({} bytes)", l.len()));
+                }
+                pin
+            })
+            .collect())
     }
 
     /// Takes an exclusive lock on `<dir>/.lock`, held until the returned file drops, so that two
@@ -663,11 +670,13 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_pins_file_is_an_error_not_a_panic() {
+    fn malformed_pin_lines_are_skipped_and_pinning_still_works() {
         let dir = temp_dir("corrupt");
         let s = Store::open(&dir).unwrap();
         std::fs::write(dir.join("pins.txt"), "not hex\n").unwrap();
-        assert!(s.pins().is_err());
+        assert!(s.pins().unwrap().is_empty());
+        s.pin([5; 32]).unwrap();
+        assert_eq!(s.pins().unwrap(), BTreeSet::from([[5; 32]]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

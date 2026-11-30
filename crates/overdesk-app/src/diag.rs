@@ -311,9 +311,9 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// The file's name for the time `stamp` (see [`log::stamp`]).
-fn file_name(stamp: &str) -> String {
-    format!("overdesk-diagnostics-{stamp}.txt")
+/// The file's name: fixed, so each save replaces the last instead of piling up.
+const fn file_name() -> &'static str {
+    "overdesk-diagnostics.txt"
 }
 
 /// The whole file: the header (versions, system, then the connection facts and the edition's own
@@ -381,10 +381,10 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         &facts.names,
     );
     let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
-    let name = file_name(&log::stamp_now());
+    let name = file_name();
     let mut dirs: Vec<(PathBuf, bool)> = downloads().map(|d| (d, true)).into_iter().collect();
     dirs.push((store.to_path_buf(), false));
-    let (path, in_downloads) = write_first(&dirs, &name, &text)?;
+    let (path, in_downloads) = write_first(&dirs, name, &text)?;
     log::info(format_args!("diagnostics saved as {name} ({} bytes)", text.len()));
     let (opened, url) = if report {
         let url = report_url(&[
@@ -395,7 +395,7 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
             ("osv", &osv),
             ("arch", arch_id(std::env::consts::ARCH)),
             ("peers", &peers_value(&facts.peers)),
-            ("diag", &name),
+            ("diag", name),
         ]);
         let opened = sys::open(&url);
         if let Err(e) = &opened {
@@ -406,7 +406,7 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         (sys::reveal(&path).is_ok(), None)
     };
     Ok(Saved {
-        name,
+        name: name.to_owned(),
         path,
         in_downloads,
         opened,
@@ -686,7 +686,7 @@ mod tests {
             ]
         );
         assert!(text.len() <= MAX_BYTES && text.ends_with("INFO line 59999\n"));
-        assert_eq!(file_name("20010909-014640"), "overdesk-diagnostics-20010909-014640.txt");
+        assert_eq!(file_name(), "overdesk-diagnostics.txt");
     }
 
     #[test]

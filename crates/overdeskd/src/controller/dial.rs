@@ -69,6 +69,20 @@ fn dial_failed(e: &NetError) -> String {
     friendly(e).to_owned()
 }
 
+/// Closes the session's connection when dropped (the session ended, panicked or was aborted),
+/// unless a newer session owns the closer by then.
+struct CloseOnDrop<'a, P>(&'a Shared<P>, u64);
+
+impl<P> Drop for CloseOnDrop<'_, P> {
+    fn drop(&mut self) {
+        if self.0.generation.load(Ordering::SeqCst) == self.1
+            && let Some(closer) = self.0.closer.relock().take()
+        {
+            closer.close(CloseReason::Other);
+        }
+    }
+}
+
 /// The screens of `desk` as `WxH at x,y` each: the layout, which says nothing of what is on them.
 fn desk_text(desk: &overdesk_proto::Desk) -> String {
     let screens: Vec<String> = desk
@@ -303,6 +317,8 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         // Connected again: a later failure under a VPN is news again.
         shared.vpn_warned.store(false, Ordering::SeqCst);
         *shared.closer.relock() = Some(s.tx.closer());
+        // A panic or abort must not leave the connection up for a peer that sees no loss.
+        let _closing = CloseOnDrop(shared, generation);
         // Remember which side the peer's screen is on, for automatic reconnects.
         let x = |p: PeerId| s.desk.screens.iter().find(|d| d.peer == p).map(|d| d.x);
         if let (Some(mine), Some(theirs)) = (x(s.me), x(s.peer)) {

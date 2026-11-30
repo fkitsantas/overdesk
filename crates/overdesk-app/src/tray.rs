@@ -26,6 +26,8 @@ const ICON: &[u8] = include_bytes!("../../../assets/brand/tray-template-36.png")
 #[cfg(not(target_os = "macos"))]
 const ICON: &[u8] = include_bytes!("../../../assets/brand/tray-win-32.png");
 
+/// Prefixes an extension item's id, so it can never equal a built-in id.
+const EXT: &str = "ext:";
 /// Menu item id of "Show Overdesk".
 const SHOW: &str = "show";
 /// Menu item id of "Disconnect".
@@ -86,7 +88,7 @@ impl Tray {
         let login = CheckMenuItem::with_id(LOGIN, "Open at login", true, login, None);
         let extra: Vec<MenuItem> = extra
             .iter()
-            .map(|i| MenuItem::with_id(&i.id, &i.label, true, None))
+            .map(|i| MenuItem::with_id(format!("{EXT}{}", i.id), &i.label, true, None))
             .collect();
         let help = [
             MenuItem::with_id(REPORT, "Report a bug…", true, None),
@@ -234,7 +236,7 @@ pub fn actions() -> impl iced::futures::Stream<Item = Action> {
                 DIAGNOSTICS => Action::SaveDiagnostics,
                 LOGIN => Action::ToggleLogin,
                 QUIT => Action::Quit,
-                other => Action::Menu(other.to_owned()),
+                other => Action::Menu(other.strip_prefix(EXT).unwrap_or(other).to_owned()),
             };
             if out.send(action).await.is_err() {
                 return;

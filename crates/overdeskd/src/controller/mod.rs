@@ -157,7 +157,7 @@ struct Supervisor<P> {
     /// State shared with the session tasks.
     shared: Arc<Shared<P>>,
     /// The running attempt or session (one at a time); a finished handle counts as idle (it ended on its own).
-    active: Option<JoinHandle<()>>,
+    active: Option<AbortOnDrop>,
     /// Set by a local Disconnect; only a manual Connect lifts it.
     suppressed: bool,
     /// The peer the running attempt is aimed at; `None` when unknown (an inbound claim, a first pairing).
@@ -167,7 +167,7 @@ struct Supervisor<P> {
 impl<P: Platform + Clone + Sync> Supervisor<P> {
     /// Whether an attempt or session is running.
     fn busy(&self) -> bool {
-        self.active.as_ref().is_some_and(|h| !h.is_finished())
+        self.active.as_ref().is_some_and(|h| !h.0.is_finished())
     }
 
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
@@ -197,7 +197,14 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             let side = load_side(&self.shared.dir, &t.id);
             self.aimed = Some(t.id);
             let auto = Auto { peer: t.id, restore };
-            self.active = Some(dial(&self.node, &self.shared, t.address, side, Some(t.id), Some(auto)));
+            self.active = Some(AbortOnDrop(dial(
+                &self.node,
+                &self.shared,
+                t.address,
+                side,
+                Some(t.id),
+                Some(auto),
+            )));
         }
     }
 
@@ -217,7 +224,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 self.suppressed = false;
                 shared.left.relock().clear();
                 self.aimed = expect;
-                self.active = Some(dial(&self.node, shared, address, side, expect, None));
+                self.active = Some(AbortOnDrop(dial(&self.node, shared, address, side, expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
@@ -279,11 +286,11 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         });
         let task_shared = self.shared.clone();
         // The listener's side is decided by the dialer's Desk.
-        self.active = Some(spawn_session(&self.shared, generation, async move {
+        self.active = Some(AbortOnDrop(spawn_session(&self.shared, generation, async move {
             Dial::new(task_shared, generation, None)
                 .run(Ok(link), Side::Right, Direction::Inbound, None)
                 .await;
-        }));
+        })));
     }
 }
 
@@ -325,7 +332,12 @@ async fn control<P: Platform + Clone + Sync>(
                 None => break,
                 Some(cmd) => ctl.command(cmd),
             },
-            Some(setup) = ctl.node.accept() => {
+            // Pinned peers are never charged an unpaired slot, so strangers stalling in pairing
+            // cannot keep a paired computer out.
+            Some(setup) = ctl.node.accept_with({
+                let shared = ctl.shared.clone();
+                move |fp| shared.pins().contains(fp)
+            }) => {
                 // Setup and gating run untracked, so strangers, probes and stalled
                 // handshakes never make the controller busy.
                 let (shared, claims) = (ctl.shared.clone(), claims_tx.clone());
@@ -348,6 +360,8 @@ async fn control<P: Platform + Clone + Sync>(
             Some(link) = claims.recv() => ctl.claim(link),
         }
     }
+    // The UI is gone: free the port rather than wait for every link handle to drop.
+    ctl.node.close();
 }
 
 /// Whether forgetting `peer` ends what `phase` shows: its session, or an attempt that may be aimed
@@ -373,7 +387,7 @@ enum Farewell {
 /// why with `farewell`.
 fn disconnect<P: Platform + Clone + Sync>(
     shared: &Shared<P>,
-    active: &mut Option<JoinHandle<()>>,
+    active: &mut Option<AbortOnDrop>,
     suppressed: &mut bool,
     farewell: Farewell,
 ) {
@@ -389,11 +403,9 @@ fn disconnect<P: Platform + Clone + Sync>(
             }
         }
     }
-    if let Some(task) = active.take() {
-        // The session's `Cleanup` guard is the single owner of swallow-off and release-all; it
-        // runs when the aborted future is dropped.
-        task.abort();
-    }
+    // The session's `Cleanup` guard is the single owner of swallow-off and release-all; it
+    // runs when the aborted future is dropped.
+    drop(active.take());
     shared.begin(Phase::Idle);
 }
 
@@ -561,7 +573,7 @@ mod tests {
             // With no link to say goodbye on, either farewell must behave the same.
             for farewell in [Farewell::Leave, Farewell::Forget] {
                 let generation = shared.begin(phase.clone());
-                let mut active = Some(tokio::spawn(std::future::pending::<()>()));
+                let mut active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
                 let mut suppressed = false;
                 disconnect(&shared, &mut active, &mut suppressed, farewell);
                 assert_eq!(suppressed, ends, "{phase:?} {farewell:?}");

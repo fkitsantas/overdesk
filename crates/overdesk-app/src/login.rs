@@ -25,7 +25,7 @@ const MARKER: &str = "login-default-applied";
 /// or `/opt` on Linux (a .deb), or an AppImage (`appimage` is the `APPIMAGE` path).
 /// Deliberately conservative: anything under a `target` directory (a `cargo run` or a
 /// freshly packaged build) is not.
-pub fn is_packaged(exe: &Path, local_app_data: Option<&Path>, appimage: Option<&Path>) -> bool {
+pub(super) fn is_packaged(exe: &Path, local_app_data: Option<&Path>, appimage: Option<&Path>) -> bool {
     let exe = launch_path(exe, appimage);
     let lower = exe.to_string_lossy().to_lowercase().replace('\\', "/");
     if lower.split('/').any(|part| part == "target") {

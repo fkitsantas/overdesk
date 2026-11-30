@@ -2,6 +2,7 @@
 //! The virtual screen and the process's DPI awareness: every capture and injection coordinate
 //! is relative to the screen's corner.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -16,21 +17,21 @@ use windows_sys::core::BOOL;
 use crate::input::{Rect, Stamped, Warning, box_relative, to_local};
 
 /// Makes this process report coordinates in real pixels, not DPI-virtualised ones.
-/// Process-wide, set once; a refusal is returned by the first call only.
+/// Process-wide, set once; a refusal is returned by every call.
 ///
 /// Windows refuses the change once a window exists in the process (and when the manifest
 /// already fixed an awareness), so an app must call this as early as it can, before it
 /// creates any window; starting capture or injection calls it too, but may be too late then.
 pub fn ensure_dpi_aware() -> Option<Warning> {
     static ONCE: Once = Once::new();
-    let mut refused = None;
+    static REFUSED: AtomicBool = AtomicBool::new(false);
     ONCE.call_once(|| {
         // SAFETY: plain Win32 call with a documented constant.
         if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0 {
-            refused = Some(Warning::DpiAwarenessRefused);
+            REFUSED.store(true, Ordering::Release);
         }
     });
-    refused
+    REFUSED.load(Ordering::Acquire).then_some(Warning::DpiAwarenessRefused)
 }
 
 /// How long a [`virtual_screen`] reading is trusted. Message-only windows get no
@@ -45,7 +46,7 @@ static VIRTUAL: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
 /// [`VIRTUAL_TTL`], so the motion path does not ask the
 /// OS four questions per event while monitor hot-plug is still picked up.
 pub(super) fn virtual_screen() -> Rect {
-    let _ = ensure_dpi_aware(); // a refusal is reported by the first caller: the app or daemon startup
+    let _ = ensure_dpi_aware(); // a refusal is reported to every caller; startup surfaces it
     let now = Instant::now();
     if let Some(r) = VIRTUAL.lock().ok().and_then(|c| c.get(now, VIRTUAL_TTL)) {
         return r;

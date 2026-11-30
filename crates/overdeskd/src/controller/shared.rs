@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use super::model::{AppState, DeskPair, Phase};
 use super::nearby::{apply_capped, nearby_list, paired_list, remember_names};
-use super::persist::{forget_name, forget_os, learn_name, learn_os, save_names};
+use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os, save_names};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
 
@@ -144,7 +144,7 @@ impl<P> Shared<P> {
         }
     }
 
-    /// Unpairs `peer`: deletes its pin, name and OS, and makes every session that is still setting
+    /// Unpairs `peer`: deletes its pin, name, OS and side, and makes every session that is still setting
     /// up with it stale, so it cannot finish connecting with the old trust.
     pub(super) fn unpair(&self, peer: PeerId) {
         self.book.revoke();
@@ -152,6 +152,7 @@ impl<P> Shared<P> {
             .unpin_peer(peer, |e| self.notify(format!("Couldn't forget that computer: {e}")));
         self.saved(forget_name(&self.dir, &mut self.names.relock(), peer));
         self.saved(forget_os(&self.dir, &mut self.oses.relock(), peer));
+        self.saved(forget_side(&self.dir, &peer));
         self.refresh_nearby();
     }
 

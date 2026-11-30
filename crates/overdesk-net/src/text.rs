@@ -5,10 +5,13 @@
 const MAX_NAME_CHARS: usize = 64;
 
 /// Removes control, invisible and direction-changing characters from a peer-supplied
-/// device name and keeps at most 64 characters; discovery uses it for announced names too.
+/// device name, trims surrounding whitespace and keeps at most 64 characters; discovery uses it for
+/// announced names too. A name of only spaces comes back empty, which callers treat as invalid.
 pub fn sanitize_name(name: &str) -> String {
-    name.chars()
+    let kept: String = name
+        .chars()
         .filter(|c| !c.is_control() && !overdesk_proto::is_invisible(*c))
         .take(MAX_NAME_CHARS)
-        .collect()
+        .collect();
+    kept.trim().to_owned()
 }

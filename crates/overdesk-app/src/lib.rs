@@ -274,7 +274,7 @@ fn window_settings() -> iced::window::Settings {
 }
 
 /// The argument the login item passes: start hidden in the tray instead of opening the window.
-pub const BACKGROUND_ARG: &str = "--background";
+pub(crate) const BACKGROUND_ARG: &str = "--background";
 
 /// Whether this run was started at login, to sit in the tray.
 fn background() -> bool {

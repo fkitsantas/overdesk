@@ -356,7 +356,11 @@ impl Engine {
                 let cooling = self
                     .last_local_ms
                     .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_COOLDOWN_MS);
-                if !cooling {
+                if cooling {
+                    // Say so, or the sender stays Driving and swallows its user's input.
+                    let (x, y) = self.switcher.local();
+                    self.send_focus(self.me, x, y, out);
+                } else {
                     self.enter_driven(x, y, seq, now_ms, out);
                 }
             }

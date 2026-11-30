@@ -17,14 +17,9 @@ pub use folders::downloads_dir;
 pub use version::os_version;
 
 /// A running clipboard-change watcher; dropping it stops the watcher thread.
-pub struct ClipboardWatch(Option<Box<dyn FnOnce() + Send>>);
-
-impl Drop for ClipboardWatch {
-    fn drop(&mut self) {
-        if let Some(stop) = self.0.take() {
-            stop();
-        }
-    }
+pub struct ClipboardWatch {
+    /// The platform guard; its `Drop` stops the watcher.
+    _guard: Box<dyn Send>,
 }
 
 /// Calls `on_change` from a background thread whenever the clipboard changes, for as long as
@@ -32,16 +27,15 @@ impl Drop for ClipboardWatch {
 /// could not be set up: the caller polls instead.
 pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardWatch> {
     #[cfg(windows)]
-    let stop =
-        win::ffi::watch_clipboard(on_change).map(|guard| Box::new(move || drop(guard)) as Box<dyn FnOnce() + Send>);
+    let stop = win::ffi::watch_clipboard(on_change).map(|guard| Box::new(guard) as Box<dyn Send>);
     #[cfg(free_unix)]
-    let stop = linux::ffi::watch_clipboard(on_change);
+    let stop = linux::ffi::watch_clipboard(on_change).map(|guard| Box::new(guard) as Box<dyn Send>);
     #[cfg(not(any(windows, free_unix)))]
     let stop = {
         let _ = on_change;
         None
     };
-    stop.map(|s| ClipboardWatch(Some(s)))
+    stop.map(|_guard| ClipboardWatch { _guard })
 }
 
 /// A counter that changes whenever the clipboard's contents do (macOS `changeCount`, Windows

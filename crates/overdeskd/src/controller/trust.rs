@@ -459,7 +459,9 @@ mod tests {
         let (book, dir) = book("bad");
         book.pin(fp(1)).unwrap();
         assert!(book.load().1.is_none());
-        std::fs::write(dir.join("pins.txt"), "this is not a pin\n").unwrap();
+        // A file that cannot be read at all (a malformed line is only skipped, by the store).
+        std::fs::remove_file(dir.join("pins.txt")).unwrap();
+        std::fs::create_dir(dir.join("pins.txt")).unwrap();
         let (pins, first) = book.load();
         assert!(pins.is_empty());
         assert!(first.is_some(), "the first failure is reported");

@@ -227,7 +227,7 @@ pub(super) fn single_instance() -> bool {
 
 /// [`single_instance`] with the folder given.
 fn lock_in(dir: &std::path::Path) -> bool {
-    static LOCK: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+    static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
     let dir = dir.to_path_buf();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         overdesk_proto::log::warn(format_args!("single instance: no folder: {e}"));
@@ -250,7 +250,7 @@ fn lock_in(dir: &std::path::Path) -> bool {
                 if let Err(e) = other {
                     overdesk_proto::log::warn(format_args!("single instance: could not lock: {e}"));
                 }
-                LOCK.lock().unwrap_or_else(PoisonError::into_inner).push(file);
+                let _ = LOCK.set(file); // kept open for the life of the process
                 return true;
             }
         }
@@ -271,11 +271,12 @@ fn select_arg(file: &std::path::Path) -> String {
 /// AppImage runs from a temporary mount, so it restarts the file `$APPIMAGE` names instead
 /// (which may just have been replaced). On success the caller ends this process with
 /// [`exit_after_relaunch`]; on failure this one must stay.
-pub fn relaunch() -> std::io::Result<()> {
+pub(super) fn relaunch() -> std::io::Result<()> {
     let exe = std::env::var_os("APPIMAGE")
         .filter(|_| cfg!(target_os = "linux"))
         .map(std::path::PathBuf::from)
         .map_or_else(std::env::current_exe, Ok)?;
+    let background = crate::background(); // a login-started copy stays in the tray
     let path = exe.to_string_lossy();
     let bundle = if cfg!(target_os = "macos") {
         path.split_once(".app/Contents/MacOS/")
@@ -284,14 +285,27 @@ pub fn relaunch() -> std::io::Result<()> {
         None
     };
     match bundle {
-        Some(bundle) => std::process::Command::new("open").arg("-n").arg(bundle).spawn(),
-        None => std::process::Command::new(exe).spawn(),
+        Some(bundle) => {
+            let mut open = std::process::Command::new("open");
+            open.arg("-n").arg(bundle);
+            if background {
+                open.args(["--args", crate::BACKGROUND_ARG]);
+            }
+            open.spawn()
+        }
+        None => {
+            let mut cmd = std::process::Command::new(exe);
+            if background {
+                cmd.arg(crate::BACKGROUND_ARG);
+            }
+            cmd.spawn()
+        }
     }
     .map(drop)
 }
 
 /// Ends this process once [`relaunch`] started the new one.
-pub fn exit_after_relaunch() -> ! {
+pub(super) fn exit_after_relaunch() -> ! {
     overdesk_proto::log::flush(); // a pending "repeated N times" is not lost at exit
     std::process::exit(0);
 }

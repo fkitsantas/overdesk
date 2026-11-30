@@ -44,6 +44,14 @@ const MAX_HANDSHAKES: usize = 16;
 /// Handshakes in flight allowed from one source IP, so one host cannot fill
 /// [`MAX_HANDSHAKES`] and lock out the device the user is pairing.
 const MAX_HANDSHAKES_PER_IP: usize = 4;
+/// Upper bound on links from peers that are not pinned, from the end of their setup until
+/// they are trusted or dropped. Pinned peers are never charged, so strangers who stall in
+/// pairing cannot lock out a paired device's reconnect.
+const MAX_UNPAIRED: usize = 8;
+/// Unpaired links allowed from one source IP.
+const MAX_UNPAIRED_PER_IP: usize = 2;
+/// QUIC application close code for [`Node::close`]: the node is shutting down.
+const CLOSE_SHUTDOWN: u32 = 0;
 /// QUIC transport settings shared by the server and client sides: liveness timers,
 /// tight flow-control windows and small datagram buffers, sized for one control stream
 /// and a trickle of motion datagrams. With `transfers`, the peer may also open one
@@ -97,6 +105,8 @@ pub struct Node {
     local: Fingerprint,
     /// Counts handshakes in flight, overall and per source address.
     admission: Arc<Admission>,
+    /// Counts links of unpinned peers waiting to be trusted, overall and per source address.
+    unpaired: Arc<Admission>,
     /// Whether links may carry transfers; sets the window a trusted peer gets.
     transfers: bool,
 }
@@ -232,6 +242,7 @@ impl Node {
             ip: *addr.ip(),
             local: identity.fingerprint(),
             admission: Arc::default(),
+            unpaired: Arc::default(),
             transfers,
         })
     }
@@ -247,6 +258,12 @@ impl Node {
             self.ip,
             self.endpoint.local_addr().map_err(io)?.port(),
         ))
+    }
+
+    /// Closes the endpoint: every link ends and [`Node::accept`] returns `None`. Call it on
+    /// shutdown so peers see an immediate close, not an idle timeout.
+    pub fn close(&self) {
+        self.endpoint.close(CLOSE_SHUTDOWN.into(), b"shutting down");
     }
 
     /// Dials `addr` and opens the control stream.
@@ -275,15 +292,25 @@ impl Node {
             .map_err(|_| closed("setup timed out"))?
     }
 
+    /// [`Node::accept_with`] for a node that pins nobody: every link counts as unpaired.
+    pub async fn accept(&self) -> Option<impl Future<Output = Result<Link, NetError>> + use<>> {
+        self.accept_with(|_| false).await
+    }
+
     /// Waits for the next incoming connection and returns its setup as a separate
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
     /// Setup (handshake, control stream, preamble) is bounded by [`SETUP_TIMEOUT`].
     /// At most 16 setups are in flight per node and 4 per source IP; the excess is refused
-    /// outright. A slot is held from here until the future is dropped, or, for a link it
-    /// returns, until [`Link::trust`] succeeds or the link drops, so authenticated-but-untrusted
-    /// links count against the caps too; spawn it promptly and trust or drop each link. `None` once the endpoint is closed.
-    pub async fn accept(&self) -> Option<impl Future<Output = Result<Link, NetError>> + use<>> {
-        let (incoming, slot) = loop {
+    /// outright, and the slot is released as soon as setup ends. A link whose peer `pinned`
+    /// does not accept then holds one of 8 unpaired slots (2 per source IP) until
+    /// [`Link::trust`] succeeds or it drops, and is closed with `Err` if none is free; a pinned
+    /// peer is never charged, so strangers cannot refuse it. Spawn the future promptly and
+    /// trust or drop each link. `None` once the endpoint is closed.
+    pub async fn accept_with<P: Fn(&Fingerprint) -> bool + Send + 'static>(
+        &self,
+        pinned: P,
+    ) -> Option<impl Future<Output = Result<Link, NetError>> + use<P>> {
+        let (incoming, slot, ip) = loop {
             let incoming = self.endpoint.accept().await?;
             // Make unvalidated sources prove their address first (QUIC Retry), so spoofed
             // floods cost us a stateless packet instead of a handshake.
@@ -300,19 +327,25 @@ impl Node {
                 incoming.refuse();
                 continue;
             };
-            break (incoming, slot);
+            break (incoming, slot, *from.ip());
         };
-        let (local, transfers) = (self.local, self.transfers);
+        let (local, transfers, unpaired) = (self.local, self.transfers, self.unpaired.clone());
         Some(async move {
             // Dropping the timed-out setup drops the connection, which closes it.
-            tokio::time::timeout(SETUP_TIMEOUT, async {
+            let link = tokio::time::timeout(SETUP_TIMEOUT, async {
                 let conn = incoming.await.map_err(closed)?;
                 Link::from_connection(conn, local, Role::Listener, transfers).await
             })
             .await
-            .map_err(|_| closed("setup timed out"))?
-            // The slot stays charged until the link is trusted, so unpaired links count too.
-            .map(|link| link.hold(slot))
+            .map_err(|_| closed("setup timed out"))??;
+            drop(slot); // setup is over; only unpinned peers stay charged, to the unpaired caps
+            if pinned(&link.peer_fingerprint()) {
+                return Ok(link);
+            }
+            match unpaired.enter(ip, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP) {
+                Some(held) => Ok(link.hold(held)),
+                None => Err(closed("too many unpaired links")),
+            }
         })
     }
 }
@@ -359,7 +392,7 @@ mod tests {
         let (_, server) = node();
         let addr = server.local_addr().unwrap();
         let (_, client) = node();
-        let held = |s: &Node| s.admission.in_flight.relock().values().sum::<usize>();
+        let held = |s: &Node| s.unpaired.in_flight.relock().values().sum::<usize>();
         let (dialed, link) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
         let (_dialed, mut link) = (dialed.unwrap(), link.unwrap());
         assert_eq!(held(&server), 1, "untrusted link still counts");
@@ -377,7 +410,33 @@ mod tests {
         let (dialed, link) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
         let _dialed = dialed.unwrap();
         drop(link.unwrap());
-        assert!(server.admission.in_flight.relock().is_empty());
+        assert!(server.unpaired.in_flight.relock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn strangers_holding_every_unpaired_slot_do_not_block_a_pinned_peer() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (paired_id, paired) = node();
+        let pin = paired_id.fingerprint();
+        // Fill the unpaired slots; the clients stay connected and unpaired.
+        let mut strangers = Vec::new();
+        for _ in 0..MAX_UNPAIRED_PER_IP {
+            let (_, c) = node();
+            let (d, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
+            strangers.push((c, d.unwrap(), l.unwrap()));
+        }
+        // The loopback source is at its per-IP cap: another stranger is refused...
+        let (_, c) = node();
+        let (d, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
+        d.unwrap();
+        assert!(matches!(l, Err(NetError::Closed(_))), "stranger over the cap");
+        // ...but the pinned peer gets in.
+        let (d, l) = tokio::join!(paired.connect(addr), async {
+            server.accept_with(move |f| *f == pin).await.unwrap().await
+        });
+        d.unwrap();
+        assert_eq!(l.unwrap().peer_fingerprint(), pin);
     }
 
     #[tokio::test]

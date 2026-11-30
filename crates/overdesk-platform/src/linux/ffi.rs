@@ -97,8 +97,8 @@ pub fn clipboard_is_private() -> bool {
 }
 
 /// Starts watching CLIPBOARD ownership changes (X11 only; Wayland has no such event, so the
-/// caller polls). Returns the function that stops the watcher.
-pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+/// caller polls). Dropping the result stops the watcher.
+pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<x11::ClipboardGuard> {
     match kind() {
         SessionKind::X11 => x11::watch_clipboard(on_change),
         SessionKind::Wayland => None,

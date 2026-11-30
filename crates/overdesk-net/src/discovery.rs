@@ -25,6 +25,10 @@ pub enum DiscoveryError {
     /// The mDNS daemon or its registration failed (for example, no usable network interface).
     #[error("mDNS: {0}")]
     Mdns(#[from] mdns_sd::Error),
+    /// A [`Browser`] is already live on this engine; mdns-sd keeps one querier per service type, so
+    /// a second would starve the first and either dropping would stop both.
+    #[error("a browser is already running")]
+    BrowserRunning,
 }
 
 /// A device seen on the local network.
@@ -190,8 +194,8 @@ pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
 #[derive(Clone)]
 pub struct Mdns(Arc<Engine>);
 
-/// The daemon, shut down on drop.
-struct Engine(ServiceDaemon);
+/// The daemon, shut down on drop, and whether a [`Browser`] is live on it.
+struct Engine(ServiceDaemon, std::sync::atomic::AtomicBool);
 
 impl Drop for Engine {
     /// Stops the daemon thread, which closes every event stream.
@@ -212,7 +216,7 @@ impl Mdns {
         if let Some(engine) = live.upgrade() {
             return Ok(Self(engine));
         }
-        let engine = Engine(ServiceDaemon::new()?);
+        let engine = Engine(ServiceDaemon::new()?, Default::default());
         engine
             .0
             .disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
@@ -422,13 +426,23 @@ pub struct Browser {
 impl Browser {
     /// Starts browsing for [`SERVICE`]. Devices other than `own_id` that pass validation
     /// are reported on the returned channel; the channel closes when the `Browser` drops.
+    ///
+    /// # Errors
+    ///
+    /// [`DiscoveryError::BrowserRunning`] if another `Browser` is live on `mdns` (one at a time);
+    /// [`DiscoveryError::Mdns`] if the daemon refuses.
     pub fn start(mdns: &Mdns, own_id: PeerId) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if mdns.0.1.swap(true, SeqCst) {
+            return Err(DiscoveryError::BrowserRunning);
+        }
         let daemon = mdns.daemon();
-        let events = daemon.browse(SERVICE)?;
+        let events = daemon.browse(SERVICE).inspect_err(|_| mdns.0.1.store(false, SeqCst))?;
         let monitor = match daemon.monitor() {
             Ok(m) => m,
             Err(e) => {
                 let _ = daemon.stop_browse(SERVICE);
+                mdns.0.1.store(false, SeqCst);
                 return Err(e.into());
             }
         };
@@ -501,6 +515,7 @@ impl Drop for Browser {
     /// engine keeps running for the others.
     fn drop(&mut self) {
         let _ = self.mdns.daemon().stop_browse(SERVICE);
+        self.mdns.0.1.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

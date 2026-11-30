@@ -64,6 +64,29 @@ pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Res
     write_atomic(&path, &text)
 }
 
+/// Forgets `peer`'s side, leaving the other peers' sides as they are.
+///
+/// # Errors
+///
+/// [`NetError::Io`] if the file cannot be read or rewritten.
+pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), NetError> {
+    let key = peer.to_hex();
+    let path = dir.join(SIDES_FILE);
+    let old = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        old => old.map_err(|e| NetError::Io(e.to_string()))?,
+    };
+    let text: String = old
+        .lines()
+        .filter(|l| !l.starts_with(key.as_str()))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if text.len() == old.len() {
+        return Ok(());
+    }
+    write_atomic(&path, &text)
+}
+
 /// Replaces `path`'s contents the way the pins are saved (private, synced, atomic).
 fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), NetError> {
     overdesk_net::store::write_private(path, text.as_bytes())
@@ -268,6 +291,8 @@ mod tests {
         save_side(&dir, &b, Side::Right).unwrap();
         save_side(&dir, &b, Side::Left).unwrap();
         assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Left));
+        forget_side(&dir, &a).unwrap();
+        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Right, Side::Left));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

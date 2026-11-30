@@ -664,7 +664,7 @@ impl Injector {
 /// Stuck keys would outlive the session otherwise: release them and let the task flush.
 impl Drop for Injector {
     fn drop(&mut self) {
-        self.release_all();
+        self.release_all(); // a full queue drops the releases: the compositor frees held keys when the session closes
         drop(std::mem::replace(&mut self.tx, bounded(1).0));
         let _ = self.done.recv_timeout(DROP_WAIT);
     }

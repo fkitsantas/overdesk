@@ -453,15 +453,41 @@ fn a_peer_cannot_refocus_right_after_a_local_press_or_takeover() {
     // A press in Local mode: Focus{me} is ignored inside the cooldown, accepted after it.
     let mut e = engine(PC);
     e.handle(key.clone(), 5000);
-    assert_eq!(e.handle(focus(PC, 0, 450, 1), 5000 + REFOCUS_COOLDOWN_MS - 1), vec![]);
+    let refused = e.handle(focus(PC, 0, 450, 1), 5000 + REFOCUS_COOLDOWN_MS - 1);
+    assert_eq!(
+        focus_of(&refused).map(|f| f.0),
+        Some(PC),
+        "the refusal says focus stays here"
+    );
     assert_eq!(e.mode(), Mode::Local);
     e.handle(focus(PC, 0, 450, 2), 5000 + REFOCUS_COOLDOWN_MS);
     assert_eq!(e.mode(), Mode::Driven(MAC));
     // A takeover by motion starts the cooldown too.
     e.handle(mv(9, 0, 5, 5), 7000);
     assert_eq!(e.mode(), Mode::Local);
-    assert_eq!(e.handle(focus(PC, 0, 450, 3), 7500), vec![]);
+    assert!(focus_of(&e.handle(focus(PC, 0, 450, 3), 7500)).is_some());
     assert_eq!(e.mode(), Mode::Local);
+}
+
+#[test]
+fn a_refused_crossing_returns_the_sender_to_local() {
+    let mut mac = driving();
+    let mut pc = engine(PC);
+    pc.handle(Event::LocalKey { code: 4, pressed: true }, 5000);
+    let crossing = Event::Peer(Control::Focus {
+        peer: PC,
+        x: 0,
+        y: 450,
+        seq: 1,
+    });
+    let reply = pc.handle(crossing, 5100);
+    assert_eq!(pc.mode(), Mode::Local);
+    let Some(Action::Send(back)) = reply.into_iter().next() else {
+        panic!("no refusal sent");
+    };
+    let out = mac.handle(Event::Peer(back), 5200);
+    assert_eq!(mac.mode(), Mode::Local);
+    assert!(out.contains(&Action::Swallow(false)));
 }
 
 #[test]

@@ -903,8 +903,8 @@ fn targets_private(reply: &GetPropertyReply, hint: u32) -> bool {
 
 /// Calls `on_change` on a new thread each time the CLIPBOARD selection changes owner
 /// (XFixes), which accompanies every copy. `None` if XFixes or the connection is unavailable.
-/// The returned function stops the thread.
-pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+/// Dropping the returned guard stops the thread.
+pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard> {
     let (conn, root) = connect().ok()?;
     let conn = Arc::new(conn);
     conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
@@ -946,13 +946,35 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce
             overdesk_proto::log::warn("X11: the clipboard watcher lost its connection and ended");
         })
         .ok()?;
-    Some(Box::new(move || {
-        stop.store(true, Ordering::Release);
-        let msg = ClientMessageEvent::new(32, win, AtomEnum::CARDINAL, [0; 5]);
-        let _ = conn.send_event(false, win, EventMask::NO_EVENT, msg);
-        let _ = conn.flush();
+    Some(ClipboardGuard {
+        stop,
+        conn,
+        win,
+        thread: Some(thread),
+    })
+}
+
+/// A running clipboard watcher; dropping it stops and joins the watcher thread.
+pub struct ClipboardGuard {
+    /// Tells the thread that the next client message is the stop request.
+    stop: Arc<AtomicBool>,
+    /// The watcher's connection, used to wake the thread.
+    conn: Arc<RustConnection>,
+    /// The watcher's window, the target of the wake-up message.
+    win: u32,
+    /// The watcher thread; taken on drop.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else { return };
+        self.stop.store(true, Ordering::Release);
+        let msg = ClientMessageEvent::new(32, self.win, AtomEnum::CARDINAL, [0; 5]);
+        let _ = self.conn.send_event(false, self.win, EventMask::NO_EVENT, msg);
+        let _ = self.conn.flush();
         let _ = thread.join();
-    }))
+    }
 }
 
 #[cfg(test)]
