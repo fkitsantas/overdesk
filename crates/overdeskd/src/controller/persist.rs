@@ -15,11 +15,11 @@ use super::Side;
 /// The file in the store folder that remembers which side each peer's screen is on.
 pub(super) const SIDES_FILE: &str = "sides.txt";
 /// The file in the store folder that remembers each paired computer's name (hex id, tab, name).
-pub(super) const NAMES_FILE: &str = "names.txt";
+pub const NAMES_FILE: &str = "names.txt";
 
 /// The file in the store folder that remembers each paired computer's OS (hex id, tab, OS id), as
 /// learned from its authenticated `Hello`. Older stores lack it, which only means no OS is known.
-pub(super) const OSES_FILE: &str = "oses.txt";
+pub const OSES_FILE: &str = "oses.txt";
 
 /// The text of `path`, empty if it is missing. Callers that rewrite the file must not go on after
 /// any other error: that would erase what could not be read.
@@ -90,7 +90,7 @@ pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), Ne
 
 /// `name` as a peer's name is made safe to show (no control or invisible characters, bounded),
 /// without surrounding spaces.
-pub(super) fn clean_name(name: &str) -> String {
+pub fn clean_name(name: &str) -> String {
     sanitize_name(name).trim().to_owned()
 }
 
@@ -106,7 +106,7 @@ pub(super) fn parse_names(text: &str) -> BTreeMap<PeerId, String> {
 }
 
 /// The text of `names.txt` for `names`.
-pub(super) fn render_names(names: &BTreeMap<PeerId, String>) -> String {
+pub fn render_names(names: &BTreeMap<PeerId, String>) -> String {
     names
         .iter()
         .map(|(id, n)| format!("{}\t{}\n", id.to_hex(), clean_name(n)))
@@ -171,7 +171,7 @@ pub(super) fn parse_oses(text: &str) -> BTreeMap<PeerId, Os> {
 }
 
 /// The text of `oses.txt` for `oses`.
-pub(super) fn render_oses(oses: &BTreeMap<PeerId, Os>) -> String {
+pub fn render_oses(oses: &BTreeMap<PeerId, Os>) -> String {
     oses.iter()
         .map(|(id, os)| format!("{}\t{}\n", id.to_hex(), os.id()))
         .collect()

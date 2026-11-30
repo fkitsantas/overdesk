@@ -193,7 +193,7 @@ async fn session<P: Platform + Sync>(mut link: Link, direction: Direction, setup
     let pins = book.load().0;
     // The display may have changed since this process started.
     let now = session_me(me, platform.display_size());
-    match establish(link, |fp| pins.contains(fp), &now, args.side, None).await {
+    match establish(link, |fp| pins.contains(fp), &now, args.side, None, platform.monitors()).await {
         Ok(s) => {
             println!("Connected to {}. Escape hatch: {}.", s.peer_name, escape_chord(me.os));
             let local = platform.capture();

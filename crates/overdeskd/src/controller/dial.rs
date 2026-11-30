@@ -253,7 +253,16 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         let me = tokio::task::spawn_blocking(move || session_me(&base, size))
             .await
             .unwrap_or_else(|_| shared.me.clone());
-        let s = match establish(link, |fp| pins.contains(fp), &me, side, shared.admit.as_deref()).await {
+        let s = match establish(
+            link,
+            |fp| pins.contains(fp),
+            &me,
+            side,
+            shared.admit.as_deref(),
+            shared.platform.monitors(),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(DaemonError::Session(SessionError::TimedOut)) => {
                 return self.unreachable_none("The other computer didn't answer in time.".into());

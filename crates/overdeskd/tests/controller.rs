@@ -515,8 +515,9 @@ impl Platform for Panicky {
             self.released.store(true, Ordering::SeqCst);
         }
     }
-    fn monitors(&self) -> Vec<overdesk_core::Rect> {
-        panic!("simulated bug in the session");
+    fn set_move_filter(&self, monitors: Option<&[overdesk_core::Rect]>) {
+        // Only the session's start sets a filter; the cleanup withdraws it and must not panic.
+        assert!(monitors.is_none(), "simulated bug in the session");
     }
 }
 

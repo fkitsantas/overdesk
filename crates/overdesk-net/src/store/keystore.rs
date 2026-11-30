@@ -68,7 +68,80 @@ pub(super) fn finish_import(
 //   cannot be protected or written.
 // - `delete(dir, name)`: removes it; a missing one is not an error. `NetError::Io` if the
 //   store refuses the removal.
+#[cfg(test)]
+pub(super) use fake::{delete, load, save, use_real};
+#[cfg(not(test))]
 pub(super) use imp::{delete, load, save};
+
+/// Tests only: an in-memory key store, so the many Store tests do not each pay for the real one
+/// (about a second per test on the macOS Keychain). A test calls [`use_real`] to run on `imp`.
+#[cfg(test)]
+mod fake {
+    use super::{NetError, Path, StoreWarning, Zeroizing, imp};
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// A store entry: its directory and name (`None` is the device key).
+    type Entry = (PathBuf, Option<String>);
+
+    /// Every entry's secret.
+    static MEM: Mutex<Vec<(Entry, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    thread_local!(static REAL: Cell<bool> = const { Cell::new(false) });
+
+    /// Puts the real platform store behind this test thread's [`load`], [`save`] and [`delete`].
+    pub(crate) fn use_real() {
+        REAL.set(true);
+    }
+
+    /// The [`Entry`] of a store entry.
+    fn entry(dir: &Path, name: Option<&str>) -> Entry {
+        (dir.to_path_buf(), name.map(str::to_owned))
+    }
+
+    /// In-memory stand-in for [`imp::load`].
+    pub(crate) fn load(
+        dir: &Path,
+        name: Option<&str>,
+        w: &mut Vec<StoreWarning>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
+        if REAL.get() {
+            return imp::load(dir, name, w);
+        }
+        let e = entry(dir, name);
+        let mem = MEM.lock().unwrap();
+        Ok(mem
+            .iter()
+            .find(|(k, _)| *k == e)
+            .map(|(_, v)| Zeroizing::new(v.clone())))
+    }
+
+    /// In-memory stand-in for [`imp::save`].
+    pub(crate) fn save(
+        dir: &Path,
+        name: Option<&str>,
+        secret: &[u8],
+        w: &mut Vec<StoreWarning>,
+    ) -> Result<(), NetError> {
+        if REAL.get() {
+            return imp::save(dir, name, secret, w);
+        }
+        delete(dir, name)?;
+        MEM.lock().unwrap().push((entry(dir, name), secret.to_vec()));
+        Ok(())
+    }
+
+    /// In-memory stand-in for [`imp::delete`].
+    pub(crate) fn delete(dir: &Path, name: Option<&str>) -> Result<(), NetError> {
+        if REAL.get() {
+            return imp::delete(dir, name);
+        }
+        let e = entry(dir, name);
+        MEM.lock().unwrap().retain(|(k, _)| *k != e);
+        Ok(())
+    }
+}
 
 /// macOS: Keychain generic password.
 #[cfg(target_os = "macos")]

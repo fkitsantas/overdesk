@@ -167,7 +167,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **12.3 Forged X11 messages (Linux VM, X11).** Steps: while connected, from another X program send a ClientMessage with data 3, then 1, to Overdesk's hidden capture window (e.g. `xdotool` or a small script). Expected: capture keeps working, nothing grabs or quits.
 - [ ] **12.4 Wayland partial consent (Linux VM, Wayland).** Steps: in the portal dialog grant only the keyboard. Expected: an error, no saved token; the next start asks again; a full grant is remembered.
 - [ ] **12.5 Keyring without a default collection (Linux VM).** Steps: in a session whose keyring has no default (login) collection, start Overdesk, pair, log out and in. Expected: the pairing still works (the key fell back to the private file, never the session keyring).
-- [ ] **12.6 A second launch (Windows, Linux).** Steps: with Overdesk running (window or tray), start it again. Expected: no second tray icon or input hook. (Today nothing visible happens; bringing the first window forward is an open follow-up.)
+- [ ] **12.6 A second launch (Windows, Linux).** Steps: with Overdesk running (window or tray), start it again. Expected: no second tray icon or input hook, and the first window comes forward (see 17.1).
 - [ ] **12.7 Taking control back.** Steps: while the other computer drives this one, press a key here. Expected: this computer takes over and the other one cannot pull control back for about a second, even if its cursor is still at the edge.
 
 
@@ -195,3 +195,14 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **16.1 Password prompt while driving the other computer (Mac).** Steps: drive the PC from the Mac, then trigger a password prompt on the Mac (e.g. run `sudo -v` in Terminal beforehand on a timer, or open a Keychain prompt) without moving the mouse. Expected: within a moment the Mac's keyboard comes back to the Mac and the prompt can be typed into.
 - [ ] **16.2 Pairing screen names the computer.** Steps: pair a new computer. Expected: the screens say the computer's name (or "the other computer"), never an IP address.
 - [ ] **16.3 Escape chord held across the edge (Linux, Wayland).** Steps: hold Ctrl+Alt+Super, cross to the other computer, press Esc. Expected: control comes back at once.
+
+## 17. Second launch brings the window forward (added 2026-11-30)
+
+- [ ] **17.1 Window hidden in the tray (Windows, Linux).** Steps: close the window so Overdesk sits in the tray, then start Overdesk again (Start menu or launcher). Expected: the running copy's window comes forward; no second process, tray icon or input hook.
+- [ ] **17.2 Window already open (Windows, Linux).** Steps: with the window open behind other windows (or minimised), start Overdesk again. Expected: the same window comes to the front.
+- [ ] **17.3 After a crash (Linux).** Steps: kill Overdesk with `kill -9`, start it, then start it a second time. Expected: the first start works despite the leftover socket file, and the second brings its window forward.
+
+## 18. Hardware-only checks (added 2026-11-30)
+
+- [ ] **18.1 Password manager copy (Linux, X11).** Steps: copy a password from a password manager (KeePassXC), then copy plain text. Expected: the password is not sent to the other computer; the plain text is.
+- [ ] **18.2 Fast mouse (Windows).** Setup: Enhance pointer precision on. Steps: drive the other computer with a 1000 Hz mouse, then with a faster one (2000 Hz or more). Expected: the pointer moves at the same speed with both. Note it if the faster one feels slower.

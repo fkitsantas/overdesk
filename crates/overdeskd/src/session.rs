@@ -127,17 +127,22 @@ const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(SETUP_TIMEOUT.as_secs() 
 /// link. A peer that stalls (say, never sends the Desk) ends it with [`SessionError::TimedOut`]
 /// after twice [`SETUP_TIMEOUT`]. With an embedder's [`Admit`] hook, it runs after `Hello` and
 /// before anything else is decided about the peer (the time limit covers it); a refusal is
-/// [`DaemonError::Refused`].
+/// [`DaemonError::Refused`]. `monitors` are this device's real monitors for the engine (see
+/// [`Engine::new`]); empty means the screen is one monitor.
 pub async fn establish(
     link: Link,
     pinned: impl Fn(&Fingerprint) -> bool,
     me: &Me,
     side: Side,
     admit: Option<&dyn Admit>,
+    monitors: Vec<Rect>,
 ) -> Result<Session, DaemonError> {
-    tokio::time::timeout(ESTABLISH_TIMEOUT, establish_inner(link, pinned, me, side, admit))
-        .await
-        .unwrap_or(Err(SessionError::TimedOut.into()))
+    tokio::time::timeout(
+        ESTABLISH_TIMEOUT,
+        establish_inner(link, pinned, me, side, admit, monitors),
+    )
+    .await
+    .unwrap_or(Err(SessionError::TimedOut.into()))
 }
 
 /// [`establish`] without the time limit.
@@ -147,6 +152,7 @@ async fn establish_inner(
     me: &Me,
     side: Side,
     admit: Option<&dyn Admit>,
+    monitors: Vec<Rect>,
 ) -> Result<Session, DaemonError> {
     let peer = introduce(&mut link, pinned, me).await?;
     if let Some(admit) = admit {
@@ -176,7 +182,7 @@ async fn establish_inner(
             adopt_incoming(incoming, mine, me, &peer)?
         }
     };
-    let engine = Engine::new((mine, me.os), (peer.id, peer.os), &desk)?;
+    let engine = Engine::new((mine, me.os), (peer.id, peer.os), &desk, monitors)?;
     let (tx, rx) = link.split().map_err(SessionError::from)?;
     Ok(Session {
         engine,

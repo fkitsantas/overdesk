@@ -222,7 +222,83 @@ fn reap(mut child: std::process::Child) {
 /// while the old one is still exiting. Any other failure (the folder, the file, the lock) is logged
 /// and counts as free, so `true`: this guard must not stop Overdesk from starting.
 pub(super) fn single_instance() -> bool {
-    lock_in(&store_dir())
+    lock_in(&store_dir()) || {
+        notify_running(&store_dir());
+        false
+    }
+}
+
+/// Where the running copy listens: a socket in the (private) store folder.
+#[cfg(unix)]
+fn endpoint(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("overdesk.sock")
+}
+
+/// Where the running copy listens: a pipe named for this user. Windows' default pipe security gives
+/// write access to the creator, administrators and the system only, and the server refuses remote clients.
+#[cfg(windows)]
+fn endpoint(_dir: &std::path::Path) -> String {
+    format!(r"\\.\pipe\overdesk-{}", std::env::var("USERNAME").unwrap_or_default())
+}
+
+/// Tells the copy that holds the lock to show its window: one byte down its endpoint, best effort.
+/// Anything that connects means "show yourself"; the byte is never read.
+fn notify_running(dir: &std::path::Path) {
+    use std::io::Write;
+    #[cfg(unix)]
+    let sent = std::os::unix::net::UnixStream::connect(endpoint(dir)).and_then(|mut s| s.write_all(&[1]));
+    #[cfg(windows)]
+    let sent = std::fs::OpenOptions::new()
+        .write(true)
+        .open(endpoint(dir))
+        .and_then(|mut p| p.write_all(&[1]));
+    if let Err(e) = sent {
+        overdesk_proto::log::warn(format_args!("single instance: could not reach the running copy: {e}"));
+    }
+}
+
+/// Binds the endpoint. Only the lock holder calls this, so a socket file left by a crash is stale.
+#[cfg(unix)]
+fn listen(dir: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
+    let path = endpoint(dir);
+    let _ = std::fs::remove_file(&path);
+    tokio::net::UnixListener::bind(path)
+}
+
+/// Yields once for every second launch, which asks this copy to show its window. Ends if the
+/// endpoint cannot be made (the second launch then just exits, as before).
+pub(super) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
+    iced::stream::channel(4, async |mut out: iced::futures::channel::mpsc::Sender<()>| {
+        let dir = store_dir();
+        #[cfg(unix)]
+        let listener = match listen(&dir) {
+            Ok(l) => l,
+            Err(e) => return overdesk_proto::log::warn(format_args!("single instance: no listener: {e}")),
+        };
+        #[cfg(windows)]
+        let mut server = {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            // The first instance only: a pipe someone else made under this name is not ours to use.
+            match ServerOptions::new().first_pipe_instance(true).create(endpoint(&dir)) {
+                Ok(s) => s,
+                Err(e) => return overdesk_proto::log::warn(format_args!("single instance: no listener: {e}")),
+            }
+        };
+        loop {
+            #[cfg(unix)]
+            let ok = listener.accept().await.is_ok();
+            #[cfg(windows)]
+            let ok = server.connect().await.is_ok_and(|()| {
+                tokio::net::windows::named_pipe::ServerOptions::new()
+                    .create(endpoint(&dir))
+                    .map(|next| drop(std::mem::replace(&mut server, next)))
+                    .is_ok()
+            });
+            if !ok || out.try_send(()).is_err_and(|e| e.is_disconnected()) {
+                return;
+            }
+        }
+    })
 }
 
 /// [`single_instance`] with the folder given.
@@ -387,6 +463,28 @@ mod tests {
         assert!(!lock_in(&dir), "a second try in the same process is refused too");
         let other = std::fs::File::open(dir.join("overdesk.lock")).unwrap();
         assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_launch_reaches_the_running_copy() {
+        let dir = std::env::temp_dir().join(format!("overdesk-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = listen(&dir).unwrap();
+            notify_running(&dir);
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the listener saw the second launch")
+                .unwrap();
+        });
+        // A stale socket file from a crash does not stop the next holder.
+        rt.block_on(async { listen(&dir).unwrap() });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

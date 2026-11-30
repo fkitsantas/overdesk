@@ -144,9 +144,9 @@ pub enum Mode {
     /// This device holds focus and its input goes to its own apps.
     Local,
     /// Local input is swallowed and forwarded to the peer, which holds focus.
-    Driving(PeerId),
+    Driving,
     /// The peer is the source: this device holds focus and injects that peer's input.
-    Driven(PeerId),
+    Driven,
 }
 
 /// The cursor handoff state machine between this device and its one peer. Pure and
@@ -164,7 +164,7 @@ pub struct Engine {
     /// Cursor position across this device's screen and the peer's.
     switcher: Switcher,
     /// This device's real monitors, local to its screen; the screen itself until
-    /// [`Engine::set_monitors`] says it has holes.
+    /// `monitors` given to [`Engine::new`] say it has holes.
     monitors: Vec<Rect>,
     /// Current handoff role.
     mode: Mode,
@@ -187,18 +187,25 @@ pub struct Engine {
 
 impl Engine {
     /// An engine for `me` and its `peer`, each with its OS, on the Desk's two screens.
+    /// `monitors` are this device's real monitors (rectangles local to its screen) when they
+    /// do not fill it, so the cursor can leave from, and arrive on, a real monitor; see
+    /// [`exit_push`]. Empty keeps the screen as one monitor.
     ///
     /// # Errors
     /// A [`LayoutError`] if `desk` is not exactly one screen for `me` and one for `peer`, or the
     /// screens are unusable (no size, out of range, overlapping).
-    pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk) -> Result<Self, LayoutError> {
+    pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk, monitors: Vec<Rect>) -> Result<Self, LayoutError> {
         let (mine, theirs) = desk_pair(desk, me.0, peer.0)?;
         Ok(Self {
             me: me.0,
             peer: peer.0,
             my_os: me.1,
             peer_os: peer.1,
-            monitors: vec![Rect::whole(mine.w, mine.h)],
+            monitors: if monitors.is_empty() {
+                vec![Rect::whole(mine.w, mine.h)]
+            } else {
+                monitors
+            },
             switcher: Switcher::new(mine, theirs)?,
             mode: Mode::Local,
             sent_keys: BTreeSet::new(),
@@ -211,17 +218,8 @@ impl Engine {
         })
     }
 
-    /// Tells the engine this device's monitors (rectangles local to its screen) when they
-    /// do not fill it, so the cursor can leave from, and arrive on, a real monitor; see
-    /// [`exit_push`]. An empty list keeps the screen as one monitor.
-    pub fn set_monitors(&mut self, monitors: Vec<Rect>) {
-        if !monitors.is_empty() {
-            self.monitors = monitors;
-        }
-    }
-
     /// This device's monitors as the engine uses them: rectangles local to its screen, the whole
-    /// screen until [`Engine::set_monitors`] says otherwise.
+    /// screen when [`Engine::new`] was given none.
     pub fn monitors(&self) -> &[Rect] {
         &self.monitors
     }
@@ -257,8 +255,8 @@ impl Engine {
         }
         match self.mode {
             Mode::Local => self.local(event, now_ms, out),
-            Mode::Driving(_) => self.driving(event, now_ms, out),
-            Mode::Driven(_) => self.driven(event, now_ms, out),
+            Mode::Driving => self.driving(event, now_ms, out),
+            Mode::Driven => self.driven(event, now_ms, out),
         }
     }
 
@@ -300,7 +298,7 @@ impl Engine {
     /// Becomes driven by the peer, starting a new focus period at motion sequence `seq`,
     /// and moves the local cursor to the entry point (`x`, `y`).
     fn enter_driven(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
-        self.mode = Mode::Driven(self.peer);
+        self.mode = Mode::Driven;
         self.mode_since_ms = now_ms;
         self.gate = SeqGate::default();
         self.gate.start_at(seq);
@@ -345,7 +343,7 @@ impl Engine {
                     return;
                 }
                 if let Move::Switched { x, y } = self.switcher.move_by(push_x, push_y) {
-                    self.mode = Mode::Driving(self.peer);
+                    self.mode = Mode::Driving;
                     self.mode_since_ms = now_ms;
                     self.send_focus(self.peer, x, y, out);
                     out.push(Action::Swallow(true));

@@ -200,8 +200,8 @@ fn status_text(state: &AppState) -> String {
     let peer = peer.name.as_str();
     match mode {
         Mode::Local => format!("Connected to {peer}"),
-        Mode::Driving(_) => format!("Using {peer}"),
-        Mode::Driven(_) => {
+        Mode::Driving => format!("Using {peer}"),
+        Mode::Driven => {
             format!("{peer} is using {}", state.name)
         }
     }

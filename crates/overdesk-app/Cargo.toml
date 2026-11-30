@@ -18,7 +18,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 overdesk-net = { path = "../overdesk-net" }
 overdesk-proto.workspace = true
 overdeskd = { path = "../overdeskd" }
-tokio = { version = "1.54.1", features = ["sync", "time", "rt"] }
+tokio = { version = "1.54.1", features = ["sync", "time", "rt", "net"] }
 png = "0.18.1"
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]

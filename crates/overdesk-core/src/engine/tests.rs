@@ -38,6 +38,11 @@ fn btn(button: Button, pressed: bool) -> Event {
 
 /// Mac 1440x900 on the left, PC 1920x1080 on the right.
 fn engine(me: PeerId) -> Engine {
+    engine_on(me, vec![])
+}
+
+/// Like [`engine`], on a screen whose real monitors are `monitors`.
+fn engine_on(me: PeerId, monitors: Vec<Rect>) -> Engine {
     let desk = Desk {
         version: 1,
         author: MAC,
@@ -45,7 +50,7 @@ fn engine(me: PeerId) -> Engine {
     };
     let (mac, pc) = ((MAC, Os::MacOs), (PC, Os::Windows));
     let (me, peer) = if me == MAC { (mac, pc) } else { (pc, mac) };
-    Engine::new(me, peer, &desk).unwrap()
+    Engine::new(me, peer, &desk, monitors).unwrap()
 }
 
 /// Who the first focus message in `actions` says holds focus, and where.
@@ -60,14 +65,14 @@ fn focus_of(actions: &[Action]) -> Option<(PeerId, i32, i32)> {
 fn driving() -> Engine {
     let mut e = engine(MAC);
     e.handle(mv(5, 0, 1439, 450), 0);
-    assert_eq!(e.mode(), Mode::Driving(PC));
+    assert_eq!(e.mode(), Mode::Driving);
     e
 }
 
 fn driven(now: u64) -> Engine {
     let mut e = engine(PC);
     e.handle(focus(PC, 0, 450, 10), now);
-    assert_eq!(e.mode(), Mode::Driven(MAC));
+    assert_eq!(e.mode(), Mode::Driven);
     e
 }
 
@@ -78,7 +83,7 @@ fn rejects_a_desk_that_is_not_this_device_and_its_peer() {
         author: MAC,
         screens: vec![],
     };
-    let new = |d: &Desk| Engine::new((MAC, Os::MacOs), (PC, Os::Windows), d).err();
+    let new = |d: &Desk| Engine::new((MAC, Os::MacOs), (PC, Os::Windows), d, vec![]).err();
     assert_eq!(new(&desk), Some(LayoutError::NotThisPair));
     let ok = vec![ds(MAC, 0, 10, 10), ds(PC, 10, 10, 10)];
     let with = |screens| Desk {
@@ -183,16 +188,14 @@ fn crossing_back_releases_remote_keys_and_returns_input() {
 fn leaving_and_arriving_on_an_l_shaped_screen_use_the_real_monitors() {
     // Mac 1440x900 whose laptop panel is low-left and display high-right: hole top-left.
     let m = r;
-    let mut e = engine(MAC);
-    e.set_monitors(vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
+    let mut e = engine_on(MAC, vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
     // Pushing up off the panel's top edge leaves the screen, but no device is above.
     assert_eq!(e.handle(mv(0, -5, 300, 100), 1), vec![]);
     // Pushing right off the display (box right edge) drives the PC as before.
     let a = e.handle(mv(5, 0, 1439, 400), 2);
-    assert!(matches!(e.mode(), Mode::Driving(p) if p == PC), "{a:?}");
+    assert!(matches!(e.mode(), Mode::Driving), "{a:?}");
     // A peer entering at the top-left hole lands on the laptop panel.
-    let mut e = engine(MAC);
-    e.set_monitors(vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
+    let mut e = engine_on(MAC, vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
     let a = e.handle(focus(MAC, 0, 0, 0), 3);
     assert_eq!(a, vec![Action::InjectMove { x: 0, y: 100 }]);
 }
@@ -362,7 +365,7 @@ fn a_button_that_takes_over_keeps_the_drag_guard_until_released() {
     assert_eq!(e.mode(), Mode::Local);
     e.handle(btn(Button::Left, false), 402);
     e.handle(push(), 403);
-    assert_eq!(e.mode(), Mode::Driving(MAC), "crosses once released");
+    assert_eq!(e.mode(), Mode::Driving, "crosses once released");
 }
 
 #[test]
@@ -400,10 +403,9 @@ fn mac_top_strip() -> Vec<Rect> {
 
 #[test]
 fn crossing_back_announces_the_snapped_point_it_injects() {
-    let mut e = engine(MAC);
-    e.set_monitors(mac_top_strip());
+    let mut e = engine_on(MAC, mac_top_strip());
     e.handle(mv(5, 0, 1439, 50), 0);
-    assert_eq!(e.mode(), Mode::Driving(PC));
+    assert_eq!(e.mode(), Mode::Driving);
     e.handle(mv(0, 400, 0, 0), 1);
     let out = e.handle(mv(-5, 0, 0, 0), 2);
     let (who, x, y) = focus_of(&out).expect("focus message");
@@ -461,7 +463,7 @@ fn a_peer_cannot_refocus_right_after_a_local_press_or_takeover() {
     );
     assert_eq!(e.mode(), Mode::Local);
     e.handle(focus(PC, 0, 450, 2), 5000 + REFOCUS_COOLDOWN_MS);
-    assert_eq!(e.mode(), Mode::Driven(MAC));
+    assert_eq!(e.mode(), Mode::Driven);
     // A takeover by motion starts the cooldown too.
     e.handle(mv(9, 0, 5, 5), 7000);
     assert_eq!(e.mode(), Mode::Local);
@@ -495,7 +497,7 @@ fn normal_edge_handover_still_works_without_local_presses() {
     let mut e = engine(PC);
     e.handle(mv(1, 1, 5, 5), 0); // motion alone is not a press
     e.handle(focus(PC, 0, 450, 1), 10);
-    assert_eq!(e.mode(), Mode::Driven(MAC));
+    assert_eq!(e.mode(), Mode::Driven);
 }
 
 /// A held input on the peer: a key code or a button.
@@ -565,7 +567,7 @@ fn held_keys_and_buttons_are_released_on_every_way_out_of_driving() {
                 _ if buttons => {
                     // No screen changes mid-drag: crossing back is held off until the buttons go.
                     let out = e.handle(mv(-20, 0, 1439, 450), 2);
-                    assert_eq!(e.mode(), Mode::Driving(PC), "{held:?} crossing back");
+                    assert_eq!(e.mode(), Mode::Driving, "{held:?} crossing back");
                     assert!(releases(&out).is_empty(), "{held:?} crossing back");
                     continue;
                 }
@@ -593,7 +595,7 @@ fn nothing_stale_is_released_on_the_next_drive_after_peer_loss() {
     e.handle(Event::LocalKey { code: 4, pressed: true }, 1);
     e.handle(Event::PeerLost, 2);
     e.handle(mv(5, 0, 1439, 450), 3);
-    assert_eq!(e.mode(), Mode::Driving(PC));
+    assert_eq!(e.mode(), Mode::Driving);
     assert!(
         releases(&e.handle(Event::Escape, 4)).is_empty(),
         "the lost session's key is forgotten"
@@ -608,7 +610,7 @@ fn escape_chord_keys_held_before_a_crossing_are_never_released_on_the_peer() {
         e.handle(Event::LocalKey { code, pressed: true }, 0);
     }
     e.handle(mv(5, 0, 1439, 450), 1);
-    assert_eq!(e.mode(), Mode::Driving(PC));
+    assert_eq!(e.mode(), Mode::Driving);
     assert!(
         e.sent_keys.is_empty(),
         "keys pressed before the crossing were never sent"
@@ -711,7 +713,7 @@ fn check_run(start: Mode, events: &[Event]) {
         if *ev == Event::PeerLost {
             peer_keys.clear(); // the link is gone: nothing can be sent, nothing is held
         }
-        let driving = matches!(e.mode(), Mode::Driving(_));
+        let driving = matches!(e.mode(), Mode::Driving);
         assert_eq!(swallowing, driving, "swallow follows driving: {ctx}");
         assert!(!out.contains(&Action::Swallow(true)) || driving, "{ctx}");
         assert_eq!(e.sent_keys, peer_keys, "held on the peer = presses - releases: {ctx}");
@@ -737,7 +739,7 @@ fn every_event_sequence_up_to_four_keeps_the_engine_consistent() {
         for s in &next {
             let events: Vec<Event> = s.iter().map(|&i| alpha[i].clone()).collect();
             check_run(Mode::Local, &events);
-            check_run(Mode::Driving(PC), &events);
+            check_run(Mode::Driving, &events);
         }
         seqs = next;
     }

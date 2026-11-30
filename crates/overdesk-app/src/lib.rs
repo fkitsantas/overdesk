@@ -777,6 +777,8 @@ impl App {
         let mut subs = vec![
             iced::window::close_requests().map(Message::CloseRequested),
             Subscription::run(tray::actions).map(Message::Tray),
+            // A second launch asks this copy to come forward, as the tray's "Open" does.
+            Subscription::run(sys::second_launches).map(|()| Message::Tray(tray::Action::Show)),
             iced::system::theme_changes().map(Message::Theme),
             iced::window::events().filter_map(|(_, e)| match e {
                 iced::window::Event::Focused => Some(Message::Focus(true)),
@@ -801,7 +803,7 @@ impl App {
             let away = matches!(
                 state.phase,
                 Phase::Connected {
-                    mode: Mode::Driving(_) | Mode::Driven(_),
+                    mode: Mode::Driving | Mode::Driven,
                     ..
                 }
             );

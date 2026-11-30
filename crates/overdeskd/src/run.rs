@@ -189,7 +189,7 @@ async fn perform<P: Platform + Sync>(
                             let after = feed.engine.mode();
                             if after != before {
                                 (feed.on_mode)(after);
-                                if matches!(before, Mode::Driving(_)) {
+                                if matches!(before, Mode::Driving) {
                                     // The write is dropped with `send`; the stream is now garbage.
                                     feed.closer.close(CloseReason::Other);
                                     break Err(NetError::Closed("send abandoned".into()));
@@ -330,7 +330,6 @@ pub async fn run_with(
     } = session;
     let platform = Arc::new(platform);
     let _cleanup = Cleanup(platform.clone());
-    engine.set_monitors(platform.monitors());
     platform.set_move_filter(Some(engine.monitors()));
     // Plain moves matter to the engine only while it is `Local` (see `Platform::set_move_filter`);
     // in `Driven` a local move is the takeover, and `Driving` swallows. So every mode change

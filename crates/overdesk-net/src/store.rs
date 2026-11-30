@@ -475,6 +475,7 @@ mod tests {
 
     #[test]
     fn identity_survives_restart() {
+        keystore::use_real();
         let dir = temp_dir("id");
         let first = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
         let again = Store::open(&dir).unwrap().identity().unwrap().fingerprint();

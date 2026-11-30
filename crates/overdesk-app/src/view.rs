@@ -221,15 +221,15 @@ impl App {
         let name = peer.name.as_str();
         let status = match mode {
             Mode::Local => format!("Cursor is on {me}"),
-            Mode::Driving(_) => format!("Cursor is on {name}"),
-            Mode::Driven(_) => format!("{name} is using {me}"),
+            Mode::Driving => format!("Cursor is on {name}"),
+            Mode::Driven => format!("{name} is using {me}"),
         };
         let hint = match mode {
-            Mode::Driving(_) => format!(
+            Mode::Driving => format!(
                 "Press {} to take back control at any time.",
                 overdeskd::escape_chord(state.os)
             ),
-            Mode::Driven(_) => format!("{name} is controlling {me}."),
+            Mode::Driven => format!("{name} is controlling {me}."),
             Mode::Local => format!("Move the cursor across the screen edge to use {name}."),
         };
         let mac = self.gestures_mac(Some(peer));

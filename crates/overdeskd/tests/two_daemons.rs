@@ -49,8 +49,8 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
         features: 0,
     };
     let (mac, pc) = tokio::join!(
-        establish(mac_link.unwrap(), |fp| *fp == pc_fp, &mac_me, Side::Right, None),
-        establish(pc_link.unwrap(), |fp| *fp == mac_fp, &pc_me, Side::Right, None),
+        establish(mac_link.unwrap(), |fp| *fp == pc_fp, &mac_me, Side::Right, None, vec![]),
+        establish(pc_link.unwrap(), |fp| *fp == mac_fp, &pc_me, Side::Right, None, vec![]),
     );
     let (mac, pc) = (mac.unwrap(), pc.unwrap());
     assert_eq!((mac.peer_name.as_str(), pc.peer_name.as_str()), ("pc", "mac"));
@@ -124,8 +124,8 @@ async fn clipboard_text_follows_copies_without_echo() {
     };
     let (a_me, b_me) = (me("a"), me("b"));
     let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None),
+        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
+        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
     );
     let (a_fake, b_fake) = (Recording::default(), Recording::default());
     // Copied before the session: must stay private.
@@ -171,8 +171,8 @@ async fn free_daemon_ignores_image_and_file_offers() {
     };
     let (a_me, b_me) = (me("a"), me("b"));
     let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None),
+        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
+        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
     );
     // Only B runs the daemon; A is a bare peer that sends what a Pro peer would.
     let mut a = a.unwrap();
@@ -224,8 +224,8 @@ async fn pair_sessions() -> (overdeskd::Session, overdeskd::Session) {
     };
     let (a_me, b_me) = (me("a"), me("b"));
     let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None),
+        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
+        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
     );
     (a.unwrap(), b.unwrap())
 }
@@ -314,7 +314,7 @@ async fn listener_gets(
             overdesk_net::pairing::peer_id(&a_fp),
             overdesk_net::pairing::peer_id(&b_fp),
         ),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None),
+        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
     );
     let dialer = async {
         let mut link = a_link.unwrap();
@@ -408,8 +408,8 @@ async fn admit_pair(
     };
     let (me_a, me_b) = (me("a"), me("b"));
     let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &me_a, Side::Right, Some(vet)),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &me_b, Side::Right, None),
+        establish(a_link.unwrap(), |fp| *fp == b_fp, &me_a, Side::Right, Some(vet), vec![]),
+        establish(b_link.unwrap(), |fp| *fp == a_fp, &me_b, Side::Right, None, vec![]),
     );
     (a, b, b_fp)
 }
