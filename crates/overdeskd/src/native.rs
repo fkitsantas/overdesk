@@ -395,7 +395,20 @@ impl Clipboard for NativePlatform {
     }
 }
 
+/// How the embedding app reads this computer's name; see [`set_name_reader`].
+static NAME_READER: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Tells the platform how to read this computer's name (it may block), so each session announces
+/// the name it has now. Set once, before the first session; later calls are ignored.
+pub fn set_name_reader(read: fn() -> String) {
+    let _ = NAME_READER.set(read);
+}
+
 impl Platform for NativePlatform {
+    fn device_name(&self) -> Option<String> {
+        NAME_READER.get().map(|read| read())
+    }
+
     fn swallow(&self, on: bool) {
         #[cfg(free_unix)]
         {

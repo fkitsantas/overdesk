@@ -9,7 +9,7 @@ use std::time::Duration;
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use overdesk_proto::{Control, MAX_FRAME_LEN, Motion, decode_motion, encode_motion};
+use overdesk_proto::{Control, FrameError, MAX_FRAME_LEN, Motion, decode_motion, encode_motion};
 
 use super::error::{CloseReason, FORGET_REASON, LEAVE_REASON, NetError, closed, closed_on};
 use super::link::{read_frame, write_frame, write_frame_timeout};
@@ -253,10 +253,20 @@ impl LinkRx {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Frame`] for an oversized or undecodable frame and
-    /// [`NetError::Closed`] if the stream ends.
+    /// Returns [`NetError::Frame`] for an oversized frame and [`NetError::Closed`] if the stream
+    /// ends. A frame that arrived whole but does not decode (a message or value only a newer
+    /// version knows) is skipped, logged once: the stream is still in step, and ending the
+    /// session over it would make every version difference a disconnect.
     pub async fn recv_control(&mut self) -> Result<Control, NetError> {
-        read_frame(&mut self.recv, &self.conn, MAX_FRAME_LEN).await
+        static SKIPPED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
+        loop {
+            match read_frame(&mut self.recv, &self.conn, MAX_FRAME_LEN).await {
+                Err(NetError::Frame(FrameError::Malformed(why))) => {
+                    SKIPPED.warn_once(format_args!("skipping a message this version cannot read: {why}"));
+                }
+                other => return other,
+            }
+        }
     }
 
     /// A separate transfer acceptor, so incoming transfers can be awaited by a task of

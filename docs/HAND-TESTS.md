@@ -273,3 +273,12 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **24.5 Stranger keeps pairing.** Steps: decline more than five codes from a stranger. Expected: this window says "Someone on your network keeps trying to pair with this computer. Pairing will open again in N seconds."; your own computer trying then sees "The other computer isn't accepting pairing right now. Try again in a minute."
 - [ ] **24.6 Store folder permissions (Linux).** Steps: chmod 775 the Overdesk folder, restart Overdesk. Expected: paired computers still connect; the folder is back to 700.
 - [ ] **24.7 Memory after the Keychain change (Mac).** Steps: open Overdesk (and Overdesk Pro), wait a minute, check Memory in Activity Monitor. Expected: tens of MB less than before (the whole login keychain is no longer kept in memory); no Keychain prompt appears.
+
+## 25. Review round 17 (added 2026-11-30)
+
+- [ ] **25.1 Keychain prompt (Mac).** Steps: lock the login keychain (Keychain Access › Lock), then open Overdesk. Expected: the keychain asks for your password; you have plenty of time to type it; Overdesk then starts normally. If you cancel, the message says to allow the keychain prompt and try again.
+- [ ] **25.2 Memory (Mac).** Steps: open Overdesk, wait a minute, check Memory in Activity Monitor. Expected: well under 100 MB.
+- [ ] **25.3 Newer peer, older peer.** Steps: connect this build to a computer running an older Overdesk. Expected: the session works; nothing drops when one side sends something the other doesn't know.
+- [ ] **25.4 Display change on Wayland.** Steps: start a session right after logging in (Wayland). Expected: it isn't restarted by itself a few seconds later.
+- [ ] **25.5 Pen/touch while driving (Windows).** Steps: drive the other computer with a pen or touch screen, lift and touch elsewhere. Expected: no jump on the other computer from the lift.
+- [ ] **25.6 Renamed computer.** Steps: rename this computer in its settings, then reconnect. Expected: the other computer shows the new name.

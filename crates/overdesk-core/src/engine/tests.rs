@@ -494,7 +494,7 @@ fn a_peer_that_keeps_regrabbing_inside_the_cooldown_meets_a_longer_one_up_to_the
         now += 100;
         e.handle(focus(PC, 0, 450, seq), now);
         assert_eq!(e.mode(), Mode::Local, "refused inside the cooldown");
-        last = e.refocus_cooldown_ms;
+        last = e.guard.refocus_cooldown_ms;
     }
     assert_eq!(last, REFOCUS_COOLDOWN_MAX_MS);
     // Still refused just before the cap passes, taken after it.
@@ -502,7 +502,10 @@ fn a_peer_that_keeps_regrabbing_inside_the_cooldown_meets_a_longer_one_up_to_the
     assert_eq!(e.mode(), Mode::Local);
     e.handle(focus(PC, 0, 450, 21), 10_000 + REFOCUS_COOLDOWN_MAX_MS);
     assert_eq!(e.mode(), Mode::Driven);
-    assert_eq!(e.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS, "an accepted grab resets it");
+    assert_eq!(
+        e.guard.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS,
+        "an accepted grab resets it"
+    );
 }
 
 #[test]
@@ -514,7 +517,7 @@ fn alternating_crossings_with_local_activity_never_lengthen_the_cooldown() {
         now += REFOCUS_COOLDOWN_MS;
         e.handle(focus(PC, 0, 450, seq), now);
         assert_eq!(e.mode(), Mode::Driven);
-        assert_eq!(e.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS);
+        assert_eq!(e.guard.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS);
         now += TAKEOVER_HOLD_MS + 1;
     }
 }
@@ -890,7 +893,7 @@ fn the_users_own_crossings_back_and_forth_never_grow_the_cooldown() {
         e.handle(focus(MAC, 1439, 450, i), now + 2000);
         assert_eq!(e.mode(), Mode::Local);
     }
-    assert_eq!(e.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.guard.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS);
 }
 
 #[test]

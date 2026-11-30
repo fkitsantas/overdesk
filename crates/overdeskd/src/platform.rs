@@ -73,6 +73,12 @@ pub trait Platform: Clipboard {
     fn display_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// This device's name as people know it, read at the start of every session so a rename
+    /// reaches the peer without restarting. `None` (the default) keeps the name the device
+    /// started with.
+    fn device_name(&self) -> Option<String> {
+        None
+    }
     /// Tells the capture side which plain local moves the engine can do without. `Some(monitors)`
     /// (the engine's own, box-relative) is published while no peer is driven or driving: a move
     /// that ends deep inside a monitor cannot hand the cursor to a peer, so it need not be sent.

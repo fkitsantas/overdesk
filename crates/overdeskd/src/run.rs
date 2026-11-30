@@ -52,10 +52,11 @@ impl<P: Platform + Sync> Drop for Cleanup<P> {
 pub async fn run(
     session: Session,
     local: UnboundedReceiver<Captured>,
-    platform: impl Platform + Sync,
+    platform: impl Platform + Send + Sync + 'static,
     on_mode: impl FnMut(Mode) + Send,
 ) -> Ended {
-    run_with(session, local, platform, on_mode, |_| {}).await
+    let layout = Layout::read_now(&platform);
+    run_with(session, local, platform, layout, on_mode, |_| {}).await
 }
 /// Reads the peer's control messages into `events` until the link is lost, telling `why` how it
 /// ended. A frame read must never be cancelled mid-way, hence its own task.
@@ -97,18 +98,54 @@ const DISPLAY_EVERY: Duration = Duration::from_secs(2);
 
 /// The screen size and monitors a session was agreed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Layout(Option<(u32, u32)>, Vec<Rect>);
+pub struct Layout {
+    /// The main display size, if the platform reports one.
+    pub size: Option<(u32, u32)>,
+    /// The monitors, relative to the screen on the Desk (empty: one monitor).
+    pub monitors: Vec<Rect>,
+}
 
 impl Layout {
-    /// The layout as the platform reports it now.
-    fn read(platform: &impl Platform) -> Self {
-        Self(platform.display_size(), platform.monitors())
+    /// The layout as the platform reports it now. May block (X11 holds a lock across a connect):
+    /// off the async workers use [`Layout::read`].
+    pub fn read_now(platform: &impl Platform) -> Self {
+        Self {
+            size: platform.display_size(),
+            monitors: platform.monitors(),
+        }
+    }
+
+    /// [`Layout::read_now`] on the blocking pool.
+    pub async fn read(platform: &(impl Platform + Clone + Send + 'static)) -> Self {
+        let platform = platform.clone();
+        tokio::task::spawn_blocking(move || Self::read_now(&platform))
+            .await
+            .unwrap_or(Self {
+                size: None,
+                monitors: Vec::new(),
+            })
+    }
+
+    /// Whether the platform had nothing to say yet (no size or a zero one, no monitors): Wayland
+    /// before the portal has given its zones. Such a reading is never a baseline.
+    fn is_empty(&self) -> bool {
+        self.size.is_none_or(|(w, h)| w == 0 || h == 0) && self.monitors.is_empty()
     }
 }
 
 /// Whether `now` differs from `base` in two readings in a row: one odd reading (a display
 /// server that answered badly once) never ends a session. `seen` is the differing reading so far.
-fn changed_twice(seen: &mut Option<Layout>, base: &Layout, now: Layout) -> bool {
+/// An empty `base` is replaced by the first reading that has something in it, and an empty
+/// reading never counts as a change.
+fn changed_twice(seen: &mut Option<Layout>, base: &mut Layout, now: Layout) -> bool {
+    if now.is_empty() {
+        return false;
+    }
+    if base.is_empty() {
+        *base = now;
+        *seen = None;
+        return false;
+    }
     if now == *base {
         *seen = None;
         return false;
@@ -123,7 +160,8 @@ const EVENT_QUEUE: usize = 8;
 /// position of the last) so a burst costs the engine one wake-up; the event that ends the run
 /// is parked in `carry` and comes out next, so order is kept. A move that turns back against the
 /// sum so far also ends the run: merged, "+60 into the edge, then -10" would hide the crossing.
-async fn next_local(local: &mut UnboundedReceiver<Captured>, carry: &mut Option<Captured>) -> Option<Captured> {
+/// Exported for the Pro session loop, which merges the same way.
+pub async fn next_local(local: &mut UnboundedReceiver<Captured>, carry: &mut Option<Captured>) -> Option<Captured> {
     // A carried move is merged with the moves queued behind it, too.
     let mut c = match carry.take() {
         Some(c) => c,
@@ -344,10 +382,13 @@ fn trace(on: bool, line: impl FnOnce() -> String) {
 }
 
 /// [`run`], and `on_notice` hears each problem worth telling the user (a copy too large to share).
+/// `layout` is what this device announced in the session's `Hello` and Desk, read before it was
+/// set up (see [`Layout::read`]); a lasting change from it ends the session.
 pub async fn run_with(
     session: Session,
     local: UnboundedReceiver<Captured>,
-    platform: impl Platform + Sync,
+    platform: impl Platform + Send + Sync + 'static,
+    layout: Layout,
     mut hear_mode: impl FnMut(Mode) + Send,
     mut on_notice: impl FnMut(String) + Send,
 ) -> Ended {
@@ -387,7 +428,7 @@ pub async fn run_with(
     // The screen size and monitors this session was agreed on: the peer was told them, and the
     // protocol has no message to change them mid-session, so a change ends the session and the
     // reconnect announces the new layout.
-    let layout = Layout::read(&*platform);
+    let mut layout = layout;
     let mut changed = None;
     let _reader = AbortOnDrop(tokio::spawn(read_control(rx, events, why)));
     let mut clip = ClipboardPump::start(platform.clone());
@@ -424,7 +465,9 @@ pub async fn run_with(
                 continue;
             }
             Step::Display => {
-                if changed_twice(&mut changed, &layout, Layout::read(&*platform)) {
+                let p = platform.clone();
+                let now = tokio::task::spawn_blocking(move || Layout::read_now(&*p)).await;
+                if now.is_ok_and(|now| changed_twice(&mut changed, &mut layout, now)) {
                     log::info("the display layout changed; reconnecting to announce it");
                     break;
                 }
@@ -592,18 +635,42 @@ mod tests {
 
     #[test]
     fn a_display_change_counts_only_when_two_readings_in_a_row_agree() {
-        let layout = |w| Layout(Some((w, 1080)), vec![]);
-        let (base, mut seen) = (layout(1920), None);
-        assert!(!changed_twice(&mut seen, &base, layout(1920)));
+        let layout = |w| Layout {
+            size: Some((w, 1080)),
+            monitors: vec![],
+        };
+        let (mut base, mut seen) = (layout(1920), None);
+        let (base, seen) = (&mut base, &mut seen);
+        assert!(!changed_twice(seen, base, layout(1920)));
+        assert!(!changed_twice(seen, base, layout(2560)), "one odd reading is ignored");
+        assert!(!changed_twice(seen, base, layout(1920)), "and forgotten");
+        assert!(!changed_twice(seen, base, layout(2560)));
         assert!(
-            !changed_twice(&mut seen, &base, layout(2560)),
-            "one odd reading is ignored"
-        );
-        assert!(!changed_twice(&mut seen, &base, layout(1920)), "and forgotten");
-        assert!(!changed_twice(&mut seen, &base, layout(2560)));
-        assert!(
-            changed_twice(&mut seen, &base, layout(2560)),
+            changed_twice(seen, base, layout(2560)),
             "a lasting change ends the session"
+        );
+    }
+
+    #[test]
+    fn an_empty_start_reading_is_replaced_by_the_first_real_one() {
+        let layout = |w| Layout {
+            size: Some((w, 1080)),
+            monitors: vec![],
+        };
+        let (mut base, mut seen) = (layout(0), None);
+        assert!(
+            !changed_twice(&mut seen, &mut base, layout(0)),
+            "an empty reading is no change"
+        );
+        assert!(
+            !changed_twice(&mut seen, &mut base, layout(1920)),
+            "the first real one is the baseline"
+        );
+        assert_eq!(base, layout(1920));
+        assert!(!changed_twice(&mut seen, &mut base, layout(1920)));
+        assert!(
+            !changed_twice(&mut seen, &mut base, layout(0)),
+            "a later empty reading is ignored"
         );
     }
 

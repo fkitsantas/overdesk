@@ -46,6 +46,9 @@ pub struct Nearby {
     /// Whether it announces Overdesk Pro (TXT `pro=1`). Unauthenticated, like the rest of the
     /// announcement: it only chooses how the Desk is shared, never whom to trust.
     pub pro: bool,
+    /// When the listener first heard this device, as a count the caller sets (discovery leaves 0),
+    /// so the oldest can be dropped first when too many are remembered.
+    pub seen: u64,
 }
 
 /// A change in the set of nearby devices.
@@ -330,14 +333,27 @@ fn clamp_name(name: &str) -> &str {
     &name[..end]
 }
 
-/// Validates one announcement. `txt` holds the TXT key/value pairs, `addrs` the resolved
-/// addresses and `port` the service port.
-///
-/// Returns `None` when the id is not 32 hex digits, the OS is unknown, the protocol
-/// version differs from [`PROTOCOL_VERSION`], the name is empty after sanitising, or there
-/// is no usable address (loopback, unspecified and multicast ones are ignored) or the port is 0. Names longer than 64 characters are truncated (not rejected) and control
-/// characters are dropped, so a hostile name cannot disturb the UI.
-fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> {
+/// What an announcement says about a device, before any address is chosen: the checked part of
+/// [`parse_txt`], for builds that pick addresses their own way.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Announced {
+    /// The device's stable identity.
+    pub id: PeerId,
+    /// The name, sanitised, never empty.
+    pub name: String,
+    /// Operating system the device runs.
+    pub os: Os,
+    /// Whether it announces Overdesk Pro (TXT `pro=1`); unauthenticated.
+    pub pro: bool,
+}
+
+/// Checks the TXT key/value pairs of one announcement: the id must be 32 hex digits, the OS known,
+/// the protocol version [`PROTOCOL_VERSION`], and the name non-empty after sanitising (control and
+/// direction characters dropped, cut to 64 characters), so a hostile name cannot disturb the UI.
+/// `None` when any check fails.
+#[doc(hidden)]
+pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
     let get = |key: &str| txt.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     let id = PeerId::from_hex(get("id")?)?;
     let os = Os::from_id(get("os")?)?;
@@ -348,6 +364,21 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
     if name.is_empty() {
         return None;
     }
+    Some(Announced {
+        id,
+        name,
+        os,
+        pro: get("pro") == Some("1"),
+    })
+}
+
+/// Validates one announcement. `txt` holds the TXT key/value pairs, `addrs` the resolved
+/// addresses and `port` the service port.
+///
+/// Returns `None` when [`parse_txt`] does, or there is no usable address (loopback, unspecified
+/// and multicast ones are ignored) or the port is 0.
+fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> {
+    let Announced { id, name, os, pro } = parse_txt(txt)?;
     // The address is unauthenticated: never aim a dial at port 0 or at this host itself.
     if port == 0 {
         return None;
@@ -363,7 +394,8 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
         name,
         os,
         address: SocketAddrV4::new(ip, port),
-        pro: get("pro") == Some("1"),
+        pro,
+        seen: 0,
     })
 }
 
@@ -611,6 +643,15 @@ mod tests {
     fn unknown_os_is_rejected() {
         assert!(parse(&txt(HEX, "n", "beos", "1"), &[V4], 1).is_none());
         assert!(parse(&txt(HEX, "n", "MacOS", "1"), &[V4], 1).is_none());
+    }
+
+    #[test]
+    fn an_announcement_is_checked_without_any_address() {
+        let a = parse_txt(&txt(HEX, "a\nb", "linux", "1")).unwrap();
+        assert_eq!((a.name.as_str(), a.os, a.pro), ("ab", Os::Linux, false));
+        assert!(parse_txt(&txt(HEX, "n", "beos", "1")).is_none());
+        assert!(parse_txt(&txt(HEX, "n", "linux", "2")).is_none());
+        assert!(parse_txt(&txt("zz", "n", "linux", "1")).is_none());
     }
 
     #[test]

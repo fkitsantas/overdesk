@@ -17,6 +17,7 @@ use super::{PORT, Permission, SPAWN, STATE};
 /// and first state.
 pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState), String> {
     let spawn = SPAWN.get().ok_or("the app was started without a controller")?;
+    native::set_name_reader(device_name);
     // Both can block (the OS grants capture and injection, `scutil` answers), and neither needs
     // the other: start them together, off the async threads.
     let (platform, name) = iced::futures::future::join(
@@ -68,8 +69,8 @@ pub(super) fn start_error_text(e: &StartError) -> String {
             "Overdesk couldn't open its network port ({PORT}). Another copy of Overdesk may already be \
              running. Close it and try again."
         ),
-        StartError::Store(_) => "Overdesk couldn't open its settings folder, where it keeps this computer's \
-             identity and the computers you paired. Check that your user can write to it."
+        StartError::Store(_) => "Overdesk couldn't open its settings or read its key from the keychain. If a \
+             keychain prompt appeared, allow it, then try again."
             .into(),
         StartError::Input(native::StartError::PermissionDenied) => {
             "Overdesk needs permission to see and control the keyboard and mouse. Allow it in System Settings, \

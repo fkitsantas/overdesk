@@ -89,19 +89,25 @@ pub(super) fn drop_at(found: &mut BTreeMap<PeerId, Nearby>, id: PeerId, at: std:
         && found.remove(&id).is_some()
 }
 
-/// Like [`apply`], but a device that is not paired displaces the first unpaired one (by id) once
+/// Like [`apply`], but a device that is not paired displaces the oldest unpaired one (first heard) once
 /// [`MAX_UNPAIRED_NEARBY`] are remembered, so announcements from a hostile network cannot grow
 /// the list without bound and a new real device is never ignored. Paired devices are always kept,
 /// and a `Lost` for the `connected` peer is ignored: it is plainly there, and a forged goodbye
 /// must not hide it. Returns what [`apply`] does.
 pub(super) fn apply_capped(
     found: &mut BTreeMap<PeerId, Nearby>,
-    change: Change,
+    mut change: Change,
     pins: &BTreeSet<Fingerprint>,
     connected: Option<PeerId>,
 ) -> Option<PeerId> {
     if matches!(&change, Change::Lost(id) if Some(*id) == connected) {
         return None;
+    }
+    // First-heard order: a new device is stamped after all known ones, a re-announcement keeps its place.
+    if let Change::Found(n) = &mut change {
+        n.seen = found
+            .get(&n.id)
+            .map_or_else(|| found.values().map(|o| o.seen + 1).max().unwrap_or(0), |old| old.seen);
     }
     if let Change::Found(n) = &change
         && !found.contains_key(&n.id)
@@ -110,7 +116,11 @@ pub(super) fn apply_capped(
         let unpaired = found.keys().filter(|id| !paired.contains(id)).count();
         if unpaired >= MAX_UNPAIRED_NEARBY
             && !paired.contains(&n.id)
-            && let Some(evict) = found.keys().find(|id| !paired.contains(id)).copied()
+            && let Some(evict) = found
+                .values()
+                .filter(|o| !paired.contains(&o.id))
+                .min_by_key(|o| o.seen)
+                .map(|o| o.id)
         {
             found.remove(&evict);
         }
@@ -176,6 +186,7 @@ mod tests {
             os: Os::Windows,
             address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 24801),
             pro: false,
+            seen: 0,
         }
     }
 
@@ -188,6 +199,22 @@ mod tests {
             id: PeerId([n; 16]),
             paired,
         }
+    }
+
+    #[test]
+    fn the_oldest_unpaired_device_makes_room_not_the_lowest_id() {
+        let mut found = BTreeMap::new();
+        let id = |n: u8| PeerId([n; 16]);
+        let first = 150u8;
+        for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 1) {
+            apply_capped(&mut found, Change::Found(seen(first - n, "x")), &BTreeSet::new(), None);
+        }
+        assert!(!found.contains_key(&id(first)), "the first heard is gone");
+        assert!(
+            found.contains_key(&id(first - MAX_UNPAIRED_NEARBY as u8)),
+            "the newest, lowest id, stays"
+        );
+        assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
     }
 
     #[test]

@@ -155,9 +155,11 @@ Overdesk always writes a log, rotated at 1 MiB (one old file is kept):
 
 ## 🏗️ Architecture
 
+Three devices on one Desk is a Pro feature; the open core connects two at a time.
+
 ```mermaid
 flowchart LR
-    subgraph Desk["Your desk: equal peers"]
+    subgraph Desk["Pro: three equal peers"]
         A["🍎 MacBook"] -- "motion lane · QUIC datagrams" --> B["🪟 Windows PC"]
         A <-. "control lane · reliable stream" .-> B
         B -- "motion lane" --> C["🐧 Linux"]

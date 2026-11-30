@@ -147,8 +147,8 @@ mod fake {
 /// Keychain call makes the Security framework read the whole login keychain file into memory
 /// and keep it, so the calls run in a child of the same executable whose memory dies with it.
 ///
-/// Request (stdin): `op u8, service u16+bytes, account u16+bytes, secret u32+bytes`.
-/// Reply (stdout): `status u8, payload u32+bytes`. Integers are big-endian.
+/// Request (socket): `op u8, service u16+bytes, account u16+bytes, secret u32+bytes`.
+/// Reply (same socket): `status u8, payload u32+bytes`. Integers are big-endian.
 #[cfg(any(target_os = "macos", test))]
 mod helper {
     use super::{SECRETS, SERVICE};
@@ -272,12 +272,6 @@ mod helper {
 #[cfg(target_os = "macos")]
 const HELPER_ENV: &str = "OVERDESK_KEYCHAIN_HELPER";
 
-/// Whether two paths name the same existing file once symlinks are resolved; unresolvable is "no".
-#[cfg(any(target_os = "macos", test))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
-}
-
 /// Whether the process called [`keychain_helper_main`], so its own executable can serve as the
 /// helper. Test binaries and examples never do, and use the Keychain in-process.
 #[cfg(target_os = "macos")]
@@ -287,20 +281,18 @@ static HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 ///
 /// On macOS the Security framework keeps the whole login keychain in memory after the first
 /// call, so the app runs its Keychain calls in a short-lived child of its own executable. The
-/// child is started with `OVERDESK_KEYCHAIN_HELPER` set; here it does the one operation
-/// requested on stdin, writes the reply to stdout and exits. In any other process this only
+/// child is started with `OVERDESK_KEYCHAIN_HELPER` set and a Unix socket (from the parent's
+/// `socketpair`) as stdin and stdout. Here it checks that the socket's creator is a process
+/// running this very code (by its audit token and the code signature), does the one operation
+/// requested, replies on the socket and exits. Any other creator gets no reply and exit code 1. In any other process this only
 /// marks the executable as able to be the helper. On other platforms it does nothing.
 #[doc(hidden)]
 pub fn keychain_helper_main() {
     #[cfg(target_os = "macos")]
     {
         if std::env::var_os(HELPER_ENV).is_some() {
-            // Anyone can set the variable: only a parent running this very executable gets a reply.
-            if !imp::parent_is_this_executable() {
-                std::process::exit(1);
-            }
-            imp::serve();
-            std::process::exit(0);
+            // Anyone can set the variable: only a peer that is this very code gets a reply.
+            std::process::exit(if imp::serve() { 0 } else { 1 });
         }
         HELPER_READY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -313,6 +305,8 @@ mod imp {
     use super::{HELPER_ENV, HELPER_READY, NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing};
     use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
     use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::sync::{Once, atomic::Ordering, mpsc};
     use std::time::Duration;
@@ -321,7 +315,7 @@ mod imp {
     const NOT_FOUND_CODE: i32 = -25300;
 
     /// How long the helper may take; an unlock prompt left unanswered ends this way.
-    const TIMEOUT: Duration = Duration::from_secs(10);
+    const TIMEOUT: Duration = Duration::from_secs(120);
 
     /// The Keychain service and account: the device key's are the store's directory path,
     /// a named secret's add `#name` under its own service.
@@ -359,81 +353,187 @@ mod imp {
         }
     }
 
-    /// Whether the parent process runs the same executable file as this one. Any failure is "no".
-    pub(super) fn parent_is_this_executable() -> bool {
-        let Ok(me) = std::env::current_exe() else {
-            return false;
-        };
-        parent_exe().is_some_and(|parent| super::same_file(&parent, &me))
-    }
+    /// Checks of the process on the other end of a socket, by its audit token and code signature.
+    #[allow(unsafe_code)] // hand-declared Security/CoreFoundation calls; every reference is released
+    mod peer {
+        use std::ffi::c_void;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::ptr::{null, null_mut};
 
-    /// The executable path of the parent process, if the system tells.
-    #[allow(unsafe_code)] // one libproc call into a buffer owned here
-    fn parent_exe() -> Option<std::path::PathBuf> {
-        use std::os::unix::ffi::OsStrExt;
-        /// `PROC_PIDPATHINFO_MAXSIZE` from `<libproc.h>`: `4 * MAXPATHLEN`.
-        const PATH_MAX: usize = 4096;
+        /// A CoreFoundation or Security object pointer.
+        type Ref = *const c_void;
+
+        /// `SOL_LOCAL` and `LOCAL_PEERTOKEN` of `<sys/un.h>`.
+        const SOL_LOCAL: i32 = 0;
+        /// See [`SOL_LOCAL`].
+        const LOCAL_PEERTOKEN: i32 = 6;
+        /// `sizeof(audit_token_t)`: eight `u32`.
+        const TOKEN_LEN: usize = 32;
+
+        // Both frameworks are linked already, by `security-framework`.
         unsafe extern "C" {
-            /// `int proc_pidpath(int pid, void *buffer, uint32_t buffersize)` in the system's libproc
-            /// (part of libSystem, linked by default): the path length, or 0 on failure.
-            fn proc_pidpath(pid: std::ffi::c_int, buffer: *mut std::ffi::c_void, size: u32) -> std::ffi::c_int;
+            static kSecGuestAttributeAudit: Ref;
+            static kCFTypeDictionaryKeyCallBacks: u8;
+            static kCFTypeDictionaryValueCallBacks: u8;
+            fn CFRelease(r: Ref);
+            fn CFDataCreate(alloc: Ref, bytes: *const u8, len: isize) -> Ref;
+            fn CFDictionaryCreate(
+                alloc: Ref,
+                keys: *const Ref,
+                values: *const Ref,
+                n: isize,
+                key_callbacks: *const c_void,
+                value_callbacks: *const c_void,
+            ) -> Ref;
+            fn SecCodeCopySelf(flags: u32, out: *mut Ref) -> i32;
+            fn SecCodeCopyDesignatedRequirement(code: Ref, flags: u32, out: *mut Ref) -> i32;
+            fn SecCodeCopyGuestWithAttributes(host: Ref, attrs: Ref, flags: u32, out: *mut Ref) -> i32;
+            fn SecCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
+            fn getsockopt(fd: i32, level: i32, name: i32, val: *mut c_void, len: *mut u32) -> i32;
         }
-        let pid = std::ffi::c_int::try_from(std::os::unix::process::parent_id()).ok()?;
-        let mut buf = vec![0u8; PATH_MAX];
-        // SAFETY: `buf` is a live, writable allocation of exactly the `size` passed (PATH_MAX fits
-        // u32); proc_pidpath writes at most that many bytes and keeps no pointer after returning.
-        let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), PATH_MAX as u32) };
-        let n = usize::try_from(n).ok().filter(|n| (1..=PATH_MAX).contains(n))?;
-        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+
+        /// An owned reference, released on drop.
+        struct Owned(Ref);
+
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                // SAFETY: the pointer came from a Create/Copy call that returned it to us, once.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+
+        /// Runs a Copy-style call that fills one out pointer; `None` on a non-zero status.
+        fn copy(f: impl FnOnce(*mut Ref) -> i32) -> Option<Owned> {
+            let mut out: Ref = null();
+            (f(&raw mut out) == 0 && !out.is_null()).then(|| Owned(out))
+        }
+
+        /// Whether the process that created `sock` (its other end) is running this process's code.
+        ///
+        /// The socket's peer is identified by its audit token, which holds the pid version, so a
+        /// process that has exec'd since it created the socket no longer resolves to any code.
+        /// That code is then checked against this process's own designated requirement (the
+        /// signature identity, or the code hash for an ad-hoc build). Any failure is "no".
+        pub(super) fn is_our_code(sock: &UnixStream) -> bool {
+            let mut token = [0u32; TOKEN_LEN / 4];
+            let mut len = TOKEN_LEN as u32;
+            // SAFETY: `token` is a writable buffer of `len` bytes; getsockopt keeps no pointer.
+            let got = unsafe {
+                getsockopt(
+                    sock.as_raw_fd(),
+                    SOL_LOCAL,
+                    LOCAL_PEERTOKEN,
+                    token.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            if got != 0 || len as usize != TOKEN_LEN {
+                return false;
+            }
+            // SAFETY: each call gets live arguments (the token buffer, references owned above it),
+            // the callbacks statics are the system's own, and every result is released by `Owned`.
+            unsafe {
+                let Some(data) = copy(|o| {
+                    *o = CFDataCreate(null(), token.as_ptr().cast(), TOKEN_LEN as isize);
+                    0
+                }) else {
+                    return false;
+                };
+                let (keys, values) = ([kSecGuestAttributeAudit], [data.0]);
+                let Some(attrs) = copy(|o| {
+                    *o = CFDictionaryCreate(
+                        null(),
+                        keys.as_ptr(),
+                        values.as_ptr(),
+                        1,
+                        (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+                        (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+                    );
+                    0
+                }) else {
+                    return false;
+                };
+                let Some(guest) =
+                    copy(|o| SecCodeCopyGuestWithAttributes(null_mut::<c_void>().cast_const(), attrs.0, 0, o))
+                else {
+                    return false;
+                };
+                let Some(me) = copy(|o| SecCodeCopySelf(0, o)) else {
+                    return false;
+                };
+                let Some(requirement) = copy(|o| SecCodeCopyDesignatedRequirement(me.0, 0, o)) else {
+                    return false;
+                };
+                SecCodeCheckValidity(guest.0, 0, requirement.0) == 0
+            }
+        }
     }
 
-    /// The helper process: one request from stdin, one reply on stdout. Nothing is logged.
-    pub(super) fn serve() {
-        let (status, payload) = match helper::decode_request(std::io::stdin().lock()) {
+    /// The helper process: the socket is its stdin and stdout. The peer is checked before the
+    /// request is read and again before the Keychain is touched or anything is sent; a failed
+    /// check ends it silently. Returns whether it answered. Nothing is logged.
+    #[allow(unsafe_code)] // adopting descriptor 0
+    pub(super) fn serve() -> bool {
+        use std::os::fd::FromRawFd;
+        // SAFETY: descriptor 0 is open and owned by this process, which exits after this call;
+        // if it is no socket, the peer check fails.
+        let mut sock = unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) };
+        if !peer::is_our_code(&sock) {
+            return false;
+        }
+        let request = helper::decode_request(&mut sock);
+        if !peer::is_our_code(&sock) {
+            return false;
+        }
+        let (status, payload) = match request {
             Ok(req) => direct(&req),
             Err(e) => (FAILED, Zeroizing::new(e.into_bytes())),
         };
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(&helper::encode_reply(status, &payload));
-        let _ = out.flush();
+        sock.write_all(&helper::encode_reply(status, &payload)).is_ok()
     }
 
     /// Why [`via_child`] gave no reply.
     enum ChildError {
-        /// The helper could not be started: the caller may use the Keychain in-process.
-        Spawn(String),
+        /// The helper did not start or refused (it exited without a reply, as after an update
+        /// replaced the executable on disk): the caller may use the Keychain in-process.
+        Unavailable(String),
         /// The helper ran and failed.
         Failed(String),
     }
 
     /// Runs one request in a child of this executable and returns its reply.
     fn via_child(req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
-        let exe = std::env::current_exe().map_err(|e| ChildError::Spawn(e.to_string()))?;
+        let unavailable = |e: &dyn std::fmt::Display| ChildError::Unavailable(e.to_string());
+        let exe = std::env::current_exe().map_err(|e| unavailable(&e))?;
+        // The socket's creator is this process: that is what the helper authenticates.
+        let (mut mine, theirs) = UnixStream::pair().map_err(|e| unavailable(&e))?;
+        let theirs_out = theirs.try_clone().map_err(|e| unavailable(&e))?;
         let mut child = Command::new(exe)
             .env(HELPER_ENV, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::from(OwnedFd::from(theirs_out)))
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| ChildError::Spawn(e.to_string()))?;
+            .map_err(|e| unavailable(&e))?;
         let failed = |child: &mut std::process::Child, m: String| {
             let _ = child.kill();
             let _ = child.wait();
             ChildError::Failed(m)
         };
         let frame = helper::encode_request(req.op, &req.service, &req.account, &req.secret);
-        // The request is far below the pipe's buffer, so this cannot block on a stuck child.
-        let wrote = child.stdin.take().map(|mut s| s.write_all(&frame));
-        if !matches!(wrote, Some(Ok(()))) {
-            return Err(failed(&mut child, "keychain helper: request not delivered".into()));
+        let _ = mine.set_write_timeout(Some(TIMEOUT));
+        if mine.write_all(&frame).is_err() {
+            // A helper that refused has already gone, so the write fails.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(unavailable(&"request not delivered"));
         }
-        let Some(stdout) = child.stdout.take() else {
-            return Err(failed(&mut child, "keychain helper: no output".into()));
-        };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = Zeroizing::new(Vec::new());
-            let r = stdout.take(helper::MAX as u64 + 16).read_to_end(&mut buf);
+            // Sized for the largest reply, so reading never reallocates and leaves a copy behind.
+            let mut buf = Zeroizing::new(Vec::with_capacity(helper::MAX + 16));
+            let r = mine.take(helper::MAX as u64 + 16).read_to_end(&mut buf);
             let _ = tx.send(r.map(|_| buf));
         });
         let bytes = match rx.recv_timeout(TIMEOUT) {
@@ -441,7 +541,10 @@ mod imp {
             Ok(Err(e)) => return Err(failed(&mut child, format!("keychain helper: {e}"))),
             Err(_) => return Err(failed(&mut child, "keychain helper: timed out".into())),
         };
-        let _ = child.wait();
+        let exited_ok = child.wait().is_ok_and(|s| s.success());
+        if bytes.is_empty() || !exited_ok {
+            return Err(unavailable(&"refused (no reply)"));
+        }
         helper::decode_reply(&bytes).map_err(|e| ChildError::Failed(format!("keychain helper: {e}")))
     }
 
@@ -458,11 +561,11 @@ mod imp {
             match via_child(&req) {
                 Ok(reply) => return Ok(reply),
                 Err(ChildError::Failed(m)) => return Err(NetError::Io(m)),
-                Err(ChildError::Spawn(m)) => {
+                Err(ChildError::Unavailable(m)) => {
                     static ONCE: Once = Once::new();
                     ONCE.call_once(|| {
                         overdesk_proto::log::warn(format_args!(
-                            "keychain helper not started ({m}); using the Keychain in-process"
+                            "keychain helper unavailable ({m}); using the Keychain in-process"
                         ));
                     });
                 }
@@ -899,30 +1002,6 @@ mod tests {
         assert_eq!(plan(None, false), Plan::UseFile);
     }
 
-    /// Paths match only when they resolve to one existing file.
-    #[test]
-    fn same_file_compares_resolved_paths() {
-        let d = std::env::temp_dir().join(format!("od-samefile-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (a, b) = (d.join("a"), d.join("b"));
-        std::fs::write(&a, b"x").unwrap();
-        std::fs::write(&b, b"x").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&a, d.join("link")).unwrap();
-            assert!(super::same_file(&a, &d.join("link")));
-        }
-        assert!(super::same_file(
-            &a,
-            &d.join("..").join(d.file_name().unwrap()).join("a")
-        ));
-        assert!(!super::same_file(&a, &b));
-        assert!(!super::same_file(&a, &d.join("missing")));
-        assert!(!super::same_file(&d.join("missing"), &d.join("missing")));
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    /// Frames survive a round trip, and the helper refuses any other service or a relative account.
     #[test]
     fn helper_frames_round_trip_and_refuse_other_services() {
         use super::helper::{Op, decode_reply, decode_request, encode_reply, encode_request};

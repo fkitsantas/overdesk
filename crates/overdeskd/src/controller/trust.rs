@@ -252,6 +252,8 @@ pub struct PairingWindow {
     busy: AtomicBool,
     /// The current pairing code and where the user's answer to it goes.
     answer: Mutex<Option<Answer>>,
+    /// The inbound link last let in by [`PairingWindow::admit`] and not yet [`PairingWindow::admitted`].
+    admitted: Mutex<Option<std::net::SocketAddr>>,
 }
 
 /// The one pairing in progress; dropping it, however the pairing ends (an abort included), lets the next start.
@@ -264,6 +266,27 @@ impl Drop for PairingSlot<'_> {
 }
 
 impl PairingWindow {
+    /// [`PairingWindow::allowed`], and if so remembers the link from `at`, so the check made again
+    /// once the attempt is on screen (which makes the app close the window) does not turn away a
+    /// link that already passed it. See [`PairingWindow::admitted`].
+    pub fn admit(&self, at: std::net::SocketAddr) -> bool {
+        let ok = self.allowed();
+        if ok {
+            *self.admitted.relock() = Some(at);
+        }
+        ok
+    }
+
+    /// Whether the link from `at` passed [`PairingWindow::admit`]; true once per admission.
+    pub fn admitted(&self, at: std::net::SocketAddr) -> bool {
+        let mut slot = self.admitted.relock();
+        let hit = *slot == Some(at);
+        if hit {
+            *slot = None;
+        }
+        hit
+    }
+
     /// Whether an unknown device dialing in may start pairing right now.
     pub fn allowed(&self) -> bool {
         let now = Instant::now();
@@ -377,7 +400,7 @@ pub async fn pair_with_user(
     on_paired: impl FnOnce(),
 ) -> Result<(), Unpaired> {
     let inbound = direction == Direction::Inbound;
-    if inbound && !window.allowed() {
+    if inbound && !window.admitted(link.remote_address()) && !window.allowed() {
         // Deny by default: no prompt, nothing for a stranger to probe.
         link.close(window.refusal());
         return Err(Unpaired::Refused);
@@ -563,6 +586,21 @@ mod tests {
         assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
         assert!(!w.allowed());
+    }
+
+    #[test]
+    fn a_link_that_was_let_in_is_not_turned_away_when_the_window_closes_under_it() {
+        let w = PairingWindow::default();
+        let at: std::net::SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        assert!(!w.admit(at), "closed window admits nobody");
+        assert!(!w.admitted(at));
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(w.admit(at));
+        w.set(None);
+        assert!(!w.allowed());
+        assert!(!w.admitted("10.0.0.3:5000".parse().unwrap()), "only that link");
+        assert!(w.admitted(at));
+        assert!(!w.admitted(at), "once");
     }
 
     #[test]

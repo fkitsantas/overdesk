@@ -28,5 +28,7 @@ pub use overdesk_platform::os_version;
 pub use overdesk_platform::text::KeyChar;
 pub use platform::{Clipboard, Platform};
 pub use redact::redact_action;
-pub use run::{Ended, run, run_with, to_event};
+#[doc(hidden)]
+pub use run::next_local;
+pub use run::{Ended, Layout, run, run_with, to_event};
 pub use session::{Admit, AdmitFuture, DaemonError, Introduced, Session, establish, introduce};

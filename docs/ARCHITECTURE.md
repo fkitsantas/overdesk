@@ -15,9 +15,11 @@ devices form a **Desk**.
 - Every peer runs the same pure `Switcher` on the shared layout, so any peer can compute
   focus changes.
 
+A Desk of three or more devices is part of **Pro**; the open core connects two computers at a time.
+
 ```mermaid
 flowchart LR
-    subgraph Desk
+    subgraph Desk["Pro: three devices"]
         A["🍎 MacBook<br/>source"] -- motion lane --> B["🪟 Windows PC<br/>focus"]
         A -. control lane .- B
         A -. control lane .- C["🐧 Linux box"]
@@ -38,24 +40,26 @@ Control frames are a `u32` big-endian length followed by a [postcard](https://do
 payload. Frames over 1 MiB are refused on both sides. A motion datagram is one bare postcard
 message.
 
-## 3. Replicated Desk state
+## 3. The Desk agreed at connect
 
-Layout, peers and settings live on **every** peer as one versioned document:
+Both computers must hold the same Desk before any input flows:
 
-- An edit bumps the version and broadcasts on the control lane. The open core never edits it
-  after a session starts: the dialer authors the two-screen Desk once, and the map shows exactly
-  those two screens.
-- Peers keep the highest `(version, author)`.
-- There is no master configuration file.
+- After `Hello` the **dialer authors a two-screen Desk once** (its own screen and the peer's, side by
+  side, each at the size its owner announced) and sends it. The **listener checks it** and adopts it
+  only if:
+  - its `author` is the authenticated peer that sent it;
+  - it places exactly one screen for each of the two computers and nothing else;
+  - each screen is the size its owner announced, within the allowed range;
+  - the layout is valid, with no overlaps and no zero sizes.
+- The open core never edits the Desk after a session starts. A change of display size or monitors ends
+  the session, and the reconnect announces the new layout.
+- There is no master configuration file, and the Desk carries layout only, never trust.
 
-A received document is adopted only if:
-- its `author` is the authenticated peer that sent it;
-- its version moves forward by at most 2²⁰ (honest peers bump it by 1 per edit);
-- it has at most 64 screens;
-- every screen belongs to a peer this device has paired with;
-- the layout itself is valid, with no overlaps and no zero sizes.
-
-The document carries layout only, never trust.
+Pro, with three or more devices, replicates the Desk as a versioned document that every peer keeps
+and edits: peers keep the highest `(version, author)`, and a received document is adopted only if
+its author is the peer that sent it, its version moves forward by at most 2²⁰, it has at most 64
+screens, every screen belongs to a paired peer and the layout is valid. That machinery lives outside
+this repository.
 
 ## 4. Semantic input model
 
@@ -136,17 +140,18 @@ Any device on the network can complete a TLS handshake with its own self-signed
 certificate. Before pairing, it can only:
 
 - open **one** stream, and send frames of at most 128 bytes;
-- take up at most a few MB of buffered data;
+- take up at most 8 KiB of buffered data (the pre-trust window; it grows only once the peer is trusted);
 - hold its setup for 5 s, and a pairing for 60 s, including the user's answer.
 
 On top of that:
 - Unknown source addresses must first prove they're real (QUIC Retry).
-- At most 64 handshakes can be in progress at once.
+- At most 16 handshakes can be in progress at once, and 4 from one address.
+- At most 8 unpaired connections are open at once, and 2 from one address.
 - Control and motion messages are refused until the peer's fingerprint is pinned.
 
 Also built into the daemon:
-- Pairing is accepted only while the user has "Pair a device" open, and only one at a time.
-- Repeated failed pairings back off: after 3 failures, inbound pairing is refused for 10 s, then 30 s, then 60 s. The count is global and survives closing the window; a successful pairing resets it. Your own outbound dials are never blocked.
+- Pairing opens automatically while Overdesk's window is in front and idle, and closes when it is not or when a connection starts. Only one pairing runs at a time.
+- Repeated declined pairings back off: the first 5 declines are free, then inbound pairing is refused for 10 s, then 30 s, then 60 s. The count is global and survives closing the window; it fades after 10 minutes without a decline, and a successful pairing resets it. Your own outbound dials are never blocked.
 
 ## 8. Install once, update without admin
 
@@ -199,7 +204,7 @@ Self-update ships in the official app only; builds from source update by rebuild
 | Wire types: control and motion lanes, `PeerId`, focus, gestures | ✅ |
 | Wrap-safe sequence filter for motion | ✅ |
 | `Switcher`, held keys, ⌘↔Ctrl remap | ✅ |
-| Replicated Desk state (merge and validation) | ✅ |
+| Desk agreed at connect (dialer authors two screens, listener checks); replicated multi-device Desk is Pro | ✅ |
 | Lazy clipboard: text inline; image and file offer / get with transfer streams (Free is text only, images and files are Pro) | ✅ |
 | Pairing exchange (commit-reveal, 6-digit code) | ✅ |
 | QUIC lanes: mutual TLS 1.3, control stream, motion datagrams | ✅ |

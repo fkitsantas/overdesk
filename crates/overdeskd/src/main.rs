@@ -192,7 +192,7 @@ async fn session<P: Platform + Sync>(mut link: Link, direction: Direction, setup
     }
     let pins = book.load().0;
     // The display may have changed since this process started.
-    let now = session_me(me, platform.display_size());
+    let now = session_me(me, platform.display_size(), None);
     match establish(link, |fp| pins.contains(fp), &now, args.side, None, platform.monitors()).await {
         Ok(s) => {
             println!("Connected to {}. Escape hatch: {}.", s.peer_name, escape_chord(me.os));
@@ -284,7 +284,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
 }
 
 /// Parses arguments, arms the optional exit timer, and serves on the chosen platform.
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     overdesk_net::store::keychain_helper_main(); // first: a Keychain helper child does one call and exits
     match try_store_dir() {

@@ -211,7 +211,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 self.suppressed = false;
                 return;
             }
-            if self.busy() || self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. }) {
+            if self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. }) {
                 return;
             }
             let now = Instant::now();
@@ -430,7 +430,7 @@ async fn control<P: Platform + Clone + Sync>(
                         Err(e) => return log_sparse(|| format!("inbound setup failed: {e}")),
                     };
                     let pinned = shared.pins().contains(&link.peer_fingerprint());
-                    if !pinned && !shared.window.allowed() {
+                    if !pinned && !shared.window.admit(link.remote_address()) {
                         // Deny by default: no prompt, no state change, nothing to probe.
                         log_sparse(|| format!("refused {}: not paired, pairing closed", link.remote_address().ip()));
                         // An open window that is delayed says so, at most every SPARSE (any host can cause it).
@@ -874,6 +874,7 @@ mod tests {
                 os: Os::Linux,
                 address: SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port),
                 pro: false,
+                seen: 0,
             })
         };
         shared.hear(announce(OTHER, 9));
@@ -897,6 +898,19 @@ mod tests {
         assert!(sup.shared.retry_after.relock().is_empty());
         assert!(sup.busy(), "dialing without waiting for the tick");
         assert!(matches!(rx.borrow().phase, Phase::Connecting { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_lost_phase_redials_even_while_the_old_attempt_has_not_finished() {
+        let (mut sup, rx) = backing_off("unfinished", Phase::Idle);
+        sup.shared.retry_after.relock().clear();
+        sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending())));
+        assert!(sup.busy());
+        sup.auto_dial(ME);
+        assert!(
+            matches!(rx.borrow().phase, Phase::Connecting { .. }),
+            "the wake is not lost"
+        );
     }
 
     #[tokio::test]

@@ -356,6 +356,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_control_frame_is_skipped_and_the_next_one_arrives() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (_, client) = node();
+        let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+        let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
+        listener.trust(|_| true).unwrap();
+        let (_, mut rx) = listener.split().unwrap();
+        // A whole frame whose body is no message (an unknown variant), then a good one.
+        let mut bad = vec![0, 0, 0, 2, 0xFF, 0xFF];
+        bad.extend(overdesk_proto::encode_frame(&Control::Clipboard { text: "x".into() }).unwrap());
+        dialer.send.write_all(&bad).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv_control()).await;
+        assert_eq!(got.unwrap().unwrap(), Control::Clipboard { text: "x".into() });
+        // An oversized length is still fatal.
+        dialer.send.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+        assert!(matches!(
+            rx.recv_control().await,
+            Err(NetError::Frame(FrameError::TooLarge(_)))
+        ));
+    }
+
+    #[tokio::test]
     async fn peer_cannot_open_extra_streams() {
         let (_, server) = node();
         let addr = server.local_addr().unwrap();

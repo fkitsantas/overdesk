@@ -585,7 +585,8 @@ impl App {
             .spacing(10)
             .align_y(Alignment::Center)
             .into(),
-            // Activate again: a computer removed from the licence, or a switch to another account.
+            // Activate again: a computer removed from the licence, or a switch to another account (which,
+            // like any activation, ends with "Restart to finish": the running licence changes on restart).
             (None, Some(email)) => row![
                 text(format!("Pro, licensed to {email}")).size(13).style(muted),
                 small("Activate again")

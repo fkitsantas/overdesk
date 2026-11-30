@@ -19,7 +19,7 @@ use super::model::{DeskPair, PeerView, Phase, ScreenView, Side};
 use super::persist::save_side;
 use super::shared::Shared;
 use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
-use crate::{DaemonError, Ended, Platform, Session, establish, run_with};
+use crate::{DaemonError, Ended, Layout, Platform, Session, establish, run_with};
 
 /// How long to leave a paired device alone after an ordinary failed automatic dial.
 pub const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -47,7 +47,7 @@ pub(super) struct Auto {
 fn friendly(e: &NetError) -> &'static str {
     match e {
         NetError::Refused(CloseReason::NotPaired) => {
-            "Open Overdesk on the other computer and click Pair a device, then try again."
+            "Bring Overdesk's window to the front on the other computer, then try again."
         }
         NetError::Refused(CloseReason::Busy) => "The other computer is busy with another connection.",
         NetError::Refused(CloseReason::PairingPaused) => {
@@ -217,7 +217,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             return;
         }
         let shared = &self.shared;
-        let Some(session) = self.establish(link, side, &peer_fp).await else {
+        let Some((session, layout)) = self.establish(link, side, &peer_fp).await else {
             return;
         };
         // This session starts, so a lost goodbye from before no longer stops reconnecting.
@@ -225,7 +225,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         if let (Direction::Outbound, SocketAddr::V4(at)) = (direction, from) {
             shared.good.relock().insert(session.peer, at);
         }
-        self.serve(session, &peer_fp).await;
+        self.serve(session, layout, &peer_fp).await;
     }
 
     /// Pairs with the device on `link` after the user confirms the code. `false` when the
@@ -265,14 +265,16 @@ impl<P: Platform + Clone + Sync> Dial<P> {
 
     /// Exchanges `Hello` and agrees on a Desk. `None` when it failed or the peer was forgotten
     /// meanwhile, with the screen already set.
-    async fn establish(&self, link: Link, side: Side, peer_fp: &Fingerprint) -> Option<Session> {
+    async fn establish(&self, link: Link, side: Side, peer_fp: &Fingerprint) -> Option<(Session, Layout)> {
         let shared = &self.shared;
         // Read the pins again: pairing may have just added this peer.
         let pins = shared.pins();
         // The display may have changed since the last session (a monitor, a resolution): announce it as it is now.
         // The device walk behind the features is blocking IOKit work on a Mac: keep it off the async worker.
-        let (base, size) = (shared.me.clone(), shared.platform.display_size());
-        let me = tokio::task::spawn_blocking(move || session_me(&base, size))
+        let layout = Layout::read(&shared.platform).await;
+        let (base, size) = (shared.me.clone(), layout.size);
+        let platform = shared.platform.clone();
+        let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
             .await
             .unwrap_or_else(|_| shared.me.clone());
         let s = match establish(
@@ -281,7 +283,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             &me,
             side,
             shared.admit.as_deref(),
-            shared.platform.monitors(),
+            layout.monitors.clone(),
         )
         .await
         {
@@ -338,11 +340,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             self.set(Phase::Idle, None);
             return None;
         }
-        Some(s)
+        Some((s, layout))
     }
 
     /// Publishes the connected session, runs it until the peer is lost, then publishes how it ended.
-    async fn serve(&self, mut s: Session, peer_fp: &Fingerprint) {
+    async fn serve(&self, mut s: Session, layout: Layout, peer_fp: &Fingerprint) {
         let (shared, generation) = (&self.shared, self.generation);
         // Forgotten or disconnected meanwhile: write nothing back and leave no stale closer.
         if shared.generation.load(Ordering::SeqCst) != generation {
@@ -422,6 +424,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             s,
             shared.platform.capture(),
             shared.platform.clone(),
+            layout,
             on_mode,
             on_notice,
         )
@@ -450,9 +453,12 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     }
 }
 
-/// `base` with the display size read for this session, if the platform reports one.
-pub fn session_me(base: &Me, size: Option<(u32, u32)>) -> Me {
+/// `base` with the display size and device name read for this session, if the platform reports them.
+pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> Me {
     let mut me = base.clone();
+    if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+        me.name = name;
+    }
     if let Some((width, height)) = size {
         me.width = width;
         me.height = height;
@@ -497,15 +503,22 @@ mod tests {
             height: 2,
             features: 1 << 40,
         };
-        let me = session_me(&base, Some((1440, 900)));
+        let me = session_me(&base, Some((1440, 900)), Some("renamed".into()));
         assert_eq!((me.width, me.height, me.features & 1 << 40), (1440, 900, 1 << 40));
-        assert_eq!((session_me(&base, None).width, base.width), (1, 1));
+        assert_eq!((session_me(&base, None, None).width, base.width), (1, 1));
+        assert_eq!(
+            (
+                me.name.as_str(),
+                session_me(&base, None, Some(" ".into())).name.as_str()
+            ),
+            ("renamed", "m")
+        );
     }
 
     #[test]
     fn transport_errors_become_plain_advice() {
         let refused = |r| friendly(&NetError::Refused(r));
-        assert!(refused(CloseReason::NotPaired).contains("click Pair a device"));
+        assert!(refused(CloseReason::NotPaired).contains("to the front"));
         assert!(refused(CloseReason::Busy).contains("busy"));
         assert!(refused(CloseReason::NeedsPro).contains("Overdesk Pro"));
         assert_eq!(

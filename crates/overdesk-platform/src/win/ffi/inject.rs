@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Injection: `SendInput` for pointer, buttons, keys and scroll.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -70,6 +72,10 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
     ok
 }
 
+/// The absolute report (`x << 16 | y`, 0..=65535 each) of the app's own last warp in `pointer`,
+/// or `u64::MAX`; an absolute device that echoes it back is not the user moving (see `hooks`).
+pub(super) static LAST_WARP: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// Whether the last `SendInput` fell short, so a blocked target logs once.
 static FAILING: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
 
@@ -94,6 +100,7 @@ impl Injector {
     pub fn pointer(&mut self, x: f64, y: f64) {
         let Rect { w, h, .. } = virtual_screen(); // live: survives monitor hot-plug
         let (ax, ay) = absolute(x as i32, y as i32, w, h);
+        LAST_WARP.store((u64::from(ax as u16) << 16) | u64::from(ay as u16), Ordering::Relaxed);
         let _ = send_inputs(&[mouse_input(
             ax,
             ay,

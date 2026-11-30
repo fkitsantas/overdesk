@@ -51,6 +51,17 @@ pub(crate) fn abs_delta(last: &mut Option<(i32, i32)>, now: (i32, i32)) -> (i32,
     (now.0 - before.0, now.1 - before.1)
 }
 
+/// [`abs_delta`], except that a report that is only the echo of the app's own warp (`own`) moves
+/// nothing: it becomes the new last position, so the jump the app made is never sent as input.
+#[cfg(any(windows, test))]
+pub(crate) fn abs_delta_unless_own(last: &mut Option<(i32, i32)>, now: (i32, i32), own: bool) -> (i32, i32) {
+    if own {
+        *last = Some(now);
+        return (0, 0);
+    }
+    abs_delta(last, now)
+}
+
 /// Returns `read()`, or the reading in `slot` if it is younger than `ttl`; a slow reading (a
 /// connection to a server) is then paid for at most once per `ttl`.
 #[cfg(any(free_unix, test))]
@@ -1026,6 +1037,16 @@ mod tests {
         );
         assert_eq!(abs_delta(&mut last, (130, 40)), (30, -10));
         assert_eq!(abs_delta(&mut last, (130, 40)), (0, 0));
+        assert_eq!(
+            abs_delta_unless_own(&mut last, (500, 400), true),
+            (0, 0),
+            "the app's own warp"
+        );
+        assert_eq!(
+            abs_delta_unless_own(&mut last, (510, 400), false),
+            (10, 0),
+            "re-based on it"
+        );
     }
 
     #[test]

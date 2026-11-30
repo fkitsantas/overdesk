@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::display::{cursor_local, ensure_dpi_aware, primary_screen, virtual_screen};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
-use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta, scale_abs};
+use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta_unless_own, scale_abs};
 use crate::win::events::{
     Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, passes_unforwarded_key, raw_button_edges,
 };
@@ -451,7 +451,16 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     primary_screen()
                 };
                 let now = (scale_abs(dx, screen.x, screen.w), scale_abs(dy, screen.y, screen.h));
-                (dx, dy) = CTX.with_borrow_mut(|c| c.as_mut().map_or((0, 0), |ctx| abs_delta(&mut ctx.last_abs, now)));
+                // The raw report equal to the app's own last warp is that warp coming back.
+                let own = super::inject::LAST_WARP.load(Ordering::Relaxed)
+                    == (u64::from(dx as u16) << 16) | u64::from(dy as u16);
+                if own {
+                    super::inject::LAST_WARP.store(u64::MAX, Ordering::Relaxed);
+                }
+                (dx, dy) = CTX.with_borrow_mut(|c| {
+                    c.as_mut()
+                        .map_or((0, 0), |ctx| abs_delta_unless_own(&mut ctx.last_abs, now, own))
+                });
             }
             if (dx, dy) != (0, 0) {
                 CTX.with_borrow_mut(|c| {
@@ -772,6 +781,10 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
             }
         }
         let changed = msg.message == WM_SWALLOW_CHANGED && msg.hwnd.is_null();
+        if changed {
+            // Cursor ownership changed: the next absolute report only says where the device is.
+            CTX.with_borrow_mut(|c| c.iter_mut().for_each(|ctx| ctx.last_abs = None));
+        }
         if check || changed {
             sync_mouse_hook(&mut mouse, want_mouse_hook.load(Ordering::Relaxed));
         }

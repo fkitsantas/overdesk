@@ -78,12 +78,23 @@ fn tighten_own_store(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let loose =
         |p: &Path, wanted: u32| std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o777 & !wanted != 0);
+    use std::os::unix::fs::MetadataExt;
     let pins = dir.join("pins.txt");
     if !dir.join("cert.der").is_file() || !(loose(dir, 0o700) || loose(&pins, 0o600)) {
         return;
     }
+    // Our own user is whoever made the folder and cert.der; a pins.txt that is a link, not a
+    // plain file, or made by anyone else is not ours to bless (chmod would follow the link).
+    let uid = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.uid()).ok();
+    let pins_ok = match std::fs::symlink_metadata(&pins) {
+        Ok(m) => m.is_file() && Some(m.uid()) == uid(dir),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !pins_ok || uid(dir) != uid(&dir.join("cert.der")) {
+        return;
+    }
     let chmod = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
-    let done = chmod(dir, 0o700).is_ok() && (!pins.exists() || chmod(&pins, 0o600).is_ok());
+    let done = (!pins.exists() || chmod(&pins, 0o600).is_ok()) && chmod(dir, 0o700).is_ok();
     if done {
         overdesk_proto::log::warn(format!(
             "the store folder {} was open to other users; made it private",
@@ -235,8 +246,17 @@ impl Store {
     /// exists without a key, or the new identity cannot be saved.
     pub fn identity(&self) -> Result<Identity, NetError> {
         let _dir = self.lock_dir()?;
-        let mut warnings = self.warnings.relock();
-        let w = &mut *warnings;
+        // Warnings are collected apart and merged after: the mutex is not held across a Keychain
+        // wait (a prompt may take a person's time), and the directory lock is, so two processes
+        // still cannot generate two identities.
+        let mut w = Vec::new();
+        let result = self.identity_locked(&mut w);
+        self.warnings.relock().append(&mut w);
+        result
+    }
+
+    /// The body of [`Store::identity`], with the directory lock held by the caller.
+    fn identity_locked(&self, w: &mut Vec<StoreWarning>) -> Result<Identity, NetError> {
         let cert_path = self.dir.join("cert.der");
         let cert = match std::fs::read(&cert_path) {
             Ok(c) => Some(c),
@@ -342,7 +362,10 @@ impl Store {
     /// [`NetError::Io`] if `name` is not allowed or the secret cannot be protected or written.
     pub fn save_secret(&self, name: &str, secret: &[u8]) -> Result<(), NetError> {
         check_secret_name(name)?;
-        keystore::save(&self.dir, Some(name), secret, &mut self.warnings.relock())
+        let mut w = Vec::new();
+        let result = keystore::save(&self.dir, Some(name), secret, &mut w);
+        self.warnings.relock().append(&mut w);
+        result
     }
 
     /// The secret kept under `name`, or `None` if there is none (including a locked or
@@ -354,8 +377,10 @@ impl Store {
     pub fn load_secret(&self, name: &str) -> Result<Option<Vec<u8>>, NetError> {
         check_secret_name(name)?;
         // Moves the buffer out, so the caller owns the one copy (it is not wiped from here).
-        keystore::load(&self.dir, Some(name), &mut self.warnings.relock())
-            .map(|s| s.map(|mut s| std::mem::take(&mut *s)))
+        let mut w = Vec::new();
+        let result = keystore::load(&self.dir, Some(name), &mut w);
+        self.warnings.relock().append(&mut w);
+        result.map(|s| s.map(|mut s| std::mem::take(&mut *s)))
     }
 
     /// Forgets the secret kept under `name`; there being none is not an error. Blocking I/O.
@@ -819,6 +844,28 @@ mod tests {
         Store::open(&dir).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o775);
         cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_pins_file_is_not_blessed_by_tightening_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("linkpins");
+        let s = Store::open(&dir).unwrap();
+        s.identity().unwrap();
+        let elsewhere = temp_dir("linkpins-target");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("pins.txt"), "").unwrap();
+        std::fs::set_permissions(elsewhere.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("pins.txt"), dir.join("pins.txt")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let again = Store::open(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o775);
+        assert_eq!(mode(&elsewhere.join("pins.txt")), 0o666);
+        assert!(again.pins().unwrap().is_empty());
+        cleanup(dir);
+        cleanup(elsewhere);
     }
 
     #[test]

@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What one device's own user is doing, as far as it decides whether a peer may take the cursor
+//! (held buttons, a refocus cooldown) and whether local motion takes it back.
+
+use overdesk_proto::Button;
+
+use super::{BUTTON_STALE_MS, REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS};
+
+/// The local-input guard of one device: shared by the open engine and by an engine that keeps
+/// one per device. Time arrives as `now_ms`; nothing here reads a clock.
+#[derive(Debug, Clone)]
+pub struct LocalGuard {
+    /// Buttons held on this device's own hardware, in press order.
+    local_buttons: Vec<Button>,
+    /// `now_ms` of the last local button event; a hold older than [`BUTTON_STALE_MS`] is a lost release.
+    last_button_ms: u64,
+    /// When the user last pressed a key or button, or took focus back; `None` before any.
+    last_local_ms: Option<u64>,
+    /// How long after local activity a peer's `Focus` is refused now; starts at
+    /// [`REFOCUS_COOLDOWN_MS`], doubles (up to [`REFOCUS_COOLDOWN_MAX_MS`]) each time the peer
+    /// re-grabs inside it after the user took control back, and resets once a grab is accepted.
+    pub(super) refocus_cooldown_ms: u64,
+    /// When this device's user last took control back from the peer, until a grab is accepted.
+    retaken_ms: Option<u64>,
+    /// Local motion (|dx| + |dy|, summed) in the current [`TAKEOVER_WINDOW_MS`] window while driven.
+    moved: u64,
+    /// `now_ms` when that window began.
+    move_start_ms: u64,
+}
+
+impl Default for LocalGuard {
+    fn default() -> Self {
+        Self {
+            local_buttons: Vec::new(),
+            last_button_ms: 0,
+            last_local_ms: None,
+            refocus_cooldown_ms: REFOCUS_COOLDOWN_MS,
+            retaken_ms: None,
+            moved: 0,
+            move_start_ms: 0,
+        }
+    }
+}
+
+impl LocalGuard {
+    /// A local button changed: held buttons are tracked in every mode (the toggle is idempotent),
+    /// so a button pressed while driven, which takes over, still guards a drag until released.
+    /// A press also counts as the user being at the device.
+    pub fn note_button(&mut self, button: Button, pressed: bool, now_ms: u64) {
+        super::Engine::toggle(&mut self.local_buttons, button, pressed);
+        self.last_button_ms = now_ms;
+        if pressed {
+            self.last_local_ms = Some(now_ms);
+        }
+    }
+
+    /// A local key went down: the user is at the device.
+    pub fn note_key(&mut self, now_ms: u64) {
+        self.last_local_ms = Some(now_ms);
+    }
+
+    /// The failsafe chord: forgets held buttons, in case a release was lost.
+    pub fn escape(&mut self) {
+        self.local_buttons.clear();
+    }
+
+    /// A local move arrived. A drag in motion is a live hold, not a lost release; `at_mouse`
+    /// (a real move while this device is `Local`) counts as the user being there.
+    pub fn note_move(&mut self, now_ms: u64, at_mouse: bool) {
+        if !self.local_buttons.is_empty() {
+            self.last_button_ms = now_ms;
+        }
+        if at_mouse {
+            self.last_local_ms = Some(now_ms);
+        }
+    }
+
+    /// Whether any local button is down (a drag must not carry the cursor onto the peer).
+    pub fn buttons_down(&self) -> bool {
+        !self.local_buttons.is_empty()
+    }
+
+    /// Whether a button is held and its last event is recent enough to be a live hold.
+    pub fn button_held(&self, now_ms: u64) -> bool {
+        self.buttons_down() && now_ms.saturating_sub(self.last_button_ms) < BUTTON_STALE_MS
+    }
+
+    /// Whether a peer's grab of focus is refused now: a button is held, or the user was active
+    /// within the cooldown. A peer that re-grabs inside the cooldown after the user retook
+    /// control meets a longer one.
+    pub fn refocus_refused(&mut self, now_ms: u64) -> bool {
+        let cooldown = self.refocus_cooldown_ms;
+        // Saturating: a clock that steps backwards must not underflow.
+        let since = |t: u64| now_ms.saturating_sub(t);
+        if !(self.button_held(now_ms) || self.last_local_ms.is_some_and(|t| since(t) < cooldown)) {
+            return false;
+        }
+        if self.retaken_ms.is_some_and(|t| since(t) < cooldown) {
+            self.refocus_cooldown_ms = cooldown.saturating_mul(2).min(REFOCUS_COOLDOWN_MAX_MS);
+        }
+        true
+    }
+
+    /// A grab was accepted: the cooldown starts over.
+    pub fn accepted(&mut self) {
+        self.refocus_cooldown_ms = REFOCUS_COOLDOWN_MS;
+        self.retaken_ms = None;
+    }
+
+    /// The user took control back from the peer.
+    pub fn retaken(&mut self, now_ms: u64) {
+        self.last_local_ms = Some(now_ms);
+        self.retaken_ms = Some(now_ms);
+    }
+
+    /// This device became driven: local motion is counted from here.
+    pub fn start_driven(&mut self, now_ms: u64) {
+        self.moved = 0;
+        self.move_start_ms = now_ms;
+    }
+
+    /// Adds a local move while driven; whether it is a takeover: enough motion inside the window,
+    /// and not `held` (still inside the takeover hold).
+    pub fn takeover_move(&mut self, now_ms: u64, dx: i32, dy: i32, held: bool) -> bool {
+        if now_ms.saturating_sub(self.move_start_ms) >= TAKEOVER_WINDOW_MS {
+            (self.moved, self.move_start_ms) = (0, now_ms);
+        }
+        self.moved = self
+            .moved
+            .saturating_add(u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs()));
+        !held && self.moved >= TAKEOVER_MIN_MOVE
+    }
+}
