@@ -189,3 +189,9 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **15.1 Crossing right after typing on the other computer.** Steps: type a key on the PC, then within a second push the Mac's cursor onto the PC. Expected: the cursor stays on (or comes back to) the Mac and the Mac's keyboard and mouse keep working; a second later the crossing works normally.
 - [ ] **15.2 Restart from the tray when started at login (Windows, Linux).** Steps: with Open at login on, log out and in so Overdesk starts in the tray, then trigger a restart (Restart after a permission change or an update). Expected: it comes back in the tray without opening its window.
 - [ ] **15.3 Diagnostics twice.** Steps: choose Save diagnostics file twice. Expected: one `overdesk-diagnostics.txt` in Downloads, holding the newer report.
+
+## 16. Final sweep (added 2026-11-30, round 10)
+
+- [ ] **16.1 Password prompt while driving the other computer (Mac).** Steps: drive the PC from the Mac, then trigger a password prompt on the Mac (e.g. run `sudo -v` in Terminal beforehand on a timer, or open a Keychain prompt) without moving the mouse. Expected: within a moment the Mac's keyboard comes back to the Mac and the prompt can be typed into.
+- [ ] **16.2 Pairing screen names the computer.** Steps: pair a new computer. Expected: the screens say the computer's name (or "the other computer"), never an IP address.
+- [ ] **16.3 Escape chord held across the edge (Linux, Wayland).** Steps: hold Ctrl+Alt+Super, cross to the other computer, press Esc. Expected: control comes back at once.
