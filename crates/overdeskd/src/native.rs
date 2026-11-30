@@ -162,6 +162,44 @@ struct Rebuild {
 }
 
 impl NativePlatform {
+    /// Builds the capture anew when a Wayland portal failure ended it, on its own thread (the
+    /// portal may wait on a dialog) and at most every [`REBUILD_EVERY`].
+    #[cfg(free_unix)]
+    fn revive_capture(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let r = &self.rebuild;
+        if self.capture.relock().is_alive() {
+            return;
+        }
+        let mut last = r.last.relock();
+        if last.is_some_and(|t| t.elapsed() < REBUILD_EVERY) || r.building.swap(true, SeqCst) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        let (sink, capture, r) = (self.sink.clone(), self.capture.clone(), r.clone());
+        let spawned = std::thread::Builder::new().name("overdesk-capture".into()).spawn({
+            let r = r.clone();
+            move || {
+                match Capture::start_with(sink) {
+                    Err(e) => overdesk_proto::log::warn(format_args!("could not rebuild the input capture: {e}")),
+                    Ok(fresh) => {
+                        let old = {
+                            let mut c = capture.relock();
+                            let old = std::mem::replace(&mut *c, fresh);
+                            c.set_swallow(r.wanted.load(SeqCst));
+                            old
+                        };
+                        drop(old); // its Drop may wait; never under the lock
+                    }
+                }
+                r.building.store(false, SeqCst);
+            }
+        });
+        if spawned.is_err() {
+            r.building.store(false, SeqCst);
+        }
+    }
+
     /// Starts capture and the injector thread. Fails if the OS refuses either, for
     /// example when a permission is missing.
     pub fn start() -> Result<Self, StartError> {
@@ -217,17 +255,37 @@ impl NativePlatform {
                 // asked at most every few seconds.
                 #[cfg(free_unix)]
                 let mut tried = std::time::Instant::now();
+                // A replacement injector being built on a helper thread: the Wayland portal may
+                // wait on a consent dialog, and this loop must keep draining its queue meanwhile.
+                #[cfg(free_unix)]
+                let mut building: Option<std::sync::mpsc::Receiver<Injector>> = None;
                 while let Ok(first) = actions.recv() {
                     // A Wayland portal failure ended the injector for good: build a new one.
                     #[cfg(free_unix)]
-                    if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
-                        tried = std::time::Instant::now();
-                        match Injector::new(&crate::store_dir(), warnings()) {
-                            Ok(fresh) => injector = fresh,
-                            Err(e) => {
-                                overdesk_proto::log::warn(format_args!("could not rebuild the input injector: {e}"))
+                    if let Some(rx) = &building {
+                        match rx.try_recv() {
+                            Ok(fresh) => {
+                                injector = fresh;
+                                building = None;
                             }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => building = None,
                         }
+                    } else if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
+                        tried = std::time::Instant::now();
+                        let (done, rx) = channel();
+                        let spawned =
+                            std::thread::Builder::new()
+                                .name("overdesk-inject-build".into())
+                                .spawn(move || match Injector::new(&crate::store_dir(), warnings()) {
+                                    Ok(fresh) => {
+                                        let _ = done.send(fresh);
+                                    }
+                                    Err(e) => overdesk_proto::log::warn(format_args!(
+                                        "could not rebuild the input injector: {e}"
+                                    )),
+                                });
+                        building = spawned.is_ok().then_some(rx);
                     }
                     // Take everything queued: if the injector fell behind, only the newest
                     // of a run of moves matters (each is an absolute position).
@@ -341,44 +399,11 @@ impl Platform for NativePlatform {
     fn swallow(&self, on: bool) {
         #[cfg(free_unix)]
         {
-            use std::sync::atomic::Ordering::SeqCst;
-            let r = &self.rebuild;
-            r.wanted.store(on, SeqCst);
-            let dead = {
-                let capture = self.capture.relock();
-                capture.set_swallow(on);
-                on && !capture.is_alive()
-            };
-            // Swallowing again is the user's next try after a portal failure: build the capture
-            // anew, on its own thread, since the Wayland portal may wait on a dialog.
-            let mut last = r.last.relock();
-            if dead && last.is_none_or(|t| t.elapsed() >= REBUILD_EVERY) && !r.building.swap(true, SeqCst) {
-                *last = Some(std::time::Instant::now());
-                let (r, sink, capture) = (self.rebuild.clone(), self.sink.clone(), self.capture.clone());
-                let spawned = std::thread::Builder::new().name("overdesk-capture".into()).spawn({
-                    let r = r.clone();
-                    move || {
-                        match Capture::start_with(sink) {
-                            Err(e) => {
-                                overdesk_proto::log::warn(format_args!("could not rebuild the input capture: {e}"))
-                            }
-                            Ok(fresh) => {
-                                let old = {
-                                    let mut c = capture.relock();
-                                    let old = std::mem::replace(&mut *c, fresh);
-                                    c.set_swallow(r.wanted.load(SeqCst));
-                                    old
-                                };
-                                drop(old); // its Drop may wait; never under the lock
-                            }
-                        }
-                        r.building.store(false, SeqCst);
-                    }
-                });
-                if spawned.is_err() {
-                    r.building.store(false, SeqCst);
-                }
-            }
+            self.rebuild.wanted.store(on, std::sync::atomic::Ordering::SeqCst);
+            self.capture.relock().set_swallow(on);
+            // A dead capture can never deliver the edge push that turns swallowing on, so leaving
+            // (`on` false) and the next session (`capture`) try to revive it as well.
+            self.revive_capture();
         }
         #[cfg(not(free_unix))]
         self.capture.relock().set_swallow(on);
@@ -406,6 +431,8 @@ impl Platform for NativePlatform {
     fn capture(&self) -> UnboundedReceiver<Captured> {
         let (tx, rx) = unbounded_channel();
         *self.slot.relock() = Some(tx);
+        #[cfg(free_unix)]
+        self.revive_capture();
         rx
     }
 

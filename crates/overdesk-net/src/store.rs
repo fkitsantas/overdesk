@@ -66,6 +66,29 @@ pub enum StoreWarning {
     PinsOpenToOthers,
 }
 
+/// Makes a store folder that is open to others private again: 0700 for the folder, 0600 for
+/// `pins.txt`. Only a folder that holds `cert.der` is treated as a store (never a home folder
+/// it merely sits in), and only when the change is allowed: `chmod` succeeds on what this user
+/// owns, so a folder owned by another user is left alone and its pins stay refused.
+#[cfg(unix)]
+fn tighten_own_store(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let loose =
+        |p: &Path, wanted: u32| std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o777 & !wanted != 0);
+    let pins = dir.join("pins.txt");
+    if !dir.join("cert.der").is_file() || !(loose(dir, 0o700) || loose(&pins, 0o600)) {
+        return;
+    }
+    let chmod = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    let done = chmod(dir, 0o700).is_ok() && (!pins.exists() || chmod(&pins, 0o600).is_ok());
+    if done {
+        overdesk_proto::log::warn(format!(
+            "the store folder {} was open to other users; made it private",
+            dir.display()
+        ));
+    }
+}
+
 /// Writes via a uniquely named temp file and rename, so a crash mid-write never leaves a
 /// half file and concurrent writers never share a temp file. On Unix the file is created
 /// with mode 0600, so the key is never briefly readable by others, and the directory is
@@ -159,8 +182,9 @@ impl Store {
     /// Secret Service attribute do not change with how the caller spelled the path
     /// (relative, symlinked, trailing slash).
     ///
-    /// On Unix a directory this call creates is made 0700; an existing one is never changed
-    /// (it may be the user's home) and only warned about in the log if group or others can enter it.
+    /// On Unix a directory this call creates is made 0700. An existing one is warned about in the
+    /// log if group or others can enter it, and made 0700 (and `pins.txt` 0600) only when it holds
+    /// `cert.der` and belongs to this user; otherwise it is never changed (it may be the user's home).
     ///
     /// # Errors
     ///
@@ -179,6 +203,7 @@ impl Store {
             } else if std::fs::metadata(&dir).map_err(io)?.permissions().mode() & 0o077 != 0 {
                 overdesk_proto::log::warn(format!("the store folder {} is open to other users", dir.display()));
             }
+            tighten_own_store(&dir);
         }
         #[cfg(not(unix))]
         let _ = existed;
@@ -760,6 +785,36 @@ mod tests {
         assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
         std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(s.pins().unwrap().is_empty());
+        cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_own_store_that_was_left_open_is_made_private_and_its_pins_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("tighten");
+        let s = Store::open(&dir).unwrap();
+        s.identity().unwrap();
+        s.pin([7; 32]).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let again = Store::open(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (0o700, 0o600));
+        assert_eq!(again.pins().unwrap(), BTreeSet::from([[7; 32]]));
+        assert!(again.take_warnings().is_empty());
+        cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_folder_without_a_certificate_is_not_the_stores_to_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("nocert");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        Store::open(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o775);
         cleanup(dir);
     }
 

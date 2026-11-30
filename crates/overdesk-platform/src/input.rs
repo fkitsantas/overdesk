@@ -25,6 +25,44 @@ pub(crate) fn to_units(delta: i32, unit: ScrollUnit) -> i32 {
     }
 }
 
+/// The most a single injected wheel report may carry: 64 notches. A peer's delta is untrusted,
+/// and an unbounded one would scroll a whole document at once.
+#[cfg(any(windows, test))]
+pub(crate) const MAX_WHEEL_UNITS: i32 = 64 * UNITS_PER_NOTCH;
+
+/// [`to_units`] limited to [`MAX_WHEEL_UNITS`] either way.
+#[cfg(any(windows, test))]
+pub(crate) fn wheel_units(delta: i32, unit: ScrollUnit) -> i32 {
+    to_units(delta, unit).clamp(-MAX_WHEEL_UNITS, MAX_WHEEL_UNITS)
+}
+
+/// A Raw Input absolute coordinate (0..=65535 across the screen) as a pixel of the `extent`
+/// pixels that start at `origin`.
+#[cfg(any(windows, test))]
+pub(crate) fn scale_abs(v: i32, origin: i32, extent: u32) -> i32 {
+    origin + (i64::from(v.clamp(0, 65535)) * i64::from(extent) / 65535) as i32
+}
+
+/// The movement from the last absolute position to `now`, which becomes the new last one. None
+/// on the first report, which only says where the device is (the movement is then zero).
+#[cfg(any(windows, test))]
+pub(crate) fn abs_delta(last: &mut Option<(i32, i32)>, now: (i32, i32)) -> (i32, i32) {
+    let before = last.replace(now).unwrap_or(now);
+    (now.0 - before.0, now.1 - before.1)
+}
+
+/// Returns `read()`, or the reading in `slot` if it is younger than `ttl`; a slow reading (a
+/// connection to a server) is then paid for at most once per `ttl`.
+#[cfg(any(free_unix, test))]
+pub(crate) fn ttl_cached<T: Clone>(slot: &mut Option<(Instant, T)>, ttl: Duration, read: impl FnOnce() -> T) -> T {
+    if let Some((_, v)) = slot.as_ref().filter(|(at, _)| at.elapsed() < ttl) {
+        return v.clone();
+    }
+    let v = read();
+    *slot = Some((Instant::now(), v.clone()));
+    v
+}
+
 /// Turns scroll deltas into whole wheel notches, keeping the fractional rest so slow
 /// trackpad scrolling and high-resolution wheels still move the page. A remainder pointing
 /// the other way than the new delta is dropped (the direction changed).
@@ -963,6 +1001,47 @@ mod tests {
     use super::*;
 
     use Desktop::{Gnome, Kde, Mac, Other, Windows};
+
+    #[test]
+    fn a_peers_wheel_delta_is_limited_to_64_notches() {
+        assert_eq!(wheel_units(i32::MAX, ScrollUnit::Notch120), 64 * 120);
+        assert_eq!(wheel_units(i32::MIN, ScrollUnit::Notch120), -64 * 120);
+        assert_eq!(wheel_units(i32::MAX, ScrollUnit::Pixel), 64 * 120);
+        assert_eq!(wheel_units(-240, ScrollUnit::Notch120), -240);
+        assert_eq!(wheel_units(60, ScrollUnit::Pixel), 120);
+    }
+
+    #[test]
+    fn absolute_reports_scale_to_the_screen_and_only_differences_move() {
+        assert_eq!(scale_abs(0, 0, 1920), 0);
+        assert_eq!(scale_abs(65535, 0, 1920), 1920);
+        assert_eq!(scale_abs(32768, -1000, 2000), 0);
+        assert_eq!(scale_abs(-5, 10, 100), 10, "out of range is clamped");
+        assert_eq!(scale_abs(70000, 0, 100), 100);
+        let mut last = None;
+        assert_eq!(
+            abs_delta(&mut last, (100, 50)),
+            (0, 0),
+            "the first report only says where"
+        );
+        assert_eq!(abs_delta(&mut last, (130, 40)), (30, -10));
+        assert_eq!(abs_delta(&mut last, (130, 40)), (0, 0));
+    }
+
+    #[test]
+    fn a_reading_is_reused_until_its_ttl_passes() {
+        let mut slot = None;
+        let mut reads = 0;
+        let mut get = |slot: &mut Option<(Instant, u32)>, ttl| {
+            ttl_cached(slot, ttl, || {
+                reads += 1;
+                reads
+            })
+        };
+        assert_eq!(get(&mut slot, Duration::from_secs(60)), 1);
+        assert_eq!(get(&mut slot, Duration::from_secs(60)), 1);
+        assert_eq!(get(&mut slot, Duration::ZERO), 2, "an expired reading is read again");
+    }
 
     #[test]
     fn a_chord_presses_in_order_and_releases_in_reverse() {

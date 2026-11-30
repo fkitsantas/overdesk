@@ -433,7 +433,13 @@ async fn control<P: Platform + Clone + Sync>(
                     if !pinned && !shared.window.allowed() {
                         // Deny by default: no prompt, no state change, nothing to probe.
                         log_sparse(|| format!("refused {}: not paired, pairing closed", link.remote_address().ip()));
-                        link.close(CloseReason::NotPaired);
+                        // An open window that is delayed says so, at most every SPARSE (any host can cause it).
+                        if let Some(left) = shared.window.delay_left()
+                            && sparse_due(&mut NOTICED.relock(), Instant::now())
+                        {
+                            shared.notify(trust::delay_notice(left));
+                        }
+                        link.close(shared.window.refusal());
                         return;
                     }
                     if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
@@ -450,6 +456,9 @@ async fn control<P: Platform + Clone + Sync>(
 
 /// How long the lines any host on the network can cause (a junk handshake, a refused stranger) stay quiet after one.
 const SPARSE: Duration = Duration::from_secs(30);
+
+/// When the user was last told that pairing is delayed.
+static NOTICED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether a line of that kind may be written at `now`, given when one last was; if so, notes it.
 fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
@@ -759,6 +768,71 @@ mod tests {
         sup.command(Command::AllowPairing(true)).await;
         tokio::task::yield_now().await;
         assert!(first.is_finished(), "the replaced timer is gone");
+    }
+
+    #[tokio::test]
+    async fn crossed_dials_end_with_the_higher_ids_link_and_the_lower_ones_dial_aborted() {
+        use overdesk_net::transport::Identity;
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (low, high) = if peer_id(&a.fingerprint()) < peer_id(&b.fingerprint()) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (my_id, their_id) = (peer_id(&low.fingerprint()), peer_id(&high.fingerprint()));
+        let (mut sup, rx) = backing_off("crossed", Phase::Idle);
+        let low_node = Node::bind(&low, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = low_node.local_addr().unwrap();
+        sup.node = Arc::new(low_node);
+        sup.shared.book.pin_blocking(high.fingerprint()).await.unwrap();
+        let high_node = Node::bind(&high, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let (dialed, inbound) = tokio::join!(high_node.connect(addr), async {
+            sup.node.accept().await.unwrap().await
+        });
+        let (_dialed, inbound) = (dialed.unwrap(), inbound.unwrap());
+        // This computer is dialing the pinned peer; the lower id gives way only when it is the lower.
+        sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+        let old = sup.active.as_ref().map(|t| t.0.abort_handle()).unwrap();
+        sup.aimed = Some(their_id);
+        sup.shared.state.send_modify(|s| s.phase = connecting());
+        sup.claim(inbound, PeerId([255; 16]));
+        tokio::task::yield_now().await;
+        assert!(!old.is_finished(), "the higher id keeps its own dial");
+        assert_eq!(sup.aimed, Some(their_id));
+        // The same pair, seen from the lower id, which takes the other's link.
+        let (_dialed, inbound) = {
+            let (d, i) = tokio::join!(high_node.connect(addr), async {
+                sup.node.accept().await.unwrap().await
+            });
+            (d.unwrap(), i.unwrap())
+        };
+        sup.claim(inbound, my_id);
+        tokio::task::yield_now().await;
+        assert!(old.is_finished(), "the old dial is aborted");
+        assert_eq!(sup.aimed, None);
+        assert!(!sup.stranger && sup.busy(), "a pinned peer's link is now the attempt");
+        assert!(matches!(rx.borrow().phase, Phase::Connecting { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_automatic_dial_that_meets_busy_leaves_no_notice_and_no_error() {
+        let (sup, rx) = backing_off("busy-silent", Phase::Idle);
+        let generation = sup.shared.begin(connecting());
+        let auto = Auto {
+            peer: OTHER,
+            restore: Phase::Idle,
+            stale: false,
+        };
+        Dial::new(sup.shared.clone(), generation, sup.shared.book.generation(), Some(auto))
+            .run(
+                Err(NetError::Refused(CloseReason::Busy)),
+                Side::Right,
+                Direction::Outbound,
+                Some(OTHER),
+            )
+            .await;
+        let state = rx.borrow();
+        assert_eq!((&state.phase, &state.notice), (&Phase::Idle, &None));
     }
 
     #[tokio::test]

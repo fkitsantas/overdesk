@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use overdesk_core::Rect;
 use overdesk_core::engine::{Action, Engine, Event, Mode};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, NetError};
 use overdesk_platform::input::Captured;
@@ -91,6 +92,30 @@ fn ended_by(e: &NetError) -> Ended {
     }
 }
 
+/// How often the display layout is compared with the one the session started with.
+const DISPLAY_EVERY: Duration = Duration::from_secs(2);
+
+/// The screen size and monitors a session was agreed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layout(Option<(u32, u32)>, Vec<Rect>);
+
+impl Layout {
+    /// The layout as the platform reports it now.
+    fn read(platform: &impl Platform) -> Self {
+        Self(platform.display_size(), platform.monitors())
+    }
+}
+
+/// Whether `now` differs from `base` in two readings in a row: one odd reading (a display
+/// server that answered badly once) never ends a session. `seen` is the differing reading so far.
+fn changed_twice(seen: &mut Option<Layout>, base: &Layout, now: Layout) -> bool {
+    if now == *base {
+        *seen = None;
+        return false;
+    }
+    seen.replace(now.clone()).is_some_and(|before| before == now)
+}
+
 /// How many peer events may wait for the session loop before reading from the peer pauses. Small,
 /// because one clipboard event can hold a megabyte.
 const EVENT_QUEUE: usize = 8;
@@ -99,10 +124,11 @@ const EVENT_QUEUE: usize = 8;
 /// is parked in `carry` and comes out next, so order is kept. A move that turns back against the
 /// sum so far also ends the run: merged, "+60 into the edge, then -10" would hide the crossing.
 async fn next_local(local: &mut UnboundedReceiver<Captured>, carry: &mut Option<Captured>) -> Option<Captured> {
-    if let Some(c) = carry.take() {
-        return Some(c);
-    }
-    let mut c = local.recv().await?;
+    // A carried move is merged with the moves queued behind it, too.
+    let mut c = match carry.take() {
+        Some(c) => c,
+        None => local.recv().await?,
+    };
     if let Captured::Moved { dx, dy, x, y } = &mut c {
         while let Ok(next) = local.try_recv() {
             match next {
@@ -239,6 +265,8 @@ enum Step {
     Event(Event),
     /// A reading of the local clipboard to consider sending.
     Reading(Reading),
+    /// Time to compare the display layout with the one the session started with.
+    Display,
     /// Nothing to act on; wait again.
     Skip,
     /// Every source of events is gone.
@@ -260,6 +288,8 @@ struct Sources {
     motion_open: bool,
     /// The peer's control messages, queued by [`read_control`].
     queue: Receiver<Event>,
+    /// Ticks to look at the display layout again.
+    display: tokio::time::Interval,
 }
 
 /// The next local event from `local`, or never once it is closed (`open` goes false). Cancel-safe.
@@ -300,6 +330,7 @@ impl Sources {
             },
             event = self.queue.recv() => event.map_or(Step::Stop, Step::Event),
             Some(now) = clip.next_reading() => Step::Reading(now),
+            _ = self.display.tick() => Step::Display,
         }
     }
 }
@@ -351,7 +382,13 @@ pub async fn run_with(
         motion: rx.motion(),
         motion_open: true,
         queue,
+        display: tokio::time::interval_at(tokio::time::Instant::now() + DISPLAY_EVERY, DISPLAY_EVERY),
     };
+    // The screen size and monitors this session was agreed on: the peer was told them, and the
+    // protocol has no message to change them mid-session, so a change ends the session and the
+    // reconnect announces the new layout.
+    let layout = Layout::read(&*platform);
+    let mut changed = None;
     let _reader = AbortOnDrop(tokio::spawn(read_control(rx, events, why)));
     let mut clip = ClipboardPump::start(platform.clone());
     let epoch = Instant::now();
@@ -383,6 +420,13 @@ pub async fn run_with(
                     {
                         break;
                     }
+                }
+                continue;
+            }
+            Step::Display => {
+                if changed_twice(&mut changed, &layout, Layout::read(&*platform)) {
+                    log::info("the display layout changed; reconnecting to announce it");
+                    break;
                 }
                 continue;
             }
@@ -527,6 +571,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_carried_move_is_merged_with_the_moves_behind_it() {
+        let mv = |dx, dy, x, y| Captured::Moved { dx, dy, x, y };
+        let key = Captured::Key { code: 4, pressed: true };
+        let (tx, mut rx) = unbounded_channel();
+        for c in [mv(1, 0, 11, 5), key.clone(), mv(2, 0, 13, 5), mv(3, 0, 16, 5)] {
+            tx.send(c).unwrap();
+        }
+        drop(tx);
+        let mut carry = None;
+        assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(1, 0, 11, 5)));
+        assert_eq!(next_local(&mut rx, &mut carry).await, Some(key));
+        assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(5, 0, 16, 5)));
+        // A move carried over (it ended an earlier run) also absorbs what queued behind it.
+        let (tx, mut rx) = unbounded_channel();
+        tx.send(mv(4, 0, 20, 5)).unwrap();
+        let mut carry = Some(mv(1, 0, 17, 5));
+        assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(5, 0, 20, 5)));
+    }
+
+    #[test]
+    fn a_display_change_counts_only_when_two_readings_in_a_row_agree() {
+        let layout = |w| Layout(Some((w, 1080)), vec![]);
+        let (base, mut seen) = (layout(1920), None);
+        assert!(!changed_twice(&mut seen, &base, layout(1920)));
+        assert!(
+            !changed_twice(&mut seen, &base, layout(2560)),
+            "one odd reading is ignored"
+        );
+        assert!(!changed_twice(&mut seen, &base, layout(1920)), "and forgotten");
+        assert!(!changed_twice(&mut seen, &base, layout(2560)));
+        assert!(
+            changed_twice(&mut seen, &base, layout(2560)),
+            "a lasting change ends the session"
+        );
+    }
+
+    #[tokio::test]
     async fn a_move_that_turns_back_is_not_merged_into_the_run() {
         let mv = |dx, dy, x, y| Captured::Moved { dx, dy, x, y };
         let (tx, mut rx) = unbounded_channel();
@@ -536,8 +617,8 @@ mod tests {
         drop(tx);
         let mut carry = None;
         assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(60, 0, 1439, 5)));
-        assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(-10, 0, 1429, 5)));
-        assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(-5, 3, 1424, 8)));
+        // The carried turn-back then absorbs the move behind it, which goes the same way.
+        assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(-15, 3, 1424, 8)));
         assert_eq!(next_local(&mut rx, &mut carry).await, None);
     }
 }

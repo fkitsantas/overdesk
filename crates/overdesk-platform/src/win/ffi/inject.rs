@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::display::{cursor_local, virtual_screen};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
-use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, to_units, tracked_injector, with_ctrl};
+use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, tracked_injector, wheel_units, with_ctrl};
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -158,10 +158,10 @@ impl Injector {
         let mut inputs = Vec::with_capacity(2);
         if dy != 0 {
             // `mouseData` is a DWORD, but Windows reads the wheel delta as signed.
-            inputs.push(mouse_input(0, 0, to_units(dy, unit) as u32, MOUSEEVENTF_WHEEL));
+            inputs.push(mouse_input(0, 0, wheel_units(dy, unit) as u32, MOUSEEVENTF_WHEEL));
         }
         if dx != 0 {
-            inputs.push(mouse_input(0, 0, to_units(dx, unit) as u32, MOUSEEVENTF_HWHEEL));
+            inputs.push(mouse_input(0, 0, wheel_units(dx, unit) as u32, MOUSEEVENTF_HWHEEL));
         }
         let _ = send_inputs(&inputs);
     }

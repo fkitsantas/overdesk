@@ -30,17 +30,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONUP,
 };
 
-use super::display::{cursor_local, ensure_dpi_aware};
+use super::display::{cursor_local, ensure_dpi_aware, primary_screen, virtual_screen};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
-use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink};
+use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta, scale_abs};
 use crate::win::events::{
     Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, passes_unforwarded_key, raw_button_edges,
 };
 use crate::win::keymap::scan_to_code;
 
-/// Raw Input `usFlags`: absolute pointing devices (pens, RDP) have no deltas.
+/// Raw Input `usFlags`: absolute pointing devices (pens, RDP, virtual machines) have positions, not deltas.
 const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+/// Raw Input `usFlags`: an absolute position spans the whole virtual desktop, not just the primary monitor.
+const MOUSE_VIRTUAL_DESKTOP: u16 = 2;
 
 /// State shared by the hook procedures and the Raw Input window procedure. Win32 hook
 /// callbacks take no user pointer, so it lives in the capture thread's [`CTX`].
@@ -58,6 +60,8 @@ struct HookCtx {
     ballistics: Ballistics,
     /// When the previous mouse report arrived, for the speed the curve is a function of.
     last_move: Instant,
+    /// The previous absolute position an absolute device reported, in pixels.
+    last_abs: Option<(i32, i32)>,
     /// Caps Lock as the keys that reached the OS leave it; see [`caps_lock_on`].
     caps: CapsTracker,
 }
@@ -422,7 +426,8 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             MOUSE_CLOCK.with(|c| c.raw.set(Some(Instant::now())));
             // SAFETY: dwType is RIM_TYPEMOUSE, so the mouse arm of the union is active.
             let mouse = unsafe { raw.data.mouse };
-            let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+            let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
+            let (mut dx, mut dy) = (mouse.lLastX, mouse.lLastY);
             // While swallowing the low-level hook reports the buttons; before it is installed
             // (and after it is removed) they come from here, or a drag could cross an edge.
             if !MOUSE_HOOK_ON.get() {
@@ -438,7 +443,17 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     }
                 });
             }
-            if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && (dx, dy) != (0, 0) {
+            if absolute {
+                // A position (0..=65535 across the screen): the move is the change since the last one.
+                let screen = if mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0 {
+                    virtual_screen()
+                } else {
+                    primary_screen()
+                };
+                let now = (scale_abs(dx, screen.x, screen.w), scale_abs(dy, screen.y, screen.h));
+                (dx, dy) = CTX.with_borrow_mut(|c| c.as_mut().map_or((0, 0), |ctx| abs_delta(&mut ctx.last_abs, now)));
+            }
+            if (dx, dy) != (0, 0) {
                 CTX.with_borrow_mut(|c| {
                     if let Some(ctx) = c {
                         // Raw deltas skip the user's pointer settings; apply them so a peer
@@ -446,7 +461,12 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         let now = Instant::now();
                         let dt_ms = now.duration_since(ctx.last_move).as_secs_f64() * 1000.0;
                         ctx.last_move = now;
-                        let (dx, dy) = ctx.ballistics.apply(dx, dy, dt_ms);
+                        // Absolute devices already report screen pixels: no pointer curve.
+                        let (dx, dy) = if absolute {
+                            (dx, dy)
+                        } else {
+                            ctx.ballistics.apply(dx, dy, dt_ms)
+                        };
                         let swallowing = ctx.swallow.load(Ordering::Relaxed);
                         // Mid-screen and short: no need to read the cursor at all.
                         if ctx.tx.skips_move(dx, dy, swallowing) {
@@ -689,6 +709,7 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
             chord: EscapeChord::default(),
             ballistics: read_ballistics(),
             last_move: Instant::now(),
+            last_abs: None,
             caps: CapsTracker::new(false), // seeded below, once the thread has a message queue
         })
     });

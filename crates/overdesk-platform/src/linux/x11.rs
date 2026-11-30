@@ -85,36 +85,58 @@ fn keycodes_are_xfree86(conn: &RustConnection) -> bool {
     name().is_some_and(|n| n.starts_with("xfree86"))
 }
 
+/// How long a [`layout`] reading is reused: callers ask from async workers, and each fresh
+/// reading costs a connection to the server.
+const LAYOUT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The desktop size and the RandR monitors.
+type Layout = ((u32, u32), Vec<Rect>);
+
+/// The desktop size and the RandR monitors, read on one connection and reused for [`LAYOUT_TTL`].
+fn layout() -> Layout {
+    /// The last reading.
+    static LAST: Mutex<Option<(std::time::Instant, Layout)>> = Mutex::new(None);
+    let mut slot = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::input::ttl_cached(&mut slot, LAYOUT_TTL, || {
+        let Ok((conn, root)) = connect() else {
+            return ((0, 0), vec![]);
+        };
+        let size = conn
+            .get_geometry(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or((0, 0), |g| (g.width.into(), g.height.into()));
+        let monitors = conn
+            .randr_get_monitors(root, true)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| {
+                r.monitors
+                    .iter()
+                    .map(|m| Rect {
+                        x: i32::from(m.x),
+                        y: i32::from(m.y),
+                        w: u32::from(m.width),
+                        h: u32::from(m.height),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (size, monitors)
+    })
+}
+
 /// Desktop size in pixels: the root window, which spans every monitor (RandR places them
 /// inside it), so this is the bounding box and root coordinates are already box-relative
-/// with the origin at 0,0. `(0, 0)` when no X server is reachable.
+/// with the origin at 0,0. `(0, 0)` when no X server is reachable. Read at most once a second.
 pub fn main_display_size() -> (u32, u32) {
-    let Ok((conn, root)) = connect() else { return (0, 0) };
-    conn.get_geometry(root)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map_or((0, 0), |g| (g.width.into(), g.height.into()))
+    layout().0
 }
 
 /// The active RandR monitors in root (box) coordinates; empty without RandR or a server,
-/// which leaves the root as one monitor.
+/// which leaves the root as one monitor. Read at most once a second.
 pub fn monitors() -> Vec<Rect> {
-    let Ok((conn, root)) = connect() else { return vec![] };
-    conn.randr_get_monitors(root, true)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| {
-            r.monitors
-                .iter()
-                .map(|m| Rect {
-                    x: i32::from(m.x),
-                    y: i32::from(m.y),
-                    w: u32::from(m.width),
-                    h: u32::from(m.height),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    layout().1
 }
 
 /// A running capture. Dropping it stops the capture thread and releases any grab.

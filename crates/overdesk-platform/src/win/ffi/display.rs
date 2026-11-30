@@ -10,7 +10,8 @@ use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows_sys::core::BOOL;
 
@@ -58,6 +59,20 @@ pub(super) fn virtual_screen() -> Rect {
             }
         }
     })
+}
+
+/// The primary monitor in global pixels (origin 0,0): the span of an absolute pointer report
+/// that does not ask for the virtual desktop.
+pub(super) fn primary_screen() -> Rect {
+    // SAFETY: plain Win32 calls.
+    unsafe {
+        Rect {
+            x: 0,
+            y: 0,
+            w: GetSystemMetrics(SM_CXSCREEN) as u32,
+            h: GetSystemMetrics(SM_CYSCREEN) as u32,
+        }
+    }
 }
 
 /// Desktop size in pixels: the virtual screen spanning all monitors, this PC's screen on

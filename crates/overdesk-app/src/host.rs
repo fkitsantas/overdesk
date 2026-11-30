@@ -248,7 +248,7 @@ mod tests {
     /// An app wired to a fake extension.
     fn app() -> (App, Arc<Fake>) {
         let fake = Arc::new(Fake::default());
-        let mut app = App::boot().0;
+        let mut app = crate::App::new(crate::Screen::Starting, crate::ThemeMode::Light);
         app.ext = Some(fake.clone());
         (app, fake)
     }
@@ -367,7 +367,7 @@ mod tests {
     /// An app, running with a command channel, whose extension has `screens`.
     fn app_with(screens: &Arc<Screens>) -> (App, mpsc::UnboundedReceiver<Command>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut app = App::boot().0;
+        let mut app = crate::App::new(crate::Screen::Starting, crate::ThemeMode::Light);
         app.ext = Some(Arc::new(WithScreens(screens.clone())));
         app.host = Some(crate::Host::channel().0);
         app.screen = Screen::Running {

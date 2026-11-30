@@ -181,7 +181,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 ## 14. Performance checks (added 2026-11-29, round 5)
 
 - [ ] **14.1 Idle Wayland clipboard (Linux VM, Wayland).** Steps: connect, copy a long text, leave both computers idle for a minute while watching `top`. Expected: Overdesk stays near 0% CPU; copying a new text still reaches the other computer within about a second.
-- [ ] **14.2 Monitor plugged in mid-session (Mac).** Steps: while connected, plug in or unplug a display, or change the resolution, then push the cursor to the shared edge. Expected: the edge follows the new layout within a second.
+- [ ] **14.2 Monitor plugged in mid-session (Mac).** Steps: while connected, plug in or unplug a display, or change the resolution, then push the cursor to the shared edge. Expected: within a few seconds the session reconnects by itself and the edge follows the new layout (round 16: a display change restarts the session).
 - [ ] **14.3 Busy Wayland injector (Linux VM, Wayland).** Steps: drive the VM from the Mac, move the mouse fast in circles for several seconds, then stop and point at a small target. Expected: the cursor lands where it should, with no lasting offset.
 
 ## 15. Two computers at once (added 2026-11-30, round 7)
@@ -263,3 +263,12 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **23.3 Large copy memory.** Steps: copy a ~1 MB text on one computer, paste on the other; watch Overdesk's memory in Activity Monitor/Task Manager. Expected: it rises by about 1-2 MB at most and stays there, not more.
 - [ ] **23.4 Own pairing is never cancelled.** Steps: start pairing a new computer from this one; while the code is showing, wake your other paired computer. Expected: the pairing on screen continues.
 - [ ] **23.5 Sign-in while someone else asks.** Steps (website): request a sign-in code; from another browser request three codes for the same address. Expected: your first code still works in your browser.
+
+## 24. Review round 16 (added 2026-11-30)
+
+- [ ] **24.1 Monitor plugged in mid-session.** Steps: while connected, plug in or unplug a display. Expected: the link drops briefly and reconnects on its own within a few seconds; the screen edges match the new layout.
+- [ ] **24.2 Linux desktop restart (Wayland/X11).** Steps: while Overdesk runs, restart the compositor or log out and in. Expected: crossing to the other computer works again without restarting Overdesk.
+- [ ] **24.3 Windows in a VM or over Remote Desktop.** Steps: run Overdesk in a Hyper-V/VMware guest or an RDP session and push the cursor at the shared edge. Expected: the cursor crosses; motion reaches the other computer.
+- [ ] **24.4 Pen or touch screen (Windows).** Steps: move with a pen or touch to the edge. Expected: same as 24.3.
+- [ ] **24.5 Stranger keeps pairing.** Steps: decline more than five codes from a stranger. Expected: this window says "Someone on your network keeps trying to pair with this computer. Pairing will open again in N seconds."; your own computer trying then sees "The other computer isn't accepting pairing right now. Try again in a minute."
+- [ ] **24.6 Store folder permissions (Linux).** Steps: chmod 775 the Overdesk folder, restart Overdesk. Expected: paired computers still connect; the folder is back to 700.

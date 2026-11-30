@@ -80,6 +80,8 @@ pub enum CloseReason {
     HelloTimedOut,
     /// The device only works with a computer running Overdesk Pro.
     NeedsPro,
+    /// The device has pairing open but is refusing it for a while after declined codes.
+    PairingPaused,
     /// Any other reason, including every code this build does not know.
     Other,
 }
@@ -94,6 +96,7 @@ impl CloseReason {
             CloseReason::PairingFailed => b"pairing failed",
             CloseReason::HelloTimedOut => b"hello timed out",
             CloseReason::NeedsPro => b"needs pro",
+            CloseReason::PairingPaused => b"pairing paused",
             CloseReason::Other => b"other",
         }
     }
@@ -107,6 +110,7 @@ impl CloseReason {
             CloseReason::PairingFailed,
             CloseReason::HelloTimedOut,
             CloseReason::NeedsPro,
+            CloseReason::PairingPaused,
         ]
         .into_iter()
         .find(|r| r.code() == code)

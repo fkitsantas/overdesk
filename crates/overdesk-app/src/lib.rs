@@ -913,7 +913,7 @@ mod tests {
 
     #[test]
     fn a_failed_start_after_granting_permissions_asks_for_a_reopen_and_is_not_retried() {
-        let mut app = App::boot().0;
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
         app.screen = Screen::Starting;
         app.late_start = true;
         let _ = app.apply(Message::Started(Err("denied".into())));
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
         let id = id_of(5);
-        let mut app = App::boot().0;
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = AppState::new("Me".into(), Os::MacOs);
         app.screen = Screen::Running { commands: tx, state };
@@ -958,7 +958,7 @@ mod tests {
     fn a_pending_forget_is_dropped_when_the_device_leaves_the_paired_list() {
         let id = id_of(5);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = App::boot().0;
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
         let mut state = AppState {
             paired: vec![overdeskd::controller::PairedDevice {
                 id,
@@ -1006,7 +1006,7 @@ mod tests {
 
     #[test]
     fn the_ribbon_phase_follows_the_clock_not_the_frame_count() {
-        let mut app = App::boot().0;
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
         let t = app.epoch;
         let _ = app.apply(Message::Frame(t + Duration::from_millis(100)));
         assert!((app.phase - 0.24).abs() < 1e-3, "{}", app.phase);
@@ -1020,7 +1020,7 @@ mod tests {
 
     #[test]
     fn focusing_the_window_marks_it_visible() {
-        let mut app = App::boot().0;
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
         app.visible = false;
         let _ = app.apply(Message::Focus(false));
         assert!(!app.visible);

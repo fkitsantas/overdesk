@@ -50,6 +50,9 @@ fn friendly(e: &NetError) -> &'static str {
             "Open Overdesk on the other computer and click Pair a device, then try again."
         }
         NetError::Refused(CloseReason::Busy) => "The other computer is busy with another connection.",
+        NetError::Refused(CloseReason::PairingPaused) => {
+            "The other computer isn't accepting pairing right now. Try again in a minute."
+        }
         NetError::Refused(CloseReason::NeedsPro) => "That device needs a computer running Overdesk Pro.",
         NetError::Untrusted => "This computer isn't paired with that one. Pair them first.",
         _ => {
@@ -505,6 +508,10 @@ mod tests {
         assert!(refused(CloseReason::NotPaired).contains("click Pair a device"));
         assert!(refused(CloseReason::Busy).contains("busy"));
         assert!(refused(CloseReason::NeedsPro).contains("Overdesk Pro"));
+        assert_eq!(
+            refused(CloseReason::PairingPaused),
+            "The other computer isn't accepting pairing right now. Try again in a minute."
+        );
         let lost = friendly(&NetError::Closed("timed out".into()));
         assert!(lost.contains("Couldn't reach") && !lost.contains("timed out"));
         assert_eq!(

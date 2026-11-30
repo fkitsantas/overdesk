@@ -61,6 +61,13 @@ impl Backoff {
         self.until.is_some_and(|t| now < t)
     }
 
+    /// How long inbound pairing stays refused from `now`, if it is.
+    fn left(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .and_then(|t| t.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
     /// Counts a declined prompt and starts the delay it has earned.
     pub(super) fn decline(&mut self, now: Instant) {
         if self.last.is_some_and(|t| now.duration_since(t) > DECLINE_MEMORY) {
@@ -223,6 +230,13 @@ pub fn check_expected(
     }
 }
 
+/// What the window tells the user when a stranger is turned away because declined codes delay pairing.
+pub fn delay_notice(left: Duration) -> String {
+    let n = left.as_secs_f64().ceil() as u64;
+    let unit = if n == 1 { "second" } else { "seconds" };
+    format!("Someone on your network keeps trying to pair with this computer. Pairing will open again in {n} {unit}.")
+}
+
 /// Where the user's answer to the pairing code on screen goes.
 type Answer = (u32, oneshot::Sender<bool>);
 
@@ -255,6 +269,20 @@ impl PairingWindow {
         let now = Instant::now();
         let open = self.until.relock().is_some_and(|t| now < t);
         open && !self.backoff.relock().blocked(now)
+    }
+
+    /// Why a stranger is turned away now: [`CloseReason::PairingPaused`] when the window is open but
+    /// declined codes have earned a delay, else [`CloseReason::NotPaired`].
+    pub fn refusal(&self) -> CloseReason {
+        self.delay_left()
+            .map_or(CloseReason::NotPaired, |_| CloseReason::PairingPaused)
+    }
+
+    /// How long until pairing opens again, while the window is open but delayed by declined codes.
+    pub fn delay_left(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let open = self.until.relock().is_some_and(|t| now < t);
+        open.then(|| self.backoff.relock().left(now)).flatten()
     }
 
     /// Opens the window until `until`, or closes it with `None`.
@@ -351,7 +379,7 @@ pub async fn pair_with_user(
     let inbound = direction == Direction::Inbound;
     if inbound && !window.allowed() {
         // Deny by default: no prompt, nothing for a stranger to probe.
-        link.close(CloseReason::NotPaired);
+        link.close(window.refusal());
         return Err(Unpaired::Refused);
     }
     let Some(_slot) = window.claim() else {
@@ -535,6 +563,38 @@ mod tests {
         assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
         assert!(!w.allowed());
+    }
+
+    #[test]
+    fn a_stranger_turned_away_by_the_delay_is_told_apart_from_a_closed_window() {
+        let w = PairingWindow::default();
+        assert_eq!(w.refusal(), CloseReason::NotPaired, "closed");
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(
+            (w.refusal(), w.delay_left()),
+            (CloseReason::NotPaired, None),
+            "open and free"
+        );
+        for _ in 0..=FREE_DECLINES {
+            w.record(&Err(SessionError::Declined), true);
+        }
+        let left = w.delay_left().expect("the sixth decline earns a delay");
+        assert!(
+            left > Duration::from_secs(8) && left <= Duration::from_secs(10),
+            "{left:?}"
+        );
+        assert_eq!(w.refusal(), CloseReason::PairingPaused);
+        w.set(None);
+        assert_eq!(w.refusal(), CloseReason::NotPaired, "a closed window shows no delay");
+    }
+
+    #[test]
+    fn the_delay_notice_counts_whole_seconds_in_plain_english() {
+        assert_eq!(
+            delay_notice(Duration::from_millis(9_100)),
+            "Someone on your network keeps trying to pair with this computer. Pairing will open again in 10 seconds."
+        );
+        assert!(delay_notice(Duration::from_millis(300)).ends_with("in 1 second."));
     }
 
     #[test]
