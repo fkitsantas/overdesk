@@ -27,11 +27,11 @@ use super::model::Phase;
 /// Failed inbound pairings before further attempts are refused for a while.
 const FREE_PAIRING_FAILURES: u32 = 3;
 
-/// How long inbound pairing is refused after `failures` consecutive failures:
-/// nothing for the first few, then 10 s, 30 s and a 60 s cap.
 /// Declined pairing codes allowed before each further one delays the next pairing.
 const FREE_DECLINES: u32 = 5;
 
+/// How long inbound pairing is refused after `failures` consecutive failures:
+/// nothing for the first few, then 10 s, 30 s and a 60 s cap.
 fn pairing_backoff(failures: u32) -> Duration {
     Duration::from_secs(match failures {
         0..FREE_PAIRING_FAILURES => 0,
