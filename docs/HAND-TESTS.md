@@ -233,3 +233,15 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **20.9 Peer grabs focus repeatedly.** Steps: on the PC, push the cursor onto the Mac every second while you use the Mac's mouse. Expected: after a few tries the PC has to wait longer and longer before it can take over; your mouse keeps working.
 - [ ] **20.10 Clipboard flood.** Steps: on the PC, copy different text many times a second for 10 s (script). Expected: the Mac stays responsive and ends with the last text.
 - [ ] **20.11 Show a minimised window.** Steps: minimise the window, then use the tray's Open (or start Overdesk again). Expected: the window comes back.
+
+## 21. Review round 13 (added 2026-11-30)
+
+- [ ] **21.1 Window smoothness and CPU (Mac).** Steps: drive the PC with the window visible for a minute; resize the window. Expected: the ribbon moves smoothly (it now redraws 15 times a second), CPU stays low, text looks as before (the fonts are smaller files now), including Greek names such as Γιώργος.
+- [ ] **21.2 Crossing back and forth.** Steps: type on the Mac, cross to the PC and back, ten times within a minute. Expected: every crossing works at once; none is refused.
+- [ ] **21.3 Pushing at a refused edge.** Steps: on the PC, keep typing; on the Mac push the cursor onto the PC and keep pushing. Expected: the Mac's cursor jumps back to the middle of the Mac and stays there; no flicker.
+- [ ] **21.4 Screen lock while driving (Mac, Windows).** Steps: drive the other computer for longer than this computer's screen-lock or display-sleep time. Expected: note whether this computer locks or sleeps while you are using the other one. (If it does, report it: Overdesk should keep it awake.)
+- [ ] **21.5 Closing pairing.** Steps: open pairing; from another machine start a pairing and leave the code unanswered; close the pairing window. Expected: it closes at once.
+- [ ] **21.6 Reconnect without polling.** Steps: with two paired computers, restart Overdesk on one, then turn Wi-Fi off and on. Expected: they reconnect within a few seconds each time.
+- [ ] **21.7 Fake Shift (Windows).** Steps: with NumLock on, hold Shift and press arrow keys on the numpad while driving the Mac. Expected: text is selected on the Mac.
+- [ ] **21.8 Japanese kana key (Linux).** Steps: if you have a JIS keyboard, press the kana key while driving another computer. Expected: it toggles kana there.
+- [ ] **21.9 Long store path (Linux).** Steps: set OVERDESK_HOME to a folder with a very long path, start Overdesk, then start it again. Expected: the window comes forward.

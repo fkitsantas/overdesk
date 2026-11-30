@@ -183,7 +183,10 @@ fn format_line(secs: u64, level: &str, what: &str) -> String {
 fn append(dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
     let path = dir.join(FILE);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() + text.len() as u64 > limit) {
-        std::fs::rename(&path, dir.join(OLD))?;
+        // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.
+        if std::fs::rename(&path, dir.join(OLD)).is_err() {
+            std::fs::remove_file(&path)?;
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -273,6 +276,17 @@ mod tests {
         assert_eq!(old, "line 6\nline 7\nline 8\n");
         assert!(new.len() <= 25 && old.len() <= 25);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no third file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rotation_drops_the_old_lines_and_logging_goes_on() {
+        let dir = temp("refused");
+        // A non-empty folder in the old file's place makes the rename fail, as a scanner's lock does on Windows.
+        std::fs::create_dir_all(dir.join(OLD).join("x")).unwrap();
+        append(&dir, "aaaa\n", 8).unwrap();
+        append(&dir, "bbbb\n", 8).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "bbbb\n");
     }
 
     #[test]

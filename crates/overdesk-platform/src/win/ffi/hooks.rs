@@ -35,7 +35,7 @@ use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink};
 use crate::win::events::{
-    Ballistics, CapsTracker, FAKE_LCTRL_SCAN, hook_is_dead, passes_unforwarded_key, raw_button_edges,
+    Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, passes_unforwarded_key, raw_button_edges,
 };
 use crate::win::keymap::scan_to_code;
 
@@ -225,8 +225,9 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if k.dwExtraInfo == INJECTED_TAG {
         return pass();
     }
-    // The Ctrl Windows injects ahead of AltGr is not a key press: never forward or track it.
-    if k.scanCode == FAKE_LCTRL_SCAN {
+    // The Ctrl ahead of AltGr and the Shift around Num Lock numpad keys are not key presses:
+    // never forward or track them.
+    if is_fake_modifier_scan(k.scanCode) {
         let up = k.flags & LLKHF_UP != 0;
         return if passes_unforwarded_key(!up, swallowing()) {
             pass()
@@ -632,7 +633,9 @@ fn recheck(
     clock: &'static std::thread::LocalKey<HookClock>,
 ) {
     let dead = hook.is_some() && clock.with(|c| hook_is_dead(c.hook.get(), c.raw.get()));
-    if dead {
+    // While swallowing, a dead verdict may be another hook eating keys: the keys were seen, so
+    // what is tracked is still right.
+    if dead && !swallowing() {
         forget_held();
     }
     if hook.is_none() || dead {

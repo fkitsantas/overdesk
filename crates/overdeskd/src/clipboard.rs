@@ -187,6 +187,15 @@ impl ClipboardSync {
         }
         self.remote.push_back(digest(text));
     }
+
+    /// Forgets a text from [`received`](Self::received) that was replaced before it was ever
+    /// written: it never reaches the clipboard, so copying it later is a real copy, not an echo.
+    fn unreceive(&mut self, text: &str) {
+        let d = digest(text);
+        if let Some(i) = self.remote.iter().rposition(|r| *r == d) {
+            self.remote.remove(i);
+        }
+    }
 }
 
 /// One reading of the local clipboard. Text too large to share is never kept: only its digest.
@@ -331,10 +340,12 @@ impl ClipboardWriter {
         Self(shared)
     }
 
-    /// Queues `text` to be applied, replacing one still waiting.
-    fn write(&self, text: String) {
-        self.0.0.relock().text = Some(text);
+    /// Queues `text` to be applied, replacing one still waiting, which is returned: it will
+    /// never be written.
+    fn write(&self, text: String) -> Option<String> {
+        let replaced = self.0.0.relock().text.replace(text);
         self.0.1.notify_one();
+        replaced
     }
 }
 
@@ -423,7 +434,9 @@ impl ClipboardPump {
     /// Applies text the peer sent, without echoing it back.
     pub(crate) fn received(&mut self, text: String) {
         self.sync.received(&text);
-        self.writes.write(text);
+        if let Some(dropped) = self.writes.write(text) {
+            self.sync.unreceive(&dropped);
+        }
     }
 }
 
@@ -582,6 +595,33 @@ mod tests {
         assert_eq!(c.local_changed(some("from peer")), None);
         assert_eq!(c.local_changed(some("mine")), some("mine"));
         assert_eq!(c.local_changed(some("from peer")), some("from peer"));
+    }
+
+    #[test]
+    fn a_peer_text_replaced_before_it_was_written_is_not_an_echo_later() {
+        let mut c = ClipboardSync::new(None);
+        c.received("a");
+        c.received("b");
+        c.unreceive("a");
+        assert_eq!(c.local_changed(some("b")), None);
+        assert_eq!(
+            c.local_changed(some("a")),
+            some("a"),
+            "never written, so the user's own copy"
+        );
+    }
+
+    #[test]
+    fn writing_over_a_pending_text_reports_the_one_replaced() {
+        // Closed: the thread takes "a" and blocks in the write, so "b" and "c" queue behind it.
+        let p = held(String::new());
+        let writer = ClipboardWriter::spawn(p.clone());
+        assert_eq!(writer.write("a".into()), None);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(writer.write("b".into()), None);
+        assert_eq!(writer.write("c".into()).as_deref(), Some("b"));
+        *p.open.0.lock().unwrap() = true;
+        p.open.1.notify_all();
     }
 
     #[test]

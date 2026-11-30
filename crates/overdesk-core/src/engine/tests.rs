@@ -835,3 +835,71 @@ fn slow_movement_adds_up_to_a_takeover() {
     e.handle(focus(PC, 0, 450, 20), 5000);
     assert_eq!(e.handle(mv(2, 0, 5, 5), 6000), vec![]);
 }
+
+#[test]
+fn a_refused_crossing_puts_the_cursor_back_so_further_motion_stays_local() {
+    let mut e = driving();
+    e.handle(Event::LocalKey { code: 4, pressed: true }, 10);
+    let out = e.handle(focus(MAC, 0, 450, 1), 20);
+    assert_eq!(e.mode(), Mode::Local);
+    assert!(out.contains(&Action::InjectMove { x: 720, y: 450 }), "{out:?}");
+    assert_eq!(focus_of(&out), Some((MAC, 720, 450)));
+    // The OS cursor is now mid-screen: pushing on outwards no longer reaches the edge.
+    for i in 1..20 {
+        assert_eq!(e.handle(mv(5, 0, 720 + 5 * i, 450), 30), vec![]);
+    }
+}
+
+#[test]
+fn an_accepted_focus_while_driving_injects_only_the_entry_point() {
+    let mut e = driving();
+    let out = e.handle(focus(MAC, 7, 8, 1), 5000);
+    assert_eq!(e.mode(), Mode::Driven);
+    let injects: Vec<_> = out.iter().filter(|a| matches!(a, Action::InjectMove { .. })).collect();
+    assert_eq!(injects, [&Action::InjectMove { x: 7, y: 8 }]);
+}
+
+#[test]
+fn a_stale_escalated_cooldown_is_forgotten_after_a_calm_minute() {
+    let mut e = engine(PC);
+    let mut now = 10_000;
+    for seq in 0..6 {
+        e.handle(mv(9, 0, 5, 5), now);
+        now += 20_000;
+        e.handle(focus(PC, 0, 450, seq), now);
+        now += 5000;
+        assert_eq!(e.mode(), Mode::Driven, "round {seq}");
+    }
+    assert!(e.refocus_cooldown_ms > REFOCUS_COOLDOWN_MS);
+    // Taken back for good, then quiet for longer than the calm period.
+    e.handle(mv(9, 0, 5, 5), now);
+    now += REFOCUS_CALM_MS + 1;
+    e.handle(mv(9, 0, 5, 5), now);
+    e.handle(focus(PC, 0, 450, 99), now + REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven);
+}
+
+#[test]
+fn the_users_own_crossings_back_and_forth_never_grow_the_cooldown() {
+    let mut e = engine(PC);
+    for i in 0..12u32 {
+        let now = u64::from(i) * 4000;
+        e.handle(focus(PC, 0, 450, i), now);
+        assert_eq!(e.mode(), Mode::Driven, "crossing {i}");
+        // The peer's user walks back: it announces focus on itself.
+        e.handle(focus(MAC, 1439, 450, i), now + 2000);
+        assert_eq!(e.mode(), Mode::Local);
+    }
+    assert_eq!(e.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS);
+}
+
+#[test]
+fn a_held_local_button_refuses_a_refocus_however_old_it_is() {
+    let mut e = engine(PC);
+    e.handle(btn(Button::Left, true), 0);
+    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), 60_000)).is_some());
+    assert_eq!(e.mode(), Mode::Local);
+    e.handle(btn(Button::Left, false), 60_001);
+    e.handle(focus(PC, 0, 450, 2), 70_000);
+    assert_eq!(e.mode(), Mode::Driven);
+}

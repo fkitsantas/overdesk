@@ -17,6 +17,9 @@ use crate::style::{INDIGO, INK, PAPER, TEAL, VIOLET, is_dark};
 /// hides it, because the glows have no detail.
 const DOWNSCALE: f32 = 8.0;
 
+/// The bitmap is drawn in this many horizontal strips (fewer when it has fewer rows).
+const STRIPS: u32 = 8;
+
 /// The backdrop widget; its drawing is cached in [`BackdropState`].
 pub struct Backdrop;
 
@@ -113,8 +116,16 @@ impl<Message> Program<Message> for Backdrop {
                 (size.width / DOWNSCALE).ceil().max(1.0) as u32,
                 (size.height / DOWNSCALE).ceil().max(1.0) as u32,
             );
-            let image = Image::new(Handle::from_rgba(w, h, render(w, h, size, dark)));
-            frame.draw_image(Rectangle::new(Point::ORIGIN, size), image);
+            let pixels = render(w, h, size, dark);
+            // The CPU renderer stretches a whole image for every damage rectangle, however small: in
+            // strips, only those the rectangle touches are drawn.
+            let (rows, sy) = (h.div_ceil(STRIPS), size.height / h as f32);
+            for (i, part) in pixels.chunks(rows as usize * w as usize * 4).enumerate() {
+                let n = (part.len() / (w as usize * 4)) as u32;
+                let top = i as f32 * rows as f32 * sy;
+                let bounds = Rectangle::new(Point::new(0.0, top), iced::Size::new(size.width, n as f32 * sy));
+                frame.draw_image(bounds, Image::new(Handle::from_rgba(w, n, part.to_vec())));
+            }
         })]
     }
 }

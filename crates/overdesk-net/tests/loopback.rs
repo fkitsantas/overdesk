@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use overdesk_net::pairing::peer_id;
-use overdesk_net::session::{Me, SessionError, hello, hello_with_timeout, pair, pair_with_limits, pair_with_timeout};
+use overdesk_net::session::{Me, SessionError, hello, hello_with_timeout, pair, pair_with_limits};
 use overdesk_net::transport::{CloseReason, Identity, Link, NetError, Node, Role};
 use overdesk_proto::{Control, FrameError, MAX_FRAME_LEN, Motion, Os, PROTOCOL_VERSION, Pairing};
 
@@ -389,7 +389,13 @@ async fn pairing_message_type_is_distinct_on_the_wire() {
 async fn silent_peer_cannot_hold_pairing_open() {
     within(async {
         let mut p = connected().await;
-        let r = pair_with_timeout(&mut p.listener, async |_| true, Duration::from_millis(300)).await;
+        let r = pair_with_limits(
+            &mut p.listener,
+            async |_| true,
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .await;
         assert!(matches!(r, Err(SessionError::TimedOut)), "{r:?}");
     })
     .await;

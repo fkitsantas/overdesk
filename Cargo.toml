@@ -33,3 +33,33 @@ undocumented_unsafe_blocks = "warn"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Dependencies are optimised for size; the crates on the input path (QUIC, crypto, codec) and the
+# window's rasteriser stay at full speed. Measured 2026-11-30: open -624 KB, Pro -1.3 MB, loopback
+# latency unchanged. Workspace crates are not matched by "*" and keep the release level.
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.postcard]
+opt-level = 3
+
+[profile.release.package.serde]
+opt-level = 3

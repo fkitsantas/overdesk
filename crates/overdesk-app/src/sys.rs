@@ -63,7 +63,7 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
 pub(super) fn start_error_text(e: &StartError) -> String {
     // The raw error is only logged, never shown; the diagnostics file scrubs paths from the log.
     overdesk_proto::log::warn(format_args!("start error: {e}"));
-    let text = match e {
+    match e {
         StartError::Bind(_) => format!(
             "Overdesk couldn't open its network port ({PORT}). Another copy of Overdesk may already be \
              running. Close it and try again."
@@ -82,9 +82,7 @@ pub(super) fn start_error_text(e: &StartError) -> String {
              connected, then try again."
                 .into()
         }
-    };
-    overdesk_proto::log::warn(format_args!("could not start: {text}"));
-    text
+    }
 }
 
 /// What `program` prints on success, trimmed; `None` if it fails or prints nothing.
@@ -228,10 +226,25 @@ pub(super) fn single_instance() -> bool {
     }
 }
 
-/// Where the running copy listens: a socket in the (private) store folder.
+/// Where the running copy listens: a socket in the (private) store folder, or, when that path is too long
+/// for a socket address, a short one per user (`$XDG_RUNTIME_DIR`, else `/tmp`).
 #[cfg(unix)]
 fn endpoint(dir: &std::path::Path) -> std::path::PathBuf {
-    dir.join("overdesk.sock")
+    use std::os::unix::fs::MetadataExt;
+    // sun_path holds 104 bytes (BSD, macOS) to 108 (Linux), the NUL included; a longer path cannot be bound.
+    const FITS: usize = 100;
+    let own = dir.join("overdesk.sock");
+    if own.as_os_str().len() < FITS {
+        return own;
+    }
+    // Too long: a short per-user path, named for the store folder's owner (the store is private to this user).
+    let uid = std::fs::metadata(dir).map_or(0, |m| m.uid());
+    let name = format!("overdesk-{uid}.sock");
+    let run = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from); // 0700 and ours, where it exists
+    let short = run
+        .filter(|r| r.as_os_str().len() + name.len() < FITS)
+        .map(|r| r.join(&name));
+    short.unwrap_or_else(|| std::path::Path::new("/tmp").join(name))
 }
 
 /// Where the running copy listens: a pipe named for this user. Windows' default pipe security gives
@@ -262,7 +275,10 @@ fn notify_running(dir: &std::path::Path) {
 fn listen(dir: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
     let path = endpoint(dir);
     let _ = std::fs::remove_file(&path);
-    tokio::net::UnixListener::bind(path)
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    // Under /tmp the file is in a shared folder: only the owner may connect.
+    let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    Ok(listener)
 }
 
 /// Yields once for every second launch, which asks this copy to show its window. Ends if the
@@ -414,6 +430,17 @@ pub(super) fn lan_ip() -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_store_path_still_gets_a_socket_path_that_fits() {
+        let short = std::path::Path::new("/tmp/store");
+        assert_eq!(endpoint(short), short.join("overdesk.sock"));
+        let long = std::path::PathBuf::from(format!("/tmp/{}", "d".repeat(120)));
+        let path = endpoint(&long);
+        assert!(path.as_os_str().len() < 104, "{path:?}");
+        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("overdesk-"));
+    }
 
     #[test]
     fn an_address_may_leave_out_the_port() {

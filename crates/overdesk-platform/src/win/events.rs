@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pure Win32 input semantics.
 
-/// The scan code Windows gives the Ctrl it injects ahead of AltGr (`0x21D`, a left Ctrl with a
-/// bit no physical keyboard sets). It is an artefact of AltGr, never a key the user pressed.
-pub const FAKE_LCTRL_SCAN: u32 = 0x21D;
+/// Whether `scan` is a key Windows injects around the user's real ones: the Ctrl ahead of AltGr
+/// (`0x21D`) and the Shift added or removed around numpad and navigation keys with Num Lock
+/// on (`0x22A` left, `0x236` right). They carry a bit no physical keyboard sets, and are
+/// artefacts, never keys the user pressed.
+pub fn is_fake_modifier_scan(scan: u32) -> bool {
+    matches!(scan, 0x21D | 0x22A | 0x236)
+}
 
-/// Whether a key event the adapter does not forward (an unmapped key, or AltGr's fake Ctrl)
+/// Whether a key event the adapter does not forward (an unmapped key, or a fake Ctrl or Shift)
 /// reaches local apps. Presses are swallowed while swallowing; releases always pass, so a key
 /// pressed before swallowing began cannot stay stuck down.
 pub fn passes_unforwarded_key(down: bool, swallowing: bool) -> bool {
@@ -164,6 +168,12 @@ pub fn hook_is_dead(last_hook: std::time::Instant, last_raw: Option<std::time::I
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_injected_ctrl_and_shift_are_recognised() {
+        assert!([0x21D, 0x22A, 0x236].into_iter().all(super::is_fake_modifier_scan));
+        assert!(![0x1D, 0x2A, 0x36, 0x0].into_iter().any(super::is_fake_modifier_scan));
+    }
+
     use super::*;
 
     #[test]

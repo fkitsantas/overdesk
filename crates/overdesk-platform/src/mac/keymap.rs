@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! macOS virtual keycodes (`kVK_*`, HIToolbox Events.h) and NX system-defined media keys
-//! to and from Overdesk key codes (`page | HID usage`).
+//! macOS virtual keycodes (`kVK_*`, HIToolbox Events.h) to and from Overdesk key codes (`page | HID usage`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use overdesk_proto::{PAGE_APPLE_TOP_CASE, PAGE_CONSUMER};
+use overdesk_proto::PAGE_APPLE_TOP_CASE;
 
 /// Whether the local keyboard is an ISO one, set by [`set_iso_keyboard`].
 static ISO: AtomicBool = AtomicBool::new(false);
@@ -149,21 +148,6 @@ const KEYS: &[(u16, u32)] = &[
     (0x3F, PAGE_APPLE_TOP_CASE | 0x03), // Fn / Globe
 ];
 
-/// `(NX_KEYTYPE_*, overdesk code)`: media keys arrive as system-defined events, not key events.
-const MEDIA: &[(u32, u32)] = &[
-    (0, PAGE_CONSUMER | 0xE9),  // Volume Up
-    (1, PAGE_CONSUMER | 0xEA),  // Volume Down
-    (2, PAGE_CONSUMER | 0x6F),  // Brightness Up
-    (3, PAGE_CONSUMER | 0x70),  // Brightness Down
-    (7, PAGE_CONSUMER | 0xE2),  // Mute
-    (14, PAGE_CONSUMER | 0xB8), // Eject
-    (16, PAGE_CONSUMER | 0xCD), // Play / Pause
-    (17, PAGE_CONSUMER | 0xB5), // Next track
-    (18, PAGE_CONSUMER | 0xB6), // Previous track
-    (19, PAGE_CONSUMER | 0xB3), // Fast forward
-    (20, PAGE_CONSUMER | 0xB4), // Rewind
-];
-
 // Linear scans: ~120 entries, called once per key event; cheaper than building a map.
 /// Translates a macOS virtual key code (`kVK_*`, as found in the
 /// `kCGKeyboardEventKeycode` field) to its Overdesk code, or `None` for keys Overdesk
@@ -180,27 +164,15 @@ pub fn code_to_vk(code: u32) -> Option<u16> {
     KEYS.iter().find(|k| k.1 == code).map(|k| iso_swapped(k.0, iso))
 }
 
-/// Translates an `NX_KEYTYPE_*` media key (from an `NSSystemDefined` event) to its
-/// Overdesk consumer-page code, or `None` for unmapped media keys.
-pub fn nx_to_code(nx: u32) -> Option<u32> {
-    MEDIA.iter().find(|k| k.0 == nx).map(|k| k.1)
-}
-
-/// Translates an Overdesk code to the `NX_KEYTYPE_*` media key that posts it, or
-/// `None` when it is not a media key macOS can generate.
-pub fn code_to_nx(code: u32) -> Option<u32> {
-    MEDIA.iter().find(|k| k.1 == code).map(|k| k.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keymap_check;
+    use overdesk_proto::PAGE_CONSUMER;
 
     #[test]
     fn tables_are_bijective() {
         keymap_check::bijective(KEYS, vk_to_code, code_to_vk);
-        keymap_check::bijective(MEDIA, nx_to_code, code_to_nx);
         keymap_check::basics_covered(code_to_vk);
     }
 
@@ -234,17 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn media_keys_use_consumer_page() {
-        assert_eq!(nx_to_code(16), Some(PAGE_CONSUMER | 0xCD)); // play/pause
-        assert_eq!(nx_to_code(0), Some(PAGE_CONSUMER | 0xE9)); // volume up
-        assert_eq!(nx_to_code(14), Some(PAGE_CONSUMER | 0xB8)); // eject
-        assert_eq!(code_to_nx(PAGE_CONSUMER | 0x6F), Some(2)); // brightness up
-    }
-
-    #[test]
     fn unknown_codes_are_none() {
         assert_eq!(vk_to_code(0xFFFF), None);
         assert_eq!(code_to_vk(PAGE_CONSUMER | 0x04), None);
-        assert_eq!(nx_to_code(999), None);
     }
 }

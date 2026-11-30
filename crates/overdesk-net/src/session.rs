@@ -99,20 +99,7 @@ fn fresh_nonce() -> Result<Nonce, SessionError> {
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
 pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Fingerprint, SessionError> {
-    pair_with_timeout(link, confirm, PAIRING_TIMEOUT).await
-}
-
-/// [`pair`] with an explicit time limit.
-///
-/// # Errors
-///
-/// As for [`pair`], with [`SessionError::TimedOut`] after `limit`.
-pub async fn pair_with_timeout(
-    link: &mut Link,
-    confirm: impl AsyncFnOnce(u32) -> bool,
-    limit: std::time::Duration,
-) -> Result<Fingerprint, SessionError> {
-    pair_with_limits(link, confirm, EXCHANGE_TIMEOUT, limit).await
+    pair_with_limits(link, confirm, EXCHANGE_TIMEOUT, PAIRING_TIMEOUT).await
 }
 
 /// [`pair`] with explicit limits: `exchange` for everything before the user is asked, `limit`

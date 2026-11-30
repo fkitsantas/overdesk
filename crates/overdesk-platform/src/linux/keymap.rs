@@ -99,8 +99,8 @@ const KEYS: &[(u16, u32)] = &[
     (87, 0x44),                  // F11
     (88, 0x45),                  // F12
     (89, 0x87),                  // JIS ro
-    (90, 0x88),                  // JIS kana
     (92, 0x8A),                  // JIS henkan
+    (93, 0x88),                  // JIS kana (KEY_KATAKANAHIRAGANA, HID 0x88)
     (94, 0x8B),                  // JIS muhenkan
     (96, 0x58),                  // Keypad Enter
     (97, 0xE4),                  // Right Ctrl
@@ -288,11 +288,8 @@ mod tests {
     #[test]
     fn xfree86_navigation_differs_from_evdev() {
         assert_eq!(xfree86_to_code(98, true), Some(0x52), "Up");
-        assert_eq!(
-            xfree86_to_code(98, false),
-            Some(0x88),
-            "the same keycode is JIS kana under evdev"
-        );
+        assert_eq!(xfree86_to_code(98, false), None, "unmapped evdev KEY_KATAKANA");
+        assert_eq!(xfree86_to_code(101, false), Some(0x88), "evdev JIS kana (93 + 8)");
         assert_eq!(
             xfree86_to_code(114, true),
             None,

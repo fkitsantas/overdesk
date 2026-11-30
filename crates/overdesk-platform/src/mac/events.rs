@@ -53,6 +53,11 @@ const MODIFIERS: &[(u32, u64, u64)] = &[
     (CODE_FN, FLAG_FN, FLAG_FN),
 ];
 
+thread_local! {
+    /// Modifiers pressed by an event that carried only the generic flag, on the tap thread.
+    static GENERIC_DOWN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A modifier transition decoded from a `kCGEventFlagsChanged` event.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModChange {
@@ -75,16 +80,25 @@ pub fn modifier_change(vk: u16, flags: u64) -> Option<ModChange> {
     }
     // The device-dependent (side) bit decides: the generic flag stays set while the other
     // side's key is still held. Events that carry only the generic flag (some synthetic
-    // sources) have no side bit at all, and then the generic flag alone means down.
+    // sources) have no side bit at all: the generic flag alone then means down, except that a
+    // key already down through this path is released (both Shifts held, one let go).
     let &(_, down_bit, generic) = MODIFIERS.iter().find(|m| m.0 == code)?;
     let sides = MODIFIERS.iter().filter(|m| m.2 == generic).fold(0, |a, m| a | m.1);
-    Some(
-        if flags & down_bit != 0 || (flags & generic != 0 && flags & sides == 0) {
-            ModChange::Press(code)
-        } else {
-            ModChange::Release(code)
-        },
-    )
+    let generic_only = flags & down_bit == 0 && flags & generic != 0 && flags & sides == 0;
+    let was_down = GENERIC_DOWN.with(|d| {
+        let mut d = d.borrow_mut();
+        let was = d.contains(&code);
+        d.retain(|c| *c != code);
+        if generic_only && !was {
+            d.push(code);
+        }
+        was
+    });
+    Some(if flags & down_bit != 0 || (generic_only && !was_down) {
+        ModChange::Press(code)
+    } else {
+        ModChange::Release(code)
+    })
 }
 
 /// Flag word an injected event must carry while `held` codes are down;
@@ -285,6 +299,7 @@ mod tests {
     const VK_LCMD: u16 = 0x37;
     const VK_RCMD: u16 = 0x36;
     const VK_LSHIFT: u16 = 0x38;
+    const VK_RSHIFT: u16 = 0x3C;
     const VK_CAPS: u16 = 0x39;
     const VK_FN: u16 = 0x3F;
 
@@ -497,6 +512,24 @@ mod tests {
         assert_eq!(modifier_change(VK_LCMD, FLAG_COMMAND), Some(ModChange::Press(0xE3)));
         assert_eq!(modifier_change(VK_LSHIFT, FLAG_SHIFT), Some(ModChange::Press(0xE1)));
         assert_eq!(modifier_change(VK_LCMD, FLAG_SHIFT), Some(ModChange::Release(0xE3)));
+    }
+
+    #[test]
+    fn a_side_bit_less_source_with_both_shifts_down_releases_each() {
+        let m = |vk, f| modifier_change(vk, f);
+        assert_eq!(m(VK_LSHIFT, FLAG_SHIFT), Some(ModChange::Press(0xE1)));
+        assert_eq!(m(VK_RSHIFT, FLAG_SHIFT), Some(ModChange::Press(0xE5)));
+        assert_eq!(
+            m(VK_LSHIFT, FLAG_SHIFT),
+            Some(ModChange::Release(0xE1)),
+            "right still holds the flag"
+        );
+        assert_eq!(m(VK_RSHIFT, 0), Some(ModChange::Release(0xE5)));
+        assert_eq!(
+            m(VK_LSHIFT, FLAG_SHIFT),
+            Some(ModChange::Press(0xE1)),
+            "tracking was cleared"
+        );
     }
 
     #[test]

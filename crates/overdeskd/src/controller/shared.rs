@@ -17,7 +17,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::model::{AppState, DeskPair, Phase};
-use super::nearby::{apply_capped, nearby_list, paired_list};
+use super::nearby::{apply_capped, drop_at, nearby_list, paired_list};
 use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
@@ -155,6 +155,15 @@ impl<P> Shared<P> {
         }
         // A re-announcement of what is already known changes nothing, so the lists are not rebuilt.
         if changed {
+            self.refresh_nearby();
+        }
+    }
+
+    /// Forgets that `id` was heard at `at`, where a dial found someone else: its announcement
+    /// there was forged or stale. The device's own next announcement lists it again.
+    pub(super) fn drop_found(&self, id: PeerId, at: std::net::SocketAddr) {
+        let dropped = drop_at(&mut self.found.relock(), id, at);
+        if dropped {
             self.refresh_nearby();
         }
     }

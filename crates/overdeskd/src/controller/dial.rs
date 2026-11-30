@@ -108,9 +108,8 @@ pub(super) struct Dial<P> {
 }
 
 impl<P: Platform + Clone + Sync> Dial<P> {
-    /// An attempt starting now under `generation`.
-    pub(super) fn new(shared: Arc<Shared<P>>, generation: u64, auto: Option<Auto>) -> Self {
-        let trust = shared.book.generation();
+    /// An attempt under `generation`, begun when the trust generation was `trust`.
+    pub(super) fn new(shared: Arc<Shared<P>>, generation: u64, trust: u64, auto: Option<Auto>) -> Self {
         Self {
             shared,
             generation,
@@ -190,10 +189,14 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         if let Err(unexpected) = check_expected(expect, &peer_fp, &self.shared.pins()) {
             // Someone else answered at the announced address: never offer to pair with them.
             link.close(CloseReason::UnexpectedPeer);
-            if self.auto.is_some() {
+            if let Some(a) = &self.auto {
                 log::warn(format_args!(
                     "automatic dial reached a device that is not the paired one"
                 ));
+                // Blocking the id would let one forged announcement shut out the real device:
+                // forget only this address and retry on the normal short delay.
+                self.shared.drop_found(a.peer, link.remote_address());
+                return self.fail(unexpected.to_string(), RETRY_AFTER);
             }
             return self.fail(unexpected.to_string(), RETRY_AFTER_UNEXPECTED);
         }

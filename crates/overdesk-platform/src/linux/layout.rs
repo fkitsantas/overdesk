@@ -181,6 +181,11 @@ impl Layout for X11Layout {
         self.pending = None;
     }
 
+    /// Drains the state-notify events queued while no key was translated, so they cannot pile up.
+    fn refresh(&mut self) {
+        self.with_live(Live::drain);
+    }
+
     fn os_mods(&mut self) -> Option<OsMods> {
         self.with_live(Live::os_mods)
     }

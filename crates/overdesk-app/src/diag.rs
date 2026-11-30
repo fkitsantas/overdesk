@@ -247,12 +247,16 @@ fn arch_id(rust: &str) -> &str {
 
 /// `value` cut to [`MAX_VALUE`] characters and percent-encoded (everything but `A-Za-z0-9-._~`).
 fn encode(value: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::new();
-    for b in value.chars().take(MAX_VALUE).collect::<String>().bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
+    let mut utf8 = [0; 4];
+    for c in value.chars().take(MAX_VALUE) {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
+            out.push(c);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            for b in c.encode_utf8(&mut utf8).bytes() {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
@@ -308,7 +312,10 @@ impl Saved {
         } else {
             self.path.parent().map_or_else(String::new, |p| p.display().to_string())
         };
-        let mut text = format!("Saved {} to {place}. Attach it to your report.", self.name);
+        let mut text = format!("Saved {} to {place}.", self.name);
+        if self.url.is_some() {
+            text.push_str(" Attach it to your report.");
+        }
         if !self.opened {
             text.push_str(" Overdesk couldn't open it for you.");
             if self.url.is_some() {
@@ -336,9 +343,7 @@ fn write_first(dirs: &[(PathBuf, bool)], name: &str, text: &str) -> Result<(Path
 }
 
 /// The file's name: fixed, so each save replaces the last instead of piling up.
-const fn file_name() -> &'static str {
-    "overdesk-diagnostics.txt"
-}
+const FILE_NAME: &str = "overdesk-diagnostics.txt";
 
 /// The whole file: the header (versions, system, then the connection facts and the edition's own
 /// lines) and the newest of `logs`, at most [`MAX_BYTES`].
@@ -405,7 +410,7 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         &facts.names,
     );
     let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
-    let name = file_name();
+    let name = FILE_NAME;
     let mut dirs: Vec<(PathBuf, bool)> = downloads().map(|d| (d, true)).into_iter().collect();
     dirs.push((store.to_path_buf(), false));
     let (path, in_downloads) = write_first(&dirs, name, &text)?;
@@ -660,16 +665,14 @@ mod tests {
             opened,
             url: None,
         };
-        assert_eq!(
-            saved(true, true).notice(),
-            "Saved f.txt to Downloads. Attach it to your report."
-        );
+        assert_eq!(saved(true, true).notice(), "Saved f.txt to Downloads.");
         assert!(saved(false, true).notice().starts_with("Saved f.txt to /store."));
         assert!(saved(true, false).notice().ends_with("couldn't open it for you."));
         let report = Saved {
             url: Some("https://overdesk.org/support".into()),
             ..saved(true, false)
         };
+        assert!(report.notice().contains("Attach it to your report."));
         assert!(report.notice().ends_with("Go to overdesk.org/support."));
     }
 
@@ -768,7 +771,6 @@ mod tests {
             ]
         );
         assert!(text.len() <= MAX_BYTES && text.ends_with("INFO line 59999\n"));
-        assert_eq!(file_name(), "overdesk-diagnostics.txt");
     }
 
     #[test]

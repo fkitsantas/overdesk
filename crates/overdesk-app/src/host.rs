@@ -293,10 +293,7 @@ mod tests {
             url: None,
         };
         let _ = app.apply(Message::Diagnosed(Ok(saved)));
-        assert_eq!(
-            app.notice.as_deref(),
-            Some("Saved d.txt to Downloads. Attach it to your report.")
-        );
+        assert_eq!(app.notice.as_deref(), Some("Saved d.txt to Downloads."));
         let _ = app.apply(Message::Diagnosed(Err("os error 13 at /secret/path".into())));
         assert!(
             app.notice

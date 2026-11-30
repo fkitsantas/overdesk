@@ -142,7 +142,7 @@ impl Program<Message> for DeskMap<'_> {
 }
 
 /// One screen: depth, bezel, glow when it has the cursor, face and its labels; `mine` is this device's.
-fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
+pub fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
     let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
     // Depth: the bezel behind the face (a stack of fake shadows cost four fills per screen on every repaint).
     let bezel = Path::rounded_rectangle(
@@ -181,7 +181,7 @@ fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, o
 
 /// The name and size of a screen. Labels shrink, shorten or drop so
 /// they always stay inside their screen.
-fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, mine: bool) {
+pub fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, mine: bool) {
     let pad = (r.width * 0.08).clamp(6.0, 14.0);
     let room = r.width - 2.0 * pad;
     let name_size = if r.height >= 44.0 { 14.0 } else { 11.0 };
@@ -253,7 +253,7 @@ fn ribbon(rects: [Rectangle; 2], desk: &DeskPair) -> Option<Ribbon> {
 }
 
 /// Whether two screens sit side by side and share an edge segment in Desk coordinates.
-fn touch(a: &ScreenView, b: &ScreenView) -> bool {
+pub fn touch(a: &ScreenView, b: &ScreenView) -> bool {
     let (ax, ay, bx, by) = (i64::from(a.x), i64::from(a.y), i64::from(b.x), i64::from(b.y));
     let (aw, ah, bw, bh) = (i64::from(a.w), i64::from(a.h), i64::from(b.w), i64::from(b.h));
     (ax + aw == bx || bx + bw == ax) && ay.max(by) < (ay + ah).min(by + bh)

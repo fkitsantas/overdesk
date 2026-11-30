@@ -188,8 +188,12 @@ pub struct Engine {
     /// When the user last pressed a key or button, or took focus back; `None` before any.
     last_local_ms: Option<u64>,
     /// How long after local activity a peer's `Focus` is refused now; starts at
-    /// [`REFOCUS_COOLDOWN_MS`] and doubles with each takeover by the peer within [`REFOCUS_CALM_MS`].
+    /// [`REFOCUS_COOLDOWN_MS`] and doubles each time the peer grabs focus again within
+    /// [`REFOCUS_CALM_MS`] after this device took control back. Stale once the calm period
+    /// has passed: read it through [`Engine::refocus_cooldown`].
     refocus_cooldown_ms: u64,
+    /// The last time this device was driven ended by its own user taking control back.
+    retaken: bool,
     /// `now_ms` of the last time this device accepted the peer's `Focus`; `None` before any.
     last_grab_ms: Option<u64>,
     /// Local motion (|dx| + |dy|, summed) since this device was last driven; slow drifts count.
@@ -227,6 +231,7 @@ impl Engine {
             mode_since_ms: 0,
             last_local_ms: None,
             refocus_cooldown_ms: REFOCUS_COOLDOWN_MS,
+            retaken: false,
             last_grab_ms: None,
             moved: 0,
         })
@@ -374,29 +379,40 @@ impl Engine {
         }
     }
 
-    /// The peer hands focus to this device: taken, unless the user pressed something just now.
-    fn accept_focus(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
+    /// The refocus cooldown in force at `now_ms`: the base one when the last grab is past the calm period.
+    fn refocus_cooldown(&self, now_ms: u64) -> u64 {
+        match self.last_grab_ms {
+            Some(t) if now_ms.saturating_sub(t) < REFOCUS_CALM_MS => self.refocus_cooldown_ms,
+            _ => REFOCUS_COOLDOWN_MS,
+        }
+    }
+
+    /// The peer hands focus to this device: taken (true), unless the user is at the mouse or
+    /// pressed something just now (false, and the peer is told).
+    fn accept_focus(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) -> bool {
+        let cooldown = self.refocus_cooldown(now_ms);
         // Saturating: a clock that steps backwards must not underflow.
-        let cooling = self
-            .last_local_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < self.refocus_cooldown_ms);
+        let cooling =
+            !self.local_buttons.is_empty() || self.last_local_ms.is_some_and(|t| now_ms.saturating_sub(t) < cooldown);
         if cooling {
             // Say so, or the sender stays Driving and swallows its user's input.
             let (x, y) = self.switcher.local();
             self.send_focus(self.me, x, y, out);
-        } else {
-            // A peer that keeps re-taking focus meets a longer cooldown each time.
-            let repeat = self
-                .last_grab_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_CALM_MS);
-            self.refocus_cooldown_ms = if repeat {
-                self.refocus_cooldown_ms.saturating_mul(2).min(REFOCUS_COOLDOWN_MAX_MS)
-            } else {
-                REFOCUS_COOLDOWN_MS
-            };
-            self.last_grab_ms = Some(now_ms);
-            self.enter_driven(x, y, seq, now_ms, out);
+            return false;
         }
+        // A peer that keeps grabbing focus back from a user who retook it meets a longer cooldown.
+        let repeat = self
+            .last_grab_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_CALM_MS);
+        self.refocus_cooldown_ms = if self.retaken && repeat {
+            cooldown.saturating_mul(2).min(REFOCUS_COOLDOWN_MAX_MS)
+        } else {
+            cooldown
+        };
+        self.retaken = false;
+        self.last_grab_ms = Some(now_ms);
+        self.enter_driven(x, y, seq, now_ms, out);
+        true
     }
 
     /// Becomes [`Mode::Local`] and has the platform release everything it injected.
@@ -406,14 +422,12 @@ impl Engine {
     }
 
     /// Ends driving the peer: releases what we hold there and returns local input to local apps.
-    /// The cursor is on this screen again (the peer may have taken focus without a local
-    /// switch, leaving the dead-reckoned position in its coordinates): put at mid-screen,
-    /// returned.
-    fn leave_driving(&mut self, out: &mut Vec<Action>) -> (i32, i32) {
+    /// The caller puts the cursor back on this screen: the dead-reckoned position may still be
+    /// in the peer's coordinates, and the real cursor is where it was when driving began.
+    fn leave_driving(&mut self, out: &mut Vec<Action>) {
         self.release_sent(out);
         out.push(Action::Swallow(false));
         self.mode = Mode::Local;
-        self.center_snap()
     }
 
     /// Handles `event` in [`Mode::Driving`]: forwards local input to the peer and takes focus
@@ -431,8 +445,11 @@ impl Engine {
             // The peer became the source: our hand left the mouse.
             Event::Peer(Control::Focus { peer: focus, x, y, seq }) => {
                 self.leave_driving(out);
-                if focus == self.me {
-                    self.accept_focus(x, y, seq, now_ms, out);
+                // Mid-screen: the real cursor is still on the exit edge, where pushing on would
+                // cross again. An accepted focus places it at the entry point instead.
+                let (cx, cy) = self.center_snap();
+                if focus != self.me || !self.accept_focus(x, y, seq, now_ms, out) {
+                    out.push(Action::InjectMove { x: cx, y: cy });
                 }
             }
             _ => {}
@@ -486,7 +503,8 @@ impl Engine {
     fn driving_escape(&mut self, out: &mut Vec<Action>) {
         // Mid-screen, not wherever the hidden cursor drifted: next to the edge a
         // small push would cross straight back.
-        let (x, y) = self.leave_driving(out);
+        self.leave_driving(out);
+        let (x, y) = self.center_snap();
         out.push(Action::InjectMove { x, y });
         self.send_focus(self.me, x, y, out);
     }
@@ -507,6 +525,7 @@ impl Engine {
         // Local input wins: release everything injected and tell the peer focus is here.
         let takeover = |me: &mut Self, x: i32, y: i32, out: &mut Vec<Action>| {
             me.last_local_ms = Some(now_ms);
+            me.retaken = true;
             me.switcher.set_mine(x, y);
             me.go_local(out);
             me.send_focus(me.me, x, y, out);

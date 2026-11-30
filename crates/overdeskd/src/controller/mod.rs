@@ -22,6 +22,7 @@ use overdesk_net::sync::Relock;
 use overdesk_net::transport::{CloseReason, Link, Node};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -40,8 +41,12 @@ pub use model::{
 };
 pub use nearby::{apply, auto_target, nearby_list, paired_list};
 
-/// How often the controller looks for a paired device to reconnect to.
+/// How often a polling controller (Overdesk Pro's) looks for a paired device to reconnect to. The
+/// open controller does not poll: it looks when something changes and when a backoff ends.
 pub const AUTO_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How many inbound links that passed setup may wait for the controller to claim them.
+const CLAIMS_QUEUED: usize = 8;
 
 /// Starts the controller. Returns its command sender and live state.
 pub async fn spawn<P: Platform + Clone + Sync>(
@@ -108,7 +113,8 @@ pub async fn spawn<P: Platform + Clone + Sync>(
                     continue;
                 }
                 if let Change::Lost(id) = &change {
-                    // Gone from the network: a later reappearance is a fresh start.
+                    // Gone from the network: a later reappearance is a fresh start. Anyone on the LAN
+                    // can forge the goodbye, which at worst reconnects a paired device that left.
                     shared.left.relock().remove(id);
                 }
                 shared.hear(change);
@@ -238,9 +244,6 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 // Only the code the user saw: a click on an old prompt is ignored.
                 shared.window.answer(Some(code), matches);
             }
-            // An inbound device is pairing now, and its confirmation checks that the window is open:
-            // closing it here would refuse a pairing the user can already see.
-            Command::AllowPairing(false) if self.busy() && self.aimed.is_none() => {}
             Command::AllowPairing(open) => {
                 let until = open.then(|| tokio::time::Instant::now() + PAIRING_WINDOW);
                 shared.set_pairing(until);
@@ -289,10 +292,10 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         let generation = self.shared.begin(Phase::Connecting {
             host: link.remote_address().ip().to_string(),
         });
-        let task_shared = self.shared.clone();
+        let (task_shared, trust) = (self.shared.clone(), self.shared.book.generation());
         // The listener's side is decided by the dialer's Desk.
         self.active = Some(AbortOnDrop(spawn_session(&self.shared, generation, async move {
-            Dial::new(task_shared, generation, None)
+            Dial::new(task_shared, generation, trust, None)
                 .run(Ok(link), Side::Right, Direction::Inbound, None)
                 .await;
         })));
@@ -315,23 +318,35 @@ async fn control<P: Platform + Clone + Sync>(
         aimed: None,
         pairing_timer: None,
     };
-    // Inbound links that passed setup and the pin or pairing-window check, awaiting a claim.
-    let (claims_tx, mut claims) = mpsc::unbounded_channel::<Link>();
-    let mut tick = tokio::time::interval(AUTO_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The redial tick runs only while not connected: a connected device has nothing to redial, so
-    // it sleeps through a whole session instead of waking every two seconds. Any state change
-    // wakes the loop to re-read the phase, which re-arms the tick the moment the session ends
-    // (the missed ticks are delayed, not burst, so it fires once at once).
+    // Inbound links that passed setup and the pin or pairing-window check, awaiting a claim. Bounded:
+    // a stranger flooding the port must not queue links without limit.
+    let (claims_tx, mut claims) = mpsc::channel::<Link>(CLAIMS_QUEUED);
+    // Nothing polls: the loop looks for a device to redial each time it wakes (a state change, which
+    // covers every announcement, session end and command; a network change) and sleeps until the
+    // next backoff ends. With nobody paired in view it does not wake at all.
     let mut phase = ctl.shared.state.subscribe();
     loop {
         let connected = matches!(phase.borrow_and_update().phase, Phase::Connected { .. });
         if connected {
             // As `auto_dial` used to find out at a tick: the user wants these two together.
             ctl.suppressed = false;
+        } else {
+            ctl.auto_dial(my_id);
         }
+        let retry_at = (!connected)
+            .then(|| {
+                let now = Instant::now();
+                ctl.shared
+                    .retry_after
+                    .relock()
+                    .values()
+                    .filter(|t| **t > now)
+                    .min()
+                    .copied()
+            })
+            .flatten();
         tokio::select! {
-            _ = tick.tick(), if !connected => ctl.auto_dial(my_id),
+            () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {}
             Ok(()) = phase.changed() => {}
             () = ctl.shared.network.notified() => ctl.network_changed(my_id),
             cmd = commands.recv() => match cmd {
@@ -360,7 +375,9 @@ async fn control<P: Platform + Clone + Sync>(
                         link.close(CloseReason::NotPaired);
                         return;
                     }
-                    let _ = claims.send(link);
+                    if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
+                        link.close(CloseReason::Busy);
+                    }
                 });
             }
             Some(link) = claims.recv() => ctl.claim(link),
@@ -453,10 +470,12 @@ fn dial<P: Platform + Clone + Sync>(
     let generation = shared.begin(Phase::Connecting {
         host: address.ip().to_string(),
     });
+    // Before connecting: a Forget during the connect must make this attempt stale.
+    let trust = shared.book.generation();
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
         let link = node.connect(address).await;
-        Dial::new(task_shared, generation, auto)
+        Dial::new(task_shared, generation, trust, auto)
             .run(link, side, Direction::Outbound, expect)
             .await;
     })
@@ -656,7 +675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_pairing_is_ignored_while_an_inbound_device_is_pairing_and_a_timer_is_kept_once() {
+    async fn closing_pairing_always_closes_even_while_an_inbound_device_stalls_and_one_timer_is_kept() {
         let (mut sup, _rx) = backing_off("pairing", Phase::Idle);
         sup.command(Command::AllowPairing(true)).await;
         assert!(sup.shared.window.allowed());
@@ -665,14 +684,10 @@ mod tests {
         sup.aimed = None;
         sup.command(Command::AllowPairing(false)).await;
         assert!(
-            sup.shared.window.allowed(),
-            "the pairing on screen may still be confirmed"
+            !sup.shared.window.allowed(),
+            "a stranger stalling at the prompt cannot keep the window open"
         );
-        assert!(sup.shared.state.borrow().pairing_open);
-        // Once nothing is pairing, closing works and drops the timer.
-        sup.active = None;
-        sup.command(Command::AllowPairing(false)).await;
-        assert!(!sup.shared.window.allowed());
+        assert!(!sup.shared.state.borrow().pairing_open);
         assert!(sup.pairing_timer.is_none());
         // Opening twice leaves one timer, and the first is aborted.
         sup.command(Command::AllowPairing(true)).await;
@@ -745,7 +760,12 @@ mod tests {
             peer: OTHER,
             restore: Phase::Idle,
         });
-        let dial = Dial::new(shared.clone(), shared.begin(Phase::Idle), auto);
+        let dial = Dial::new(
+            shared.clone(),
+            shared.begin(Phase::Idle),
+            shared.book.generation(),
+            auto,
+        );
         dial.run(
             Err(NetError::Io("down".into())),
             Side::Right,

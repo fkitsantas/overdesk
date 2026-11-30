@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 pub use overdesk_proto::Rect;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
@@ -766,11 +767,29 @@ pub fn with_ctrl<S>(s: &mut S, ctrl_held: bool, key: fn(&mut S, u32, bool) -> bo
 pub(crate) struct EscapeChord {
     /// Overdesk codes of every key currently held down, as seen by this detector.
     held: BTreeSet<u32>,
+    /// When the last edge arrived: a long silence means the machine slept or the session
+    /// switched, and the releases that went unseen would leave `held` stale.
+    last: Option<Instant>,
 }
+
+/// Silence after which [`EscapeChord`] forgets the keys it thinks are held.
+const CHORD_STALE_AFTER: Duration = Duration::from_secs(300);
 
 impl EscapeChord {
     /// Feeds one key edge; returns `true` on the press that completes the chord.
     pub fn key(&mut self, code: u32, pressed: bool) -> bool {
+        self.key_at(code, pressed, Instant::now())
+    }
+
+    /// [`EscapeChord::key`] with the time of the edge given.
+    fn key_at(&mut self, code: u32, pressed: bool, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) > CHORD_STALE_AFTER)
+        {
+            self.held.clear();
+        }
+        self.last = Some(now);
         /// HID keyboard-page usage of the Escape key.
         const ESC: u32 = 0x29;
         if !pressed {
@@ -1148,6 +1167,24 @@ mod tests {
         assert!(!c.key(ESC, true), "key repeat must not re-fire");
         assert!(!c.key(ESC, false));
         assert!(c.key(ESC, true), "a fresh press fires again");
+    }
+
+    #[test]
+    fn keys_held_across_a_long_silence_are_forgotten() {
+        let (mut c, t0) = (EscapeChord::default(), Instant::now());
+        for k in [L_CTRL, L_ALT, R_GUI] {
+            c.key_at(k, true, t0);
+        }
+        let later = t0 + CHORD_STALE_AFTER + Duration::from_secs(1);
+        assert!(
+            !c.key_at(ESC, true, later),
+            "the releases may have been missed in sleep"
+        );
+        c.key_at(ESC, false, later);
+        for k in [L_CTRL, L_ALT, R_GUI] {
+            c.key_at(k, true, later);
+        }
+        assert!(c.key_at(ESC, true, later));
     }
 
     #[test]

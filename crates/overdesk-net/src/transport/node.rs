@@ -36,7 +36,8 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer that has not completed the QUIC and TLS handshake after this is dropped, well before
 /// [`SETUP_TIMEOUT`]: stalled handshakes hold shared slots ([`MAX_HANDSHAKES`]) and a host with a
 /// few addresses could otherwise keep paired peers out for the whole setup time.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
+#[doc(hidden)]
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// quinn's bound on incoming connections it has received but we have not yet accepted
 /// or refused. It does not bound handshakes in flight once accepted; see
 /// [`MAX_HANDSHAKES`].
@@ -240,6 +241,99 @@ pub fn endpoint_configs(
     Ok((server, client))
 }
 
+/// A QUIC endpoint on `socket` that accepts and dials with `identity` (see [`endpoint_configs`]).
+///
+/// Not part of the stable API: with the functions below it is what an endpoint of another address
+/// family (Overdesk Pro's) shares with [`Node`]; the socket, and so the family, is the caller's.
+///
+/// # Errors
+///
+/// [`NetError::Tls`] if the TLS configuration cannot be built, [`NetError::Io`] if quinn cannot use the socket.
+#[doc(hidden)]
+pub fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> Result<Endpoint, NetError> {
+    let (server, client) = endpoint_configs(identity, transfers)?;
+    let mut endpoint =
+        Endpoint::new(EndpointConfig::default(), Some(server), socket, Arc::new(TokioRuntime)).map_err(io)?;
+    endpoint.set_default_client_config(client);
+    Ok(endpoint)
+}
+
+/// Closes `endpoint` as [`Node::close`] does.
+#[doc(hidden)]
+pub fn close_endpoint(endpoint: &Endpoint) {
+    endpoint.close(CLOSE_SHUTDOWN.into(), b"shutting down");
+}
+
+/// Dials `addr` and opens the control stream, bounded by `setup_timeout`: [`Node::connect`] on any endpoint.
+///
+/// # Errors
+///
+/// As [`Node::connect`].
+#[doc(hidden)]
+pub async fn connect_on(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    local: Fingerprint,
+    transfers: bool,
+    setup_timeout: Duration,
+) -> Result<Link, NetError> {
+    let setup = async {
+        let conn = endpoint.connect(addr, SERVER_NAME).map_err(io)?.await.map_err(closed)?;
+        Link::from_connection(conn, local, Role::Dialer, transfers).await
+    };
+    // A peer that stalls at any step must not hang the caller; dropping closes the connection.
+    tokio::time::timeout(setup_timeout, setup)
+        .await
+        .map_err(|_| closed("setup timed out"))?
+}
+
+/// The next incoming connection of `endpoint` whose source address is validated (QUIC Retry, so
+/// spoofed floods cost a stateless packet, not a handshake) and that `admit` takes: the caller's
+/// admission policy, whose slot comes back with it. Refused otherwise. `None` once the endpoint is closed.
+#[doc(hidden)]
+pub async fn accept_admitted<S>(
+    endpoint: &Endpoint,
+    mut admit: impl FnMut(&quinn::Incoming) -> Option<S>,
+) -> Option<(quinn::Incoming, S)> {
+    loop {
+        let incoming = endpoint.accept().await?;
+        if !incoming.remote_address_validated() && incoming.may_retry() {
+            let _ = incoming.retry();
+            continue;
+        }
+        // The address is validated now, so charging it to a per-source cap is meaningful.
+        match admit(&incoming) {
+            Some(slot) => return Some((incoming, slot)),
+            None => incoming.refuse(),
+        }
+    }
+}
+
+/// Finishes an admitted connection as a listener: the handshake within `handshake_timeout` and the
+/// whole setup within `setup_timeout`. Dropping it drops the connection, which closes it.
+///
+/// # Errors
+///
+/// [`NetError::Closed`] if either limit passes or the handshake or stream setup fails.
+#[doc(hidden)]
+pub async fn setup_incoming(
+    incoming: quinn::Incoming,
+    local: Fingerprint,
+    transfers: bool,
+    setup_timeout: Duration,
+    handshake_timeout: Duration,
+) -> Result<Link, NetError> {
+    tokio::time::timeout(setup_timeout, async {
+        let conn = tokio::time::timeout(handshake_timeout, incoming)
+            .await
+            .map_err(|_| closed("handshake timed out"))?
+            .map_err(closed)?;
+        Link::from_connection(conn, local, Role::Listener, transfers).await
+    })
+    .await
+    .map_err(|_| closed("setup timed out"))?
+}
+
 impl Node {
     /// Binds a UDP socket at `addr` (IPv4) and configures it to accept and dial with
     /// `identity`. Only TLS 1.3 is offered, client certificates are mandatory, and only
@@ -262,15 +356,7 @@ impl Node {
     ///
     /// Same as [`Node::bind`].
     pub fn bind_with_transfers(identity: &Identity, addr: SocketAddrV4, transfers: bool) -> Result<Self, NetError> {
-        let (server, client) = endpoint_configs(identity, transfers)?;
-        let mut endpoint = Endpoint::new(
-            EndpointConfig::default(),
-            Some(server),
-            UdpSocket::bind(addr).map_err(io)?,
-            Arc::new(TokioRuntime),
-        )
-        .map_err(io)?;
-        endpoint.set_default_client_config(client);
+        let endpoint = endpoint_on(identity, UdpSocket::bind(addr).map_err(io)?, transfers)?;
         Ok(Self {
             endpoint,
             ip: *addr.ip(),
@@ -299,7 +385,7 @@ impl Node {
     /// Closes the endpoint: every link ends and [`Node::accept`] returns `None`. Call it on
     /// shutdown so peers see an immediate close, not an idle timeout.
     pub fn close(&self) {
-        self.endpoint.close(CLOSE_SHUTDOWN.into(), b"shutting down");
+        close_endpoint(&self.endpoint);
     }
 
     /// Dials `addr` and opens the control stream.
@@ -313,19 +399,14 @@ impl Node {
     /// handshake or stream setup fails, and [`NetError::Tls`] if the peer presented no
     /// usable certificate.
     pub async fn connect(&self, addr: SocketAddrV4) -> Result<Link, NetError> {
-        let setup = async {
-            let conn = self
-                .endpoint
-                .connect(addr.into(), SERVER_NAME)
-                .map_err(io)?
-                .await
-                .map_err(closed)?;
-            Link::from_connection(conn, self.local, Role::Dialer, self.transfers).await
-        };
-        // A peer that stalls at any step must not hang the caller; dropping closes the connection.
-        tokio::time::timeout(self.setup_timeout, setup)
-            .await
-            .map_err(|_| closed("setup timed out"))?
+        connect_on(
+            &self.endpoint,
+            addr.into(),
+            self.local,
+            self.transfers,
+            self.setup_timeout,
+        )
+        .await
     }
 
     /// [`Node::accept_with`] for a node that pins nobody: every link counts as unpaired.
@@ -346,38 +427,20 @@ impl Node {
         &self,
         pinned: P,
     ) -> Option<impl Future<Output = Result<Link, NetError>> + use<P>> {
-        let (incoming, slot, ip) = loop {
-            let incoming = self.endpoint.accept().await?;
-            // Make unvalidated sources prove their address first (QUIC Retry), so spoofed
-            // floods cost us a stateless packet instead of a handshake.
-            if !incoming.remote_address_validated() && incoming.may_retry() {
-                let _ = incoming.retry();
-                continue;
-            }
-            // The address is validated now, so charging it to a per-IP cap is meaningful.
+        let (incoming, (slot, ip)) = accept_admitted(&self.endpoint, |incoming| {
             let SocketAddr::V4(from) = incoming.remote_address() else {
-                incoming.refuse();
-                continue;
+                return None;
             };
-            let Some(slot) = self.admission.enter(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP) else {
-                incoming.refuse();
-                continue;
-            };
-            break (incoming, slot, *from.ip());
-        };
+            let slot = self
+                .admission
+                .enter(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)?;
+            Some((slot, *from.ip()))
+        })
+        .await?;
         let (local, transfers, unpaired) = (self.local, self.transfers, self.unpaired.clone());
         let (setup_timeout, handshake_timeout) = (self.setup_timeout, self.handshake_timeout);
         Some(async move {
-            // Dropping the timed-out setup drops the connection, which closes it.
-            let link = tokio::time::timeout(setup_timeout, async {
-                let conn = tokio::time::timeout(handshake_timeout, incoming)
-                    .await
-                    .map_err(|_| closed("handshake timed out"))?
-                    .map_err(closed)?;
-                Link::from_connection(conn, local, Role::Listener, transfers).await
-            })
-            .await
-            .map_err(|_| closed("setup timed out"))??;
+            let link = setup_incoming(incoming, local, transfers, setup_timeout, handshake_timeout).await?;
             drop(slot); // setup is over; only unpinned peers stay charged, to the unpaired caps
             if pinned(&link.peer_fingerprint()) {
                 return Ok(link);

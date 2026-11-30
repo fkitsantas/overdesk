@@ -66,6 +66,16 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
     }
 }
 
+/// Drops `id` from `found` if it is listed at `at`, the address a dial just found someone else
+/// at (a forged or stale announcement). Returns whether it was dropped. Another address the
+/// device announces since is left alone.
+pub(super) fn drop_at(found: &mut BTreeMap<PeerId, Nearby>, id: PeerId, at: std::net::SocketAddr) -> bool {
+    found
+        .get(&id)
+        .is_some_and(|n| std::net::SocketAddr::V4(n.address) == at)
+        && found.remove(&id).is_some()
+}
+
 /// Like [`apply`], but a device that is not paired is ignored once [`MAX_UNPAIRED_NEARBY`]
 /// others are remembered, so announcements from a hostile network cannot grow the list without
 /// bound. Paired devices are always kept. Returns what [`apply`] does.
@@ -176,6 +186,20 @@ mod tests {
         assert_eq!(found[&id(3)].name, "renamed");
         apply_capped(&mut found, Change::Lost(id(3)), &pins);
         assert!(!found.contains_key(&id(3)));
+    }
+
+    #[test]
+    fn a_wrong_answer_drops_only_the_address_it_came_from() {
+        let mut found = BTreeMap::new();
+        found.insert(PeerId([3; 16]), seen(3, "x"));
+        let real = std::net::SocketAddr::from(seen(3, "x").address);
+        let other = std::net::SocketAddr::from(seen(4, "x").address);
+        assert!(
+            !drop_at(&mut found, PeerId([3; 16]), other),
+            "a different address stays"
+        );
+        assert!(drop_at(&mut found, PeerId([3; 16]), real));
+        assert!(found.is_empty());
     }
 
     #[test]

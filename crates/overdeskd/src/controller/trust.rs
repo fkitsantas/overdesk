@@ -24,31 +24,27 @@ use tokio::time::Instant;
 
 use super::model::Phase;
 
-/// Failed inbound pairings before further attempts are refused for a while.
-const FREE_PAIRING_FAILURES: u32 = 3;
-
 /// Declined pairing codes allowed before each further one delays the next pairing.
 const FREE_DECLINES: u32 = 5;
 
-/// How long inbound pairing is refused after `failures` consecutive failures:
-/// nothing for the first few, then 10 s, 30 s and a 60 s cap.
-fn pairing_backoff(failures: u32) -> Duration {
-    Duration::from_secs(match failures {
-        0..FREE_PAIRING_FAILURES => 0,
-        FREE_PAIRING_FAILURES => 10,
-        4 => 30,
+/// How long inbound pairing is refused after `over` declines past [`FREE_DECLINES`]:
+/// 10 s, then 30 s, then a 60 s cap.
+fn pairing_backoff(over: u32) -> Duration {
+    Duration::from_secs(match over {
+        0 => 0,
+        1 => 10,
+        2 => 30,
         _ => 60,
     })
 }
 
-/// Consecutive broken inbound pairings and the time before which none is accepted.
-/// Global on purpose: an attacker can change address.
+/// Prompts declined (or abandoned) and the time before which no inbound pairing is accepted.
+/// Global on purpose: an attacker can change address. A broken exchange that never showed a code
+/// is not counted: it costs the user nothing, and any LAN host could use it to lock them out.
 #[derive(Default)]
 pub(super) struct Backoff {
-    /// Failures since the last successful pairing.
-    failures: u32,
-    /// Prompts declined since the last successful pairing: past [`FREE_DECLINES`] each counts as a
-    /// failure, so a stranger cannot keep putting codes in front of the user until one is accepted.
+    /// Prompts declined since the last successful pairing: past [`FREE_DECLINES`] each delays the
+    /// next pairing, so a stranger cannot keep putting codes in front of the user until one is accepted.
     declined: u32,
     /// Inbound pairing is refused until then.
     until: Option<Instant>,
@@ -60,10 +56,11 @@ impl Backoff {
         self.until.is_some_and(|t| now < t)
     }
 
-    /// Counts a failed attempt and starts the delay it has earned.
-    pub(super) fn fail(&mut self, now: Instant) {
-        self.failures = self.failures.saturating_add(1);
-        self.until = Some(now + pairing_backoff(self.failures));
+    /// Counts a declined prompt and starts the delay it has earned.
+    pub(super) fn decline(&mut self, now: Instant) {
+        self.declined = self.declined.saturating_add(1);
+        let over = self.declined.saturating_sub(FREE_DECLINES);
+        self.until = Some(now + pairing_backoff(over));
     }
 }
 
@@ -134,22 +131,11 @@ impl PinBook {
         }
     }
 
-    /// Pins `fp`.
+    /// Pins `fp` on a blocking thread, since it rewrites the file and syncs it.
     ///
     /// # Errors
     ///
-    /// [`NetError`] if the pins cannot be read or saved.
-    pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
-        let pinned = self.store.pin(fp);
-        self.cache.relock().valid = false;
-        pinned
-    }
-
-    /// [`pin`](Self::pin) on a blocking thread, for async callers: it rewrites the file and syncs it.
-    ///
-    /// # Errors
-    ///
-    /// As [`pin`](Self::pin), or [`NetError::Io`] if the blocking thread failed.
+    /// [`NetError`] if the pins cannot be read or saved, or the blocking thread failed.
     pub async fn pin_blocking(&self, fp: Fingerprint) -> Result<(), NetError> {
         let store = self.store.clone();
         let pinned = tokio::task::spawn_blocking(move || store.pin(fp))
@@ -296,23 +282,15 @@ impl PairingWindow {
         }
     }
 
-    /// Records how an inbound pairing ended: a success clears the backoff, a broken pairing protocol
-    /// extends it, and so does every failure after a code was `prompted` past the first
-    /// [`FREE_DECLINES`], whether it was declined or the link was dropped. A failure before any code was
-    /// shown costs the user nothing and a real device can hit it too, so it leaves the backoff alone.
+    /// Records how an inbound pairing ended: a success clears the backoff, and every failure after
+    /// a code was `prompted` counts past the first five, whether it was declined or
+    /// the link was dropped. A failure before any code was shown costs the user nothing and a real
+    /// device can hit it too, so it leaves the backoff alone.
     pub fn record(&self, result: &Result<Fingerprint, SessionError>, prompted: bool) {
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
-            Err(SessionError::Pairing(_)) => b.fail(Instant::now()),
-            Err(_) if prompted => {
-                b.declined = b.declined.saturating_add(1);
-                if b.declined > FREE_DECLINES {
-                    // The free declines were the grace: from here each one waits.
-                    b.failures = b.failures.max(FREE_PAIRING_FAILURES - 1);
-                    b.fail(Instant::now());
-                }
-            }
+            Err(_) if prompted => b.decline(Instant::now()),
             Err(_) => {}
         }
     }
@@ -441,21 +419,21 @@ mod tests {
     #[test]
     fn backoff_grows_and_caps() {
         let secs = |n| pairing_backoff(n).as_secs();
-        assert_eq!([0, 1, 2, 3, 4, 5, 99].map(secs), [0, 0, 0, 10, 30, 60, 60]);
+        assert_eq!([0, 1, 2, 3, 99].map(secs), [0, 10, 30, 60, 60]);
     }
 
     #[test]
     fn backoff_blocks_only_until_its_deadline() {
         let t0 = Instant::now();
         let mut b = Backoff::default();
-        for _ in 0..2 {
-            b.fail(t0);
+        for _ in 0..FREE_DECLINES {
+            b.decline(t0);
         }
-        assert!(!b.blocked(t0), "the first failures are free");
-        b.fail(t0);
+        assert!(!b.blocked(t0), "the first declines are free");
+        b.decline(t0);
         assert!(b.blocked(t0 + Duration::from_secs(9)));
         assert!(!b.blocked(t0 + Duration::from_secs(10)));
-        b.fail(t0);
+        b.decline(t0);
         assert!(b.blocked(t0 + Duration::from_secs(29)));
     }
 
@@ -477,8 +455,8 @@ mod tests {
         let (book, dir) = book("pins");
         assert!(book.load().0.is_empty());
         let before = book.generation();
-        book.pin(fp(1)).unwrap();
-        book.pin(fp(2)).unwrap();
+        book.store.pin(fp(1)).unwrap();
+        book.store.pin(fp(2)).unwrap();
         assert_eq!(book.load(), (BTreeSet::from([fp(1), fp(2)]), None));
         assert!(book.still_trusted(before, &fp(1)));
         assert!(!book.still_trusted(before, &fp(3)));
@@ -499,7 +477,7 @@ mod tests {
     #[test]
     fn unreadable_pins_are_reported_once_and_trust_nobody() {
         let (book, dir) = book("bad");
-        book.pin(fp(1)).unwrap();
+        book.store.pin(fp(1)).unwrap();
         assert!(book.load().1.is_none());
         // A file that cannot be read at all (a malformed line is only skipped, by the store).
         std::fs::remove_file(dir.join("pins.txt")).unwrap();
@@ -539,16 +517,16 @@ mod tests {
         assert!(w.allowed() && w.closes_at(deadline));
         w.set(Some(deadline + Duration::from_secs(1)));
         assert!(!w.closes_at(deadline), "re-armed");
-        for _ in 0..3 {
+        for _ in 0..10 {
             w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
         }
-        assert!(!w.allowed(), "three broken pairings stall it");
+        assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
         assert!(!w.allowed());
     }
 
     #[test]
-    fn broken_protocols_and_repeated_declines_count_against_the_next_pairing() {
+    fn repeated_declines_count_against_the_next_pairing() {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..10 {
@@ -570,22 +548,16 @@ mod tests {
             !w.allowed(),
             "a stranger cannot keep showing codes until one is accepted, even by hanging up"
         );
-        let w = PairingWindow::default();
-        w.set(Some(Instant::now() + Duration::from_secs(60)));
-        w.record(&Err(SessionError::Pairing(PairError::Unexpected)), false);
-        w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
-        w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
-        assert!(!w.allowed());
     }
 
     #[test]
     fn a_pin_after_an_unpin_is_seen_even_when_the_file_stamp_repeats() {
         let (book, dir) = book("stamp");
-        book.pin(fp(1)).unwrap();
+        book.store.pin(fp(1)).unwrap();
         assert_eq!(book.load().0, BTreeSet::from([fp(1)]));
         let stamp = book.cache.relock().stamp.unwrap();
         book.unpin_peer(peer_id(&fp(1)), drop);
-        book.pin(fp(2)).unwrap();
+        book.store.pin(fp(2)).unwrap();
         // The same modified time and length as when it was cached: a coarse clock can do this.
         std::fs::File::options()
             .write(true)
