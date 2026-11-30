@@ -472,6 +472,61 @@ fn a_peer_cannot_refocus_right_after_a_local_press_or_takeover() {
 }
 
 #[test]
+fn local_mouse_movement_blocks_a_refocus_inside_the_cooldown() {
+    let mut e = engine(PC);
+    // Plain motion in Local mode (inside the screen, no edge push) is local activity.
+    e.handle(mv(1, 0, 100, 100), 5000);
+    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), 5000 + REFOCUS_COOLDOWN_MS - 1)).is_some());
+    assert_eq!(e.mode(), Mode::Local);
+}
+
+#[test]
+fn a_peer_that_keeps_retaking_focus_meets_a_longer_cooldown() {
+    let mut e = engine(PC);
+    let mut now = 10_000;
+    let mut seq = 0;
+    // Each round: the user takes focus back by motion, then the peer re-takes it after a pause.
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        seq += 1;
+        // Find the shortest pause after which the peer succeeds.
+        let mut pause = 0;
+        loop {
+            e.handle(mv(9, 0, 5, 5), now);
+            if e.mode() == Mode::Driven {
+                unreachable!("takeover by motion must leave Driven");
+            }
+            let out = e.handle(focus(PC, 0, 450, seq), now + pause);
+            if e.mode() == Mode::Driven {
+                let _ = out;
+                break;
+            }
+            pause += 250;
+        }
+        waits.push(pause);
+        now += pause + 1000;
+    }
+    assert_eq!(waits[0], REFOCUS_COOLDOWN_MS);
+    assert!(waits.windows(2).all(|w| w[1] >= w[0]), "{waits:?}");
+    assert!(waits[3] >= 4 * REFOCUS_COOLDOWN_MS, "{waits:?}");
+    assert!(*waits.last().unwrap() <= REFOCUS_COOLDOWN_MAX_MS, "{waits:?}");
+}
+
+#[test]
+fn the_cooldown_resets_after_a_calm_minute() {
+    let mut e = engine(PC);
+    for i in 0..4u32 {
+        e.handle(mv(9, 0, 5, 5), 10_000 + u64::from(i) * 100_000);
+        e.handle(focus(PC, 0, 450, i), 10_000 + u64::from(i) * 100_000 + 40_000);
+        assert_eq!(e.mode(), Mode::Driven);
+    }
+    e.handle(mv(9, 0, 5, 5), 500_000);
+    assert_eq!(e.mode(), Mode::Local);
+    e.handle(focus(PC, 0, 450, 9), 500_000 + REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven, "calm resets to the base cooldown");
+}
+
+#[test]
 fn a_refused_crossing_returns_the_sender_to_local() {
     let mut mac = driving();
     let mut pc = engine(PC);
@@ -495,8 +550,8 @@ fn a_refused_crossing_returns_the_sender_to_local() {
 #[test]
 fn normal_edge_handover_still_works_without_local_presses() {
     let mut e = engine(PC);
-    e.handle(mv(1, 1, 5, 5), 0); // motion alone is not a press
-    e.handle(focus(PC, 0, 450, 1), 10);
+    e.handle(mv(1, 1, 5, 5), 0); // motion is local activity, but only inside the cooldown
+    e.handle(focus(PC, 0, 450, 1), REFOCUS_COOLDOWN_MS);
     assert_eq!(e.mode(), Mode::Driven);
 }
 

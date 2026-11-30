@@ -3,6 +3,8 @@
 //! Linux evdev code plus 8 on every modern server, so the table is keyed by evdev code:
 //! layout-independent, like the scan codes of the Windows adapter.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use overdesk_proto::PAGE_CONSUMER;
 
 /// X11 keycodes are evdev codes shifted up by 8 (the core protocol reserves 0..=7).
@@ -98,6 +100,8 @@ const KEYS: &[(u16, u32)] = &[
     (88, 0x45),                  // F12
     (89, 0x87),                  // JIS ro
     (90, 0x88),                  // JIS kana
+    (92, 0x8A),                  // JIS henkan
+    (94, 0x8B),                  // JIS muhenkan
     (96, 0x58),                  // Keypad Enter
     (97, 0xE4),                  // Right Ctrl
     (98, 0x54),                  // Keypad /
@@ -119,6 +123,8 @@ const KEYS: &[(u16, u32)] = &[
     (117, 0x67),                 // Keypad =
     (119, 0x48),                 // Pause
     (121, 0x85),                 // Keypad comma
+    (122, 0x90),                 // Hangul (LANG1)
+    (123, 0x91),                 // Hanja (LANG2)
     (124, 0x89),                 // JIS yen
     (125, 0xE3),                 // Left Super
     (126, 0xE7),                 // Right Super
@@ -140,6 +146,93 @@ const KEYS: &[(u16, u32)] = &[
     (193, 0x72),                 // F23
     (194, 0x73),                 // F24
 ];
+
+/// Keycodes up to this are scancode + 8 in both the evdev and the xfree86 keycode sets; the
+/// xfree86 set moves the navigation, right-hand and extra keys above it.
+const XFREE86_SHARED_MAX: u32 = 96;
+
+/// `(keycode, overdesk code)` for the keys whose X keycode differs in the xfree86 set
+/// (xkeyboard-config `keycodes/xfree86`), which FreeBSD and OpenBSD Xorg use with the kbd and
+/// wskbd drivers. Everything above [`XFREE86_SHARED_MAX`] is looked up here only.
+const XFREE86_KEYS: &[(u8, u32)] = &[
+    (97, 0x4A),  // Home
+    (98, 0x52),  // Up
+    (99, 0x4B),  // Page Up
+    (100, 0x50), // Left
+    (102, 0x4F), // Right
+    (103, 0x4D), // End
+    (104, 0x51), // Down
+    (105, 0x4E), // Page Down
+    (106, 0x49), // Insert
+    (107, 0x4C), // Delete
+    (108, 0x58), // Keypad Enter
+    (109, 0xE4), // Right Ctrl
+    (110, 0x48), // Pause
+    (111, 0x46), // Print Screen
+    (112, 0x54), // Keypad /
+    (113, 0xE6), // Right Alt / AltGr
+    (115, 0xE3), // Left Super
+    (116, 0xE7), // Right Super
+    (117, 0x65), // Application (menu)
+    (118, 0x68), // F13
+    (119, 0x69), // F14
+    (120, 0x6A), // F15
+    (121, 0x6B), // F16
+    (122, 0x6C), // F17
+    (123, 0x85), // Keypad comma
+    (126, 0x67), // Keypad =
+    (129, 0x8A), // JIS henkan
+    (131, 0x8B), // JIS muhenkan
+    (133, 0x89), // JIS yen
+    (208, 0x88), // JIS kana
+    (209, 0x90), // Hangul (LANG1)
+    (210, 0x91), // Hanja (LANG2)
+    (211, 0x87), // JIS ro
+];
+
+/// Whether the X server numbers keys with the xfree86 keycode set; see [`set_xfree86_keycodes`].
+static XFREE86: AtomicBool = AtomicBool::new(false);
+
+/// Records which keycode set the X server uses, read once from its XKB keycodes name
+/// (`xfree86...` against `evdev...`). Only the X11 lookups follow it; the Wayland ones are
+/// always evdev.
+#[cfg_attr(not(free_unix), allow(dead_code))]
+pub(crate) fn set_xfree86_keycodes(on: bool) {
+    XFREE86.store(on, Ordering::Relaxed);
+}
+
+/// [`keycode_to_code`] for an X server, following the keycode set it uses.
+#[cfg_attr(not(free_unix), allow(dead_code))]
+pub(crate) fn x11_keycode_to_code(keycode: u32) -> Option<u32> {
+    xfree86_to_code(keycode, XFREE86.load(Ordering::Relaxed))
+}
+
+/// [`code_to_keycode`] for an X server, following the keycode set it uses.
+#[cfg_attr(not(free_unix), allow(dead_code))]
+pub(crate) fn x11_code_to_keycode(code: u32) -> Option<u8> {
+    code_to_xfree86(code, XFREE86.load(Ordering::Relaxed))
+}
+
+/// The keycode lookup for a keycode set.
+fn xfree86_to_code(keycode: u32, xfree86: bool) -> Option<u32> {
+    if !xfree86 || keycode <= XFREE86_SHARED_MAX {
+        return keycode_to_code(keycode);
+    }
+    XFREE86_KEYS.iter().find(|k| u32::from(k.0) == keycode).map(|k| k.1)
+}
+
+/// The inverse lookup for a keycode set. Keys with no xfree86 keycode (media keys) are
+/// reported as having none.
+fn code_to_xfree86(code: u32, xfree86: bool) -> Option<u8> {
+    if !xfree86 {
+        return code_to_keycode(code);
+    }
+    XFREE86_KEYS
+        .iter()
+        .find(|k| k.1 == code)
+        .map(|k| k.0)
+        .or_else(|| code_to_keycode(code).filter(|&k| u32::from(k) <= XFREE86_SHARED_MAX))
+}
 
 /// One-way, for injection only: keyboard-page media keys a Mac sends that have a
 /// consumer-page twin here (captured as consumer page).
@@ -179,6 +272,43 @@ mod tests {
     }
 
     #[test]
+    fn xfree86_table_is_bijective_and_leaves_the_shared_block_alone() {
+        let pairs: Vec<_> = XFREE86_KEYS.iter().map(|&(k, c)| (u32::from(k), c)).collect();
+        keymap_check::bijective(
+            &pairs,
+            |k| xfree86_to_code(k, true),
+            |c| code_to_xfree86(c, true).map(u32::from),
+        );
+        assert!(XFREE86_KEYS.iter().all(|k| u32::from(k.0) > XFREE86_SHARED_MAX));
+        assert_eq!(xfree86_to_code(38, true), Some(0x04), "A is shared");
+        assert_eq!(xfree86_to_code(96, true), Some(0x45), "F12 is shared");
+        assert_eq!(code_to_xfree86(0x04, true), Some(38));
+    }
+
+    #[test]
+    fn xfree86_navigation_differs_from_evdev() {
+        assert_eq!(xfree86_to_code(98, true), Some(0x52), "Up");
+        assert_eq!(
+            xfree86_to_code(98, false),
+            Some(0x88),
+            "the same keycode is JIS kana under evdev"
+        );
+        assert_eq!(
+            xfree86_to_code(114, true),
+            None,
+            "xfree86 Break is not mapped, not evdev Right"
+        );
+        assert_eq!(xfree86_to_code(114, false), Some(0x4F), "evdev Right");
+        assert_eq!(code_to_xfree86(0x4F, true), Some(102));
+        assert_eq!(code_to_xfree86(0x4F, false), Some(114));
+        assert_eq!(
+            code_to_xfree86(PAGE_CONSUMER | 0xE2, true),
+            None,
+            "no xfree86 media keycodes"
+        );
+    }
+
+    #[test]
     fn well_known_keycodes() {
         assert_eq!(keycode_to_code(9), Some(0x29)); // Escape
         assert_eq!(keycode_to_code(38), Some(0x04)); // A
@@ -192,6 +322,14 @@ mod tests {
     fn media_keys_use_consumer_page_with_mac_aliases() {
         assert_eq!(keycode_to_code(121), Some(PAGE_CONSUMER | 0xE2)); // mute
         assert_eq!(code_to_keycode(0x80), Some(123), "Mac keyboard-page volume up");
+    }
+
+    #[test]
+    fn jis_and_korean_keys_map() {
+        for (evdev, code) in [(92, 0x8A), (94, 0x8B), (122, 0x90), (123, 0x91)] {
+            assert_eq!(keycode_to_code(evdev + 8), Some(code));
+            assert_eq!(code_to_keycode(code), u8::try_from(evdev + 8).ok());
+        }
     }
 
     #[test]

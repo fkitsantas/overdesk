@@ -90,7 +90,7 @@ pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), Ne
 /// `name` as a peer's name is made safe to show (no control or invisible characters, bounded),
 /// without surrounding spaces.
 pub fn clean_name(name: &str) -> String {
-    sanitize_name(name).trim().to_owned()
+    sanitize_name(name)
 }
 
 /// Reads `names.txt` text: one `hex-id<TAB>name` per line; malformed lines are skipped.

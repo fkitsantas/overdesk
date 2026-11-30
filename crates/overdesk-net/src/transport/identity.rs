@@ -51,6 +51,35 @@ impl Identity {
         fingerprint(&self.cert)
     }
 
+    /// This device's certificate in DER form, as peers see it.
+    ///
+    /// Not part of the stable API: Overdesk Pro sends it with a signature to prove which device
+    /// is asking.
+    #[doc(hidden)]
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert
+    }
+
+    /// Signs `msg` with this device's key: ECDSA P-256 over SHA-256, as 64 bytes `r || s`.
+    ///
+    /// Not part of the stable API: Overdesk Pro uses it to prove it holds this device's key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Tls`] if the key is unusable.
+    #[doc(hidden)]
+    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, NetError> {
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.key, &rng)
+            .map_err(|_| tls("unusable device key"))?;
+        Ok(pair
+            .sign(&rng, msg)
+            .map_err(|_| tls("signing failed"))?
+            .as_ref()
+            .to_vec())
+    }
+
     /// `(certificate DER, PKCS#8 private key DER)` for persisting.
     pub(crate) fn to_der(&self) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
         (self.cert.to_vec(), self.key.clone())
@@ -206,5 +235,25 @@ mod tests {
         let id = Identity::generate().unwrap();
         let (cert, key) = id.to_der();
         assert_eq!(Identity::from_der(cert, key).fingerprint(), id.fingerprint());
+    }
+
+    #[test]
+    fn a_signature_verifies_with_this_devices_key_and_only_for_its_message() {
+        use ring::signature::{
+            ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey,
+        };
+        let id = Identity::generate().unwrap();
+        let sig = id.sign(b"overdesk-lease-v1|key|n").unwrap();
+        assert_eq!(sig.len(), 64, "r || s");
+        let pair = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &id.key,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pair.public_key().as_ref().to_vec());
+        assert!(public.verify(b"overdesk-lease-v1|key|n", &sig).is_ok());
+        assert!(public.verify(b"overdesk-lease-v1|key|m", &sig).is_err());
+        assert_eq!(crate::pairing::fingerprint(id.cert_der()), id.fingerprint());
     }
 }

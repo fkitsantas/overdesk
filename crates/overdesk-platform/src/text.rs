@@ -282,6 +282,30 @@ impl<L: Layout> Typist<L> {
     }
 }
 
+/// `(spacing accent, letters, their accented forms)`, the last two in the same order.
+const TABLE: &[(char, &str, &str)] = &[
+    (
+        '´',
+        "aeiouyAEIOUYcCnNsSzZαεηιουωΑΕΗΙΟΥΩ",
+        "áéíóúýÁÉÍÓÚÝćĆńŃśŚźŹάέήίόύώΆΈΉΊΌΎΏ",
+    ),
+    // Greek tonos: U+0384 on Windows, where X11 and macOS give the acute above.
+    ('΄', "αεηιουωΑΕΗΙΟΥΩ", "άέήίόύώΆΈΉΊΌΎΏ"),
+    ('`', "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+    ('^', "aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
+    ('¨', "aeiouyAEIOUιυΙΥ", "äëïöüÿÄËÏÖÜϊϋΪΫ"),
+    // Greek dialytika-tonos (U+0385).
+    ('΅', "ιυ", "ΐΰ"),
+    ('~', "anoANOiI", "ãñõÃÑÕĩĨ"),
+    ('¸', "cCsStT", "çÇşŞţŢ"),
+    ('°', "aAuU", "åÅůŮ"),
+    ('ˇ', "cCsSzZeErRdDtTnN", "čČšŠžŽěĚřŘďĎťŤňŇ"),
+    ('˘', "aAgGuU", "ăĂğĞŭŬ"),
+    ('˙', "zZeEcCgGI", "żŻėĖċĊġĠİ"),
+    ('¯', "aeiouAEIOU", "āēīōūĀĒĪŌŪ"),
+    ('˝', "oOuU", "őŐűŰ"),
+];
+
 /// Composes a dead key with the next base character the way Windows and X11 layouts do:
 /// the accented letter if there is one, else the accent followed by the letter; space
 /// gives the accent alone. `accent` is the spacing accent the dead key stands for.
@@ -289,16 +313,6 @@ pub fn compose(accent: char, next: char) -> String {
     if next == ' ' {
         return accent.to_string();
     }
-    // (spacing accent, letters, their accented forms), same order.
-    const TABLE: &[(char, &str, &str)] = &[
-        ('´', "aeiouyAEIOUYcCnNsSzZ", "áéíóúýÁÉÍÓÚÝćĆńŃśŚźŹ"),
-        ('`', "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
-        ('^', "aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
-        ('¨', "aeiouyAEIOU", "äëïöüÿÄËÏÖÜ"),
-        ('~', "anoANOiI", "ãñõÃÑÕĩĨ"),
-        ('¸', "cCsStT", "çÇşŞţŢ"),
-        ('°', "aAuU", "åÅůŮ"),
-    ];
     TABLE
         .iter()
         .find(|t| t.0 == accent)
@@ -412,6 +426,31 @@ mod tests {
             t.key(0x04, true, true),
             Some(KeyChar::Text("a".into())),
             "state is consumed"
+        );
+    }
+
+    #[test]
+    fn compose_rows_pair_up() {
+        for (accent, from, to) in TABLE {
+            assert_eq!(from.chars().count(), to.chars().count(), "{accent}");
+        }
+    }
+
+    #[test]
+    fn dead_keys_compose_greek_and_czech() {
+        assert_eq!(compose('΄', 'α'), "ά");
+        assert_eq!(compose('´', 'Ω'), "Ώ");
+        assert_eq!(compose('¨', 'ι'), "ϊ");
+        assert_eq!(compose('΅', 'υ'), "ΰ");
+        assert_eq!(compose('ˇ', 'c'), "č");
+        assert_eq!(compose('ˇ', 'z'), "ž");
+        assert_eq!(compose('ˇ', 'R'), "Ř");
+        assert_eq!(compose('˘', 'g'), "ğ");
+        assert_eq!(compose('˝', 'o'), "ő");
+        assert_eq!(
+            compose('΄', 'x'),
+            "΄x",
+            "no such accented letter: the accent and the letter"
         );
     }
 

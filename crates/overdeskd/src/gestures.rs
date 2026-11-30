@@ -201,13 +201,6 @@ pub fn reports_pointing(os: Os, features: u64) -> bool {
     os == Os::MacOs && features & (FEATURE_MAGIC_MOUSE | FEATURE_TRACKPAD) != 0
 }
 
-/// The Mac the "Gestures from ..." section is about, or `None` to hide it: only where gestures
-/// can be acted on (`receiver`), for a connected Mac that reports a pointing device or, after it
-/// left, the one remembered.
-pub fn section_mac(receiver: bool, connected: Option<&str>, seen: Option<&str>) -> Option<String> {
-    receiver.then(|| connected.or(seen)).flatten().map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,18 +265,9 @@ mod tests {
     }
 
     #[test]
-    fn the_section_shows_for_a_mac_with_a_pointing_device_and_is_remembered() {
+    fn only_a_mac_with_a_pointing_device_reports_pointing() {
         assert!(reports_pointing(Os::MacOs, FEATURE_MAGIC_MOUSE));
         assert!(!reports_pointing(Os::MacOs, 0));
         assert!(!reports_pointing(Os::Windows, FEATURE_TRACKPAD));
-        assert_eq!(section_mac(true, Some("Mac"), None).as_deref(), Some("Mac"));
-        assert_eq!(section_mac(true, None, Some("Old Mac")).as_deref(), Some("Old Mac"));
-        assert_eq!(section_mac(true, Some("New"), Some("Old")).as_deref(), Some("New"));
-        assert_eq!(section_mac(true, None, None), None);
-        assert_eq!(
-            section_mac(false, Some("Mac"), Some("Mac")),
-            None,
-            "this OS cannot act on them"
-        );
     }
 }

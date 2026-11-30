@@ -11,7 +11,6 @@ use overdesk_proto::{Os, PeerId};
 use tokio::time::Instant;
 
 use super::model::{NearbyDevice, PairedDevice};
-use super::persist::clean_name;
 
 /// How many devices that are not paired are remembered from the network at once.
 const MAX_UNPAIRED_NEARBY: usize = 64;
@@ -105,21 +104,6 @@ pub fn nearby_list(found: &BTreeMap<PeerId, Nearby>, pins: &BTreeSet<Fingerprint
     list
 }
 
-/// Remembers the names of the paired devices in `nearby` only: an unpaired one is any host on the
-/// network, so keeping its name would let announcements grow the cache without bound.
-/// A name already known is kept: only the peer itself, over its authenticated link, may rename
-/// it ([`Shared::learn_name`]). Returns whether `names` changed.
-pub(super) fn remember_names(names: &mut BTreeMap<PeerId, String>, nearby: &[NearbyDevice]) -> bool {
-    let before = names.len();
-    for d in nearby.iter().filter(|d| d.paired) {
-        let name = clean_name(&d.name);
-        if !name.is_empty() {
-            names.entry(d.id).or_insert(name);
-        }
-    }
-    names.len() != before
-}
-
 /// The paired computers, sorted by name: each is named from `names`, else by
 /// the start of its id, is online when `nearby` lists it, and has the OS in `oses` (learned from
 /// its authenticated `Hello`), else the one it announced.
@@ -152,34 +136,6 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::time::Duration;
 
-    #[test]
-    fn names_are_kept_for_paired_devices_only() {
-        let found: BTreeMap<_, _> = (0..1000u16)
-            .map(|n| {
-                let mut id = [0u8; 16];
-                id[..2].copy_from_slice(&n.to_be_bytes());
-                (
-                    PeerId(id),
-                    Nearby {
-                        id: PeerId(id),
-                        name: format!("d{n}"),
-                        os: Os::Linux,
-                        address: "127.0.0.1:1".parse().unwrap(),
-                        pro: false,
-                    },
-                )
-            })
-            .collect();
-        let mut names = BTreeMap::new();
-        remember_names(&mut names, &nearby_list(&found, &BTreeSet::new()));
-        assert!(names.is_empty());
-        let one = *found.keys().next().unwrap();
-        let mut fp = [0u8; 32];
-        fp[..16].copy_from_slice(&one.0);
-        remember_names(&mut names, &nearby_list(&found, &BTreeSet::from([fp])));
-        assert_eq!(names.len(), 1);
-    }
-
     /// A device seen on the network, with a one-byte id and an address derived from it.
     fn seen(n: u8, name: &str) -> Nearby {
         Nearby {
@@ -200,17 +156,6 @@ mod tests {
             id: PeerId([n; 16]),
             paired,
         }
-    }
-
-    #[test]
-    fn a_network_name_only_fills_a_gap() {
-        let mut names = BTreeMap::from([(PeerId([1; 16]), "Authentic".to_owned())]);
-        let heard = [dev(1, true), dev(2, true), dev(3, false)];
-        assert!(remember_names(&mut names, &heard), "the missing paired one was added");
-        assert_eq!(names[&PeerId([1; 16])], "Authentic");
-        assert_eq!(names[&PeerId([2; 16])], "D2");
-        assert!(!names.contains_key(&PeerId([3; 16])));
-        assert!(!remember_names(&mut names, &heard), "nothing new, nothing to save");
     }
 
     #[test]

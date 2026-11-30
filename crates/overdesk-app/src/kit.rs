@@ -12,6 +12,9 @@ use overdeskd::controller::Command;
 
 use crate::INTER;
 
+/// A label shortened with an ellipsis to fit a width, remembered: the Desk map's own helper, public for the Pro Desk map.
+#[doc(hidden)]
+pub use crate::desk::fit;
 pub use crate::icons::{Icon, Logo};
 pub use crate::style;
 

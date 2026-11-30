@@ -28,7 +28,9 @@ use x11rb::{CURRENT_TIME, NONE};
 
 use super::events::{button_from_x, wheel_from_x, x_button};
 use super::ffi::LinuxError;
-use super::keymap::{code_to_keycode, keycode_to_code};
+use super::keymap::{
+    set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode, x11_keycode_to_code as keycode_to_code,
+};
 use crate::input::EscapeChord;
 use crate::input::{
     CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, pinch_wheel, tracked_injector, with_ctrl,
@@ -58,7 +60,29 @@ pub(super) fn connect() -> Result<(RustConnection, xproto::Window), LinuxError> 
     }
     let (conn, screen) = RustConnection::connect(None).map_err(x11)?;
     let root = conn.setup().roots[screen].root;
+    static KEYCODES_READ: std::sync::Once = std::sync::Once::new();
+    KEYCODES_READ.call_once(|| set_xfree86_keycodes(keycodes_are_xfree86(&conn)));
     Ok((conn, root))
+}
+
+/// Whether the server's XKB keycodes name starts with `xfree86` (the kbd and wskbd drivers
+/// of FreeBSD and OpenBSD) rather than `evdev`. `false` when XKB or the name is unavailable.
+fn keycodes_are_xfree86(conn: &RustConnection) -> bool {
+    use x11rb::protocol::xkb::{self, ConnectionExt as _};
+    let name = || -> Option<String> {
+        if !xkb::use_extension(conn, 1, 0).ok()?.reply().ok()?.supported {
+            return None;
+        }
+        let names = conn
+            .xkb_get_names(xkb::ID::USE_CORE_KBD.into(), xkb::NameDetail::KEYCODES)
+            .ok()?
+            .reply()
+            .ok()?;
+        let atom = names.value_list.keycodes_name?;
+        let reply = conn.get_atom_name(atom).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&reply.name).into_owned())
+    };
+    name().is_some_and(|n| n.starts_with("xfree86"))
 }
 
 /// Desktop size in pixels: the root window, which spans every monitor (RandR places them
@@ -130,20 +154,7 @@ impl Capture {
                 (f64::from(s.width_in_pixels), f64::from(s.height_in_pixels))
             });
         let wake = conn.generate_id().map_err(x11)?;
-        conn.create_window(
-            0,
-            wake,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            0,
-            &CreateWindowAux::new(),
-        )
-        .map_err(x11)?;
+        input_only_window(&conn, wake, root)?;
         let mask = XIEventMask::RAW_MOTION
             | XIEventMask::RAW_BUTTON_PRESS
             | XIEventMask::RAW_BUTTON_RELEASE
@@ -779,20 +790,7 @@ impl Probe {
         let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(x11)?;
         let targets = conn.intern_atom(false, b"TARGETS").map_err(x11)?;
         let win = conn.generate_id().map_err(x11)?;
-        conn.create_window(
-            0,
-            win,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            0,
-            &CreateWindowAux::new(),
-        )
-        .map_err(x11)?;
+        input_only_window(&conn, win, root)?;
         let clipboard = clipboard.reply().map_err(x11)?.atom;
         let targets = targets.reply().map_err(x11)?.atom;
         Ok(Self {
@@ -895,15 +893,9 @@ fn targets_private(reply: &GetPropertyReply, hint: u32) -> bool {
     }
 }
 
-/// Calls `on_change` on a new thread each time the CLIPBOARD selection changes owner
-/// (XFixes), which accompanies every copy. `None` if XFixes or the connection is unavailable.
-/// Dropping the returned guard stops the thread.
-pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard> {
-    let (conn, root) = connect().ok()?;
-    let conn = Arc::new(conn);
-    conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
-    let clipboard = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
-    let win = conn.generate_id().ok()?;
+/// Creates the 1x1 input-only window `win` under `root`: it exists to receive events or own a
+/// selection and is never mapped.
+fn input_only_window(conn: &impl Connection, win: u32, root: u32) -> Result<(), LinuxError> {
     conn.create_window(
         0,
         win,
@@ -917,7 +909,20 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard
         0,
         &CreateWindowAux::new(),
     )
-    .ok()?;
+    .map_err(x11)?;
+    Ok(())
+}
+
+/// Calls `on_change` on a new thread each time the CLIPBOARD selection changes owner
+/// (XFixes), which accompanies every copy. `None` if XFixes or the connection is unavailable.
+/// Dropping the returned guard stops the thread.
+pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard> {
+    let (conn, root) = connect().ok()?;
+    let conn = Arc::new(conn);
+    conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+    let clipboard = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
+    let win = conn.generate_id().ok()?;
+    input_only_window(&conn, win, root).ok()?;
     conn.xfixes_select_selection_input(win, clipboard, SelectionEventMask::SET_SELECTION_OWNER)
         .ok()?
         .check()

@@ -195,7 +195,10 @@ fn scrub(text: &str, prefixes: &[&Path], names: &[String]) -> String {
         })
         .collect();
     for p in prefixes.iter().map(|p| p.to_string_lossy()).filter(|p| p.len() > 1) {
-        text = replace_all(&text, &p, "~", cfg!(windows));
+        // Also as `{:?}` escapes a Windows path (doubled backslashes) and as a forward-slash path.
+        for form in [p.replace('\\', "\\\\"), p.replace('\\', "/"), p.to_string()] {
+            text = replace_all(&text, &form, "~", cfg!(windows));
+        }
     }
     // Longest first, so "Ada's Mac" goes whole before "Ada" could split it; a one or two letter
     // name would mangle the log, so it stays (shortcut: such a name still shows in the log tail).
@@ -524,6 +527,13 @@ mod tests {
     #[test]
     fn the_architecture_is_arm64_or_as_rust_names_it() {
         assert_eq!((arch_id("aarch64"), arch_id("x86_64")), ("arm64", "x86_64"));
+    }
+
+    #[test]
+    fn windows_folders_go_in_debug_escaped_and_forward_slash_forms_too() {
+        let home = Path::new(r"C:\Users\ana");
+        let logs = r#"plain C:\Users\ana\x, debug "C:\\Users\\ana\\x", slashes C:/Users/ana/x"#;
+        assert_eq!(scrub(logs, &[home], &[]), r#"plain ~\x, debug "~\\x", slashes ~/x"#);
     }
 
     #[test]

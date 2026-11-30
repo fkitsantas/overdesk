@@ -219,3 +219,17 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **19.8 Wayland release refused (Linux VM, Wayland).** Steps: while driving, stop the desktop portal. Expected: the session ends and local input works.
 - [ ] **19.9 Both cross at once.** Steps: on both computers push the cursor across the shared edge within the same moment. Expected: neither gets stuck; both end up in control of their own computer, and the next crossing works.
 - [ ] **19.10 Slow hand back.** Steps: while the other computer is in control, move this computer's mouse very slowly. Expected: control comes back to this computer.
+
+## 20. Review round 12 (added 2026-11-30)
+
+- [ ] **20.1 Window look and CPU (Mac).** Steps: open the window in light and dark mode, resize it, then drive the PC for a minute with the window visible. Expected: the soft background glow looks as before, resizing is smooth, and Overdesk uses only a few percent CPU in Activity Monitor.
+- [ ] **20.2 Greek accents (Windows or Linux to Mac).** Steps: with a Greek layout on the computer you type on, type ά έ ή ί ό ύ ώ, ϊ ϋ and ΐ ΰ on the other computer. Expected: each arrives as one accented letter. Repeat with Czech č š ž ř.
+- [ ] **20.3 Pause and Num Lock (Windows).** Steps: drive the Mac and Linux from the PC; press Pause and Num Lock. Expected: Num Lock toggles the keypad, Pause does not.
+- [ ] **20.4 ISO Mac keyboard.** Steps: on a Mac with an ISO (UK/European) keyboard, type the § key and the key left of Z on the PC. Expected: the same characters appear as typing them on the PC's own keyboard.
+- [ ] **20.5 Keypad with Num Lock (Linux X11).** Steps: drive Linux; with Num Lock on, type keypad digits; with it off, keypad arrows. Expected: digits and arrows respectively.
+- [ ] **20.6 Escape chord twice in a row (Linux Wayland).** Steps: drive the VM, press the escape chord, cross again, press it again. Expected: one press works each time.
+- [ ] **20.7 A stranger stalls pairing.** Steps: open pairing on the Mac; from another machine run a plain TLS connection to the Overdesk port and keep it open; then pair the PC. Expected: the PC pairs within a few seconds.
+- [ ] **20.8 Declining strangers.** Steps: decline three pairing prompts from a stranger, then pair your own PC. Expected: pairing works at once.
+- [ ] **20.9 Peer grabs focus repeatedly.** Steps: on the PC, push the cursor onto the Mac every second while you use the Mac's mouse. Expected: after a few tries the PC has to wait longer and longer before it can take over; your mouse keeps working.
+- [ ] **20.10 Clipboard flood.** Steps: on the PC, copy different text many times a second for 10 s (script). Expected: the Mac stays responsive and ends with the last text.
+- [ ] **20.11 Show a minimised window.** Steps: minimise the window, then use the tray's Open (or start Overdesk again). Expected: the window comes back.

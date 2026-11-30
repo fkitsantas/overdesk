@@ -416,7 +416,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             }
             // Only a pinned peer may unpair us (the link was authenticated against the pins when it was set up).
             Ended::Forgotten if shared.pins().contains(peer_fp) => {
-                shared.unpair(peer_id);
+                shared.unpair(peer_id).await;
                 let who = if named { peer } else { "The other computer".to_owned() };
                 return self.set_noticing(
                     Phase::Idle,

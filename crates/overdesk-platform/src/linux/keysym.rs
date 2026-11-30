@@ -66,12 +66,14 @@ fn column(len: usize, group: usize, level: usize) -> Option<usize> {
     (col < len).then_some(col)
 }
 
-/// The keysym for the held modifiers: Shift picks level 2, AltGr adds 2, and Caps Lock acts
-/// as Shift on a key whose unshifted keysym is a letter. `0` is no symbol.
-pub fn pick(syms: &[u32], group: usize, shift: bool, alt_gr: bool, caps: bool) -> u32 {
+/// The keysym for the held modifiers: Shift picks level 2, AltGr adds 2, Caps Lock acts
+/// as Shift on a key whose unshifted keysym is a letter, and Num Lock (`num`, Mod2) as Shift
+/// on a keypad key (`XK_KP_*`, 0xFF80..=0xFFBF), so the keypad types digits, not KP_Home. `0` is no symbol.
+pub fn pick(syms: &[u32], group: usize, shift: bool, alt_gr: bool, caps: bool, num: bool) -> u32 {
     let at = |g: usize, l: usize| column(syms.len(), g, l).map_or(0, |c| syms[c]);
     let letter = |s: u32| Keysym::new(s).key_char().is_some_and(char::is_alphabetic);
-    let shift = shift ^ (caps && !alt_gr && letter(at(group, 0)));
+    let keypad = (0xFF80..=0xFFBF).contains(&at(group, 0));
+    let shift = shift ^ (caps && !alt_gr && letter(at(group, 0))) ^ (num && keypad);
     let level = usize::from(shift) + if alt_gr { 2 } else { 0 };
     // A key without that level types its next lower one; a layout without a second group
     // uses the first.
@@ -148,18 +150,39 @@ mod tests {
 
     #[test]
     fn levels_follow_shift_altgr_and_caps() {
-        assert_eq!(pick(&Q_DE, 0, false, false, false), 0x71);
-        assert_eq!(pick(&Q_DE, 0, true, false, false), 0x51);
-        assert_eq!(pick(&Q_DE, 0, false, true, false), 0x40, "AltGr+Q is @");
-        assert_eq!(pick(&Q_DE, 0, false, false, true), 0x51, "Caps shifts a letter");
-        assert_eq!(pick(&Q_DE, 0, true, false, true), 0x71, "Caps+Shift cancels");
-        assert_eq!(pick(&ONE_US, 0, false, false, true), 0x31, "Caps leaves digits alone");
-        assert_eq!(pick(&ONE_US, 0, false, true, false), 0x31, "no AltGr level: base key");
+        assert_eq!(pick(&Q_DE, 0, false, false, false, false), 0x71);
+        assert_eq!(pick(&Q_DE, 0, true, false, false, false), 0x51);
+        assert_eq!(pick(&Q_DE, 0, false, true, false, false), 0x40, "AltGr+Q is @");
+        assert_eq!(pick(&Q_DE, 0, false, false, true, false), 0x51, "Caps shifts a letter");
+        assert_eq!(pick(&Q_DE, 0, true, false, true, false), 0x71, "Caps+Shift cancels");
+        assert_eq!(
+            pick(&ONE_US, 0, false, false, true, false),
+            0x31,
+            "Caps leaves digits alone"
+        );
+        assert_eq!(
+            pick(&ONE_US, 0, false, true, false, false),
+            0x31,
+            "no AltGr level: base key"
+        );
+    }
+
+    #[test]
+    fn num_lock_makes_the_keypad_type_digits() {
+        let kp7 = [0xFF95, 0xFFB7]; // KP_Home, KP_7
+        assert_eq!(pick(&kp7, 0, false, false, false, false), 0xFF95);
+        assert_eq!(pick(&kp7, 0, false, false, false, true), 0xFFB7);
+        assert_eq!(pick(&kp7, 0, true, false, false, true), 0xFF95, "Shift undoes it");
+        assert_eq!(
+            pick(&ONE_US, 0, false, false, false, true),
+            0x31,
+            "other keys ignore it"
+        );
     }
 
     #[test]
     fn a_missing_second_group_falls_back_to_the_first() {
-        assert_eq!(pick(&ONE_US, 1, false, false, false), 0x31);
+        assert_eq!(pick(&ONE_US, 1, false, false, false, false), 0x31);
     }
 
     #[test]

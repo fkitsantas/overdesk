@@ -150,7 +150,8 @@ fn emit(level: &str, what: &str) {
     let text = format_line(now(), level, what);
     let filed = DIR.get().is_some_and(|dir| append(dir, &text, LIMIT).is_ok());
     if level == "WARN" || !filed {
-        eprint!("{text}");
+        // Not eprint!: it panics on a closed stderr (EPIPE) while `line` holds LAST, and the panic hook logs through LAST.
+        let _ = std::io::stderr().write_all(text.as_bytes());
     }
 }
 
@@ -184,11 +185,12 @@ fn append(dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() + text.len() as u64 > limit) {
         std::fs::rename(&path, dir.join(OLD))?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(text.as_bytes())
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    // The log names devices and addresses: the owner only.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// Year, month, day, hour, minute and second (UTC) of `secs` since the epoch.
@@ -229,6 +231,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_file_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("mode");
+        append(&dir, "x\n", LIMIT).unwrap();
+        let mode = std::fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

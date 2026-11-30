@@ -10,7 +10,7 @@ use overdeskd::controller::{DeskPair, ScreenView};
 
 use crate::Message;
 
-use crate::style::{INDIGO, INK, TEAL, VIOLET, alpha, hairline, ink, is_dark, muted};
+use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, muted};
 
 /// The Desk map widget: draws the two screens of a session, scaled to fit, on a canvas.
 pub struct DeskMap<'a> {
@@ -144,16 +144,7 @@ impl Program<Message> for DeskMap<'_> {
 /// One screen: depth, bezel, glow when it has the cursor, face and its labels; `mine` is this device's.
 fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
     let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
-    // Depth: a soft shadow below, then a slightly larger bezel behind the face.
-    for i in 0..4 {
-        let grow = i as f32 * 3.0;
-        let soft = Path::rounded_rectangle(
-            Point::new(r.x - grow, r.y + 8.0 - grow),
-            Size::new(r.width + 2.0 * grow, r.height + 2.0 * grow),
-            (12.0 + grow).into(),
-        );
-        frame.fill(&soft, alpha(INK, if is_dark(theme) { 0.07 } else { 0.025 }));
-    }
+    // Depth: the bezel behind the face (a stack of fake shadows cost four fills per screen on every repaint).
     let bezel = Path::rounded_rectangle(
         Point::new(r.x - 4.0, r.y - 4.0),
         Size::new(r.width + 8.0, r.height + 8.0),
@@ -330,8 +321,8 @@ thread_local! {
         std::cell::RefCell::default();
 }
 
-/// [`shorten`], remembered.
-fn fit(text: &str, width: f32, size: f32, font: iced::Font) -> String {
+/// The label `text` shortened with an ellipsis to fit `width` pixels, remembered.
+pub fn fit(text: &str, width: f32, size: f32, font: iced::Font) -> String {
     let key = (text.to_owned(), width.to_bits(), size.to_bits(), font);
     if let Some(done) = FITTED.with_borrow(|m| m.get(&key).cloned()) {
         return done;

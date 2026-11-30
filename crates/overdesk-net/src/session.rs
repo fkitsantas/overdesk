@@ -64,6 +64,11 @@ pub enum SessionError {
 /// cannot hold a connection (and a prompt) open; keep-alives defeat the idle timeout.
 pub(crate) const PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Limit on the code exchange (commit, nonce, reveal), which needs no human: a stranger that
+/// completes TLS and then stalls must not hold the single pairing slot for [`PAIRING_TIMEOUT`].
+/// Only the user's confirmation after it gets the long limit.
+pub(crate) const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// 32 bytes from the operating system's CSPRNG, for one pairing attempt.
 ///
 /// # Errors
@@ -90,7 +95,8 @@ fn fresh_nonce() -> Result<Nonce, SessionError> {
 ///
 /// Returns [`SessionError::Declined`] if either user rejects the code,
 /// [`SessionError::Pairing`] if the peer breaks the protocol,
-/// `SessionError::TimedOut` after `PAIRING_TIMEOUT`, and `SessionError::Net` if
+/// `SessionError::TimedOut` after `PAIRING_TIMEOUT` overall or `EXCHANGE_TIMEOUT` for the
+/// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
 pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Fingerprint, SessionError> {
     pair_with_timeout(link, confirm, PAIRING_TIMEOUT).await
@@ -106,7 +112,22 @@ pub async fn pair_with_timeout(
     confirm: impl AsyncFnOnce(u32) -> bool,
     limit: std::time::Duration,
 ) -> Result<Fingerprint, SessionError> {
-    let result = tokio::time::timeout(limit, pair_inner(link, confirm))
+    pair_with_limits(link, confirm, EXCHANGE_TIMEOUT, limit).await
+}
+
+/// [`pair`] with explicit limits: `exchange` for everything before the user is asked, `limit`
+/// for the whole call including the user's answer.
+///
+/// # Errors
+///
+/// As for [`pair`], with [`SessionError::TimedOut`] after either limit.
+pub async fn pair_with_limits(
+    link: &mut Link,
+    confirm: impl AsyncFnOnce(u32) -> bool,
+    exchange: std::time::Duration,
+    limit: std::time::Duration,
+) -> Result<Fingerprint, SessionError> {
+    let result = tokio::time::timeout(limit, pair_inner(link, confirm, exchange))
         .await
         .unwrap_or(Err(SessionError::TimedOut));
     // Close on every failure except a decline, whose `Reject` must still reach the peer.
@@ -123,10 +144,35 @@ pub async fn pair_with_timeout(
 /// # Errors
 ///
 /// As for [`pair`], except [`SessionError::TimedOut`].
-async fn pair_inner(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Fingerprint, SessionError> {
-    let (my_fp, peer_fp) = (link.local_fingerprint(), link.peer_fingerprint());
+async fn pair_inner(
+    link: &mut Link,
+    confirm: impl AsyncFnOnce(u32) -> bool,
+    exchange: std::time::Duration,
+) -> Result<Fingerprint, SessionError> {
+    let peer_fp = link.peer_fingerprint();
     let nonce = fresh_nonce()?;
-    let code = match link.role() {
+    let code = tokio::time::timeout(exchange, exchange_code(link, nonce))
+        .await
+        .unwrap_or(Err(SessionError::TimedOut))?;
+    let ok = confirm(code).await;
+    link.send_pairing(&if ok { Pairing::Confirm } else { Pairing::Reject })
+        .await?;
+    let theirs = link.recv_pairing().await?;
+    if ok && theirs == Pairing::Confirm {
+        Ok(peer_fp)
+    } else {
+        Err(SessionError::Declined)
+    }
+}
+
+/// The commit, nonce and reveal messages, ending with the code both users are shown.
+///
+/// # Errors
+///
+/// [`SessionError::Pairing`] for a broken protocol, [`SessionError::Net`] if the link fails.
+async fn exchange_code(link: &mut Link, nonce: Nonce) -> Result<u32, SessionError> {
+    let (my_fp, peer_fp) = (link.local_fingerprint(), link.peer_fingerprint());
+    Ok(match link.role() {
         Role::Dialer => {
             let (d, commit) = Dialer::new(nonce, my_fp, peer_fp);
             link.send_pairing(&commit).await?;
@@ -140,16 +186,7 @@ async fn pair_inner(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> 
             link.send_pairing(&reply).await?;
             l.on_reveal(&link.recv_pairing().await?)?
         }
-    };
-    let ok = confirm(code).await;
-    link.send_pairing(&if ok { Pairing::Confirm } else { Pairing::Reject })
-        .await?;
-    let theirs = link.recv_pairing().await?;
-    if ok && theirs == Pairing::Confirm {
-        Ok(peer_fp)
-    } else {
-        Err(SessionError::Declined)
-    }
+    })
 }
 
 /// What we announce in `Hello`.

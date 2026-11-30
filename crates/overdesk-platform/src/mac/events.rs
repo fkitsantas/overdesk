@@ -73,14 +73,18 @@ pub fn modifier_change(vk: u16, flags: u64) -> Option<ModChange> {
     if code == CAPS_CODE {
         return Some(ModChange::Toggle(code));
     }
-    // Only the device-dependent (side) bit is checked: the generic flag stays set
-    // while the other side's key is still held.
-    let &(_, down_bit, _) = MODIFIERS.iter().find(|m| m.0 == code)?;
-    Some(if flags & down_bit != 0 {
-        ModChange::Press(code)
-    } else {
-        ModChange::Release(code)
-    })
+    // The device-dependent (side) bit decides: the generic flag stays set while the other
+    // side's key is still held. Events that carry only the generic flag (some synthetic
+    // sources) have no side bit at all, and then the generic flag alone means down.
+    let &(_, down_bit, generic) = MODIFIERS.iter().find(|m| m.0 == code)?;
+    let sides = MODIFIERS.iter().filter(|m| m.2 == generic).fold(0, |a, m| a | m.1);
+    Some(
+        if flags & down_bit != 0 || (flags & generic != 0 && flags & sides == 0) {
+            ModChange::Press(code)
+        } else {
+            ModChange::Release(code)
+        },
+    )
 }
 
 /// Flag word an injected event must carry while `held` codes are down;
@@ -216,24 +220,33 @@ pub struct DockSample {
 pub struct DockSwipe {
     /// The latest non-zero progress of the swipe in flight; `None` outside one.
     progress: Option<f64>,
+    /// The latest non-zero motion of the swipe in flight: the first event of a swipe can carry
+    /// motion 0 before the direction is known.
+    motion: i64,
 }
 
 impl DockSwipe {
     /// Forgets a swipe in flight (the tap was off and may have missed its end).
     pub fn reset(&mut self) {
-        self.progress = None;
+        *self = Self::default();
     }
 
     /// Feeds one event; returns the gesture when a sideways swipe ends past a tenth of a full swipe.
     pub fn feed(&mut self, s: DockSample) -> Option<Gesture> {
-        if s.motion != MOTION_HORIZONTAL {
-            return None; // shortcut: vertical (Mission Control) and pinch swipes are not forwarded yet
-        }
         match s.phase {
-            PHASE_BEGAN => self.progress = Some(0.0),
-            PHASE_CANCELLED => self.progress = None,
+            PHASE_BEGAN => {
+                self.progress = Some(0.0);
+                self.motion = s.motion;
+            }
+            PHASE_CANCELLED => self.reset(),
             PHASE_ENDED => {
                 let last = self.progress.take()?;
+                let motion = if s.motion != 0 { s.motion } else { self.motion };
+                self.motion = 0;
+                // shortcut: vertical (Mission Control) and pinch swipes are not forwarded yet
+                if motion != MOTION_HORIZONTAL {
+                    return None;
+                }
                 let p = if s.progress == 0.0 { last } else { s.progress };
                 // shortcut: positive progress is taken as "the Space on the right" (fingers moved
                 // left, natural scrolling), after the open ISS project; macOS 27 and a Magic Mouse
@@ -241,6 +254,9 @@ impl DockSwipe {
                 return (p.abs() >= COMMIT_PROGRESS).then_some(Gesture::TwoFingerSwipe { right: p < 0.0 });
             }
             _ => {
+                if s.motion != 0 {
+                    self.motion = s.motion;
+                }
                 if let (Some(last), true) = (self.progress.as_mut(), s.progress != 0.0) {
                     *last = s.progress;
                 }
@@ -459,6 +475,28 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn a_swipe_whose_first_event_has_no_motion_still_fires() {
+        let mut d = DockSwipe::default();
+        let mut feed = |motion, phase, progress| {
+            d.feed(DockSample {
+                motion,
+                phase,
+                progress,
+            })
+        };
+        assert_eq!(feed(0, 1, 0.0), None);
+        assert_eq!(feed(1, 2, 0.3), None);
+        assert_eq!(feed(0, 4, 0.3), Some(Gesture::TwoFingerSwipe { right: false }));
+    }
+
+    #[test]
+    fn a_generic_flag_alone_means_the_modifier_is_down() {
+        assert_eq!(modifier_change(VK_LCMD, FLAG_COMMAND), Some(ModChange::Press(0xE3)));
+        assert_eq!(modifier_change(VK_LSHIFT, FLAG_SHIFT), Some(ModChange::Press(0xE1)));
+        assert_eq!(modifier_change(VK_LCMD, FLAG_SHIFT), Some(ModChange::Release(0xE3)));
     }
 
     #[test]

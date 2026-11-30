@@ -218,7 +218,7 @@ async fn perform<P: Platform + Sync>(
 }
 
 /// Handles what the session loop must not give the engine: the peer's clipboard text goes to
-/// `pump`, and the Pro-only image and file offers and gestures are dropped. Anything else is returned.
+/// `pump`, and the Pro-only image and file offers are dropped. Anything else is returned.
 fn intercept(event: Event, pump: &mut ClipboardPump) -> Option<Event> {
     match event {
         // The engine has no use for clipboard text, so it is handled here.
@@ -229,8 +229,6 @@ fn intercept(event: Event, pump: &mut ClipboardPump) -> Option<Event> {
         // Image and file offers are Pro-only: Free neither answers nor forwards them, and
         // ignoring them keeps the link and the session intact.
         Event::Peer(Control::ClipOffer { .. } | Control::ClipGet { .. } | Control::ClipCancel { .. }) => None,
-        // Trackpad gestures are Pro-only: a Pro peer's gesture must not be injected here.
-        Event::Peer(Control::Gesture { .. }) => None,
         event => Some(event),
     }
 }
@@ -472,18 +470,6 @@ mod tests {
         );
         assert_eq!(*spy.0.lock().unwrap(), ["swallow true", "ReleaseAll"]);
         assert_eq!(queue, [send("a"), send("b")]);
-    }
-
-    #[tokio::test]
-    async fn a_peers_gesture_is_dropped_but_other_input_is_kept() {
-        let mut pump = ClipboardPump::start(Arc::new(Spy::default()));
-        let gesture = Event::Peer(Control::Gesture {
-            gesture: overdesk_proto::Gesture::Magnify { milli: 1 },
-            phase: overdesk_proto::Phase::Began,
-        });
-        assert_eq!(intercept(gesture, &mut pump), None);
-        let key = Event::Peer(Control::Key { code: 4, pressed: true });
-        assert_eq!(intercept(key.clone(), &mut pump), Some(key));
     }
 
     #[test]

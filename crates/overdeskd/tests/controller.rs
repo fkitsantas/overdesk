@@ -177,7 +177,7 @@ async fn unknown_device_cannot_prompt_unless_pairing_is_open() {
 }
 
 #[tokio::test]
-async fn repeated_failed_pairings_back_off_even_with_the_window_open() {
+async fn declined_pairings_never_lock_the_open_window() {
     let (a_cmd, mut a) = spawn(config("mac4", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("pc4", Os::Windows, 1920, 1080), Silent).await.unwrap();
     let b_addr = b.borrow().address.unwrap();
@@ -196,11 +196,10 @@ async fn repeated_failed_pairings_back_off_even_with_the_window_open() {
         wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
         wait(&mut b, "B error", |p| matches!(p, Phase::Error(_))).await;
     }
-    // The window is still open, but the fourth attempt is refused without a prompt.
+    // Saying no is not an attack (the backoff for a broken protocol is a unit test): the real device may try again.
     assert!(b.borrow().pairing_open);
     a_cmd.send(dial()).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(matches!(b.borrow().phase, Phase::Error(_)), "B never showed a code");
+    wait(&mut b, "B code again", |p| matches!(p, Phase::Pairing { .. })).await;
 }
 
 /// A platform whose first `swallow(false)` blocks its thread, standing in for a session
@@ -309,7 +308,12 @@ async fn forgetting_a_computer_ends_the_session_and_removes_its_pin() {
     let (b_cmd, mut b) = spawn(config("fg-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
     let dir = std::env::temp_dir().join(format!("overdesk-ctl-fg-a-{}", std::process::id()));
-    assert_eq!(Store::open(&dir).unwrap().pins().unwrap().len(), 1);
+    // Off the runtime thread: blocking it here (opening a store can touch the keychain) stalls both live links.
+    let d = dir.clone();
+    let pins = tokio::task::spawn_blocking(move || Store::open(&d).unwrap().pins().unwrap().len())
+        .await
+        .unwrap();
+    assert_eq!(pins, 1);
     // A stranger is a stale click: the session carries on and the pin stays.
     a_cmd.send(Command::Forget(PeerId([9; 16]))).unwrap();
     a_cmd.send(Command::Forget(id_of("fg-b"))).unwrap();

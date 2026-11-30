@@ -219,7 +219,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     }
 
     /// Carries out one UI command.
-    fn command(&mut self, cmd: Command) {
+    async fn command(&mut self, cmd: Command) {
         let shared = &self.shared;
         match cmd {
             Command::Connect { address, side, expect } if !self.busy() => {
@@ -264,13 +264,15 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 log::info(format_args!("forgetting {}", log::short_id(&peer)));
                 let ends = forgetting_ends(&shared.state.borrow().phase, self.busy(), self.aimed, peer);
                 // First, so every session that has not published yet is stale, even one mid-handshake.
-                shared.unpair(peer);
+                shared.book.revoke();
                 if ends {
                     // Forgetting is not "leave me alone": the other paired computers keep reconnecting.
                     let was = self.suppressed;
                     disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Forget);
                     self.suppressed = was;
                 }
+                // Last: the files are slow, and this loop starts nothing new until they are done.
+                shared.unpair(peer).await;
             }
         }
     }
@@ -334,7 +336,7 @@ async fn control<P: Platform + Clone + Sync>(
             () = ctl.shared.network.notified() => ctl.network_changed(my_id),
             cmd = commands.recv() => match cmd {
                 None => break,
-                Some(cmd) => ctl.command(cmd),
+                Some(cmd) => ctl.command(cmd).await,
             },
             // Pinned peers are never charged an unpaired slot, so strangers stalling in pairing
             // cannot keep a paired computer out.
@@ -349,12 +351,12 @@ async fn control<P: Platform + Clone + Sync>(
                     // Inbound setup failures are never published: any LAN host can cause them.
                     let link = match setup.await {
                         Ok(link) => link,
-                        Err(e) => return log::info(format_args!("inbound setup failed: {e}")),
+                        Err(e) => return log_sparse(|| format!("inbound setup failed: {e}")),
                     };
                     let pinned = shared.pins().contains(&link.peer_fingerprint());
                     if !pinned && !shared.window.allowed() {
                         // Deny by default: no prompt, no state change, nothing to probe.
-                        log::info(format_args!("refused {}: not paired, pairing closed", link.remote_address().ip()));
+                        log_sparse(|| format!("refused {}: not paired, pairing closed", link.remote_address().ip()));
                         link.close(CloseReason::NotPaired);
                         return;
                     }
@@ -366,6 +368,27 @@ async fn control<P: Platform + Clone + Sync>(
     }
     // The UI is gone: free the port rather than wait for every link handle to drop.
     ctl.node.close();
+}
+
+/// How long the lines any host on the network can cause (a junk handshake, a refused stranger) stay quiet after one.
+const SPARSE: Duration = Duration::from_secs(30);
+
+/// Whether a line of that kind may be written at `now`, given when one last was; if so, notes it.
+fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|t| now >= t + SPARSE);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// Logs the line from `line` at most once every [`SPARSE`], whoever caused it: a stranger who changes
+/// address on every attempt must not fill the log. The rest are dropped, not counted.
+fn log_sparse(line: impl FnOnce() -> String) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if sparse_due(&mut LAST.relock(), Instant::now()) {
+        log::info(line());
+    }
 }
 
 /// Whether forgetting `peer` ends what `phase` shows: its session, or an attempt that may be aimed
@@ -564,6 +587,14 @@ mod tests {
         assert_eq!(rx.borrow().phase, connecting());
     }
 
+    #[test]
+    fn a_line_any_host_can_cause_is_written_once_per_quiet_period() {
+        let (mut last, t0) = (None, Instant::now());
+        assert!(sparse_due(&mut last, t0));
+        assert!(!sparse_due(&mut last, t0 + SPARSE - Duration::from_secs(1)));
+        assert!(sparse_due(&mut last, t0 + SPARSE));
+    }
+
     #[tokio::test]
     async fn disconnecting_means_leave_me_alone_only_for_a_live_attempt() {
         for (phase, ends) in [
@@ -627,12 +658,12 @@ mod tests {
     #[tokio::test]
     async fn closing_pairing_is_ignored_while_an_inbound_device_is_pairing_and_a_timer_is_kept_once() {
         let (mut sup, _rx) = backing_off("pairing", Phase::Idle);
-        sup.command(Command::AllowPairing(true));
+        sup.command(Command::AllowPairing(true)).await;
         assert!(sup.shared.window.allowed());
         // An inbound claim: busy, aimed at nobody known.
         sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
         sup.aimed = None;
-        sup.command(Command::AllowPairing(false));
+        sup.command(Command::AllowPairing(false)).await;
         assert!(
             sup.shared.window.allowed(),
             "the pairing on screen may still be confirmed"
@@ -640,13 +671,13 @@ mod tests {
         assert!(sup.shared.state.borrow().pairing_open);
         // Once nothing is pairing, closing works and drops the timer.
         sup.active = None;
-        sup.command(Command::AllowPairing(false));
+        sup.command(Command::AllowPairing(false)).await;
         assert!(!sup.shared.window.allowed());
         assert!(sup.pairing_timer.is_none());
         // Opening twice leaves one timer, and the first is aborted.
-        sup.command(Command::AllowPairing(true));
+        sup.command(Command::AllowPairing(true)).await;
         let first = sup.pairing_timer.as_ref().map(|t| t.0.abort_handle()).unwrap();
-        sup.command(Command::AllowPairing(true));
+        sup.command(Command::AllowPairing(true)).await;
         tokio::task::yield_now().await;
         assert!(first.is_finished(), "the replaced timer is gone");
     }

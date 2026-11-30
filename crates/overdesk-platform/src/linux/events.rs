@@ -5,28 +5,24 @@ use overdesk_proto::Button;
 
 use crate::input::UNITS_PER_NOTCH;
 
-/// X11 button number for `button` (1 left, 2 middle, 3 right; 4-7 are the wheel).
+/// Pointer buttons and their X11 button numbers (1 left, 2 middle, 3 right; 4-7 are the wheel).
+const X_BUTTONS: [(Button, u8); 5] = [
+    (Button::Left, 1),
+    (Button::Middle, 2),
+    (Button::Right, 3),
+    (Button::Back, 8),
+    (Button::Forward, 9),
+];
+
+/// X11 button number for `button`.
 pub fn x_button(button: Button) -> u8 {
-    match button {
-        Button::Left => 1,
-        Button::Middle => 2,
-        Button::Right => 3,
-        Button::Back => 8,
-        Button::Forward => 9,
-    }
+    X_BUTTONS.iter().find(|e| e.0 == button).map_or(1, |e| e.1)
 }
 
 /// The Overdesk button for X11 button number `n`, or `None` for the wheel (4-7) and
 /// anything else.
 pub fn button_from_x(n: u32) -> Option<Button> {
-    Some(match n {
-        1 => Button::Left,
-        2 => Button::Middle,
-        3 => Button::Right,
-        8 => Button::Back,
-        9 => Button::Forward,
-        _ => return None,
-    })
+    X_BUTTONS.iter().find(|e| u32::from(e.1) == n).map(|e| e.0)
 }
 
 /// A wheel button press (4 up, 5 down, 6 left, 7 right) as `(dx, dy)` in 1/120 clicks,

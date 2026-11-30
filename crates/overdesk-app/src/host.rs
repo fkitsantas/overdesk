@@ -30,6 +30,7 @@ impl App {
                 iced::window::oldest().and_then(|id| {
                     Task::batch([
                         iced::window::set_mode(id, iced::window::Mode::Windowed),
+                        iced::window::minimize(id, false),
                         iced::window::gain_focus(id),
                     ])
                 })

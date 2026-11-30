@@ -116,6 +116,7 @@ impl Injector {
         if !permissions().1 {
             return Err(MacError::NoPostPermission);
         }
+        super::detect_keyboard_layout();
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok_or(MacError::SourceCreateFailed)?;
         // A fresh null event carries the current cursor location.
         let pos = CGEvent::new(None)

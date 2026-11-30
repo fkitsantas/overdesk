@@ -242,11 +242,10 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     } else {
         base
     };
-    // Num Lock reports the extended flag inconsistently: only it falls back to its plain code.
-    // Any other unmapped extended key (Calculator 0xE021, Mail 0xE06C, Browser keys) must not
-    // turn into the plain key sharing its low byte (F, M, F14...): it stays unforwarded below.
+    // An unmapped extended key (Calculator 0xE021, Mail 0xE06C, Browser keys) must not turn
+    // into the plain key sharing its low byte (F, M, F14...): it stays unforwarded below.
     let down = k.flags & LLKHF_UP == 0;
-    let Some(code_) = scan_to_code(scan).or_else(|| (scan == 0xE045).then(|| scan_to_code(base)).flatten()) else {
+    let Some(code_) = scan_to_code(scan) else {
         // Not a key Overdesk knows: it must not leak to this PC while the peer is driven,
         // but its release always passes so it cannot stick.
         return if passes_unforwarded_key(down, swallowing()) {

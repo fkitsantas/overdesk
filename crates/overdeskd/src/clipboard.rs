@@ -2,6 +2,7 @@
 //! Clipboard sharing: which local copies go to the peer, how a read is made safe against a
 //! private copy, and the per-session [`ClipboardPump`] that watches, reads and writes it.
 
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -96,6 +97,9 @@ const CLIPBOARD_FRAME_OVERHEAD: usize = 16;
 /// A text's 64-bit hash and length: enough to tell copies apart without holding up to 1 MiB each.
 type Digest = (u64, usize);
 
+/// How many received texts [`ClipboardSync`] remembers to keep them from being sent back.
+const REMOTE_KEPT: usize = 4;
+
 /// The [`Digest`] of `text`.
 fn digest(text: &str) -> Digest {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -108,8 +112,9 @@ fn digest(text: &str) -> Digest {
 pub struct ClipboardSync {
     /// The text seen on the local clipboard at the last check.
     seen: Option<Digest>,
-    /// The text the peer sent that has not yet been replaced locally; never echoed back.
-    remote: Option<Digest>,
+    /// The newest texts peers sent that did not come back yet, oldest first (at most [`REMOTE_KEPT`]);
+    /// never echoed back. Several, so two peers' texts close together are both recognised.
+    remote: VecDeque<Digest>,
     /// Whether the last copy was too large to share and has not been reported yet.
     too_large: bool,
     /// Whether the starting clipboard could not be read cleanly (private, changing, unreadable):
@@ -123,7 +128,7 @@ impl ClipboardSync {
     pub fn new(initial: Option<String>) -> Self {
         Self {
             seen: initial.as_deref().map(digest),
-            remote: None,
+            remote: VecDeque::new(),
             too_large: false,
             baseline_unknown: false,
         }
@@ -152,10 +157,9 @@ impl ClipboardSync {
         }
         self.seen = now;
         // Only the peer's own text is an echo; a different reading must not forget it.
-        let echo = self.remote == now;
-        if echo {
-            self.remote = None;
-        }
+        let echo = now
+            .and_then(|d| self.remote.iter().position(|r| *r == d))
+            .is_some_and(|i| self.remote.remove(i).is_some());
         let sendable = text.filter(|t| !echo && !t.is_empty());
         self.too_large = sendable.as_ref().is_some_and(|t| !fits_frame(t));
         sendable.filter(|t| fits_frame(t))
@@ -178,7 +182,10 @@ impl ClipboardSync {
 
     /// Records text the peer sent, so the change it causes here is not sent back.
     pub fn received(&mut self, text: &str) {
-        self.remote = Some(digest(text));
+        if self.remote.len() == REMOTE_KEPT {
+            self.remote.pop_front();
+        }
+        self.remote.push_back(digest(text));
     }
 }
 
@@ -277,6 +284,9 @@ async fn watch_clipboard<P: Clipboard + Sync>(
     }
 }
 
+/// The shortest time between two writes of the peer's text to the OS clipboard.
+const WRITE_EVERY: Duration = Duration::from_millis(250);
+
 /// What the clipboard writer thread waits on: the newest text not yet applied, and whether the
 /// owner is gone.
 #[derive(Default)]
@@ -312,6 +322,9 @@ impl ClipboardWriter {
                 drop(state); // never hold the slot across the (possibly blocked) write
                 if let Some(text) = text {
                     platform.set_clipboard_text(&text);
+                    // A peer cannot make this device write the clipboard faster than this: texts that
+                    // arrive meanwhile replace each other, and the newest is written next.
+                    drop(wake.wait_timeout_while(lock.relock(), WRITE_EVERY, |s| !s.closed));
                 }
             }
         }));
@@ -569,6 +582,42 @@ mod tests {
         assert_eq!(c.local_changed(some("from peer")), None);
         assert_eq!(c.local_changed(some("mine")), some("mine"));
         assert_eq!(c.local_changed(some("from peer")), some("from peer"));
+    }
+
+    #[test]
+    fn texts_from_several_peers_close_together_are_all_recognised_as_echoes() {
+        let mut c = ClipboardSync::new(None);
+        for t in ["a", "b", "c"] {
+            c.received(t);
+        }
+        for t in ["a", "c", "b"] {
+            assert_eq!(c.local_changed(some(t)), None, "{t}");
+        }
+        for t in ["1", "2", "3", "4", "5"] {
+            c.received(t);
+        }
+        assert_eq!(
+            c.local_changed(some("1")),
+            some("1"),
+            "only the newest few are remembered"
+        );
+        assert_eq!(c.local_changed(some("5")), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_peers_text_is_written_at_most_once_per_interval_and_the_newest_wins() {
+        let p = held(String::new());
+        *p.open.0.lock().unwrap() = true;
+        let writer = ClipboardWriter::spawn(p.clone());
+        writer.write("a".into());
+        tokio::time::sleep(WRITE_EVERY / 5).await;
+        for t in ["b", "c", "d"] {
+            writer.write(t.into());
+        }
+        tokio::time::sleep(WRITE_EVERY / 5).await;
+        assert_eq!(*p.written.lock().unwrap(), ["a"], "too soon after the last write");
+        tokio::time::sleep(WRITE_EVERY).await;
+        assert_eq!(*p.written.lock().unwrap(), ["a", "d"]);
     }
 
     #[test]

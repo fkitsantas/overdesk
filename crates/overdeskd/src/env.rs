@@ -7,31 +7,37 @@ use overdesk_net::store::Store;
 use overdesk_net::transport::{Identity, NetError};
 use overdesk_proto::{Os, log};
 
-/// Where the identity and pinned peers live: `OVERDESK_HOME`, or the per-OS default. The one
-/// definition, shared by the app and the command-line daemon so both find the same pairings.
+/// Where the identity and pinned peers live: `OVERDESK_HOME`, or the per-OS default under `APPDATA`
+/// on Windows and `HOME` elsewhere (one variable per OS, so a shell and Explorer find the same
+/// folder). The one definition, shared by the app and the command-line daemon so both find the same
+/// pairings.
+///
+/// # Panics
+///
+/// If neither `OVERDESK_HOME` nor the user's home folder is set: pairings are never put in a shared
+/// folder such as the temp one, so the program cannot run without a place of its own.
 pub fn store_dir() -> PathBuf {
     store_dir_from(
         std::env::var_os("OVERDESK_HOME"),
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .or_else(|| std::env::var_os("USERPROFILE")),
+        std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" }),
     )
+    .expect("Overdesk needs a home folder: set HOME (APPDATA on Windows) or OVERDESK_HOME")
 }
 
-/// [`store_dir`] with the environment passed in. Without a home folder it uses the temp
-/// folder, never the working directory, so pairings are not scattered around the disk.
-fn store_dir_from(overridden: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
-    if let Some(dir) = overridden {
-        return dir.into();
+/// [`store_dir`] with the environment passed in; `None` without either variable. Never the temp
+/// or working folder, so pairings are not scattered around the disk or left readable by others.
+fn store_dir_from(overridden: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(dir) = overridden.filter(|d| !d.is_empty()) {
+        return Some(dir.into());
     }
-    let home = home.map_or_else(std::env::temp_dir, PathBuf::from);
-    if cfg!(target_os = "macos") {
+    let home = PathBuf::from(home.filter(|h| !h.is_empty())?);
+    Some(if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Overdesk")
     } else if cfg!(windows) {
         home.join("Overdesk")
     } else {
         home.join(".overdesk")
-    }
+    })
 }
 
 /// [`Store::identity`], then logs what the key store worked around on the way. The one place
@@ -89,11 +95,11 @@ mod tests {
     }
 
     #[test]
-    fn store_dir_prefers_the_override_and_never_the_working_directory() {
+    fn store_dir_prefers_the_override_and_never_falls_back_to_a_shared_folder() {
         let dir = |o: Option<&str>, h: Option<&str>| store_dir_from(o.map(Into::into), h.map(Into::into));
-        assert_eq!(dir(Some("/x"), Some("/home/a")), PathBuf::from("/x"));
-        assert!(dir(None, Some("/home/a")).starts_with("/home/a"));
-        let fallback = dir(None, None);
-        assert!(fallback.starts_with(std::env::temp_dir()), "{fallback:?}");
+        assert_eq!(dir(Some("/x"), Some("/home/a")), Some(PathBuf::from("/x")));
+        assert!(dir(None, Some("/home/a")).unwrap().starts_with("/home/a"));
+        assert_eq!(dir(None, None), None);
+        assert_eq!(dir(Some(""), Some("")), None, "empty variables count as unset");
     }
 }

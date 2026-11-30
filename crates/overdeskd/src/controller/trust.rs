@@ -38,7 +38,7 @@ fn pairing_backoff(failures: u32) -> Duration {
     })
 }
 
-/// Consecutive failed inbound pairings and the time before which none is accepted.
+/// Consecutive broken inbound pairings and the time before which none is accepted.
 /// Global on purpose: an attacker can change address.
 #[derive(Default)]
 pub(super) struct Backoff {
@@ -134,7 +134,23 @@ impl PinBook {
     ///
     /// [`NetError`] if the pins cannot be read or saved.
     pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
-        self.store.pin(fp)
+        let pinned = self.store.pin(fp);
+        self.cache.relock().valid = false;
+        pinned
+    }
+
+    /// [`pin`](Self::pin) on a blocking thread, for async callers: it rewrites the file and syncs it.
+    ///
+    /// # Errors
+    ///
+    /// As [`pin`](Self::pin), or [`NetError::Io`] if the blocking thread failed.
+    pub async fn pin_blocking(&self, fp: Fingerprint) -> Result<(), NetError> {
+        let store = self.store.clone();
+        let pinned = tokio::task::spawn_blocking(move || store.pin(fp))
+            .await
+            .unwrap_or_else(|e| Err(NetError::Io(e.to_string())));
+        self.cache.relock().valid = false;
+        pinned
     }
 
     /// Unpins every fingerprint of `peer`, reporting each failure to `on_error`. Returns whether
@@ -155,6 +171,8 @@ impl PinBook {
                 on_error(e.to_string());
             }
         }
+        // The file's stamp can repeat after an unpin and a pin in one clock tick: never trust it here.
+        self.cache.relock().valid = false;
         found
     }
 
@@ -272,13 +290,15 @@ impl PairingWindow {
         }
     }
 
-    /// Records how an inbound pairing ended: a success clears the backoff, a failure extends it.
-    pub fn record(&self, paired: bool) {
+    /// Records how an inbound pairing ended: a success clears the backoff, a broken pairing protocol
+    /// extends it. A transport failure, a timeout or the user saying no says nothing about an attacker
+    /// (a real device would hit them too), so they leave the backoff alone and cannot lock it out.
+    pub fn record(&self, result: &Result<Fingerprint, SessionError>) {
         let mut b = self.backoff.relock();
-        if paired {
-            *b = Backoff::default();
-        } else {
-            b.fail(Instant::now());
+        match result {
+            Ok(_) => *b = Backoff::default(),
+            Err(SessionError::Pairing(_)) => b.fail(Instant::now()),
+            Err(_) => {}
         }
     }
 
@@ -346,7 +366,7 @@ pub async fn pair_with_user(
     };
     let paired = pair(link, confirm).await;
     if inbound {
-        window.record(paired.is_ok());
+        window.record(&paired);
     }
     log::info(format_args!(
         "pairing {}",
@@ -359,7 +379,7 @@ pub async fn pair_with_user(
     match paired {
         Ok(fp) => {
             on_paired();
-            book.pin(fp).map_err(|e| {
+            book.pin_blocking(fp).await.map_err(|e| {
                 log::warn(format_args!("could not save the pairing: {e}"));
                 Unpaired::Failed("Couldn't save the pairing. Try again.".into())
             })
@@ -397,6 +417,7 @@ pub fn forgive_move(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overdesk_net::pairing::PairError;
 
     #[test]
     fn backoff_grows_and_caps() {
@@ -500,11 +521,49 @@ mod tests {
         w.set(Some(deadline + Duration::from_secs(1)));
         assert!(!w.closes_at(deadline), "re-armed");
         for _ in 0..3 {
-            w.backoff.relock().fail(Instant::now());
+            w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
         }
-        assert!(!w.allowed(), "three failures stall it");
+        assert!(!w.allowed(), "three broken pairings stall it");
         w.set(None);
         assert!(!w.allowed());
+    }
+
+    #[test]
+    fn only_a_broken_pairing_protocol_counts_against_the_next_pairing() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        for _ in 0..10 {
+            w.record(&Err(SessionError::Declined));
+            w.record(&Err(SessionError::TimedOut));
+            w.record(&Err(SessionError::Net(NetError::Closed("gone".into()))));
+        }
+        assert!(
+            w.allowed(),
+            "declines, timeouts and dropped links never lock the real device out"
+        );
+        w.record(&Err(SessionError::Pairing(PairError::Unexpected)));
+        w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
+        w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
+        assert!(!w.allowed());
+    }
+
+    #[test]
+    fn a_pin_after_an_unpin_is_seen_even_when_the_file_stamp_repeats() {
+        let (book, dir) = book("stamp");
+        book.pin(fp(1)).unwrap();
+        assert_eq!(book.load().0, BTreeSet::from([fp(1)]));
+        let stamp = book.cache.relock().stamp.unwrap();
+        book.unpin_peer(peer_id(&fp(1)), drop);
+        book.pin(fp(2)).unwrap();
+        // The same modified time and length as when it was cached: a coarse clock can do this.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("pins.txt"))
+            .unwrap()
+            .set_modified(stamp.0)
+            .unwrap();
+        assert_eq!(book.load().0, BTreeSet::from([fp(2)]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

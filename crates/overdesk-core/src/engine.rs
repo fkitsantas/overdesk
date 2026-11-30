@@ -21,6 +21,10 @@ pub(crate) const TAKEOVER_HOLD_MS: u64 = 300;
 /// After a local key or button press, or a local takeover, a peer's `Focus` naming this device is
 /// ignored for this long, so a peer cannot re-grab focus right after the user takes it back.
 pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
+/// Ceiling of the refocus cooldown once the peer keeps taking focus.
+pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 30_000;
+/// A peer takeover this soon after the previous one doubles the cooldown; a longer calm resets it.
+pub(crate) const REFOCUS_CALM_MS: u64 = 60_000;
 /// Local motion smaller than this (|dx| + |dy|) while driven is jitter, not a takeover.
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
 
@@ -183,6 +187,11 @@ pub struct Engine {
     mode_since_ms: u64,
     /// When the user last pressed a key or button, or took focus back; `None` before any.
     last_local_ms: Option<u64>,
+    /// How long after local activity a peer's `Focus` is refused now; starts at
+    /// [`REFOCUS_COOLDOWN_MS`] and doubles with each takeover by the peer within [`REFOCUS_CALM_MS`].
+    refocus_cooldown_ms: u64,
+    /// `now_ms` of the last time this device accepted the peer's `Focus`; `None` before any.
+    last_grab_ms: Option<u64>,
     /// Local motion (|dx| + |dy|, summed) since this device was last driven; slow drifts count.
     moved: u64,
 }
@@ -217,6 +226,8 @@ impl Engine {
             gate: SeqGate::default(),
             mode_since_ms: 0,
             last_local_ms: None,
+            refocus_cooldown_ms: REFOCUS_COOLDOWN_MS,
+            last_grab_ms: None,
             moved: 0,
         })
     }
@@ -251,10 +262,13 @@ impl Engine {
         if let Event::LocalButton { button, pressed } = event {
             Self::toggle(&mut self.local_buttons, button, pressed);
         }
+        // Motion in Local mode counts too (driven jitter has its own rules; driving is the user
+        // leaving), so a user at the mouse is never grabbed from within the cooldown.
         if matches!(
             event,
             Event::LocalKey { pressed: true, .. } | Event::LocalButton { pressed: true, .. }
-        ) {
+        ) || matches!(event, Event::LocalMove { dx, dy, .. } if (dx, dy) != (0, 0) && self.mode == Mode::Local)
+        {
             self.last_local_ms = Some(now_ms);
         }
         match self.mode {
@@ -365,12 +379,22 @@ impl Engine {
         // Saturating: a clock that steps backwards must not underflow.
         let cooling = self
             .last_local_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_COOLDOWN_MS);
+            .is_some_and(|t| now_ms.saturating_sub(t) < self.refocus_cooldown_ms);
         if cooling {
             // Say so, or the sender stays Driving and swallows its user's input.
             let (x, y) = self.switcher.local();
             self.send_focus(self.me, x, y, out);
         } else {
+            // A peer that keeps re-taking focus meets a longer cooldown each time.
+            let repeat = self
+                .last_grab_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_CALM_MS);
+            self.refocus_cooldown_ms = if repeat {
+                self.refocus_cooldown_ms.saturating_mul(2).min(REFOCUS_COOLDOWN_MAX_MS)
+            } else {
+                REFOCUS_COOLDOWN_MS
+            };
+            self.last_grab_ms = Some(now_ms);
             self.enter_driven(x, y, seq, now_ms, out);
         }
     }

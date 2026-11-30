@@ -286,16 +286,22 @@ pub(super) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
         };
         loop {
             #[cfg(unix)]
-            let ok = listener.accept().await.is_ok();
+            let ok = listener.accept().await.map(drop);
             #[cfg(windows)]
-            let ok = server.connect().await.is_ok_and(|()| {
+            let ok = server.connect().await.and_then(|()| {
                 tokio::net::windows::named_pipe::ServerOptions::new()
                     .create(endpoint(&dir))
                     .map(|next| drop(std::mem::replace(&mut server, next)))
-                    .is_ok()
             });
-            if !ok || out.try_send(()).is_err_and(|e| e.is_disconnected()) {
-                return;
+            match ok {
+                // The caller going away ends the listener; an error (a dropped connection, no file
+                // descriptors for a moment) must not, or a second launch would never be answered again.
+                Ok(()) if out.try_send(()).is_err_and(|e| e.is_disconnected()) => return,
+                Ok(()) => {}
+                Err(e) => {
+                    overdesk_proto::log::warn(format_args!("single instance: accept failed: {e}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
             }
         }
     })

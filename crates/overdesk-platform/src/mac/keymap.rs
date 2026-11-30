@@ -2,7 +2,28 @@
 //! macOS virtual keycodes (`kVK_*`, HIToolbox Events.h) and NX system-defined media keys
 //! to and from Overdesk key codes (`page | HID usage`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use overdesk_proto::{PAGE_APPLE_TOP_CASE, PAGE_CONSUMER};
+
+/// Whether the local keyboard is an ISO one, set by [`set_iso_keyboard`].
+static ISO: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the local keyboard is ISO. On ISO Apple keyboards the key left of 1 sends
+/// `kVK_ISO_Section` (0x0A) and the key beside left Shift sends `kVK_ANSI_Grave` (0x32), the
+/// reverse of the ANSI table below, so both directions swap those two keys.
+pub fn set_iso_keyboard(iso: bool) {
+    ISO.store(iso, Ordering::Relaxed);
+}
+
+/// The two virtual keys that trade places on an ISO keyboard; every other key is unchanged.
+fn iso_swapped(vk: u16, iso: bool) -> u16 {
+    match (iso, vk) {
+        (true, 0x0A) => 0x32,
+        (true, 0x32) => 0x0A,
+        _ => vk,
+    }
+}
 
 /// `(kVK, overdesk code)`.
 const KEYS: &[(u16, u32)] = &[
@@ -148,13 +169,15 @@ const MEDIA: &[(u32, u32)] = &[
 /// `kCGKeyboardEventKeycode` field) to its Overdesk code, or `None` for keys Overdesk
 /// does not map.
 pub fn vk_to_code(vk: u16) -> Option<u32> {
+    let vk = iso_swapped(vk, ISO.load(Ordering::Relaxed));
     KEYS.iter().find(|k| k.0 == vk).map(|k| k.1)
 }
 
 /// Translates an Overdesk code to the macOS virtual key code used to post it with
 /// `CGEventCreateKeyboardEvent`, or `None` when the Mac has no such key.
 pub fn code_to_vk(code: u32) -> Option<u16> {
-    KEYS.iter().find(|k| k.1 == code).map(|k| k.0)
+    let iso = ISO.load(Ordering::Relaxed);
+    KEYS.iter().find(|k| k.1 == code).map(|k| iso_swapped(k.0, iso))
 }
 
 /// Translates an `NX_KEYTYPE_*` media key (from an `NSSystemDefined` event) to its
@@ -191,6 +214,18 @@ mod tests {
         assert_eq!(vk_to_code(0x33), Some(0x2A)); // Delete -> Backspace
         assert_eq!(vk_to_code(0x75), Some(0x4C)); // Forward Delete
         assert_eq!(vk_to_code(0x0A), Some(0x64)); // ISO section key
+    }
+
+    #[test]
+    fn iso_keyboards_swap_section_and_grave() {
+        assert_eq!(iso_swapped(0x0A, false), 0x0A);
+        assert_eq!(iso_swapped(0x0A, true), 0x32);
+        assert_eq!(iso_swapped(0x32, true), 0x0A);
+        assert_eq!(iso_swapped(0x00, true), 0x00);
+        // Through the table: ANSI says 0x32 is Grave; ISO says the key left of 1 (0x0A) is.
+        let grave = KEYS.iter().find(|k| k.0 == 0x32).map(|k| k.1);
+        assert_eq!(grave, Some(0x35));
+        assert_eq!(KEYS.iter().find(|k| k.0 == iso_swapped(0x0A, true)).map(|k| k.1), grave);
     }
 
     #[test]

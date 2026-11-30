@@ -256,27 +256,23 @@ fn nearest_edge(z: Zone, p: (f64, f64)) -> Edge {
     EDGES[i]
 }
 
+/// Pointer buttons and their evdev codes (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA).
+const EVDEV_BUTTONS: [(Button, u32); 5] = [
+    (Button::Left, 0x110),
+    (Button::Right, 0x111),
+    (Button::Middle, 0x112),
+    (Button::Back, 0x113),
+    (Button::Forward, 0x114),
+];
+
 /// Evdev code of a pointer button to the Overdesk button, `None` for others.
 pub(crate) fn button_from_evdev(code: u32) -> Option<Button> {
-    Some(match code {
-        0x110 => Button::Left,
-        0x111 => Button::Right,
-        0x112 => Button::Middle,
-        0x113 => Button::Back,
-        0x114 => Button::Forward,
-        _ => return None,
-    })
+    EVDEV_BUTTONS.iter().find(|e| e.1 == code).map(|e| e.0)
 }
 
 /// The evdev code for an Overdesk button.
 pub fn evdev_from_button(button: Button) -> u32 {
-    match button {
-        Button::Left => 0x110,
-        Button::Right => 0x111,
-        Button::Middle => 0x112,
-        Button::Back => 0x113,
-        Button::Forward => 0x114,
-    }
+    EVDEV_BUTTONS.iter().find(|e| e.0 == button).map_or(0x110, |e| e.1)
 }
 
 /// An input to the capture machine.
@@ -404,6 +400,9 @@ impl Machine {
         let State::Active(a) = std::mem::replace(&mut self.state, State::Idle) else {
             return None;
         };
+        // Releases after capture ends are never seen, so a held set kept across sessions
+        // would make the next Esc stale instead of fresh.
+        self.chord = EscapeChord::default();
         let p = self.primary?;
         Some(Out::Release {
             id: a.id,
@@ -448,6 +447,7 @@ impl Machine {
                     // The compositor ended it, not us: the engine must come back local.
                     let swallowing = a.swallowing;
                     self.state = State::Idle;
+                    self.chord = EscapeChord::default();
                     if swallowing {
                         out.push(Out::Emit(Captured::Escape));
                     }
@@ -490,6 +490,11 @@ impl Machine {
         let (Some(z), State::Idle | State::Active(_)) = (self.primary, &self.state) else {
             return;
         };
+        // A new activation over a swallowing one would otherwise drop it silently, leaving
+        // the engine driving a peer that nothing captures.
+        if matches!(&self.state, State::Active(a) if a.swallowing) {
+            out.push(Out::Emit(Captured::Escape));
+        }
         let p = (f64::from(pos.0), f64::from(pos.1));
         let edge = barrier
             .and_then(Edge::from_barrier_id)
@@ -565,7 +570,7 @@ impl Machine {
                         dx: sx,
                         dy: sy,
                         unit: ScrollUnit::Pixel,
-                        phase: Phase::Changed,
+                        phase: Phase::None,
                     }));
                 }
             }
@@ -1015,6 +1020,42 @@ mod tests {
     }
 
     #[test]
+    fn chord_is_fresh_in_the_next_session() {
+        let mut m = armed(&[Z]);
+        for end in [false, true] {
+            cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+            m.step(1, Input::Swallow(true));
+            // Esc held when capture ends; its release is never seen.
+            m.step(2, Input::Key(1, true));
+            if end {
+                m.step(3, Input::Deactivated(Some(7)));
+            } else {
+                m.step(3, Input::Swallow(false));
+            }
+        }
+        cross(&mut m, 4, Edge::Right, (1920.0, 5.0));
+        m.step(5, Input::Swallow(true));
+        for k in [29, 56, 125] {
+            m.step(6, Input::Key(k, true));
+        }
+        let out = m.step(7, Input::Key(1, true));
+        assert!(matches!(
+            out.as_slice(),
+            [Out::Release { .. }, Out::Emit(Captured::Escape)]
+        ));
+    }
+
+    #[test]
+    fn a_new_activation_over_a_swallowing_one_tells_the_engine() {
+        let mut m = armed(&[Z]);
+        cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+        m.step(1, Input::Swallow(true));
+        let out = cross(&mut m, 2, Edge::Right, (1920.0, 5.0));
+        assert_eq!(out[0], Out::Emit(Captured::Escape));
+        assert!(m.is_active());
+    }
+
+    #[test]
     fn chord_held_across_the_crossing_counts() {
         let mut m = armed(&[Z]);
         for k in [29, 56, 125] {
@@ -1112,7 +1153,7 @@ mod tests {
                 dx: 4,
                 dy: -10,
                 unit: ScrollUnit::Pixel,
-                phase: Phase::Changed
+                phase: Phase::None
             })]
         );
     }

@@ -5,7 +5,7 @@
 use iced::gradient::Linear;
 use iced::theme::{Mode, Palette};
 use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Radians, Shadow, Theme};
 
 /// Electric Indigo, from the palette board: buttons, focus and selection.
 pub const INDIGO: Color = Color::from_rgb8(0x6A, 0x5C, 0xFF); // Electric Indigo: actions, focus
@@ -101,11 +101,8 @@ pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
             radius: PILL.into(),
             ..Border::default()
         },
-        shadow: Shadow {
-            color: alpha(INDIGO, if status == button::Status::Disabled { 0.0 } else { 0.35 }),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
+        // No blurred shadow: on the CPU renderer it is per-pixel work for every repaint of the button.
+        shadow: Shadow::default(),
         snap: true,
     }
 }
@@ -159,9 +156,8 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
-/// The glass surface the Desk map, cards and forms sit on: translucent, hairline-edged and softly lifted.
+/// The glass surface the Desk map, cards and forms sit on: translucent and hairline-edged.
 pub fn panel(theme: &Theme) -> container::Style {
-    let dark = is_dark(theme);
     container::Style {
         background: Some(Background::Color(glass(theme, 0.055, 0.035))),
         border: Border {
@@ -169,11 +165,7 @@ pub fn panel(theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 18.0.into(),
         },
-        shadow: Shadow {
-            color: alpha(INK, if dark { 0.35 } else { 0.08 }),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
+        // No blurred shadow (per-pixel work on the CPU renderer, under the animated Desk map); the hairline lifts it.
         ..container::Style::default()
     }
 }

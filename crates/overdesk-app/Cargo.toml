@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 # CPU rendering only (tiny-skia): the window is a few canvases and text, and wgpu would add ~3.4 MB
 # and a GPU context. Default features are off for that; the rest are iced's defaults minus wgpu.
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "linux-theme-detection", "x11", "wayland", "tokio", "canvas", "advanced", "image-without-codecs"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "linux-theme-detection", "x11", "wayland", "tokio", "canvas", "advanced", "image-without-codecs"] }
 # The lockups are PNG: only that decoder, not every format iced's "image" feature turns on.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 overdesk-net = { path = "../overdesk-net" }

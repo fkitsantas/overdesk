@@ -232,6 +232,7 @@ impl Capture {
             (_, false) => return Err(MacError::NoPostPermission),
             _ => {}
         }
+        super::detect_keyboard_layout();
         let (ready_tx, ready_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let swallow = Arc::new(AtomicBool::new(false));

@@ -17,7 +17,7 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use super::ffi::session_is_x11;
-use super::keymap::code_to_keycode;
+use super::keymap::x11_code_to_keycode as code_to_keycode;
 use super::keysym::{KeyMap, Sym, classify, mods_from_xkb, pick};
 use super::x11::connect;
 use crate::text::{Layout, Mods, OsMods, Raw, compose_pending};
@@ -25,6 +25,9 @@ use crate::text::{Layout, Mods, OsMods, Raw, compose_pending};
 /// How long to leave the X server alone after a failed connection before trying again, so a
 /// missing or restarting server costs one attempt per interval, not one per key.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// The XKB `Mod2` mask bit, where Num Lock lives on every common layout.
+const MOD2: u16 = 0x10;
 
 /// A live connection and what it has learned. A key press costs no round trip: the keyboard
 /// mapping is fetched once and the XKB group follows state-notify events, both drained from
@@ -36,13 +39,15 @@ struct Live {
     map: Option<KeyMap>,
     /// The active XKB group.
     group: usize,
+    /// Num Lock (Mod2) is locked on.
+    num: bool,
 }
 
 impl Live {
     /// Connects and reads the initial group; `None` if the server cannot be reached.
     fn connect() -> Option<Self> {
         let (conn, _) = connect().ok()?;
-        let mut group = 0;
+        let (mut group, mut num) = (0, false);
         // Without XKB the first group is used and never changes.
         if xkb::use_extension(&conn, 1, 0).ok()?.reply().is_ok_and(|r| r.supported) {
             let all = xkb::EventType::STATE_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY;
@@ -55,22 +60,26 @@ impl Live {
                 &xkb::SelectEventsAux::new(),
             )
             .ok()?;
-            group = usize::from(u8::from(
-                conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())
-                    .ok()?
-                    .reply()
-                    .ok()?
-                    .group,
-            ));
+            let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok()?;
+            group = usize::from(u8::from(state.group));
+            num = u16::from(state.locked_mods) & MOD2 != 0;
         }
-        Some(Self { conn, map: None, group })
+        Some(Self {
+            conn,
+            map: None,
+            group,
+            num,
+        })
     }
 
     /// Applies the events that arrived since last time; `Err` if the connection is broken.
     fn drain(&mut self) -> Result<(), ()> {
         while let Some(event) = self.conn.poll_for_event().map_err(|_| ())? {
             match event {
-                Event::XkbStateNotify(s) => self.group = usize::from(u8::from(s.group)),
+                Event::XkbStateNotify(s) => {
+                    self.group = usize::from(u8::from(s.group));
+                    self.num = u16::from(s.locked_mods) & MOD2 != 0;
+                }
                 Event::MappingNotify(_) | Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => self.map = None,
                 _ => {}
             }
@@ -80,7 +89,7 @@ impl Live {
 
     /// Applies `pick` to the keysyms of `keycode` and the active group, inside the borrow so no
     /// copy is made per key; `Err` if the connection is broken.
-    fn lookup<T>(&mut self, keycode: u8, pick: impl FnOnce(&[u32], usize) -> T) -> Result<Option<T>, ()> {
+    fn lookup<T>(&mut self, keycode: u8, pick: impl FnOnce(&[u32], usize, bool) -> T) -> Result<Option<T>, ()> {
         self.drain()?;
         if self.map.is_none() {
             let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
@@ -100,7 +109,7 @@ impl Live {
             .map
             .as_ref()
             .and_then(|m| m.of(keycode))
-            .map(|syms| pick(syms, self.group)))
+            .map(|syms| pick(syms, self.group, self.num)))
     }
 
     /// The modifier state the server holds; `Err` if the connection is broken.
@@ -154,7 +163,7 @@ impl Layout for X11Layout {
         let Some(keycode) = code_to_keycode(code) else {
             return Raw::None;
         };
-        let picked = |syms: &[u32], group| pick(syms, group, mods.shifted(), mods.alt_gr(), mods.caps);
+        let picked = |syms: &[u32], group, num| pick(syms, group, mods.shifted(), mods.alt_gr(), mods.caps, num);
         let Some(Some(sym)) = self.with_live(|l| l.lookup(keycode, picked)) else {
             return Raw::None;
         };

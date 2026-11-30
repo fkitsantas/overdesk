@@ -50,6 +50,26 @@ impl std::fmt::Display for MacError {
     }
 }
 
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    /// The keyboard type id of the keyboard in use.
+    fn LMGetKbdType() -> u8;
+    /// The layout family of a keyboard type id: `'ANSI'`, `'ISO '`, `'JIS '` or unknown.
+    fn KBGetLayoutType(keyboard_type: i16) -> u32;
+}
+
+/// `kKeyboardISO` (`'ISO '`), from Carbon's Keyboards.h.
+const KEYBOARD_ISO: u32 = 0x4953_4F20;
+
+/// Reads whether the keyboard in use is ISO and tells the key map (see
+/// [`keymap::set_iso_keyboard`](crate::mac::keymap::set_iso_keyboard)). Read at start-up:
+/// swapping to another keyboard type mid-run is picked up at the next start.
+pub(crate) fn detect_keyboard_layout() {
+    // SAFETY: both are plain queries with no pointers and no preconditions.
+    let iso = unsafe { KBGetLayoutType(i16::from(LMGetKbdType())) } == KEYBOARD_ISO;
+    crate::mac::keymap::set_iso_keyboard(iso);
+}
+
 /// `(may capture, may inject)` without prompting.
 pub fn permissions() -> (bool, bool) {
     (CGPreflightListenEventAccess(), CGPreflightPostEventAccess())

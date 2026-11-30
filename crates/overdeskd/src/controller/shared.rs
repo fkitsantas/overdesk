@@ -17,8 +17,8 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::model::{AppState, DeskPair, Phase};
-use super::nearby::{apply_capped, nearby_list, paired_list, remember_names};
-use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os, save_names};
+use super::nearby::{apply_capped, nearby_list, paired_list};
+use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
 
@@ -56,8 +56,8 @@ pub(super) struct Shared<P> {
     pub(super) state: watch::Sender<AppState>,
     /// The pinned peers, and the trust generation.
     pub(super) book: PinBook,
-    /// The name of each paired device, kept in [`NAMES_FILE`](super::persist::NAMES_FILE) so it survives a restart. The name
-    /// from an authenticated `Hello` always wins; one heard on the network only fills a gap.
+    /// The name of each paired device, kept in [`NAMES_FILE`](super::persist::NAMES_FILE) so it survives a restart. Only
+    /// the name from an authenticated `Hello` is kept: a name heard on the network is never trusted.
     pub(super) names: Mutex<BTreeMap<PeerId, String>>,
     /// The OS of each paired device as it said over an authenticated `Hello`, kept in
     /// [`OSES_FILE`](super::persist::OSES_FILE), so a device that is away still has one.
@@ -134,8 +134,17 @@ impl<P> Shared<P> {
     /// announces a new address loses its backoff (at most once a minute), so the new address is
     /// tried at once.
     pub(super) fn hear(&self, change: Change) {
+        let (Change::Found(Nearby { id, .. }) | Change::Lost(id)) = &change else {
+            return;
+        };
+        let id = *id;
         let pins = self.pins();
-        let moved = apply_capped(&mut self.found.relock(), change, &pins);
+        let (moved, changed) = {
+            let mut found = self.found.relock();
+            let before = found.get(&id).cloned();
+            let moved = apply_capped(&mut found, change, &pins);
+            (moved, found.get(&id) != before.as_ref())
+        };
         if let Some(id) = moved {
             super::trust::forgive_move(
                 &mut self.retry_after.relock(),
@@ -144,7 +153,10 @@ impl<P> Shared<P> {
                 Instant::now(),
             );
         }
-        self.refresh_nearby();
+        // A re-announcement of what is already known changes nothing, so the lists are not rebuilt.
+        if changed {
+            self.refresh_nearby();
+        }
     }
 
     /// Reports a failed save of a small file (a name, a side) to the log, and to the user once per
@@ -160,20 +172,6 @@ impl<P> Shared<P> {
         }
     }
 
-    /// Unpairs `peer`: deletes its pin, name, OS and side, and makes every session that is still setting
-    /// up with it stale, so it cannot finish connecting with the old trust.
-    pub(super) fn unpair(&self, peer: PeerId) {
-        self.book.revoke();
-        self.book.unpin_peer(peer, |e| {
-            log::warn(format_args!("could not forget a computer: {e}"));
-            self.notify("Couldn't forget that computer. Try again.".into());
-        });
-        self.saved(forget_name(&self.dir, &mut self.names.relock(), peer));
-        self.saved(forget_os(&self.dir, &mut self.oses.relock(), peer));
-        self.saved(forget_side(&self.dir, &peer));
-        self.refresh_nearby();
-    }
-
     /// Shows `text` to the user until dismissed.
     pub(super) fn notify(&self, text: String) {
         self.state.send_if_modified(|s| add_notice(&mut s.notice, text));
@@ -183,13 +181,7 @@ impl<P> Shared<P> {
     pub(super) fn refresh_nearby(&self) {
         let pins = self.pins();
         let list = nearby_list(&self.found.relock(), &pins);
-        let paired = {
-            let mut names = self.names.relock();
-            if remember_names(&mut names, &list) {
-                self.saved(save_names(&self.dir, &names));
-            }
-            paired_list(&pins, &list, &names, &self.oses.relock())
-        };
+        let paired = { paired_list(&pins, &list, &self.names.relock(), &self.oses.relock()) };
         self.state.send_if_modified(|s| {
             let changed = s.nearby != list || s.paired != paired;
             (s.nearby, s.paired) = (list, paired);
@@ -227,6 +219,31 @@ impl<P> Shared<P> {
             changed
         });
         generation
+    }
+}
+
+impl<P: Send + Sync + 'static> Shared<P> {
+    /// Unpairs `peer`: deletes its pin, name, OS and side, and makes every session that is still setting
+    /// up with it stale, so it cannot finish connecting with the old trust.
+    pub(super) async fn unpair(self: &Arc<Self>, peer: PeerId) {
+        self.book.revoke();
+        let this = self.clone();
+        // The pin file is rewritten and synced, and three more files: not on an async worker.
+        if let Err(e) = tokio::task::spawn_blocking(move || this.forget_files(peer)).await {
+            log::warn(format_args!("could not forget a computer: {e}"));
+        }
+    }
+
+    /// The blocking half of [`unpair`](Self::unpair): the files, then the lists.
+    fn forget_files(&self, peer: PeerId) {
+        self.book.unpin_peer(peer, |e| {
+            log::warn(format_args!("could not forget a computer: {e}"));
+            self.notify("Couldn't forget that computer. Try again.".into());
+        });
+        self.saved(forget_name(&self.dir, &mut self.names.relock(), peer));
+        self.saved(forget_os(&self.dir, &mut self.oses.relock(), peer));
+        self.saved(forget_side(&self.dir, &peer));
+        self.refresh_nearby();
     }
 }
 
