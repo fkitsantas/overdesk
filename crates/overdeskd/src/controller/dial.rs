@@ -170,6 +170,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         if let Err(unexpected) = check_expected(expect, &peer_fp, &self.shared.pins()) {
             // Someone else answered at the announced address: never offer to pair with them.
             link.close(CloseReason::UnexpectedPeer);
+            if self.auto.is_some() {
+                log::warn(format_args!(
+                    "automatic dial reached a device that is not the paired one"
+                ));
+            }
             return self.fail(unexpected.to_string(), RETRY_AFTER_UNEXPECTED);
         }
         // An unknown device: pairing is the only way in.
@@ -249,7 +254,25 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                 }
                 return self.fail_none(e.to_string(), RETRY_AFTER_UNEXPECTED);
             }
-            Err(e) => return self.fail_none(format!("Couldn't set up the Desk: {e}"), RETRY_AFTER),
+            Err(e) => {
+                if self.auto.is_some() {
+                    // Identity and unexpected-peer cases are security-relevant; the rest is routine.
+                    let security = matches!(
+                        e,
+                        DaemonError::Session(SessionError::IdentityMismatch | SessionError::NoHello)
+                    );
+                    let line = format_args!("automatic dial failed: {e}");
+                    if security { log::warn(line) } else { log::info(line) }
+                }
+                let msg = match e {
+                    DaemonError::Session(SessionError::VersionMismatch { .. }) => {
+                        log::info(format_args!("attempt failed: {e}"));
+                        "The other computer runs a different version of Overdesk. Update both.".to_owned()
+                    }
+                    e => format!("Couldn't set up the Desk: {e}"),
+                };
+                return self.fail_none(msg, RETRY_AFTER);
+            }
         };
         // Forgotten while setting up: drop the link instead of connecting with the old trust.
         if !shared.book.still_trusted(self.trust, peer_fp) {

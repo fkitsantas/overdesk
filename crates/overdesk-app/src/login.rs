@@ -192,10 +192,13 @@ pub fn apply_default(store: &Path) {
         return;
     }
     // Only remember the default once it took; a failure is retried on the next start.
-    if set(true).is_ok()
-        && std::fs::create_dir_all(store)
-            .and_then(|()| std::fs::write(marker, b""))
-            .is_err()
+    if let Err(e) = set(true) {
+        overdesk_proto::log::warn(format_args!("could not turn on open at login: {e}"));
+        return;
+    }
+    if std::fs::create_dir_all(store)
+        .and_then(|()| std::fs::write(marker, b""))
+        .is_err()
     {
         overdesk_proto::log::warn("could not record the login default");
     }

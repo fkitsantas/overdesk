@@ -10,6 +10,7 @@ use overdesk_core::engine::{Action, Engine, Event, Mode};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, NetError};
 use overdesk_platform::input::Captured;
 use overdesk_proto::Control;
+use overdesk_proto::log;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 use tokio::sync::oneshot;
 
@@ -67,6 +68,7 @@ async fn read_control(mut rx: LinkRx, events: Sender<Event>, why: oneshot::Sende
             Ok(msg) => Event::Peer(msg),
             Err(e) => {
                 if let Some(why) = why.take() {
+                    log::info(format_args!("link ended: {e}"));
                     let _ = why.send(ended_by(&e));
                 }
                 Event::PeerLost
@@ -198,6 +200,9 @@ async fn perform<P: Platform + Sync>(
                 };
                 // A peer that stops reading must not freeze the loop: a stalled send closes the link.
                 if let Err(e @ (NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten)) = sent {
+                    if link_down.is_none() {
+                        log::info(format_args!("link ended: {e}"));
+                    }
                     link_down.get_or_insert(ended_by(&e));
                 }
             }

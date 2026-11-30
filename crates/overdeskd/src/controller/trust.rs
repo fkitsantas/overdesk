@@ -363,7 +363,10 @@ pub async fn pair_with_user(
                 .map_err(|e| Unpaired::Failed(format!("Couldn't save the pairing: {e}")))
         }
         Err(SessionError::Declined) => Err(Unpaired::Failed("Pairing was cancelled on one of the devices.".into())),
-        Err(e) => Err(Unpaired::Failed(format!("Pairing failed: {e}"))),
+        Err(e) => {
+            log::warn(format_args!("pairing failed: {e}"));
+            Err(Unpaired::Failed("Pairing failed. Try again.".into()))
+        }
     }
 }
 

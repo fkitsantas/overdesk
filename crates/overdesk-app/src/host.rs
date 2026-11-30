@@ -68,8 +68,14 @@ impl App {
                 }
             }
             Message::ToggleLogin | Message::Tray(tray::Action::ToggleLogin) => {
+                let from_tray = matches!(message, Message::Tray(_));
                 self.toggle_login();
-                Task::none()
+                // The error is in the window, which may be hidden in the tray.
+                if from_tray && self.login_error.is_some() && !self.visible {
+                    Task::done(Message::Tray(tray::Action::Show))
+                } else {
+                    Task::none()
+                }
             }
             Message::Tray(tray::Action::Disconnect) => {
                 self.send(Command::Disconnect);
@@ -95,7 +101,8 @@ impl App {
             _ => (None, 0),
         };
         let edition = self.edition_report(links);
-        let facts = diag::facts(state, edition);
+        let mut facts = diag::facts(state, edition);
+        facts.lines.extend(self.app_lines());
         let store = store_dir();
         Task::perform(
             async move {
@@ -105,6 +112,30 @@ impl App {
             },
             Message::Diagnosed,
         )
+    }
+
+    /// Header lines about the app itself: the screen, the tray, Open at login and, on a Mac, the permissions.
+    fn app_lines(&self) -> Vec<String> {
+        let screen = match &self.screen {
+            Screen::Permissions { .. } => "permissions".to_owned(),
+            Screen::Starting => "starting".into(),
+            Screen::Failed(e) => format!("failed: {e}"),
+            Screen::Running { .. } => "running".into(),
+        };
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        let mut lines = vec![
+            format!("app screen: {screen}"),
+            format!("tray: {}, open at login: {}", yes(self.tray.is_some()), yes(self.login)),
+        ];
+        if cfg!(target_os = "macos") {
+            let (input, access) = super::permissions();
+            lines.push(format!(
+                "permissions: input monitoring {}, accessibility {}",
+                yes(input),
+                yes(access)
+            ));
+        }
+        lines
     }
 
     /// What the build says about its edition now, `links` computers being linked.
@@ -164,7 +195,7 @@ impl App {
             Err(e) => {
                 overdesk_proto::log::warn(format_args!("open at login not changed: {e}"));
                 self.login_error =
-                    Some("Couldn't change that. Overdesk isn't allowed to edit your login items.".into());
+                    Some("Couldn't change Open at login. Try again, or change it in your system settings.".into());
             }
         }
         // The menu flips its own tick on click; make it match what really happened.

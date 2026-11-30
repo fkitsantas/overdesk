@@ -25,7 +25,10 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     )
     .await;
     let platform = platform
-        .map_err(|e| e.to_string())?
+        .map_err(|e| {
+            overdesk_proto::log::warn(format_args!("platform start failed: {e}"));
+            "Overdesk couldn't set up keyboard and mouse sharing on this computer.".to_owned()
+        })?
         .map_err(|e| start_error_text(&StartError::Input(e)))?;
     let (width, height) = overdeskd::native::main_display_size();
     overdesk_proto::log::info(format_args!(
@@ -58,7 +61,8 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
 
 /// What a person should read when the controller could not start, in place of the raw error.
 pub(super) fn start_error_text(e: &StartError) -> String {
-    // Only the sentence is logged: the raw error can carry a path with the user's name.
+    // The raw error is only logged, never shown; the diagnostics file scrubs paths from the log.
+    overdesk_proto::log::warn(format_args!("start error: {e}"));
     let text = match e {
         StartError::Bind(_) => format!(
             "Overdesk couldn't open its network port ({PORT}). Another copy of Overdesk may already be \
@@ -152,12 +156,15 @@ pub(super) fn open_settings(which: Permission) {
             Permission::InputMonitoring => "Privacy_ListenEvent",
             Permission::Accessibility => "Privacy_Accessibility",
         };
-        let _ = std::process::Command::new("open")
+        match std::process::Command::new("open")
             .arg(format!(
                 "x-apple.systempreferences:com.apple.preference.security?{pane}"
             ))
             .spawn()
-            .map(reap);
+        {
+            Ok(child) => reap(child),
+            Err(e) => overdesk_proto::log::warn(format_args!("could not open System Settings: {e}")),
+        }
     }
     // Other platforms have no settings pane to open.
     let _ = which;
@@ -212,8 +219,8 @@ fn reap(mut child: std::process::Child) {
 
 /// Takes the one-per-user lock in the store folder and keeps it until the process ends. `false`
 /// when another copy holds it. It retries for a second, since a relaunch starts the new copy
-/// while the old one is still exiting. Anything else going wrong counts as taken: this guard
-/// must not stop Overdesk from starting.
+/// while the old one is still exiting. Any other failure (the folder, the file, the lock) is logged
+/// and counts as free, so `true`: this guard must not stop Overdesk from starting.
 pub(super) fn single_instance() -> bool {
     lock_in(&store_dir())
 }
@@ -222,18 +229,27 @@ pub(super) fn single_instance() -> bool {
 fn lock_in(dir: &std::path::Path) -> bool {
     static LOCK: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
     let dir = dir.to_path_buf();
-    let _ = std::fs::create_dir_all(&dir);
-    let Ok(file) = std::fs::OpenOptions::new()
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        overdesk_proto::log::warn(format_args!("single instance: no folder: {e}"));
+    }
+    let file = match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("overdesk.lock"))
-    else {
-        return true;
+    {
+        Ok(file) => file,
+        Err(e) => {
+            overdesk_proto::log::warn(format_args!("single instance: no lock file: {e}"));
+            return true;
+        }
     };
     for _ in 0..10 {
         match file.try_lock() {
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            _ => {
+            other => {
+                if let Err(e) = other {
+                    overdesk_proto::log::warn(format_args!("single instance: could not lock: {e}"));
+                }
                 LOCK.lock().unwrap_or_else(PoisonError::into_inner).push(file);
                 return true;
             }
@@ -253,26 +269,29 @@ fn select_arg(file: &std::path::Path) -> String {
 /// macOS `.app` bundle it goes through `open -n`, so LaunchServices attributes the
 /// permissions to the bundle rather than to the terminal or parent that started it. An
 /// AppImage runs from a temporary mount, so it restarts the file `$APPIMAGE` names instead
-/// (which may just have been replaced). Never returns: this process
-/// exits, whether or not the new one started.
-pub fn relaunch() -> ! {
+/// (which may just have been replaced). On success the caller ends this process with
+/// [`exit_after_relaunch`]; on failure this one must stay.
+pub fn relaunch() -> std::io::Result<()> {
     let exe = std::env::var_os("APPIMAGE")
         .filter(|_| cfg!(target_os = "linux"))
         .map(std::path::PathBuf::from)
-        .map_or_else(std::env::current_exe, Ok);
-    if let Ok(exe) = exe {
-        let path = exe.to_string_lossy();
-        let bundle = if cfg!(target_os = "macos") {
-            path.split_once(".app/Contents/MacOS/")
-                .map(|(prefix, _)| format!("{prefix}.app"))
-        } else {
-            None
-        };
-        let _ = match bundle {
-            Some(bundle) => std::process::Command::new("open").arg("-n").arg(bundle).spawn(),
-            None => std::process::Command::new(exe).spawn(),
-        };
+        .map_or_else(std::env::current_exe, Ok)?;
+    let path = exe.to_string_lossy();
+    let bundle = if cfg!(target_os = "macos") {
+        path.split_once(".app/Contents/MacOS/")
+            .map(|(prefix, _)| format!("{prefix}.app"))
+    } else {
+        None
+    };
+    match bundle {
+        Some(bundle) => std::process::Command::new("open").arg("-n").arg(bundle).spawn(),
+        None => std::process::Command::new(exe).spawn(),
     }
+    .map(drop)
+}
+
+/// Ends this process once [`relaunch`] started the new one.
+pub fn exit_after_relaunch() -> ! {
     overdesk_proto::log::flush(); // a pending "repeated N times" is not lost at exit
     std::process::exit(0);
 }

@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use overdesk_proto::{Button, Phase, ScrollUnit};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -97,6 +97,8 @@ struct HookClock {
     hook: Cell<Instant>,
     /// The last report from a physical device, `None` until one arrives.
     raw: Cell<Option<Instant>>,
+    /// Whether the last installation failed, so a failure that repeats every tick logs once.
+    failing: Cell<bool>,
 }
 
 impl HookClock {
@@ -105,6 +107,7 @@ impl HookClock {
         Self {
             hook: Cell::new(Instant::now()),
             raw: Cell::new(None),
+            failing: Cell::new(false),
         }
     }
 }
@@ -145,6 +148,27 @@ fn send(ctx: &HookCtx, c: Captured) {
     }
 }
 
+/// Hands control back to this PC when capture can no longer be trusted (a hook panicked or is
+/// missing): stops swallowing and tells the engine, once per swallow, as if the escape chord ran.
+fn escape_locally() {
+    let _ = CTX.try_with(|c| {
+        if let Ok(c) = c.try_borrow()
+            && let Some(ctx) = c.as_ref()
+            && ctx.swallow.swap(false, Ordering::Relaxed)
+        {
+            // SAFETY: a plain query.
+            wake(unsafe { GetCurrentThreadId() });
+            send(ctx, Captured::Escape);
+        }
+    });
+}
+
+/// Called when a hook procedure panicked: logs it and returns control to this PC.
+fn hook_panicked(which: &str) {
+    overdesk_proto::log::warn(format_args!("the {which} hook panicked; control returned to this PC"));
+    escape_locally();
+}
+
 /// Decides delivery for a press/release edge, with the escape chord checked first.
 fn edge(ctx: &mut HookCtx, held: Held, down: bool) -> bool {
     if let Held::Key(code) = held
@@ -172,7 +196,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     // SAFETY: same contract as this function, passed straight through.
     catch_unwind(AssertUnwindSafe(|| unsafe { keyboard_event(code, wparam, lparam) }))
         // SAFETY: calling the next hook with the arguments Windows gave us is always allowed.
-        .unwrap_or_else(|_| unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) })
+        .unwrap_or_else(|_| {
+            hook_panicked("keyboard");
+            // SAFETY: as above.
+            unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+        })
 }
 
 /// The body of [`keyboard_hook`].
@@ -256,7 +284,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     // SAFETY: same contract as this function, passed straight through.
     catch_unwind(AssertUnwindSafe(|| unsafe { mouse_event(code, wparam, lparam) }))
         // SAFETY: calling the next hook with the arguments Windows gave us is always allowed.
-        .unwrap_or_else(|_| unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) })
+        .unwrap_or_else(|_| {
+            hook_panicked("mouse");
+            // SAFETY: as above.
+            unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+        })
 }
 
 /// The body of [`mouse_hook`].
@@ -579,7 +611,18 @@ fn reinstall(
     // SAFETY: `procedure` has the hook signature; a null module with thread id 0 is valid
     // for the low-level hooks, which run in the installing thread's message loop.
     let new = unsafe { SetWindowsHookExW(id, Some(procedure), GetModuleHandleW(null()), 0) };
-    *hook = (!new.is_null()).then_some(HookGuard(new));
+    if new.is_null() {
+        // SAFETY: a plain query, read before anything else can overwrite the thread's error.
+        let err = unsafe { GetLastError() };
+        if !clock.with(|c| c.failing.replace(true)) {
+            overdesk_proto::log::warn(format_args!(
+                "a low-level hook (id {id}) could not be installed: error {err}"
+            ));
+        }
+    } else {
+        clock.with(|c| c.failing.set(false));
+        *hook = Some(HookGuard(new));
+    }
 }
 
 /// Reinstalls `hook` if it is missing or [`hook_is_dead`]; a live hook is left alone, so no
@@ -678,6 +721,10 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
         let check = msg.message == WM_TIMER && msg.wParam == CHECK_TIMER;
         if check {
             recheck(&mut kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
+            // Without the keyboard hook, keys meant for the peer would reach this PC's apps.
+            if kb.is_none() {
+                escape_locally();
+            }
         }
         let changed = msg.message == WM_SWALLOW_CHANGED && msg.hwnd.is_null();
         if check || changed {

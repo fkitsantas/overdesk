@@ -51,6 +51,8 @@ struct TapCtx {
     dock: RefCell<DockSwipe>,
     /// When Secure Event Input was last checked while swallowing.
     secure_checked: Cell<Instant>,
+    /// When a tap-disabled warning was last logged, so a tap macOS keeps disabling logs once a second.
+    disabled_logged: Cell<Option<Instant>>,
     /// Logs the raw fields of gesture events (`OVERDESK_GESTURE_PROBE`), to confirm them on hardware.
     probe: bool,
 }
@@ -318,6 +320,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         cursor: HiddenCursor::default(),
         dock: RefCell::new(DockSwipe::default()),
         secure_checked: Cell::new(Instant::now()),
+        disabled_logged: Cell::new(None),
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
     });
     let ctx_ptr = &*ctx as *const TapCtx as *mut c_void;
@@ -390,15 +393,21 @@ unsafe extern "C-unwind" fn tap_callback(
     info: *mut c_void,
 ) -> *mut CGEvent {
     let raw = event.as_ptr();
-    // A panic must never unwind into WindowServer code; on panic, let the event through.
+    // SAFETY: `info` is the `TapCtx` pointer given to `tap_create`, alive for the tap's life.
+    let ctx = unsafe { &*(info as *const TapCtx) };
+    // A panic must never unwind into WindowServer code. The event then passes locally, so give
+    // input back to this Mac and tell the engine, or swallowed keys would also land here.
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `info` is the `TapCtx` pointer given to `tap_create`, alive for the tap's life.
-        let ctx = unsafe { &*(info as *const TapCtx) };
         // SAFETY: Quartz hands us a valid event for the duration of the callback.
         let ev = unsafe { event.as_ref() };
         handle(ctx, ty, ev, raw)
     }))
-    .unwrap_or(raw)
+    .unwrap_or_else(|_| {
+        ctx.swallow.store(false, Ordering::Relaxed);
+        let _ = ctx.tx.send(Captured::Escape);
+        overdesk_proto::log::warn("macOS capture: the event tap callback panicked; input handed back");
+        raw
+    })
 }
 
 /// Forgets what the tap could not have seen while it was off: key edges missed in that gap
@@ -427,6 +436,16 @@ fn passes_unmapped(ty: CGEventType, swallowing: bool) -> bool {
 fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mut CGEvent {
     if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
         // macOS disables slow taps; turn ourselves back on immediately.
+        if ctx
+            .disabled_logged
+            .get()
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            ctx.disabled_logged.set(Some(Instant::now()));
+            overdesk_proto::log::warn(
+                "macOS capture: the event tap was disabled and re-enabled (lost permission if repeated)",
+            );
+        }
         if let Some(port) = ctx.port.get() {
             CGEvent::tap_enable(port, true);
         }
@@ -696,6 +715,7 @@ mod tests {
             cursor: HiddenCursor::default(),
             dock: RefCell::new(DockSwipe::default()),
             secure_checked: Cell::new(Instant::now()),
+            disabled_logged: Cell::new(None),
             probe: false,
         };
         (ctx, rx)

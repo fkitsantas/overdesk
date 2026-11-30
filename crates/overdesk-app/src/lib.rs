@@ -22,7 +22,7 @@ mod view;
 
 use ext::Request;
 use form::{Activation, AddressForm};
-use sys::{open_settings, permissions, relaunch, start};
+use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 
 use std::any::Any;
 use std::future::Future;
@@ -147,6 +147,29 @@ pub fn run_with(spawn: Spawn, edition: Edition, extension: Option<Arc<dyn Extens
     run(spawn)
 }
 
+/// Makes a panic on any thread leave its place and message in the log (and so in the diagnostics
+/// file), then lets the previous hook print as before. Once only.
+fn log_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let what = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            let at = info
+                .location()
+                .map_or_else(|| "unknown place".into(), ToString::to_string);
+            overdesk_proto::log::warn(format_args!("panic at {at}: {what}"));
+            overdesk_proto::log::flush();
+            previous(info);
+        }));
+    });
+}
+
 /// The async runtime for the app: two workers instead of one per core, since the app only
 /// waits on a few sockets and timers. The runtime is only ever `None` while dropping.
 struct Executor(Option<tokio::runtime::Runtime>);
@@ -197,6 +220,7 @@ impl iced::Executor for Executor {
 /// state as a subscription. `spawn` starts the controller, so another build can bring its own.
 pub fn run(spawn: Spawn) -> iced::Result {
     overdesk_proto::log::init(&store_dir());
+    log_panics();
     let report = EDITION.get().map_or_else(|| free_report(0), |e| (e.report)(0));
     overdesk_proto::log::info(format_args!(
         "Overdesk {} ({}) on {}, {}",
@@ -575,7 +599,9 @@ impl App {
             Message::DismissNotice => self.notice = None,
             Message::Gesture(trigger, action) => {
                 self.gestures.map.set(trigger, action);
-                self.save_gestures();
+                if !self.save_gestures() {
+                    self.notice = Some("Couldn't save that choice. It applies until you quit.".into());
+                }
             }
             // The subscription only exists while wanted, but a queued tick may outlive it.
             Message::KeepPairingOpen => {
@@ -623,9 +649,19 @@ impl App {
             }
             Message::OpenSettings(p) => open_settings(p),
             Message::Relaunch => {
-                // `relaunch` exits without unwinding: drop the icon now or Windows keeps a ghost.
-                self.tray = None;
-                relaunch()
+                match relaunch() {
+                    // The new copy is up: exit without unwinding, so drop the icon now or Windows keeps a ghost.
+                    Ok(()) => {
+                        self.tray = None;
+                        exit_after_relaunch()
+                    }
+                    Err(e) => {
+                        overdesk_proto::log::warn(format_args!("could not start a new copy: {e}"));
+                        self.notice = Some("Couldn't restart Overdesk. Quit and open it again.".into());
+                        // The notice is in the window, which may be hidden in the tray.
+                        return Task::done(Message::Tray(tray::Action::Show));
+                    }
+                }
             }
             #[cfg(feature = "preview")]
             Message::Shot(shot) => preview::save(shot),
@@ -679,10 +715,13 @@ impl App {
     }
 
     /// Saves the gesture choices (they already apply); a failure only costs them at the next start.
-    fn save_gestures(&self) {
-        if let Err(e) = self.gestures.save(&store_dir()) {
+    /// Whether it worked.
+    fn save_gestures(&self) -> bool {
+        let saved = self.gestures.save(&store_dir());
+        if let Err(e) = &saved {
             overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
         }
+        saved.is_ok()
     }
 
     /// Drops what a new `phase` and list of `paired` devices made stale.

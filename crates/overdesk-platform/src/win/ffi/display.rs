@@ -102,9 +102,18 @@ pub fn monitors() -> Vec<Rect> {
 
 /// The system cursor in virtual-screen-relative pixels.
 pub(super) fn cursor_local() -> (i32, i32) {
+    // The last position GetCursorPos reported; it fails on the secure desktop, and (0, 0) there
+    // would read as the virtual-screen corner and could trigger a handoff.
+    static LAST: Mutex<POINT> = Mutex::new(POINT { x: 0, y: 0 });
     let mut at = POINT { x: 0, y: 0 };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: writes one POINT.
-    unsafe { GetCursorPos(&mut at) };
+    if unsafe { GetCursorPos(&mut at) } != 0 {
+        *last = at;
+    } else {
+        at = *last;
+    }
+    drop(last);
     let Rect { x: ox, y: oy, .. } = virtual_screen();
     (to_local(at.x, ox), to_local(at.y, oy))
 }

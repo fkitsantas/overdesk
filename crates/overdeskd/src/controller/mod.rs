@@ -331,10 +331,14 @@ async fn control<P: Platform + Clone + Sync>(
                 let (shared, claims) = (ctl.shared.clone(), claims_tx.clone());
                 tokio::spawn(async move {
                     // Inbound setup failures are never published: any LAN host can cause them.
-                    let Ok(link) = setup.await else { return };
+                    let link = match setup.await {
+                        Ok(link) => link,
+                        Err(e) => return log::info(format_args!("inbound setup failed: {e}")),
+                    };
                     let pinned = shared.pins().contains(&link.peer_fingerprint());
                     if !pinned && !shared.window.allowed() {
                         // Deny by default: no prompt, no state change, nothing to probe.
+                        log::info(format_args!("refused {}: not paired, pairing closed", link.remote_address().ip()));
                         link.close(CloseReason::NotPaired);
                         return;
                     }

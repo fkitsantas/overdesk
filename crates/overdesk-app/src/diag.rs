@@ -32,6 +32,8 @@ pub(crate) struct Facts {
     pub(crate) lines: Vec<String>,
     /// The OS ids of the paired peers whose OS is known, sorted, without repeats.
     pub(crate) peers: Vec<&'static str>,
+    /// This computer's name and the peers' (paired, nearby, connected): hidden in the log tail.
+    pub(crate) names: Vec<String>,
 }
 
 /// Facts from the controller's state (`None` before it started) and the build's report.
@@ -41,6 +43,7 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
             edition,
             lines: vec!["connection: controller not running".into()],
             peers: Vec::new(),
+            names: Vec::new(),
         };
     };
     // A paired device's OS: live while connected, else as saved from its last session or announced.
@@ -97,7 +100,21 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    Facts { edition, lines, peers }
+    let names = std::iter::once(&state.name)
+        .chain(state.paired.iter().map(|p| &p.name))
+        .chain(state.nearby.iter().map(|n| &n.name))
+        .chain(match &state.phase {
+            Phase::Connected { peer, .. } => Some(&peer.name),
+            _ => None,
+        })
+        .cloned()
+        .collect();
+    Facts {
+        edition,
+        lines,
+        peers,
+        names,
+    }
 }
 
 /// The file's text: `header` as `# ` lines, then as many whole lines from the end of `logs` as fit
@@ -127,13 +144,37 @@ fn read_logs(dir: &Path) -> String {
     text + &read(log::FILE)
 }
 
-/// `text` with each of `prefixes` (the store and home folders, which carry the user's name) as `~`
-/// and every IP address, with or without a port, as `<ip>`: the log names peers and paths a
-/// support file should not.
-fn scrub(text: &str, prefixes: &[&Path]) -> String {
+/// `text` with each `from` as `to`, ignoring ASCII case when `ci` (Windows paths).
+fn replace_all(text: &str, from: &str, to: &str, ci: bool) -> String {
+    if !ci {
+        return text.replace(from, to);
+    }
+    // ASCII lowercasing keeps every byte offset, so matches in the copy map onto `text`.
+    let (hay, needle) = (text.to_ascii_lowercase(), from.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = hay[at..].find(&needle) {
+        out.push_str(&text[at..at + i]);
+        out.push_str(to);
+        at += i + needle.len();
+    }
+    out + &text[at..]
+}
+
+/// `text` with each of `prefixes` (the store and home folders, which carry the user's name) as `~`,
+/// each of `names` (device names, which the header leaves out) as `<device>` and every IP address,
+/// with or without a port, as `<ip>`: the log names peers and paths a support file should not.
+fn scrub(text: &str, prefixes: &[&Path], names: &[String]) -> String {
     let mut text = text.to_owned();
     for p in prefixes.iter().map(|p| p.to_string_lossy()).filter(|p| p.len() > 1) {
-        text = text.replace(&*p, "~");
+        text = replace_all(&text, &p, "~", cfg!(windows));
+    }
+    // Longest first, so "Ada's Mac" goes whole before "Ada" could split it; a one or two letter
+    // name would mangle the log, so it stays (shortcut: such a name still shows in the log tail).
+    let mut names: Vec<&String> = names.iter().filter(|n| n.chars().count() > 2).collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    for n in names {
+        text = text.replace(n.as_str(), "<device>");
     }
     let is_ip = |t: &str| {
         t.parse::<std::net::IpAddr>().is_ok()
@@ -239,6 +280,9 @@ impl Saved {
         let mut text = format!("Saved {} to {place}. Attach it to your report.", self.name);
         if !self.opened {
             text.push_str(" Overdesk couldn't open it for you.");
+            if self.url.is_some() {
+                text.push_str(" Go to overdesk.org/support.");
+            }
         }
         text
     }
@@ -334,6 +378,7 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
     let logs = scrub(
         &read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf)),
         &[store, home.as_deref().unwrap_or(Path::new(""))],
+        &facts.names,
     );
     let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
     let name = file_name(&log::stamp_now());
@@ -352,7 +397,11 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
             ("peers", &peers_value(&facts.peers)),
             ("diag", &name),
         ]);
-        (sys::open(&url).is_ok(), Some(url))
+        let opened = sys::open(&url);
+        if let Err(e) = &opened {
+            log::warn(format_args!("could not open the support page: {e}"));
+        }
+        (opened.is_ok(), Some(url))
     } else {
         (sys::reveal(&path).is_ok(), None)
     };
@@ -463,9 +512,26 @@ mod tests {
         let logs = "incoming connection from 192.168.1.20:24801.\nto [fe80::1]:7 and 2001:db8::5, v1.2.3\n\
                     could not start: open /home/ada/.overdesk/x and /srv/ov/id\nat 12:30:45 ok\n";
         assert_eq!(
-            scrub(logs, &[store, home, Path::new("")]),
+            scrub(logs, &[store, home, Path::new("")], &[]),
             "incoming connection from <ip>.\nto [<ip>]:7 and <ip>, v1.2.3\n\
              could not start: open ~/.overdesk/x and ~/id\nat 12:30:45 ok\n"
+        );
+    }
+
+    #[test]
+    fn the_log_tail_loses_device_names_longest_first_and_paths_in_any_case() {
+        let names = ["Ada".to_owned(), "Ada's Mac".to_owned(), "PC".to_owned()];
+        assert_eq!(
+            scrub("paired Ada's Mac, Ada, PC ok", &[], &names),
+            "paired <device>, <device>, PC ok"
+        );
+        assert_eq!(
+            replace_all(r"C:\USERS\Ada\x c:\users\ada", r"C:\Users\Ada", "~", true),
+            r"~\x ~"
+        );
+        assert_eq!(
+            replace_all("/Users/ada /users/ada", "/Users/ada", "~", false),
+            "~ /users/ada"
         );
     }
 
@@ -518,6 +584,11 @@ mod tests {
         );
         assert!(saved(false, true).notice().starts_with("Saved f.txt to /store."));
         assert!(saved(true, false).notice().ends_with("couldn't open it for you."));
+        let report = Saved {
+            url: Some("https://overdesk.org/support".into()),
+            ..saved(true, false)
+        };
+        assert!(report.notice().ends_with("Go to overdesk.org/support."));
     }
 
     #[test]
@@ -593,6 +664,7 @@ mod tests {
             },
             lines: vec!["connection: idle".into()],
             peers: vec![],
+            names: vec![],
         };
         let logs: String = (0..60_000)
             .map(|n| format!("2026-01-01T00:00:00Z INFO line {n}\n"))

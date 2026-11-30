@@ -222,8 +222,11 @@ impl NativePlatform {
                     #[cfg(free_unix)]
                     if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
                         tried = std::time::Instant::now();
-                        if let Ok(fresh) = Injector::new(&crate::store_dir(), warnings()) {
-                            injector = fresh;
+                        match Injector::new(&crate::store_dir(), warnings()) {
+                            Ok(fresh) => injector = fresh,
+                            Err(e) => {
+                                overdesk_proto::log::warn(format_args!("could not rebuild the input injector: {e}"))
+                            }
                         }
                     }
                     // Take everything queued: if the injector fell behind, only the newest
@@ -283,8 +286,8 @@ impl Clipboard for NativePlatform {
     }
 
     fn set_clipboard_text(&self, text: &str) {
-        if let Ok(mut c) = arboard::Clipboard::new() {
-            let _ = c.set_text(text);
+        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
         }
     }
 
@@ -299,12 +302,14 @@ impl Clipboard for NativePlatform {
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_image(&self, width: u32, height: u32, rgba: Vec<u8>) {
-        if let Ok(mut c) = arboard::Clipboard::new() {
-            let _ = c.set_image(arboard::ImageData {
+        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| {
+            c.set_image(arboard::ImageData {
                 width: width as usize,
                 height: height as usize,
                 bytes: rgba.into(),
-            });
+            })
+        }) {
+            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
         }
     }
 
@@ -318,8 +323,8 @@ impl Clipboard for NativePlatform {
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_files(&self, files: &[PathBuf]) {
-        if let Ok(mut c) = arboard::Clipboard::new() {
-            let _ = c.set().file_list(files);
+        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set().file_list(files)) {
+            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
         }
     }
 
@@ -353,14 +358,19 @@ impl Platform for NativePlatform {
                 let spawned = std::thread::Builder::new().name("overdesk-capture".into()).spawn({
                     let r = r.clone();
                     move || {
-                        if let Ok(fresh) = Capture::start_with(sink) {
-                            let old = {
-                                let mut c = capture.relock();
-                                let old = std::mem::replace(&mut *c, fresh);
-                                c.set_swallow(r.wanted.load(SeqCst));
-                                old
-                            };
-                            drop(old); // its Drop may wait; never under the lock
+                        match Capture::start_with(sink) {
+                            Err(e) => {
+                                overdesk_proto::log::warn(format_args!("could not rebuild the input capture: {e}"))
+                            }
+                            Ok(fresh) => {
+                                let old = {
+                                    let mut c = capture.relock();
+                                    let old = std::mem::replace(&mut *c, fresh);
+                                    c.set_swallow(r.wanted.load(SeqCst));
+                                    old
+                                };
+                                drop(old); // its Drop may wait; never under the lock
+                            }
                         }
                         r.building.store(false, SeqCst);
                     }

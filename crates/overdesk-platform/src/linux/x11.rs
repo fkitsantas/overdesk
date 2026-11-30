@@ -601,6 +601,8 @@ pub struct Injector {
     scroll: Notches,
     /// Carries the fraction of a Ctrl+wheel click between pinch events.
     pinch: Notches,
+    /// Set when a request or flush failed: the X connection is gone and injection is dead.
+    dead: AtomicBool,
 }
 
 /// If the injector ends mid-session, keys and buttons it pressed through XTest would stay
@@ -623,7 +625,20 @@ impl Injector {
             buttons: Pressed::default(),
             scroll: Notches::default(),
             pinch: Notches::default(),
+            dead: AtomicBool::new(false),
         })
+    }
+
+    /// False once the X connection failed; the daemon then builds a new injector.
+    pub fn is_alive(&self) -> bool {
+        !self.dead.load(Ordering::Relaxed)
+    }
+
+    /// Latches `dead` on an error, logging the first one.
+    fn check<T, E>(&self, r: Result<T, E>) {
+        if r.is_err() && !self.dead.swap(true, Ordering::Relaxed) {
+            overdesk_proto::log::warn("X11: the injection connection was lost");
+        }
     }
 
     /// Where the system cursor is now (pixels); `(0, 0)` if no X server is reachable.
@@ -649,14 +664,13 @@ impl Injector {
 
     /// Queues one `FakeInput` event without flushing, so several can share one flush.
     fn queue_fake(&self, kind: u8, detail: u8, x: i16, y: i16) {
-        // A failed send means the server is gone; there is nothing useful to retry.
-        let _ = self.conn.xtest_fake_input(kind, detail, 0, self.root, x, y, 0);
+        self.check(self.conn.xtest_fake_input(kind, detail, 0, self.root, x, y, 0));
     }
 
     /// Sends one `FakeInput` event and flushes, so it takes effect before the next call.
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) {
         self.queue_fake(kind, detail, x, y);
-        let _ = self.conn.flush();
+        self.check(self.conn.flush());
     }
 
     /// Moves the pointer to root-window pixel coordinates.
@@ -688,7 +702,7 @@ impl Injector {
             self.queue_fake(xproto::BUTTON_PRESS_EVENT, n, 0, 0);
             self.queue_fake(xproto::BUTTON_RELEASE_EVENT, n, 0, 0);
         }
-        let _ = self.conn.flush();
+        self.check(self.conn.flush());
     }
 
     /// Returns `false` for codes Linux has no key for (e.g. Fn/Globe).
@@ -925,10 +939,11 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn FnOnce
                 match event {
                     Event::XfixesSelectionNotify(_) => on_change(),
                     // Only our own flag stops us; any X client can send a client message.
-                    Event::ClientMessage(_) if stopped.load(Ordering::Acquire) => break,
+                    Event::ClientMessage(_) if stopped.load(Ordering::Acquire) => return,
                     _ => {}
                 }
             }
+            overdesk_proto::log::warn("X11: the clipboard watcher lost its connection and ended");
         })
         .ok()?;
     Some(Box::new(move || {

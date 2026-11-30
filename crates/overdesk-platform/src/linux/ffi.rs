@@ -166,11 +166,11 @@ impl Injector {
         }
     }
 
-    /// False once the backend has ended on its own (Wayland portal failure); build a new injector
-    /// then. X11 reports true.
+    /// False once the backend has ended on its own (Wayland portal failure, lost X connection); build a
+    /// new injector then.
     pub fn is_alive(&self) -> bool {
         match self {
-            Self::X11(_) => true,
+            Self::X11(i) => i.is_alive(),
             Self::Wayland(i) => i.is_alive(),
         }
     }

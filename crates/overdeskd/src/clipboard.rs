@@ -223,7 +223,10 @@ async fn read_clean<P: Clipboard + Sync>(p: Arc<P>, last: Option<Arc<Reading>>) 
         })
     })
     .await
-    .unwrap_or(None)
+    .unwrap_or_else(|e| {
+        overdesk_proto::log::warn(format_args!("the clipboard read task failed: {e}"));
+        None
+    })
 }
 
 /// Publishes a reading of the local clipboard to `readings`, a latest-wins slot, whenever it may have changed: on the

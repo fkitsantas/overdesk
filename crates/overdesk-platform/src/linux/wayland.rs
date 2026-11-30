@@ -519,6 +519,8 @@ pub struct Injector {
     moves: Vec<(f64, f64)>,
     /// Scratch for the portal scrolls of one `scroll` call.
     scrolls: Vec<ScrollOut>,
+    /// Whether a dropped key or button was already logged.
+    drop_logged: bool,
 }
 
 impl Injector {
@@ -541,6 +543,7 @@ impl Injector {
             pinch: Notches::default(),
             moves: Vec::new(),
             scrolls: Vec::new(),
+            drop_logged: false,
         })
     }
 
@@ -553,6 +556,13 @@ impl Injector {
     /// Queues `msg` for the portal task unless [`admit`] refuses it; `false` when it was dropped.
     fn post(tx: &MsgTx<Msg>, msg: Msg) -> bool {
         admit(&msg, tx.capacity()) && tx.try_send(msg).is_ok()
+    }
+
+    /// Logs the first key or button the queue dropped.
+    fn dropped(&mut self) {
+        if !std::mem::replace(&mut self.drop_logged, true) {
+            overdesk_proto::log::warn("Wayland: the input queue is full; a key or button was dropped");
+        }
     }
 
     /// Where the pointer is according to what this adapter has done; `(0, 0)` if unknown.
@@ -574,10 +584,15 @@ impl Injector {
 
     /// Presses or releases `button`, tracking it for [`Injector::release_all`].
     pub fn button(&mut self, button: Button, pressed: bool) {
-        self.buttons.set(button, pressed);
         let code = i32::try_from(evdev_from_button(button)).unwrap_or(0);
-        if !Self::post(&self.tx, Msg::Button(code, pressed)) && pressed {
-            self.release_all(); // the press was lost: let go of everything rather than guess
+        // Tracked only once posted, so a dropped release stays held for `release_all`.
+        if Self::post(&self.tx, Msg::Button(code, pressed)) {
+            self.buttons.set(button, pressed);
+        } else {
+            self.dropped();
+            if pressed {
+                self.release_all(); // the press was lost: let go of everything rather than guess
+            }
         }
     }
 
@@ -586,10 +601,15 @@ impl Injector {
         let Some(keycode) = code_to_keycode(code) else {
             return false;
         };
-        self.keys.set(code, pressed);
-        // The keymap holds X11 keycodes, which are evdev codes plus 8.
-        if !Self::post(&self.tx, Msg::Key(i32::from(keycode) - 8, pressed)) && pressed {
-            self.release_all();
+        // The keymap holds X11 keycodes, which are evdev codes plus 8. Tracked only once posted,
+        // so a dropped release stays held for `release_all`.
+        if Self::post(&self.tx, Msg::Key(i32::from(keycode) - 8, pressed)) {
+            self.keys.set(code, pressed);
+        } else {
+            self.dropped();
+            if pressed {
+                self.release_all();
+            }
         }
         true
     }

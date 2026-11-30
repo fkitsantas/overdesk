@@ -36,9 +36,13 @@ thread_local! {
 unsafe extern "system" fn clipboard_window(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
         // The callback is the app's code: a panic in it must not unwind into Windows.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        if catch_unwind(AssertUnwindSafe(|| {
             ON_CLIPBOARD.with_borrow(|f| f.iter().for_each(|f| f()));
-        }));
+        }))
+        .is_err()
+        {
+            overdesk_proto::log::warn("the clipboard change callback panicked");
+        }
         return 0;
     }
     // SAFETY: default handling for everything else.

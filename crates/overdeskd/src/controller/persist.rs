@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use overdesk_proto::{Os, PeerId};
+use overdesk_proto::{Os, PeerId, log};
 
 use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::NetError;
@@ -20,10 +20,21 @@ pub(super) const NAMES_FILE: &str = "names.txt";
 /// learned from its authenticated `Hello`. Older stores lack it, which only means no OS is known.
 pub(super) const OSES_FILE: &str = "oses.txt";
 
+/// The text of `path`, empty if it is missing; any other read error is logged and also reads as empty.
+fn read_or_empty(path: &std::path::Path) -> String {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            log::warn(format_args!("could not read a store file: {e}"));
+            String::new()
+        }
+        text => text.unwrap_or_default(),
+    }
+}
+
 /// The saved side of `peer`'s screen, `Right` if none was saved or the file is unreadable.
 pub(super) fn load_side(dir: &std::path::Path, peer: &PeerId) -> Side {
     let key = peer.to_hex();
-    let text = std::fs::read_to_string(dir.join(SIDES_FILE)).unwrap_or_default();
+    let text = read_or_empty(&dir.join(SIDES_FILE));
     let found = text
         .lines()
         .find_map(|l| l.strip_prefix(key.as_str())?.strip_prefix(' '));
@@ -39,7 +50,11 @@ pub(super) fn load_side(dir: &std::path::Path, peer: &PeerId) -> Side {
 pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Result<(), NetError> {
     let key = peer.to_hex();
     let path = dir.join(SIDES_FILE);
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    // Only a missing file is empty: rewriting after any other read error would erase the other peers' sides.
+    let old = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        old => old.map_err(|e| NetError::Io(e.to_string()))?,
+    };
     let mut text: String = old
         .lines()
         .filter(|l| !l.starts_with(key.as_str()))
@@ -81,7 +96,7 @@ pub(super) fn render_names(names: &BTreeMap<PeerId, String>) -> String {
 
 /// The saved names, empty if the file is missing or unreadable.
 pub fn load_names(dir: &std::path::Path) -> BTreeMap<PeerId, String> {
-    parse_names(&std::fs::read_to_string(dir.join(NAMES_FILE)).unwrap_or_default())
+    parse_names(&read_or_empty(&dir.join(NAMES_FILE)))
 }
 
 /// Saves `names`, atomically.
@@ -145,7 +160,7 @@ pub(super) fn render_oses(oses: &BTreeMap<PeerId, Os>) -> String {
 
 /// The saved OSes, empty if the file is missing or unreadable.
 pub fn load_oses(dir: &std::path::Path) -> BTreeMap<PeerId, Os> {
-    parse_oses(&std::fs::read_to_string(dir.join(OSES_FILE)).unwrap_or_default())
+    parse_oses(&read_or_empty(&dir.join(OSES_FILE)))
 }
 
 /// Remembers `os` for `id` in `oses` and in `oses.txt` as heard from the peer itself over its

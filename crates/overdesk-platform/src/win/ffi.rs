@@ -34,7 +34,7 @@ pub enum WinError {
     HookFailed,
     /// The hidden message-only window that receives Raw Input could not be created.
     WindowFailed,
-    /// `RegisterRawInputDevices` rejected the mouse registration.
+    /// `RegisterRawInputDevices` rejected the mouse and keyboard registration.
     RawInputFailed,
 }
 
@@ -43,7 +43,7 @@ impl std::fmt::Display for WinError {
         f.write_str(match self {
             Self::HookFailed => "the keyboard and mouse hooks could not be installed",
             Self::WindowFailed => "the window that receives raw input could not be created",
-            Self::RawInputFailed => "the mouse could not be registered for raw input",
+            Self::RawInputFailed => "the mouse and keyboard could not be registered for raw input",
         })
     }
 }
