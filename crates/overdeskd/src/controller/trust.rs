@@ -297,15 +297,15 @@ impl PairingWindow {
     }
 
     /// Records how an inbound pairing ended: a success clears the backoff, a broken pairing protocol
-    /// extends it, and so does every declined code past the first [`FREE_DECLINES`] (each one showed the
-    /// user a prompt). A transport failure or a timeout shows nothing and says nothing about an attacker
-    /// (a real device would hit them too), so it leaves the backoff alone and cannot lock it out.
-    pub fn record(&self, result: &Result<Fingerprint, SessionError>) {
+    /// extends it, and so does every failure after a code was `prompted` past the first
+    /// [`FREE_DECLINES`], whether it was declined or the link was dropped. A failure before any code was
+    /// shown costs the user nothing and a real device can hit it too, so it leaves the backoff alone.
+    pub fn record(&self, result: &Result<Fingerprint, SessionError>, prompted: bool) {
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
             Err(SessionError::Pairing(_)) => b.fail(Instant::now()),
-            Err(SessionError::Declined) => {
+            Err(_) if prompted => {
                 b.declined = b.declined.saturating_add(1);
                 if b.declined > FREE_DECLINES {
                     // The free declines were the grace: from here each one waits.
@@ -371,7 +371,11 @@ pub async fn pair_with_user(
     let who = link.remote_address().ip().to_string();
     // The code on the screens is never logged: it is what proves both people see the same device.
     log::info(format_args!("pairing started with {who} ({direction:?})"));
+    // Whether a code reached the screen: from then on a failure costs the user a prompt, however
+    // the stranger chose to end it (declining, or just dropping the link).
+    let prompted = std::sync::atomic::AtomicBool::new(false);
     let confirm = async |code: u32| {
+        prompted.store(true, std::sync::atomic::Ordering::Relaxed);
         let rx = window.prompt(code);
         show(Phase::Pairing {
             peer: who.clone(),
@@ -381,7 +385,7 @@ pub async fn pair_with_user(
     };
     let paired = pair(link, confirm).await;
     if inbound {
-        window.record(&paired);
+        window.record(&paired, prompted.into_inner());
     }
     log::info(format_args!(
         "pairing {}",
@@ -536,7 +540,7 @@ mod tests {
         w.set(Some(deadline + Duration::from_secs(1)));
         assert!(!w.closes_at(deadline), "re-armed");
         for _ in 0..3 {
-            w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
+            w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
         }
         assert!(!w.allowed(), "three broken pairings stall it");
         w.set(None);
@@ -548,26 +552,29 @@ mod tests {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..10 {
-            w.record(&Err(SessionError::TimedOut));
-            w.record(&Err(SessionError::Net(NetError::Closed("gone".into()))));
+            w.record(&Err(SessionError::TimedOut), false);
+            w.record(&Err(SessionError::Net(NetError::Closed("gone".into()))), false);
         }
         for _ in 0..FREE_DECLINES {
-            w.record(&Err(SessionError::Declined));
+            w.record(&Err(SessionError::Declined), true);
         }
         assert!(
             w.allowed(),
             "timeouts, dropped links and a few declines never lock the real device out"
         );
-        w.record(&Err(SessionError::Declined));
+        w.record(
+            &Err(SessionError::Net(NetError::Closed("hung up after the code".into()))),
+            true,
+        );
         assert!(
             !w.allowed(),
-            "a stranger cannot keep showing codes until one is accepted"
+            "a stranger cannot keep showing codes until one is accepted, even by hanging up"
         );
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        w.record(&Err(SessionError::Pairing(PairError::Unexpected)));
-        w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
-        w.record(&Err(SessionError::Pairing(PairError::BadReveal)));
+        w.record(&Err(SessionError::Pairing(PairError::Unexpected)), false);
+        w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
+        w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
         assert!(!w.allowed());
     }
 
