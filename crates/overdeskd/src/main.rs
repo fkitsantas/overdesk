@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use overdesk_core::engine::Action;
+use overdesk_core::engine::{Action, Inject};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::session::Me;
 use overdesk_net::store::Store;
@@ -107,8 +107,8 @@ impl Platform for Headless {
     fn swallow(&self, on: bool) {
         println!("[headless] swallow {on}");
     }
-    fn inject(&self, action: Action) {
-        println!("[headless] {:?}", redact_action(&action));
+    fn inject(&self, action: Inject) {
+        println!("[headless] {:?}", redact_action(&Action::Inject(action)));
     }
 }
 

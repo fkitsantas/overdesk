@@ -17,7 +17,7 @@ use crate::INTER;
 pub use crate::desk::fit;
 /// The Desk map's screen chrome and layout, public so the Pro Desk map can reuse them instead of copying.
 #[doc(hidden)]
-pub use crate::desk::{fit_rects, screen_chrome};
+pub use crate::desk::{Ribbon, draw_light, draw_ribbon, fit_rects, ribbon_between, screen_chrome};
 pub use crate::icons::{Icon, Logo};
 pub use crate::style;
 

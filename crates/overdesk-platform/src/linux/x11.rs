@@ -96,8 +96,7 @@ type Layout = ((u32, u32), Vec<Rect>);
 fn layout() -> Layout {
     /// The last reading.
     static LAST: Mutex<Option<(std::time::Instant, Layout)>> = Mutex::new(None);
-    let mut slot = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::input::ttl_cached(&mut slot, LAYOUT_TTL, || {
+    crate::input::ttl_cached(&LAST, LAYOUT_TTL, || {
         let Ok((conn, root)) = connect() else {
             return ((0, 0), vec![]);
         };
@@ -203,6 +202,7 @@ impl Capture {
         let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         // Best effort: without XFixes the cursor merely stays visible while swallowing.
         let _ = conn.xfixes_query_version(4, 0).map(|c| c.reply());
+        // Unbounded on purpose: a key or button release must never be dropped; moves are merged downstream.
         let (cmds, inbox) = mpsc::channel();
         let mut state = Thread {
             conn: conn.clone(),
@@ -526,6 +526,10 @@ impl Thread {
     }
 
     /// Ends the grabs and shows the cursor again. Safe to call when nothing is grabbed.
+    ///
+    /// Known gap: an active grab broken from outside (the server ends it, or a client ungrabs
+    /// with a later time) is not noticed; the thread keeps `frozen` and swallows nothing until the
+    /// escape chord (read from raw events, which a grab does not hide) or the engine ends it.
     fn release(&mut self) {
         if self.frozen.take().is_some() {
             let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
@@ -684,20 +688,17 @@ impl Injector {
         /// One long-lived connection for polling, so a caller that asks per event
         /// does not reconnect each time.
         static QUERY: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
-        let mut slot = QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = connect().ok();
-        }
-        let Some((conn, root)) = slot.as_ref() else {
+        let lock = || QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Taken out of the slot, so neither the connect nor the round trip holds the lock.
+        let kept = lock().take();
+        let Some((conn, root)) = kept.or_else(|| connect().ok()) else {
             return (0.0, 0.0);
         };
-        match conn.query_pointer(*root).ok().and_then(|c| c.reply().ok()) {
-            Some(p) => (p.root_x.into(), p.root_y.into()),
-            None => {
-                *slot = None; // reconnect on the next call
-                (0.0, 0.0)
-            }
-        }
+        let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else {
+            return (0.0, 0.0); // the connection is dropped: reconnect on the next call
+        };
+        *lock() = Some((conn, root));
+        (p.root_x.into(), p.root_y.into())
     }
 
     /// Queues one `FakeInput` event without flushing, so several can share one flush.

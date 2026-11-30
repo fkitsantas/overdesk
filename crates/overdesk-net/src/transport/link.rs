@@ -370,6 +370,14 @@ mod tests {
         dialer.send.write_all(&bad).await.unwrap();
         let got = tokio::time::timeout(Duration::from_secs(2), rx.recv_control()).await;
         assert_eq!(got.unwrap().unwrap(), Control::Clipboard { text: "x".into() });
+        // A peer sending nothing but unreadable frames is cut off after a bounded number.
+        for _ in 0..70 {
+            dialer.send.write_all(&[0, 0, 0, 2, 0xFF, 0xFF]).await.unwrap();
+        }
+        assert!(matches!(
+            rx.recv_control().await,
+            Err(NetError::Frame(FrameError::Malformed(_)))
+        ));
         // An oversized length is still fatal.
         dialer.send.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
         assert!(matches!(

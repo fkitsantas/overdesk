@@ -7,7 +7,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use overdesk_core::Rect;
-use overdesk_core::engine::Action;
+use overdesk_core::engine::Inject;
 use overdesk_net::sync::Relock;
 use overdesk_platform::input::{Captured, MoveFilter, Sink, Warnings};
 #[cfg(free_unix)]
@@ -122,7 +122,7 @@ pub struct NativePlatform {
     #[cfg(free_unix)]
     rebuild: Arc<Rebuild>,
     /// Sends actions to the injector thread.
-    inject: Sender<Action>,
+    inject: Sender<Inject>,
     /// The session that currently receives captured input.
     slot: Slot,
     /// Which plain moves the capture thread may skip; see [`Platform::set_move_filter`].
@@ -132,13 +132,13 @@ pub struct NativePlatform {
 }
 
 /// Empties `batch`, yielding its actions in order except that a run of consecutive
-/// `InjectMove`s collapses to the last one (positions are absolute; any other action in
+/// `Move`s collapses to the last one (positions are absolute; any other action in
 /// between keeps the moves on either side apart, so order against clicks is never changed).
-fn coalesce_moves(batch: &mut Vec<Action>) -> impl Iterator<Item = Action> + '_ {
+fn coalesce_moves(batch: &mut Vec<Inject>) -> impl Iterator<Item = Inject> + '_ {
     let mut next = batch.drain(..).peekable();
     std::iter::from_fn(move || {
         let mut a = next.next()?;
-        while matches!(a, Action::InjectMove { .. }) && matches!(next.peek(), Some(Action::InjectMove { .. })) {
+        while matches!(a, Inject::Move { .. }) && matches!(next.peek(), Some(Inject::Move { .. })) {
             a = next.next()?;
         }
         Some(a)
@@ -226,7 +226,7 @@ impl NativePlatform {
                 StartError::Capture(e.to_string())
             }
         })?;
-        let (inject, actions) = channel::<Action>();
+        let (inject, actions) = channel::<Inject>();
         let (ready_tx, ready) = channel::<Result<(), StartError>>();
         // The injector (a Quartz event source on macOS) stays on one thread.
         std::thread::Builder::new()
@@ -293,13 +293,13 @@ impl NativePlatform {
                     batch.extend(actions.try_iter());
                     for a in coalesce_moves(&mut batch) {
                         match a {
-                            Action::InjectMove { x, y } => injector.pointer(x as f64, y as f64),
-                            Action::InjectButton { button, pressed } => injector.button(button, pressed),
-                            Action::InjectKey { code, pressed } => {
+                            Inject::Move { x, y } => injector.pointer(x as f64, y as f64),
+                            Inject::Button { button, pressed } => injector.button(button, pressed),
+                            Inject::Key { code, pressed } => {
                                 injector.key(code, pressed);
                             }
-                            Action::InjectScroll { dx, dy, unit, phase } => injector.scroll(dx, dy, unit, phase),
-                            Action::InjectGesture { gesture, phase } => {
+                            Inject::Scroll { dx, dy, unit, phase } => injector.scroll(dx, dy, unit, phase),
+                            Inject::Gesture { gesture, phase } => {
                                 // Types the shortcut chosen for the gesture (a Mac's own); a pinch is replayed natively.
                                 if let Some(chord) = crate::gestures::chord_for(gesture) {
                                     injector.chord(chord);
@@ -307,8 +307,9 @@ impl NativePlatform {
                                 }
                                 injector.gesture(gesture, phase);
                             }
-                            Action::ReleaseAll => injector.release_all(),
-                            _ => {}
+                            Inject::ReleaseAll => injector.release_all(),
+                            // Desktop adapters ignore typed text.
+                            Inject::Text { .. } => {}
                         }
                     }
                 }
@@ -422,7 +423,7 @@ impl Platform for NativePlatform {
         self.capture.relock().set_swallow(on);
     }
 
-    fn inject(&self, action: Action) {
+    fn inject(&self, action: Inject) {
         static WARNED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
         if self.inject.send(action).is_err() {
             WARNED.warn_once("the input injector thread has ended; input is dropped");
@@ -442,6 +443,7 @@ impl Platform for NativePlatform {
     }
 
     fn capture(&self) -> UnboundedReceiver<Captured> {
+        // Unbounded on purpose: a captured release must never be dropped; moves are merged downstream.
         let (tx, rx) = unbounded_channel();
         *self.slot.relock() = Some(tx);
         #[cfg(free_unix)]
@@ -475,19 +477,19 @@ mod tests {
         assert!(user_text(&Warning::RestoreTokenNotSaved("x".into())).is_none());
     }
 
-    fn mv(x: i32) -> Action {
-        Action::InjectMove { x, y: 0 }
+    fn mv(x: i32) -> Inject {
+        Inject::Move { x, y: 0 }
     }
 
     #[test]
     fn a_run_of_moves_keeps_only_the_last_and_clicks_keep_their_place() {
-        let click = Action::InjectButton {
+        let click = Inject::Button {
             button: overdesk_proto::Button::Left,
             pressed: true,
         };
-        let mut batch = vec![mv(1), mv(2), click.clone(), mv(3), mv(4), mv(5), Action::ReleaseAll];
+        let mut batch = vec![mv(1), mv(2), click.clone(), mv(3), mv(4), mv(5), Inject::ReleaseAll];
         let out: Vec<_> = coalesce_moves(&mut batch).collect();
-        assert_eq!(out, vec![mv(2), click, mv(5), Action::ReleaseAll]);
+        assert_eq!(out, vec![mv(2), click, mv(5), Inject::ReleaseAll]);
         assert!(batch.is_empty());
         assert_eq!(coalesce_moves(&mut Vec::new()).count(), 0);
     }

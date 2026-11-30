@@ -147,8 +147,13 @@ impl Injector {
 
     /// Moves the pointer to desktop-box coordinates (points, top-left origin).
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let Rect { x: ox, y: oy, .. } = desktop_bounds();
+        let Rect { x: ox, y: oy, w, h } = desktop_bounds();
+        // The system cursor stops at the displays' edge, so the stored position must too, or
+        // clicks and drags would be posted at a point the cursor can never be at. shortcut: the
+        // bounding box, not each display's shape; refine for L-shaped layouts.
         let (x, y) = (x + f64::from(ox), y + f64::from(oy));
+        let clamp = |v: f64, lo: i32, len: u32| v.clamp(f64::from(lo), f64::from(lo) + f64::from(len.max(1) - 1));
+        let (x, y) = (clamp(x, ox, w), clamp(y, oy, h));
         let (dx, dy) = (x - self.pos.x, y - self.pos.y);
         self.pos = CGPoint { x, y };
         let (ty, button) = match move_kind(self.buttons.as_slice()) {
@@ -216,8 +221,9 @@ impl Injector {
                 self.clicks
                     .press(button, t_ms, self.pos.x as i32, self.pos.y as i32, self.double_click_ms);
         }
-        self.buttons.set(button, pressed);
+        // Tracked only once the event exists, so a failed press is never "held" for release_all.
         if let Some(ev) = CGEvent::new_mouse_event(Some(&self.source), ty, self.pos, cg_button) {
+            self.buttons.set(button, pressed);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, self.last_click_count);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventButtonNumber, number);
             self.post(&ev);
@@ -229,9 +235,10 @@ impl Injector {
         let Some(vk) = code_to_vk(code) else { return false };
         // A press of a key already down is a repeat, and apps expect it marked as one.
         // Update held state first: a modifier's own event carries its new flag state.
-        let repeat = self.keys.set(code, pressed) && pressed;
+        let repeat = pressed && self.keys.contains(&code);
         match CGEvent::new_keyboard_event(Some(&self.source), vk, pressed) {
             Some(ev) => {
+                self.keys.set(code, pressed);
                 CGEvent::set_integer_value_field(Some(&ev), CGEventField::KeyboardEventAutorepeat, repeat as i64);
                 self.post(&ev);
                 true

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Debug output that never shows what the user typed or copied.
 
-use overdesk_core::engine::{Action, Event};
+use overdesk_core::engine::{Action, Event, Inject, Local};
 use overdesk_proto::Control;
 
 /// What replaces anything not known to be safe to print.
@@ -48,14 +48,14 @@ fn show_control(msg: &Control) -> String {
 /// go through keys, so a key shows neither its code nor whether it is a press (that leaks length).
 pub(crate) fn redact_event(event: &Event) -> Shown {
     Shown(match event {
-        Event::LocalMove { .. }
-        | Event::LocalButton { .. }
-        | Event::LocalScroll { .. }
-        | Event::LocalGesture { .. }
+        Event::Local(Local::Move { .. })
+        | Event::Local(Local::Button { .. })
+        | Event::Local(Local::Scroll { .. })
+        | Event::Local(Local::Gesture { .. })
         | Event::Escape
         | Event::PeerMotion(_)
         | Event::PeerLost => format!("{event:?}"),
-        Event::LocalKey { .. } => "LocalKey".into(),
+        Event::Local(Local::Key { .. }) => "LocalKey".into(),
         Event::Peer(msg) => format!("Peer({})", show_control(msg)),
     })
 }
@@ -66,13 +66,13 @@ pub fn redact_action(action: &Action) -> Shown {
         Action::Send(msg) => format!("Send({})", show_control(msg)),
         Action::SendMotion(_)
         | Action::Swallow(_)
-        | Action::InjectMove { .. }
-        | Action::InjectButton { .. }
-        | Action::InjectScroll { .. }
-        | Action::InjectGesture { .. }
-        | Action::ReleaseAll => format!("{action:?}"),
-        Action::InjectKey { .. } => "InjectKey".into(),
-        _ => hidden(action),
+        | Action::Inject(Inject::Move { .. })
+        | Action::Inject(Inject::Button { .. })
+        | Action::Inject(Inject::Scroll { .. })
+        | Action::Inject(Inject::Gesture { .. })
+        | Action::Inject(Inject::ReleaseAll) => format!("{action:?}"),
+        Action::Inject(Inject::Key { .. }) => "InjectKey".into(),
+        Action::Inject(Inject::Text { .. }) => format!("InjectText({REDACTED})"),
     })
 }
 
@@ -166,11 +166,17 @@ mod tests {
             assert_safe(&redact_action(&Action::Send(msg)), "Send");
         }
         for pressed in [true, false] {
-            assert_safe(&redact_event(&Event::LocalKey { code: CODE, pressed }), "LocalKey");
-            assert_safe(&redact_action(&Action::InjectKey { code: CODE, pressed }), "InjectKey");
+            assert_safe(
+                &redact_event(&Event::Local(Local::Key { code: CODE, pressed })),
+                "LocalKey",
+            );
+            assert_safe(
+                &redact_action(&Action::Inject(Inject::Key { code: CODE, pressed })),
+                "InjectKey",
+            );
         }
         assert_safe(
-            &redact_action(&Action::InjectText { text: SECRET.into() }),
+            &redact_action(&Action::Inject(Inject::Text { text: SECRET.into() })),
             "InjectText",
         );
     }

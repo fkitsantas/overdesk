@@ -247,6 +247,9 @@ pub struct LinkRx {
     pub(super) recv: RecvStream,
 }
 
+/// Unreadable control frames [`LinkRx::recv_control`] skips in a row before giving up.
+const MAX_SKIPPED: u32 = 64;
+
 impl LinkRx {
     /// Receives one control message, up to [`MAX_FRAME_LEN`] bytes. Not cancel-safe:
     /// abandoning it mid-frame desynchronises the stream.
@@ -256,12 +259,15 @@ impl LinkRx {
     /// Returns [`NetError::Frame`] for an oversized frame and [`NetError::Closed`] if the stream
     /// ends. A frame that arrived whole but does not decode (a message or value only a newer
     /// version knows) is skipped, logged once: the stream is still in step, and ending the
-    /// session over it would make every version difference a disconnect.
+    /// session over it would make every version difference a disconnect. After `MAX_SKIPPED` (64)
+    /// of them in a row the next one is returned as the error: a peer sending only junk is gone.
     pub async fn recv_control(&mut self) -> Result<Control, NetError> {
         static SKIPPED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
+        let mut skipped = 0u32;
         loop {
             match read_frame(&mut self.recv, &self.conn, MAX_FRAME_LEN).await {
-                Err(NetError::Frame(FrameError::Malformed(why))) => {
+                Err(NetError::Frame(FrameError::Malformed(why))) if skipped < MAX_SKIPPED => {
+                    skipped += 1;
                     SKIPPED.warn_once(format_args!("skipping a message this version cannot read: {why}"));
                 }
                 other => return other,

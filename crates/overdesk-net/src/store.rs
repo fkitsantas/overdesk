@@ -69,33 +69,57 @@ pub enum StoreWarning {
     PinsOpenToOthers,
 }
 
-/// Makes a store folder that is open to others private again: 0700 for the folder, 0600 for
-/// `pins.txt`. Only a folder that holds `cert.der` is treated as a store (never a home folder
-/// it merely sits in), and only when the change is allowed: `chmod` succeeds on what this user
-/// owns, so a folder owned by another user is left alone and its pins stay refused.
+/// The effective user id of this process.
+#[cfg(unix)]
+#[allow(unsafe_code)] // one argument-less libc call that cannot fail
+fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes nothing, touches no memory and always succeeds.
+    unsafe { geteuid() }
+}
+
+/// Makes a store folder whose only fault is that others can read it private again: 0700 for the
+/// folder, 0600 for `pins.txt`. Only a folder that holds `cert.der` is treated as a store (never a
+/// home folder it merely sits in), only when this user owns the folder, `cert.der` and a plain
+/// `pins.txt` (opened without following a link, changed through the open file), and never when the
+/// folder or `pins.txt` is writable by group or others: someone else may have written the pins, so
+/// they stay refused.
 #[cfg(unix)]
 fn tighten_own_store(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let loose =
-        |p: &Path, wanted: u32| std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o777 & !wanted != 0);
-    use std::os::unix::fs::MetadataExt;
-    let pins = dir.join("pins.txt");
-    if !dir.join("cert.der").is_file() || !(loose(dir, 0o700) || loose(&pins, 0o600)) {
-        return;
-    }
-    // Our own user is whoever made the folder and cert.der; a pins.txt that is a link, not a
-    // plain file, or made by anyone else is not ours to bless (chmod would follow the link).
-    let uid = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.uid()).ok();
-    let pins_ok = match std::fs::symlink_metadata(&pins) {
-        Ok(m) => m.is_file() && Some(m.uid()) == uid(dir),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (me, pins) = (effective_uid(), dir.join("pins.txt"));
+    let owned = |m: &std::fs::Metadata| m.uid() == me;
+    let Ok(dm) = std::fs::metadata(dir) else { return };
+    let cert_ok = std::fs::symlink_metadata(dir.join("cert.der")).is_ok_and(|m| m.is_file() && owned(&m));
+    // No O_NOFOLLOW (its value differs per platform and there is no libc here): a plain file is
+    // seen by lstat, opened, and seen again; the same inode both times means the descriptor is
+    // that plain file and not a link swapped in meanwhile. Later changes go through the descriptor.
+    let first = std::fs::symlink_metadata(&pins);
+    let pins_file = match &first {
+        Ok(m) if m.is_file() && owned(m) => std::fs::File::open(&pins).ok(),
+        _ => None,
     };
-    if !pins_ok || uid(dir) != uid(&dir.join("cert.der")) {
+    let pm = match (&first, &pins_file) {
+        (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => None,
+        (Ok(m), Some(f)) => match (f.metadata(), std::fs::symlink_metadata(&pins)) {
+            (Ok(fm), Ok(again)) if again.is_file() && (fm.dev(), fm.ino()) == (m.dev(), m.ino()) => Some(fm),
+            _ => return,
+        },
+        _ => return,
+    };
+    let mode = |m: &std::fs::Metadata| m.permissions().mode() & 0o777;
+    let writable_by_others = mode(&dm) & 0o022 != 0 || pm.as_ref().is_some_and(|m| mode(m) & 0o022 != 0);
+    let loose = mode(&dm) & 0o077 != 0 || pm.as_ref().is_some_and(|m| mode(m) & 0o077 != 0);
+    if !dm.is_dir() || !owned(&dm) || !cert_ok || writable_by_others || !loose {
         return;
     }
-    let chmod = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
-    let done = (!pins.exists() || chmod(&pins, 0o600).is_ok()) && chmod(dir, 0o700).is_ok();
-    if done {
+    let chmod_dir = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let chmod_pins = pins_file
+        .as_ref()
+        .map(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)));
+    if chmod_dir.is_ok() && chmod_pins.is_none_or(|r| r.is_ok()) {
         overdesk_proto::log::warn(format!(
             "the store folder {} was open to other users; made it private",
             dir.display()
@@ -818,20 +842,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_own_store_that_was_left_open_is_made_private_and_its_pins_load() {
+    fn an_own_store_that_others_can_only_read_is_made_private_and_its_pins_load() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("tighten");
         let s = Store::open(&dir).unwrap();
         s.identity().unwrap();
         s.pin([7; 32]).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
-        std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
         let again = Store::open(&dir).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (0o700, 0o600));
         assert_eq!(again.pins().unwrap(), BTreeSet::from([[7; 32]]));
         assert!(again.take_warnings().is_empty());
         cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_others_can_write_stays_refused_and_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for (dir_mode, pins_mode) in [(0o775, 0o600), (0o700, 0o660), (0o755, 0o666)] {
+            let dir = temp_dir("tighten-writable");
+            let s = Store::open(&dir).unwrap();
+            s.identity().unwrap();
+            s.pin([7; 32]).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+            std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(pins_mode)).unwrap();
+            let again = Store::open(&dir).unwrap();
+            assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (dir_mode, pins_mode));
+            assert!(again.pins().unwrap().is_empty());
+            assert_eq!(again.take_warnings(), [StoreWarning::PinsOpenToOthers]);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cleanup(dir);
+        }
     }
 
     #[cfg(unix)]
@@ -858,10 +903,10 @@ mod tests {
         std::fs::write(elsewhere.join("pins.txt"), "").unwrap();
         std::fs::set_permissions(elsewhere.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
         std::os::unix::fs::symlink(elsewhere.join("pins.txt"), dir.join("pins.txt")).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let again = Store::open(&dir).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o775);
+        assert_eq!(mode(&dir), 0o755);
         assert_eq!(mode(&elsewhere.join("pins.txt")), 0o666);
         assert!(again.pins().unwrap().is_empty());
         cleanup(dir);

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use overdesk_core::engine::Action;
+use overdesk_core::engine::Inject;
 use overdesk_net::pairing::Fingerprint;
 use overdesk_net::session::Me;
 use overdesk_net::transport::{CloseReason, Link};
@@ -79,11 +79,11 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
 
     let pc_log = pc_fake.log.clone();
     wait_for("PC to inject the entry point", || {
-        pc_log.lock().unwrap().contains(&Action::InjectMove { x: 4, y: 540 })
+        pc_log.lock().unwrap().contains(&Inject::Move { x: 4, y: 540 })
     })
     .await;
     wait_for("PC to inject Cmd as Ctrl", || {
-        pc_log.lock().unwrap().contains(&Action::InjectKey {
+        pc_log.lock().unwrap().contains(&Inject::Key {
             code: 0xE0,
             pressed: true,
         })
@@ -98,7 +98,7 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
     mac_task.abort();
     drop(mac_node);
     wait_for("PC to release all", || {
-        pc_log.lock().unwrap().contains(&Action::ReleaseAll)
+        pc_log.lock().unwrap().contains(&Inject::ReleaseAll)
     })
     .await;
     tokio::time::timeout(Duration::from_secs(5), pc_task)
@@ -252,7 +252,7 @@ impl Clipboard for SlowClip {
 
 impl Platform for SlowClip {
     fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: Action) {}
+    fn inject(&self, _action: Inject) {}
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn aborting_a_session_still_hands_input_back() {
     task.abort();
     let _ = task.await;
     assert!(!*fake.swallowing.lock().unwrap());
-    assert!(fake.log.lock().unwrap().contains(&Action::ReleaseAll));
+    assert!(fake.log.lock().unwrap().contains(&Inject::ReleaseAll));
 }
 
 /// A dialer that completes `Hello`, then sends `desk_for(dialer, listener)` instead of an honest Desk;

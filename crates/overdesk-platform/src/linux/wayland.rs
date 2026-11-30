@@ -49,8 +49,9 @@ use crate::input::{
 const APP_ID: &str = "org.overdesk.Overdesk";
 /// File in the store directory that keeps the RemoteDesktop restore token.
 const TOKEN_FILE: &str = "wayland-restore-token";
-/// How long dropping an adapter waits for its portal task to finish releasing.
-const DROP_WAIT: Duration = Duration::from_secs(1);
+/// How long dropping an adapter waits for its portal task to finish releasing. Short: the drop
+/// may run on an async worker, and the compositor frees held input when the session closes anyway.
+const DROP_WAIT: Duration = Duration::from_millis(250);
 
 /// Desk box (all zones) size as read from the portal zones; `None` before capture armed.
 static PRIMARY: Mutex<Option<(u32, u32)>> = Mutex::new(None);
@@ -87,38 +88,51 @@ where
     Fut: Future<Output = ()> + 'static,
 {
     let mut g = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
-    if g.is_none() {
-        let (jobs, mut rx) = unbounded_channel::<Job>();
-        let (ok_tx, ok) = channel();
-        std::thread::Builder::new()
-            .name("overdesk-portal".into())
-            .spawn(
-                move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => {
-                        let _ = ok_tx.send(Ok(()));
-                        let local = tokio::task::LocalSet::new();
-                        rt.block_on(local.run_until(async move {
-                            while let Some(job) = rx.recv().await {
-                                job();
-                            }
-                        }));
-                    }
-                    Err(e) => {
-                        let _ = ok_tx.send(Err(e.to_string()));
-                    }
-                },
-            )
-            .map_err(unavailable)?;
-        ok.recv().map_err(unavailable)?.map_err(unavailable)?;
-        *g = Some(jobs);
-    }
-    let job: Job = Box::new(move || {
+    let mut job: Job = Box::new(move || {
         tokio::task::spawn_local(make());
     });
-    g.as_ref()
-        .ok_or_else(|| unavailable("portal thread missing"))?
-        .send(job)
-        .map_err(|_| unavailable("portal thread stopped"))
+    // Twice: a portal thread that died leaves a closed channel; the failed send hands the job
+    // back, the dead sender is dropped and a fresh thread gets it.
+    for _ in 0..2 {
+        if g.is_none() {
+            // Unbounded on purpose: a job (a release, a teardown) must never be dropped; moves are merged downstream.
+            let (jobs, mut rx) = unbounded_channel::<Job>();
+            let (ok_tx, ok) = channel();
+            std::thread::Builder::new()
+                .name("overdesk-portal".into())
+                .spawn(
+                    move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(rt) => {
+                            let _ = ok_tx.send(Ok(()));
+                            let local = tokio::task::LocalSet::new();
+                            rt.block_on(local.run_until(async move {
+                                while let Some(job) = rx.recv().await {
+                                    job();
+                                }
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = ok_tx.send(Err(e.to_string()));
+                        }
+                    },
+                )
+                .map_err(unavailable)?;
+            ok.recv().map_err(unavailable)?.map_err(unavailable)?;
+            *g = Some(jobs);
+        }
+        match g
+            .as_ref()
+            .ok_or_else(|| unavailable("portal thread missing"))?
+            .send(job)
+        {
+            Ok(()) => return Ok(()),
+            Err(back) => {
+                job = back.0;
+                *g = None;
+            }
+        }
+    }
+    Err(unavailable("portal thread stopped"))
 }
 
 /// What a portal task reports through: `Ok` once it is armed, `Err` if it failed before that.
@@ -538,6 +552,7 @@ impl Injector {
         let done = start_portal_task("injection", warnings, move |ready| {
             Box::pin(async move { inject(rx, ready, &dir, &reported).await })
         })?;
+        with_pointer(Pointer::forget);
         Ok(Self {
             tx,
             done,
@@ -549,6 +564,12 @@ impl Injector {
             scrolls: Vec::new(),
             drop_logged: overdesk_proto::log::Latch::new(),
         })
+    }
+
+    /// Forgets the dead-reckoned pointer position: a rebuilt session, or local use of the mouse,
+    /// moves the pointer without this tracker knowing, so the next move homes first.
+    fn forget_pointer(&mut self) {
+        with_pointer(Pointer::forget);
     }
 
     /// False once the portal task has ended (a portal failure), after which the adapter does
@@ -650,7 +671,7 @@ impl Injector {
     }
 }
 
-tracked_injector!(Injector);
+tracked_injector!(Injector, pre = forget_pointer);
 
 /// Stuck keys would outlive the session otherwise: release them and let the task flush.
 impl Drop for Injector {

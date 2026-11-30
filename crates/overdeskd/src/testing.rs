@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use overdesk_core::engine::Action;
+use overdesk_core::engine::Inject;
 
 use crate::{Clipboard, Platform};
 
@@ -16,7 +16,7 @@ impl Clipboard for Silent {}
 
 impl Platform for Silent {
     fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: Action) {}
+    fn inject(&self, _action: Inject) {}
 }
 
 /// A platform that remembers what it was asked to do and holds a text clipboard, for tests that
@@ -24,7 +24,7 @@ impl Platform for Silent {
 #[derive(Debug, Clone, Default)]
 pub struct Recording {
     /// Every action injected, in order.
-    pub log: Arc<Mutex<Vec<Action>>>,
+    pub log: Arc<Mutex<Vec<Inject>>>,
     /// Whether local input is being swallowed now.
     pub swallowing: Arc<Mutex<bool>>,
     /// The clipboard's text: written by the session, and by a test to "copy" something.
@@ -46,7 +46,7 @@ impl Platform for Recording {
     fn swallow(&self, on: bool) {
         *self.swallowing.lock().unwrap() = on;
     }
-    fn inject(&self, action: Action) {
+    fn inject(&self, action: Inject) {
         self.log.lock().unwrap().push(action);
     }
     fn set_move_filter(&self, monitors: Option<&[overdesk_core::Rect]>) {

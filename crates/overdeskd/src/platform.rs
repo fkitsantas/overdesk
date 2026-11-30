@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use overdesk_core::Rect;
-use overdesk_core::engine::Action;
+use overdesk_core::engine::Inject;
 use overdesk_platform::input::Captured;
 use overdesk_platform::text::KeyChar;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -60,7 +60,7 @@ pub trait Platform: Clipboard {
     /// also reach this device.
     fn swallow(&self, on: bool);
     /// Performs `Inject*` and `ReleaseAll` actions.
-    fn inject(&self, action: Action);
+    fn inject(&self, action: Inject);
     /// This device's monitors, relative to its screen on the Desk, when they do not fill it
     /// (an L-shaped layout). The default, none, treats the screen as one monitor.
     fn monitors(&self) -> Vec<Rect> {

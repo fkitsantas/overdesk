@@ -30,5 +30,5 @@ pub use platform::{Clipboard, Platform};
 pub use redact::redact_action;
 #[doc(hidden)]
 pub use run::next_local;
-pub use run::{Ended, Layout, run, run_with, to_event};
+pub use run::{Ended, Layout, run, run_with, to_local};
 pub use session::{Admit, AdmitFuture, DaemonError, Introduced, Session, establish, introduce};

@@ -83,8 +83,8 @@ windows).
 
 ## Support and risks
 
-- InputCapture: GNOME 45+ and Plasma 6.1+ (to confirm on hardware); no wlroots/Sway support found. RemoteDesktop with
-  EIS: GNOME and Plasma 6.0+.
+- InputCapture: GNOME 46+ (the tested floor) and Plasma 6.1+ (to confirm on hardware); no wlroots/Sway support found, so
+  Sway and Hyprland only receive and share the clipboard. RemoteDesktop with EIS: GNOME and Plasma 6.0+.
 - The compositor, not Overdesk, decides when capture starts; the release position is only a hint.
 - Absolute pointer motion needs a ScreenCast stream; relative motion with a tracked position is used (see Injection).
 - Fractional scaling: zone coordinates differ from our pixels.

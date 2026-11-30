@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use overdesk_core::engine::{Action, Mode};
+use overdesk_core::engine::{Inject, Mode};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::session::Me;
 use overdesk_net::store::Store;
@@ -221,7 +221,7 @@ impl Platform for Slow {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    fn inject(&self, _action: Action) {}
+    fn inject(&self, _action: Inject) {}
 }
 
 /// Pairs `a` (dialing) with `b` (listening) and waits until both are connected.
@@ -514,8 +514,8 @@ impl Clipboard for Panicky {}
 
 impl Platform for Panicky {
     fn swallow(&self, _on: bool) {}
-    fn inject(&self, action: Action) {
-        if action == Action::ReleaseAll {
+    fn inject(&self, action: Inject) {
+        if action == Inject::ReleaseAll {
             self.released.store(true, Ordering::SeqCst);
         }
     }
@@ -669,7 +669,7 @@ impl Clipboard for Resizable {}
 
 impl Platform for Resizable {
     fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: Action) {}
+    fn inject(&self, _action: Inject) {}
     fn display_size(&self) -> Option<(u32, u32)> {
         Some((self.0.load(Ordering::SeqCst), 900))
     }

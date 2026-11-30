@@ -77,7 +77,9 @@ unsafe extern "C" {
 const SECURE_CHECK_EVERY: Duration = Duration::from_millis(250);
 
 /// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] wakes it sooner.
-const IDLE_TICK: Duration = Duration::from_secs(30);
+/// One wake a second costs nothing measurable, and bounds how long a lost stop or a silently
+/// disabled tap goes unnoticed.
+const IDLE_TICK: Duration = Duration::from_secs(1);
 
 /// Ends a swallow that Secure Event Input makes unsafe: clears `swallow`, warns, and sends
 /// [`Captured::Escape`] so the engine takes input back. Returns whether it did.
@@ -398,6 +400,12 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         if !tap.port.is_valid() {
             break;
         }
+        // macOS can disable a tap without telling the callback (no event arrives to carry the
+        // notice): turn it back on and forget what it missed.
+        if !CGEvent::tap_is_enabled(&tap.port) {
+            CGEvent::tap_enable(&tap.port, true);
+            recover_after_disable(&ctx);
+        }
     }
     if !stop.load(Ordering::Relaxed) {
         let _ = ctx.tx.send(Captured::Escape);
@@ -433,12 +441,11 @@ unsafe extern "C-unwind" fn tap_callback(
 }
 
 /// Forgets what the tap could not have seen while it was off: key edges missed in that gap
-/// would leave the escape chord and the local press/release pairing wrong (a stuck "held"
-/// key). If input was being swallowed, the peer that has it cannot be trusted to hand it
+/// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
+/// harmless, while clearing it could leave a local key stuck down. If input was being swallowed, the peer that has it cannot be trusted to hand it
 /// back, so give it back now and tell the engine.
 fn recover_after_disable(ctx: &TapCtx) {
     *ctx.chord.borrow_mut() = EscapeChord::default();
-    *ctx.local.borrow_mut() = LocalDowns::default();
     ctx.dock.borrow_mut().reset();
     forget_generic_downs();
     if ctx.swallow.swap(false, Ordering::Relaxed) {
@@ -785,8 +792,8 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Captured::Escape));
         // The chord starts from nothing: Esc alone is not the chord any more.
         assert!(!ctx.chord.borrow_mut().key(0x29, true));
-        // `Held::Key(4)` was forgotten, so its release while swallowing is not local.
-        assert!(!ctx.local.borrow_mut().deliver_locally(Held::Key(4), false, true));
+        // `Held::Key(4)` was pressed locally and stays known, so its release still goes local.
+        assert!(ctx.local.borrow_mut().deliver_locally(Held::Key(4), false, true));
         // Not swallowing: nothing to announce.
         let (ctx, rx) = self::ctx(false);
         recover_after_disable(&ctx);

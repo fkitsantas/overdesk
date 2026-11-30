@@ -23,7 +23,7 @@ fn ds(peer: PeerId, x: i32, w: u32, h: u32) -> DeskScreen {
 
 /// A local cursor move by (`dx`, `dy`), with the OS cursor now at (`x`, `y`).
 fn mv(dx: i32, dy: i32, x: i32, y: i32) -> Event {
-    Event::LocalMove { dx, dy, x, y }
+    Event::Local(Local::Move { dx, dy, x, y })
 }
 
 /// The peer hands focus to `peer`, entering at (`x`, `y`) with motion sequence `seq`.
@@ -33,7 +33,7 @@ fn focus(peer: PeerId, x: i32, y: i32, seq: u32) -> Event {
 
 /// A local button press or release.
 fn btn(button: Button, pressed: bool) -> Event {
-    Event::LocalButton { button, pressed }
+    Event::Local(Local::Button { button, pressed })
 }
 
 /// Mac 1440x900 on the left, PC 1920x1080 on the right.
@@ -140,10 +140,10 @@ fn driving_sends_motion_with_rising_seq_and_input_to_the_peer() {
     assert!(s2 > s1);
     assert_eq!(
         e.handle(
-            Event::LocalKey {
+            Event::Local(Local::Key {
                 code: 0xE3,
                 pressed: true
-            },
+            }),
             3
         ),
         vec![Action::Send(Control::Key {
@@ -168,10 +168,10 @@ fn driving_sends_motion_with_rising_seq_and_input_to_the_peer() {
 fn crossing_back_releases_remote_keys_and_returns_input() {
     let mut e = driving();
     e.handle(
-        Event::LocalKey {
+        Event::Local(Local::Key {
             code: 0xE1,
             pressed: true,
-        },
+        }),
         1,
     );
     let a = e.handle(mv(-20, 0, 1439, 450), 2);
@@ -197,17 +197,17 @@ fn leaving_and_arriving_on_an_l_shaped_screen_use_the_real_monitors() {
     // A peer entering at the top-left hole lands on the laptop panel.
     let mut e = engine_on(MAC, vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
     let a = e.handle(focus(MAC, 0, 0, 0), 3);
-    assert_eq!(a, vec![Action::InjectMove { x: 0, y: 100 }]);
+    assert_eq!(a, vec![Action::Inject(Inject::Move { x: 0, y: 100 })]);
 }
 
 #[test]
 fn escape_and_peer_loss_both_end_driving_safely() {
     let mut e = driving();
     e.handle(
-        Event::LocalKey {
+        Event::Local(Local::Key {
             code: 0x04,
             pressed: true,
-        },
+        }),
         1,
     );
     let a = e.handle(Event::Escape, 2);
@@ -219,7 +219,7 @@ fn escape_and_peer_loss_both_end_driving_safely() {
     assert_eq!(e.mode(), Mode::Local);
 
     assert!(
-        a.contains(&Action::InjectMove { x: 720, y: 450 }),
+        a.contains(&Action::Inject(Inject::Move { x: 720, y: 450 })),
         "escape lands mid-screen, not on the edge"
     );
 
@@ -249,7 +249,7 @@ fn driven_device_types_valid_key_text_only() {
             1,
         )
     };
-    assert_eq!(text("é"), vec![Action::InjectText { text: "é".into() }]);
+    assert_eq!(text("é"), vec![Action::Inject(Inject::Text { text: "é".into() })]);
     assert!(text("").is_empty() && text("\n").is_empty() && text("123456789").is_empty());
     assert!(
         text("\u{202E}").is_empty(),
@@ -268,14 +268,17 @@ fn key_text_while_local_types_nothing() {
     let mut e = engine(PC);
     assert!(e.handle(key_text(), 0).is_empty(), "Local: nobody is driving");
     e.handle(focus(PC, 0, 450, 10), 1);
-    assert_eq!(e.handle(key_text(), 3), vec![Action::InjectText { text: "a".into() }]);
+    assert_eq!(
+        e.handle(key_text(), 3),
+        vec![Action::Inject(Inject::Text { text: "a".into() })]
+    );
 }
 
 #[test]
 fn driven_device_injects_with_one_remap() {
     let mut e = engine(PC);
     let a = e.handle(focus(PC, 0, 450, 10), 0);
-    assert_eq!(a, vec![Action::InjectMove { x: 0, y: 450 }]);
+    assert_eq!(a, vec![Action::Inject(Inject::Move { x: 0, y: 450 })]);
     let k = e.handle(
         Event::Peer(Control::Key {
             code: 0xE3,
@@ -285,10 +288,10 @@ fn driven_device_injects_with_one_remap() {
     );
     assert_eq!(
         k,
-        vec![Action::InjectKey {
+        vec![Action::Inject(Inject::Key {
             code: 0xE0,
             pressed: true
-        }],
+        })],
         "Mac Cmd lands as Ctrl on Windows"
     );
     let b = e.handle(
@@ -303,11 +306,11 @@ fn driven_device_injects_with_one_remap() {
     assert_eq!(
         b,
         vec![
-            Action::InjectMove { x: 30, y: 40 },
-            Action::InjectButton {
+            Action::Inject(Inject::Move { x: 30, y: 40 }),
+            Action::Inject(Inject::Button {
                 button: Button::Left,
                 pressed: true
-            }
+            })
         ]
     );
 }
@@ -317,7 +320,7 @@ fn driven_motion_honours_the_focus_period() {
     let mut e = driven(0);
     let m = |seq| Event::PeerMotion(Motion { seq, x: 7, y: 8 });
     assert_eq!(e.handle(m(9), 1), vec![], "from before this focus period");
-    assert_eq!(e.handle(m(10), 1), vec![Action::InjectMove { x: 7, y: 8 }]);
+    assert_eq!(e.handle(m(10), 1), vec![Action::Inject(Inject::Move { x: 7, y: 8 })]);
     assert_eq!(e.handle(m(10), 1), vec![], "duplicate");
 }
 
@@ -335,13 +338,13 @@ fn peer_input_is_ignored_unless_it_is_driving_us() {
 fn touching_the_driven_device_takes_over_after_the_hold() {
     let mut e = driven(0);
     assert_eq!(
-        e.handle(Event::LocalKey { code: 4, pressed: true }, 100),
+        e.handle(Event::Local(Local::Key { code: 4, pressed: true }), 100),
         vec![],
         "inside the 300 ms hold"
     );
     assert_eq!(e.handle(mv(1, 0, 5, 5), 400), vec![], "jitter");
     let a = e.handle(mv(4, 0, 5, 5), 400);
-    assert!(a.contains(&Action::ReleaseAll));
+    assert!(a.contains(&Action::Inject(Inject::ReleaseAll)));
     assert_eq!(focus_of(&a), Some((PC, 5, 5)), "the Mac learns the cursor is here now");
     assert_eq!(e.mode(), Mode::Local);
 }
@@ -351,11 +354,13 @@ fn a_button_that_takes_over_keeps_the_drag_guard_until_released() {
     let mut e = driven(0);
     e.handle(btn(Button::Left, true), 400); // past the hold: takes over, button still down
     assert_eq!(e.mode(), Mode::Local);
-    let push = || Event::LocalMove {
-        dx: -5,
-        dy: 0,
-        x: 0,
-        y: 450,
+    let push = || {
+        Event::Local(Local::Move {
+            dx: -5,
+            dy: 0,
+            x: 0,
+            y: 450,
+        })
     };
     assert_eq!(
         e.handle(push(), 401),
@@ -372,21 +377,21 @@ fn a_button_that_takes_over_keeps_the_drag_guard_until_released() {
 fn driven_ends_cleanly_when_the_driver_leaves_or_vanishes() {
     let mut e = driven(0);
     let a = e.handle(focus(MAC, 1439, 450, 11), 5);
-    assert_eq!(a, vec![Action::ReleaseAll]);
+    assert_eq!(a, vec![Action::Inject(Inject::ReleaseAll)]);
     assert_eq!(e.mode(), Mode::Local);
 
     let mut e = driven(0);
-    assert_eq!(e.handle(Event::PeerLost, 5), vec![Action::ReleaseAll]);
+    assert_eq!(e.handle(Event::PeerLost, 5), vec![Action::Inject(Inject::ReleaseAll)]);
     assert_eq!(e.mode(), Mode::Local);
 }
 
 #[test]
 fn gestures_are_pro_only_and_never_sent_or_injected() {
     let g = Gesture::Magnify { milli: 40 };
-    let local = Event::LocalGesture {
+    let local = Event::Local(Local::Gesture {
         gesture: g,
         phase: Phase::Changed,
-    };
+    });
     let peer = Event::Peer(Control::Gesture {
         gesture: g,
         phase: Phase::Began,
@@ -410,7 +415,7 @@ fn crossing_back_announces_the_snapped_point_it_injects() {
     let out = e.handle(mv(-5, 0, 0, 0), 2);
     let (who, x, y) = focus_of(&out).expect("focus message");
     assert_eq!(who, MAC);
-    assert!(out.contains(&Action::InjectMove { x, y }), "{out:?}");
+    assert!(out.contains(&Action::Inject(Inject::Move { x, y })), "{out:?}");
     assert!(y <= 99, "snapped onto the monitor, not {y}");
 }
 
@@ -426,7 +431,10 @@ fn focus_on_a_device_that_is_neither_of_us_is_never_taken_as_ours() {
     assert_eq!(e.mode(), Mode::Local);
     // Driven: the driver moved focus elsewhere.
     let mut e = driven(0);
-    assert_eq!(e.handle(focus(OTHER, 0, 0, 1), 1), vec![Action::ReleaseAll]);
+    assert_eq!(
+        e.handle(focus(OTHER, 0, 0, 1), 1),
+        vec![Action::Inject(Inject::ReleaseAll)]
+    );
     assert_eq!(e.mode(), Mode::Local);
 }
 
@@ -435,9 +443,9 @@ fn handle_into_appends_to_a_reused_buffer_like_handle() {
     let ev = mv(5, 0, 1439, 450);
     let expected = engine(MAC).handle(ev.clone(), 0);
     let mut e = engine(MAC);
-    let mut buf = vec![Action::ReleaseAll];
+    let mut buf = vec![Action::Inject(Inject::ReleaseAll)];
     e.handle_into(ev, 0, &mut buf);
-    assert_eq!(buf[0], Action::ReleaseAll);
+    assert_eq!(buf[0], Action::Inject(Inject::ReleaseAll));
     assert_eq!(&buf[1..], &expected[..]);
 }
 
@@ -446,12 +454,12 @@ fn takeover_distance_does_not_overflow_on_extreme_deltas() {
     let mut e = driven(0);
     let out = e.handle(mv(i32::MIN, i32::MIN, 5, 5), 10_000);
     assert_eq!(e.mode(), Mode::Local);
-    assert!(out.contains(&Action::ReleaseAll));
+    assert!(out.contains(&Action::Inject(Inject::ReleaseAll)));
 }
 
 #[test]
 fn a_peer_cannot_refocus_right_after_a_local_press_or_takeover() {
-    let key = Event::LocalKey { code: 4, pressed: true };
+    let key = Event::Local(Local::Key { code: 4, pressed: true });
     // A press in Local mode: Focus{me} is ignored inside the cooldown, accepted after it.
     let mut e = engine(PC);
     e.handle(key.clone(), 5000);
@@ -553,7 +561,7 @@ fn a_lost_button_release_stops_blocking_a_refocus() {
 fn a_refused_crossing_returns_the_sender_to_local() {
     let mut mac = driving();
     let mut pc = engine(PC);
-    pc.handle(Event::LocalKey { code: 4, pressed: true }, 5000);
+    pc.handle(Event::Local(Local::Key { code: 4, pressed: true }), 5000);
     let crossing = Event::Peer(Control::Focus {
         peer: PC,
         x: 0,
@@ -632,7 +640,7 @@ fn held_keys_and_buttons_are_released_on_every_way_out_of_driving() {
             let mut e = driving();
             for h in held {
                 match *h {
-                    Held::Key(code) => e.handle(Event::LocalKey { code, pressed: true }, 1),
+                    Held::Key(code) => e.handle(Event::Local(Local::Key { code, pressed: true }), 1),
                     Held::Btn(button) => e.handle(btn(button, true), 1),
                 };
             }
@@ -670,7 +678,7 @@ fn held_keys_and_buttons_are_released_on_every_way_out_of_driving() {
 #[test]
 fn nothing_stale_is_released_on_the_next_drive_after_peer_loss() {
     let mut e = driving();
-    e.handle(Event::LocalKey { code: 4, pressed: true }, 1);
+    e.handle(Event::Local(Local::Key { code: 4, pressed: true }), 1);
     e.handle(Event::PeerLost, 2);
     e.handle(mv(5, 0, 1439, 450), 3);
     assert_eq!(e.mode(), Mode::Driving);
@@ -685,7 +693,7 @@ fn escape_chord_keys_held_before_a_crossing_are_never_released_on_the_peer() {
     let mut e = engine(MAC);
     // The chord is partly down locally (Ctrl, Alt) when the cursor crosses.
     for code in [0xE0, 0xE2] {
-        e.handle(Event::LocalKey { code, pressed: true }, 0);
+        e.handle(Event::Local(Local::Key { code, pressed: true }), 0);
     }
     e.handle(mv(5, 0, 1439, 450), 1);
     assert_eq!(e.mode(), Mode::Driving);
@@ -695,10 +703,10 @@ fn escape_chord_keys_held_before_a_crossing_are_never_released_on_the_peer() {
     );
     // The user finishes the chord on the peer's side: that last key was sent, and gets released.
     e.handle(
-        Event::LocalKey {
+        Event::Local(Local::Key {
             code: 0x29,
             pressed: true,
-        },
+        }),
         2,
     );
     let out = e.handle(Event::Escape, 3);
@@ -713,7 +721,7 @@ fn escape_when_not_driving_does_nothing_and_inside_the_hold_still_takes_over() {
     assert_eq!(e.mode(), Mode::Local);
     let mut e = driven(0);
     let out = e.handle(Event::Escape, 1);
-    assert!(out.contains(&Action::ReleaseAll), "{out:?}");
+    assert!(out.contains(&Action::Inject(Inject::ReleaseAll)), "{out:?}");
     assert_eq!(e.mode(), Mode::Local, "even inside the 300 ms hold");
     assert_eq!(e.handle(Event::Escape, 2), vec![], "a second chord is a no-op");
 }
@@ -723,10 +731,10 @@ fn escape_chord_with_key_repeat_releases_each_key_once() {
     let mut e = driving();
     for t in 1..=5 {
         e.handle(
-            Event::LocalKey {
+            Event::Local(Local::Key {
                 code: 0x29,
                 pressed: true,
-            },
+            }),
             t,
         ); // auto-repeat: down, down, down
     }
@@ -739,10 +747,10 @@ fn escape_chord_with_key_repeat_releases_each_key_once() {
     );
     assert_eq!(
         e.handle(
-            Event::LocalKey {
+            Event::Local(Local::Key {
                 code: 0x29,
                 pressed: false
-            },
+            }),
             8
         ),
         vec![],
@@ -755,11 +763,11 @@ fn escape_chord_with_key_repeat_releases_each_key_once() {
 fn alphabet() -> [Event; 8] {
     [
         mv(5, 0, 1439, 450),
-        Event::LocalKey { code: 4, pressed: true },
-        Event::LocalKey {
+        Event::Local(Local::Key { code: 4, pressed: true }),
+        Event::Local(Local::Key {
             code: 4,
             pressed: false,
-        },
+        }),
         focus(PC, 3, 3, 1),
         focus(MAC, 0, 450, 2),
         Event::Escape,
@@ -826,7 +834,7 @@ fn every_event_sequence_up_to_four_keeps_the_engine_consistent() {
 #[test]
 fn a_refusal_after_leaving_driving_names_a_point_on_this_screen() {
     let mut e = driving();
-    e.handle(Event::LocalKey { code: 4, pressed: true }, 10);
+    e.handle(Event::Local(Local::Key { code: 4, pressed: true }), 10);
     // The peer took focus itself; we are Local with the cursor back on our own 1440 x 900 screen.
     e.handle(focus(OTHER, 0, 0, 1), 20);
     assert_eq!(e.mode(), Mode::Local);
@@ -840,7 +848,7 @@ fn a_refusal_after_leaving_driving_names_a_point_on_this_screen() {
 #[test]
 fn simultaneous_crossings_end_with_both_sides_local() {
     let mut a = driving();
-    a.handle(Event::LocalKey { code: 4, pressed: true }, 10);
+    a.handle(Event::Local(Local::Key { code: 4, pressed: true }), 10);
     let out = a.handle(focus(MAC, 0, 450, 1), 20);
     assert_eq!(a.mode(), Mode::Local, "refused inside the cooldown, like Local");
     assert_eq!(focus_of(&out).map(|f| f.0), Some(MAC));
@@ -852,7 +860,10 @@ fn slow_movement_adds_up_to_a_takeover() {
     let mut e = driven(0);
     assert_eq!(e.handle(mv(1, 0, 5, 5), 400), vec![]);
     assert_eq!(e.handle(mv(0, 1, 5, 6), 410), vec![]);
-    assert!(e.handle(mv(1, 0, 6, 6), 420).contains(&Action::ReleaseAll));
+    assert!(
+        e.handle(mv(1, 0, 6, 6), 420)
+            .contains(&Action::Inject(Inject::ReleaseAll))
+    );
     assert_eq!(e.mode(), Mode::Local);
     // The tally restarts with the next period of being driven.
     e.handle(focus(PC, 0, 450, 20), 5000);
@@ -862,10 +873,13 @@ fn slow_movement_adds_up_to_a_takeover() {
 #[test]
 fn a_refused_crossing_puts_the_cursor_back_so_further_motion_stays_local() {
     let mut e = driving();
-    e.handle(Event::LocalKey { code: 4, pressed: true }, 10);
+    e.handle(Event::Local(Local::Key { code: 4, pressed: true }), 10);
     let out = e.handle(focus(MAC, 0, 450, 1), 20);
     assert_eq!(e.mode(), Mode::Local);
-    assert!(out.contains(&Action::InjectMove { x: 720, y: 450 }), "{out:?}");
+    assert!(
+        out.contains(&Action::Inject(Inject::Move { x: 720, y: 450 })),
+        "{out:?}"
+    );
     assert_eq!(focus_of(&out), Some((MAC, 720, 450)));
     // The OS cursor is now mid-screen: pushing on outwards no longer reaches the edge.
     for i in 1..20 {
@@ -878,8 +892,11 @@ fn an_accepted_focus_while_driving_injects_only_the_entry_point() {
     let mut e = driving();
     let out = e.handle(focus(MAC, 7, 8, 1), 5000);
     assert_eq!(e.mode(), Mode::Driven);
-    let injects: Vec<_> = out.iter().filter(|a| matches!(a, Action::InjectMove { .. })).collect();
-    assert_eq!(injects, [&Action::InjectMove { x: 7, y: 8 }]);
+    let injects: Vec<_> = out
+        .iter()
+        .filter(|a| matches!(a, Action::Inject(Inject::Move { .. })))
+        .collect();
+    assert_eq!(injects, [&Action::Inject(Inject::Move { x: 7, y: 8 })]);
 }
 
 #[test]

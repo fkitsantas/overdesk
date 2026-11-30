@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use overdesk_core::Rect;
-use overdesk_core::engine::{Action, Engine, Event, Mode};
+use overdesk_core::engine::{Action, Engine, Event, Inject, Local, Mode};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, NetError};
 use overdesk_platform::input::Captured;
 use overdesk_proto::Control;
@@ -42,7 +42,7 @@ impl<P: Platform + Sync> Drop for Cleanup<P> {
     fn drop(&mut self) {
         self.0.set_move_filter(None);
         self.0.swallow(false);
-        self.0.inject(Action::ReleaseAll);
+        self.0.inject(Inject::ReleaseAll);
     }
 }
 
@@ -212,7 +212,7 @@ fn route<P: Platform + Sync>(made: impl Iterator<Item = Action>, queue: &mut Vec
         match action {
             Action::Send(_) | Action::SendMotion(_) => queue.push_back(action),
             Action::Swallow(on) => platform.swallow(on),
-            other => platform.inject(other),
+            Action::Inject(input) => platform.inject(input),
         }
     }
 }
@@ -275,7 +275,7 @@ async fn perform<P: Platform + Sync>(
                 let _ = tx.send_motion(&motion);
             }
             Action::Swallow(on) => platform.swallow(on),
-            other => platform.inject(other),
+            Action::Inject(input) => platform.inject(input),
         }
     }
     link_down
@@ -339,7 +339,7 @@ async fn local_event(local: &mut UnboundedReceiver<Captured>, carry: &mut Option
         match next_local(local, carry).await {
             // Trackpad gestures are Pro-only: Free never forwards them.
             Some(Captured::Gesture { .. }) => {}
-            Some(c) => return to_event(c),
+            Some(c) => return to_local(c).map_or(Event::Escape, Event::Local),
             None => *open = false,
         }
     }
@@ -515,16 +515,17 @@ pub async fn run_with(
     ended.try_recv().ok().or(from_send).unwrap_or(Ended::Lost)
 }
 
-/// Platform capture event to engine event.
-pub fn to_event(c: Captured) -> Event {
-    match c {
-        Captured::Moved { dx, dy, x, y } => Event::LocalMove { dx, dy, x, y },
-        Captured::Button { button, pressed } => Event::LocalButton { button, pressed },
-        Captured::Key { code, pressed } => Event::LocalKey { code, pressed },
-        Captured::Scroll { dx, dy, unit, phase } => Event::LocalScroll { dx, dy, unit, phase },
-        Captured::Gesture { gesture, phase } => Event::LocalGesture { gesture, phase },
-        Captured::Escape => Event::Escape,
-    }
+/// Platform capture event to local input; `None` for the Escape chord, which is no input.
+#[doc(hidden)]
+pub fn to_local(c: Captured) -> Option<Local> {
+    Some(match c {
+        Captured::Moved { dx, dy, x, y } => Local::Move { dx, dy, x, y },
+        Captured::Button { button, pressed } => Local::Button { button, pressed },
+        Captured::Key { code, pressed } => Local::Key { code, pressed },
+        Captured::Scroll { dx, dy, unit, phase } => Local::Scroll { dx, dy, unit, phase },
+        Captured::Gesture { gesture, phase } => Local::Gesture { gesture, phase },
+        Captured::Escape => return None,
+    })
 }
 
 #[cfg(test)]
@@ -540,7 +541,7 @@ mod tests {
         fn swallow(&self, on: bool) {
             self.0.lock().unwrap().push(format!("swallow {on}"));
         }
-        fn inject(&self, action: Action) {
+        fn inject(&self, action: Inject) {
             self.0.lock().unwrap().push(format!("{action:?}"));
         }
     }
@@ -551,7 +552,13 @@ mod tests {
         let mut queue = VecDeque::new();
         let send = |t: &str| Action::Send(Control::Clipboard { text: t.into() });
         route(
-            [send("a"), Action::Swallow(true), send("b"), Action::ReleaseAll].into_iter(),
+            [
+                send("a"),
+                Action::Swallow(true),
+                send("b"),
+                Action::Inject(Inject::ReleaseAll),
+            ]
+            .into_iter(),
             &mut queue,
             &spy,
         );

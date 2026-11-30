@@ -667,9 +667,10 @@ fn recheck(
     clock: &'static std::thread::LocalKey<HookClock>,
 ) {
     let dead = hook.is_some() && clock.with(|c| hook_is_dead(c.hook.get(), c.raw.get()));
-    // While swallowing, a dead verdict may be another hook eating keys: the keys were seen, so
-    // what is tracked is still right.
-    if dead && !swallowing() {
+    if dead {
+        // Edges missed meanwhile leave the chord wrong. While swallowing, the peer may also hold
+        // keys whose release this hook never saw: hand control back so the engine lets them go.
+        escape_locally();
         forget_held();
     }
     if hook.is_none() || dead {
@@ -678,12 +679,12 @@ fn recheck(
 }
 
 /// Forgets what the hooks could not have seen while one was gone: key edges missed in that gap
-/// would leave the escape chord and the local press/release pairing wrong (a stuck "held" key).
+/// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
+/// harmless, while clearing it could leave a local key stuck down.
 fn forget_held() {
     CTX.with_borrow_mut(|c| {
         if let Some(ctx) = c {
             ctx.chord = EscapeChord::default();
-            ctx.local = LocalDowns::default();
         }
     });
 }

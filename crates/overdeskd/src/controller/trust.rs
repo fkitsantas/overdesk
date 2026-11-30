@@ -252,9 +252,15 @@ pub struct PairingWindow {
     busy: AtomicBool,
     /// The current pairing code and where the user's answer to it goes.
     answer: Mutex<Option<Answer>>,
-    /// The inbound link last let in by [`PairingWindow::admit`] and not yet [`PairingWindow::admitted`].
-    admitted: Mutex<Option<std::net::SocketAddr>>,
+    /// Inbound links let in by [`PairingWindow::admit`], not yet [`PairingWindow::admitted`] and
+    /// younger than [`ADMIT_TTL`]; at most [`ADMIT_MAX`].
+    admitted: Mutex<Vec<(std::net::SocketAddr, Instant)>>,
 }
+
+/// How long a link let in stays recognised.
+const ADMIT_TTL: Duration = Duration::from_secs(10);
+/// How many links let in are remembered at once; the oldest goes first.
+const ADMIT_MAX: usize = 8;
 
 /// The one pairing in progress; dropping it, however the pairing ends (an abort included), lets the next start.
 pub struct PairingSlot<'a>(&'a AtomicBool);
@@ -272,19 +278,25 @@ impl PairingWindow {
     pub fn admit(&self, at: std::net::SocketAddr) -> bool {
         let ok = self.allowed();
         if ok {
-            *self.admitted.relock() = Some(at);
+            let now = Instant::now();
+            let mut set = self.admitted.relock();
+            set.retain(|(a, t)| *a != at && now.duration_since(*t) < ADMIT_TTL);
+            if set.len() >= ADMIT_MAX {
+                set.remove(0);
+            }
+            set.push((at, now));
         }
         ok
     }
 
     /// Whether the link from `at` passed [`PairingWindow::admit`]; true once per admission.
     pub fn admitted(&self, at: std::net::SocketAddr) -> bool {
-        let mut slot = self.admitted.relock();
-        let hit = *slot == Some(at);
-        if hit {
-            *slot = None;
-        }
-        hit
+        let now = Instant::now();
+        let mut set = self.admitted.relock();
+        set.retain(|(_, t)| now.duration_since(*t) < ADMIT_TTL);
+        let before = set.len();
+        set.retain(|(a, _)| *a != at);
+        set.len() < before
     }
 
     /// Whether an unknown device dialing in may start pairing right now.
@@ -586,6 +598,27 @@ mod tests {
         assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
         assert!(!w.allowed());
+    }
+
+    #[test]
+    fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
+        let w = PairingWindow::default();
+        let (a, b): (std::net::SocketAddr, std::net::SocketAddr) =
+            ("10.0.0.2:5000".parse().unwrap(), "10.0.0.3:5001".parse().unwrap());
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(w.admit(a) && w.admit(b));
+        w.set(None);
+        assert!(
+            w.admitted(a) && w.admitted(b),
+            "the second admit did not overwrite the first"
+        );
+        assert!(!w.admitted(a) && !w.admitted(b), "once each");
+        // An admission nobody used expires, so a later redial from the same port is a stranger.
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(w.admit(a));
+        w.admitted.relock()[0].1 = Instant::now() - ADMIT_TTL - Duration::from_secs(1);
+        w.set(None);
+        assert!(!w.admitted(a));
     }
 
     #[test]

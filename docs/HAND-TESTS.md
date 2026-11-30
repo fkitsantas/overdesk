@@ -40,14 +40,16 @@
 
 ### Wayland (KDE Plasma 6.1+, GNOME 46+, Sway, Hyprland)
 
+Input capture exists on KDE Plasma and GNOME only: do 2.5, 2.6 and 2.10 there. Sway and Hyprland have no InputCapture portal, so on them do only the clipboard items 2.7 to 2.9.
+
 Run one session at a time. Follow the numbered list under "Hand test" in [WAYLAND.md](WAYLAND.md) too; record which desktop each result belongs to.
 
-- [ ] **2.5 Portal consent.** Setup: fresh `OVERDESK_HOME` (empty dir). Steps: start; accept the dialogs; quit; start again. Expected: consent dialogs the first time; the second start asks for no RemoteDesktop dialog; `wayland-restore-token` has mode 0600 and a new value each start. If it fails, record: desktop, whether it asked again, `ls -l` of the token.
-- [ ] **2.6 Crossing.** Steps: push the pointer through an edge with a peer; push through an edge with none. Expected: first captures; second comes back within about half a second. If it fails, record: edge, desktop.
-- [ ] **2.7 Clipboard in.** Steps: copy on the Mac, paste on Linux. Expected: pastes on all four desktops.
+- [ ] **2.5 Portal consent (KDE, GNOME).** Setup: fresh `OVERDESK_HOME` (empty dir). Steps: start; accept the dialogs; quit; start again. Expected: consent dialogs the first time; the second start asks for no RemoteDesktop dialog; `wayland-restore-token` has mode 0600 and a new value each start. If it fails, record: desktop, whether it asked again, `ls -l` of the token.
+- [ ] **2.6 Crossing (KDE, GNOME).** Steps: push the pointer through an edge with a peer; push through an edge with none. Expected: first captures; second comes back within about half a second. If it fails, record: edge, desktop.
+- [ ] **2.7 Clipboard in.** Steps: copy on the Mac, paste on Linux. Expected: pastes on all four desktops (the only Wayland check on Sway and Hyprland besides 2.8 and 2.9).
 - [ ] **2.8 Clipboard out.** Steps: copy on Linux, paste on the Mac. Expected: works on KDE, Sway and Hyprland; on GNOME nothing is sent. If it fails, record: desktop and compositor version.
 - [ ] **2.9 Password manager copy not sent (KDE Wayland).** Steps: copy from KeePassXC, paste on the Mac. Expected: nothing arrives. If it fails, record: manager version.
-- [ ] **2.10 First move after homing.** Setup: Wayland receiving input, pointer position unknown (just started the app). Steps: have the Mac drive it; make the first move toward the centre of the Linux screen. Expected: pointer ends where the move says, not offset by the homed corner. If it fails, record: layout, first move, where it landed.
+- [ ] **2.10 First move after homing (KDE, GNOME).** Setup: Wayland receiving input, pointer position unknown (just started the app). Steps: have the Mac drive it; make the first move toward the centre of the Linux screen. Expected: pointer ends where the move says, not offset by the homed corner. If it fails, record: layout, first move, where it landed.
 
 ### Tray and key store (X11 and Wayland)
 
@@ -282,3 +284,12 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **25.4 Display change on Wayland.** Steps: start a session right after logging in (Wayland). Expected: it isn't restarted by itself a few seconds later.
 - [ ] **25.5 Pen/touch while driving (Windows).** Steps: drive the other computer with a pen or touch screen, lift and touch elsewhere. Expected: no jump on the other computer from the lift.
 - [ ] **25.6 Renamed computer.** Steps: rename this computer in its settings, then reconnect. Expected: the other computer shows the new name.
+
+## 26. Review round 18 (added 2026-11-30)
+
+- [ ] **26.1 Windows hook lost while driving.** Steps: drive the other computer holding a key, then make Windows drop Overdesk's keyboard hook (heavy load, or a debugger pause). Expected: control comes back to this computer and nothing stays held on the other one.
+- [ ] **26.2 Wayland pointer after local use.** Steps: on the computer being controlled (Wayland), move its own mouse, then drive it from the other computer. Expected: the pointer starts where it should, with no offset.
+- [ ] **26.3 Mac input permission toggled.** Steps: while Overdesk runs, turn its Input Monitoring permission off and on. Expected: crossing works again within about a second and no key stays held. Activity Monitor shows Overdesk near 0% CPU when idle.
+- [ ] **26.4 Key held through a lost tap or hook (Mac, Windows).** Steps: hold Shift locally, cause a tap or hook loss (26.1 / 26.3), release Shift. Expected: Shift isn't stuck in local apps.
+- [ ] **26.5 Click past the edge (Mac).** Steps: drive a Mac, push its pointer past a screen edge, click. Expected: the click lands where the pointer is shown.
+- [ ] **26.6 Pairing after a stale attempt.** Steps: start pairing from another computer, cancel, wait 15 s with the window in the background, try again. Expected: no pairing prompt appears until this computer's window is in front again.

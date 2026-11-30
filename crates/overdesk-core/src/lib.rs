@@ -64,6 +64,21 @@ pub fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
     }
 }
 
+/// Where a straight exit from `cur` lands on the screen `n` across the edge: the position
+/// along the shared edge is mapped proportionally, so screens of different sizes have no
+/// dead zones. `edge` is the clamped exit point, `target` the unclamped one, (`sx`, `sy`)
+/// the exit direction (exactly one of them non-zero).
+#[doc(hidden)]
+pub fn edge_landing(cur: &Rect, n: &Rect, edge: (i64, i64), target: (i64, i64), (sx, _): (i64, i64)) -> (i64, i64) {
+    if sx != 0 {
+        let y = n.y as i64 + (edge.1 - cur.y as i64) * n.h as i64 / cur.h as i64;
+        (target.0.clamp(n.x as i64, n.right() - 1), y)
+    } else {
+        let x = n.x as i64 + (edge.0 - cur.x as i64) * n.w as i64 / cur.w as i64;
+        (x, target.1.clamp(n.y as i64, n.bottom() - 1))
+    }
+}
+
 /// A device's screen is its bounding box on the Desk, but its monitors may cover only part
 /// of it (an L-shaped layout: a laptop beside a taller display leaves a hole). `monitors`
 /// are the real rectangles, local to the box. These two functions are the whole hole rule.
@@ -226,13 +241,7 @@ impl Switcher {
         // Straight exit across a shared edge: map the position along the edge
         // proportionally, so screens of different sizes have no dead zones.
         if (sx == 0) != (sy == 0) && touches(&cur, &other, sx, sy) {
-            let landing = if sx != 0 {
-                let y = other.y as i64 + (edge.1 - cur.y as i64) * other.h as i64 / cur.h as i64;
-                (target.0.clamp(other.x as i64, other.right() - 1), y)
-            } else {
-                let x = other.x as i64 + (edge.0 - cur.x as i64) * other.w as i64 / cur.w as i64;
-                (x, target.1.clamp(other.y as i64, other.bottom() - 1))
-            };
+            let landing = edge_landing(&cur, &other, edge, target, (sx, sy));
             return self.settle(landing, true);
         }
         // Otherwise probe the pixel just past the edge; for corner exits try each axis alone.

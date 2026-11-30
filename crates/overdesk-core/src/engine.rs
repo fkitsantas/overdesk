@@ -35,11 +35,11 @@ pub(crate) const TAKEOVER_WINDOW_MS: u64 = 500;
 /// A held local button with no button event for this long is taken as a lost release.
 pub(crate) const BUTTON_STALE_MS: u64 = 5000;
 
-/// Input the daemon feeds into [`Engine::handle_into`].
+/// Input from this device's own hardware, as the daemon captured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Event {
-    /// Local motion; `x`, `y` are where the OS cursor is, local to this device's screen.
-    LocalMove {
+pub enum Local {
+    /// Motion; `x`, `y` are where the OS cursor is, local to this device's screen.
+    Move {
         /// Relative horizontal motion in logical pixels, not limited by the screen edge.
         dx: i32,
         /// Relative vertical motion in logical pixels, not limited by the screen edge.
@@ -50,21 +50,21 @@ pub enum Event {
         y: i32,
     },
     /// A button on this device's own pointing hardware changed state.
-    LocalButton {
+    Button {
         /// Button that changed state.
         button: Button,
         /// `true` for press, `false` for release.
         pressed: bool,
     },
     /// A key on this device's own keyboard changed state.
-    LocalKey {
+    Key {
         /// Usage page selector ORed with the HID usage id; see [`overdesk_proto::PAGE_KEYBOARD`].
         code: u32,
         /// `true` for key-down, `false` for key-up.
         pressed: bool,
     },
     /// Scroll input from this device's own hardware.
-    LocalScroll {
+    Scroll {
         /// Horizontal delta in `unit`s.
         dx: i32,
         /// Vertical delta in `unit`s.
@@ -75,12 +75,19 @@ pub enum Event {
         phase: Phase,
     },
     /// A trackpad gesture from this device's own hardware.
-    LocalGesture {
+    Gesture {
         /// The gesture and its delta.
         gesture: Gesture,
         /// Position of this event within the gesture.
         phase: Phase,
     },
+}
+
+/// Input the daemon feeds into [`Engine::handle_into`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Input from this device's own hardware.
+    Local(Local),
     /// The failsafe chord: input is already back locally; tidy up the rest.
     Escape,
     /// A control-lane message from the authenticated peer.
@@ -89,6 +96,59 @@ pub enum Event {
     PeerMotion(Motion),
     /// The connection to the peer closed or timed out.
     PeerLost,
+}
+
+/// What the platform must do to this device's input; the part of an [`Action`] that is
+/// performed here rather than sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inject {
+    /// Move the cursor to `x`, `y` local to this device's screen.
+    Move {
+        /// Target x in logical coordinates local to this device's screen.
+        x: i32,
+        /// Target y in logical coordinates local to this device's screen.
+        y: i32,
+    },
+    /// Press or release a button at the current cursor position.
+    Button {
+        /// Button to press or release.
+        button: Button,
+        /// `true` for press, `false` for release.
+        pressed: bool,
+    },
+    /// A key event, already remapped for this device's OS.
+    Key {
+        /// Usage page selector ORed with the HID usage id.
+        code: u32,
+        /// `true` for key-down, `false` for key-up.
+        pressed: bool,
+    },
+    /// Type `text`: the sender's own layout already produced it ([`Control::KeyText`]), for
+    /// a receiver with no keyboard of its own. Desktop adapters ignore it.
+    Text {
+        /// Validated by [`overdesk_proto::key_text_is_valid`].
+        text: String,
+    },
+    /// A scroll event.
+    Scroll {
+        /// Horizontal delta in `unit`s.
+        dx: i32,
+        /// Vertical delta in `unit`s.
+        dy: i32,
+        /// Unit of `dx` and `dy`.
+        unit: ScrollUnit,
+        /// Position of this event within a continuous scroll.
+        phase: Phase,
+    },
+    /// A trackpad gesture.
+    Gesture {
+        /// The gesture and its delta.
+        gesture: Gesture,
+        /// Position of this event within the gesture.
+        phase: Phase,
+    },
+    /// Release every key and button injected on this device.
+    ReleaseAll,
 }
 
 /// Side effect the daemon must perform, in order, after [`Engine::handle_into`] returns.
@@ -100,53 +160,8 @@ pub enum Action {
     SendMotion(Motion),
     /// Consume local input instead of delivering it to local apps.
     Swallow(bool),
-    /// Inject at `x`, `y` local to this device's screen.
-    InjectMove {
-        /// Target x in logical coordinates local to this device's screen.
-        x: i32,
-        /// Target y in logical coordinates local to this device's screen.
-        y: i32,
-    },
-    /// Inject a button press or release at the current cursor position.
-    InjectButton {
-        /// Button to press or release.
-        button: Button,
-        /// `true` for press, `false` for release.
-        pressed: bool,
-    },
-    /// Inject a key event, already remapped for this device's OS.
-    InjectKey {
-        /// Usage page selector ORed with the HID usage id.
-        code: u32,
-        /// `true` for key-down, `false` for key-up.
-        pressed: bool,
-    },
-    /// Type `text`: the sender's own layout already produced it ([`Control::KeyText`]), for
-    /// a receiver with no keyboard of its own. Desktop adapters ignore it.
-    InjectText {
-        /// Validated by [`overdesk_proto::key_text_is_valid`].
-        text: String,
-    },
-    /// Inject a scroll event.
-    InjectScroll {
-        /// Horizontal delta in `unit`s.
-        dx: i32,
-        /// Vertical delta in `unit`s.
-        dy: i32,
-        /// Unit of `dx` and `dy`.
-        unit: ScrollUnit,
-        /// Position of this event within a continuous scroll.
-        phase: Phase,
-    },
-    /// Inject a trackpad gesture.
-    InjectGesture {
-        /// The gesture and its delta.
-        gesture: Gesture,
-        /// Position of this event within the gesture.
-        phase: Phase,
-    },
-    /// Release every key and button injected on this device.
-    ReleaseAll,
+    /// Have the platform inject input on this device.
+    Inject(Inject),
 }
 
 /// Role of this device in the Desk's cursor handoff.
@@ -254,13 +269,13 @@ impl Engine {
         // Held local buttons are tracked in every mode (toggle is idempotent), so a button pressed
         // while driven, which takes over, still holds the drag guard until it is released.
         match event {
-            Event::LocalButton { button, pressed } => self.guard.note_button(button, pressed, now_ms),
+            Event::Local(Local::Button { button, pressed }) => self.guard.note_button(button, pressed, now_ms),
             // Motion in Local mode counts too (driven jitter has its own rules; driving is the user
             // leaving), so a user at the mouse is never grabbed from within the cooldown.
-            Event::LocalMove { dx, dy, .. } => self
+            Event::Local(Local::Move { dx, dy, .. }) => self
                 .guard
                 .note_move(now_ms, (dx, dy) != (0, 0) && self.mode == Mode::Local),
-            Event::LocalKey { pressed: true, .. } => self.guard.note_key(now_ms),
+            Event::Local(Local::Key { pressed: true, .. }) => self.guard.note_key(now_ms),
             // The failsafe chord is the way out of a stuck state, such as a release the hook lost.
             Event::Escape => self.guard.escape(),
             _ => {}
@@ -320,7 +335,7 @@ impl Engine {
     /// Puts the local cursor at the monitor point nearest `(x, y)` and returns the injection.
     fn place(&mut self, x: i32, y: i32) -> Action {
         let (x, y) = self.snap_place(x, y);
-        Action::InjectMove { x, y }
+        Action::Inject(Inject::Move { x, y })
     }
 
     /// Like [`Engine::place`], returning the snapped point, so a caller can announce
@@ -341,7 +356,7 @@ impl Engine {
     /// for the peer handing focus to this device.
     fn local(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         match event {
-            Event::LocalMove { dx, dy, x, y } => {
+            Event::Local(Local::Move { dx, dy, x, y }) => {
                 self.switcher.set_mine(x, y);
                 // A local drag must not carry the cursor onto the peer.
                 if self.guard.buttons_down() {
@@ -385,7 +400,7 @@ impl Engine {
     /// Becomes [`Mode::Local`] and has the platform release everything it injected.
     fn go_local(&mut self, out: &mut Vec<Action>) {
         self.mode = Mode::Local;
-        out.push(Action::ReleaseAll);
+        out.push(Action::Inject(Inject::ReleaseAll));
     }
 
     /// Ends driving the peer: releases what we hold there and returns local input to local apps.
@@ -401,10 +416,10 @@ impl Engine {
     /// back when the dead-reckoned cursor crosses onto this device's screen.
     fn driving(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         match event {
-            Event::LocalMove { dx, dy, .. } => self.driving_move(dx, dy, out),
-            Event::LocalKey { code, pressed } => self.driving_key(code, pressed, out),
-            Event::LocalButton { button, pressed } => self.driving_button(button, pressed, out),
-            Event::LocalScroll { dx, dy, unit, phase } => {
+            Event::Local(Local::Move { dx, dy, .. }) => self.driving_move(dx, dy, out),
+            Event::Local(Local::Key { code, pressed }) => self.driving_key(code, pressed, out),
+            Event::Local(Local::Button { button, pressed }) => self.driving_button(button, pressed, out),
+            Event::Local(Local::Scroll { dx, dy, unit, phase }) => {
                 out.push(Action::Send(Control::Scroll { dx, dy, unit, phase }));
             }
             Event::Escape => self.driving_escape(out),
@@ -416,7 +431,7 @@ impl Engine {
                 // cross again. An accepted focus places it at the entry point instead.
                 let (cx, cy) = self.center_snap();
                 if focus != self.me || !self.accept_focus(x, y, seq, now_ms, out) {
-                    out.push(Action::InjectMove { x: cx, y: cy });
+                    out.push(Action::Inject(Inject::Move { x: cx, y: cy }));
                 }
             }
             _ => {}
@@ -439,7 +454,7 @@ impl Engine {
                 // Announce the point the cursor really lands on, snapped once.
                 let (x, y) = self.snap_place(x, y);
                 self.send_focus(self.me, x, y, out);
-                out.push(Action::InjectMove { x, y });
+                out.push(Action::Inject(Inject::Move { x, y }));
             }
             Move::Within { x, y } => {
                 out.push(Action::SendMotion(Motion { seq: self.seq, x, y }));
@@ -472,7 +487,7 @@ impl Engine {
         // small push would cross straight back.
         self.leave_driving(out);
         let (x, y) = self.center_snap();
-        out.push(Action::InjectMove { x, y });
+        out.push(Action::Inject(Inject::Move { x, y }));
         self.send_focus(self.me, x, y, out);
     }
 
@@ -505,33 +520,37 @@ impl Engine {
                 Control::Focus { .. } => self.go_local(out),
                 Control::Key { code, pressed } => {
                     // Only the receiver remaps, so a key is translated exactly once.
-                    out.push(Action::InjectKey {
+                    out.push(Action::Inject(Inject::Key {
                         code: remap_key(code, self.peer_os, self.my_os),
                         pressed,
-                    });
+                    }));
                 }
                 // The trust boundary: text goes straight into a focused field.
                 Control::KeyText { text, .. } if overdesk_proto::key_text_is_valid(&text) => {
-                    out.push(Action::InjectText { text });
+                    out.push(Action::Inject(Inject::Text { text }));
                 }
                 Control::Button { button, pressed, x, y } => {
                     out.push(self.place(x, y));
-                    out.push(Action::InjectButton { button, pressed });
+                    out.push(Action::Inject(Inject::Button { button, pressed }));
                 }
-                Control::Scroll { dx, dy, unit, phase } => out.push(Action::InjectScroll { dx, dy, unit, phase }),
+                Control::Scroll { dx, dy, unit, phase } => {
+                    out.push(Action::Inject(Inject::Scroll { dx, dy, unit, phase }))
+                }
                 _ => {}
             },
             Event::PeerMotion(motion) if self.gate.accept(motion.seq) => {
                 out.push(self.place(motion.x, motion.y));
             }
             Event::PeerLost => self.go_local(out),
-            Event::LocalMove { dx, dy, x, y } => {
+            Event::Local(Local::Move { dx, dy, x, y }) => {
                 if self.guard.takeover_move(now_ms, dx, dy, held) {
                     takeover(self, x, y, out);
                 }
             }
             // Escape is the failsafe, so it takes over even inside the hold.
-            Event::LocalKey { pressed: true, .. } | Event::LocalButton { pressed: true, .. } | Event::Escape
+            Event::Local(Local::Key { pressed: true, .. })
+            | Event::Local(Local::Button { pressed: true, .. })
+            | Event::Escape
                 if !held || event == Event::Escape =>
             {
                 let (x, y) = self.switcher.local();

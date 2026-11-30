@@ -7,14 +7,15 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// The built `keychain_parent` example; Cargo builds examples before integration tests, and the
-/// profile folder is a sibling of `tmp`.
+/// The built `keychain_parent` example (Cargo builds examples before integration tests): found by
+/// walking up from this test binary, which sits in `target/<profile>/deps` or, with a separate
+/// build dir, deeper under `target/<profile>/build`; either way `examples/` is an ancestor's child.
 fn example() -> PathBuf {
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("..")
-        .join(profile)
-        .join("examples/keychain_parent")
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .map(|a| a.join("examples/keychain_parent"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("example keychain_parent not built; searched above {}", exe.display()))
 }
 
 #[test]
@@ -37,7 +38,7 @@ fn the_helper_refuses_a_socket_made_by_other_code() {
         if (!$pid) {
             open(STDIN, "<&", $b) or die; open(STDOUT, ">&", $b) or die; close $a;
             $ENV{OVERDESK_KEYCHAIN_HELPER} = "1";
-            exec($ARGV[0], "/nonexistent") or die;
+            exec($ARGV[0], "/nonexistent") or exit 127;
         }
         close $b;
         my $acct = "/overdesk-refusal-test-not-a-real-account";
@@ -51,5 +52,10 @@ fn the_helper_refuses_a_socket_made_by_other_code() {
         .arg(example())
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0 1", "{:?}", out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "0 1",
+        "exit 127 means the exec failed, 1 means the helper refused: {:?}",
+        out
+    );
 }

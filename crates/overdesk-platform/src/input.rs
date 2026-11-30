@@ -63,14 +63,20 @@ pub(crate) fn abs_delta_unless_own(last: &mut Option<(i32, i32)>, now: (i32, i32
 }
 
 /// Returns `read()`, or the reading in `slot` if it is younger than `ttl`; a slow reading (a
-/// connection to a server) is then paid for at most once per `ttl`.
+/// connection to a server) is then paid for at most about once per `ttl`. The lock is never held
+/// across `read`, so a slow server stalls only its own caller (two callers may both read).
 #[cfg(any(free_unix, test))]
-pub(crate) fn ttl_cached<T: Clone>(slot: &mut Option<(Instant, T)>, ttl: Duration, read: impl FnOnce() -> T) -> T {
-    if let Some((_, v)) = slot.as_ref().filter(|(at, _)| at.elapsed() < ttl) {
+pub(crate) fn ttl_cached<T: Clone>(
+    slot: &std::sync::Mutex<Option<(Instant, T)>>,
+    ttl: Duration,
+    read: impl FnOnce() -> T,
+) -> T {
+    let lock = || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, v)) = lock().as_ref().filter(|(at, _)| at.elapsed() < ttl) {
         return v.clone();
     }
     let v = read();
-    *slot = Some((Instant::now(), v.clone()));
+    *lock() = Some((Instant::now(), v.clone()));
     v
 }
 
@@ -1051,17 +1057,17 @@ mod tests {
 
     #[test]
     fn a_reading_is_reused_until_its_ttl_passes() {
-        let mut slot = None;
+        let slot = std::sync::Mutex::new(None);
         let mut reads = 0;
-        let mut get = |slot: &mut Option<(Instant, u32)>, ttl| {
+        let mut get = |slot: &std::sync::Mutex<Option<(Instant, u32)>>, ttl| {
             ttl_cached(slot, ttl, || {
                 reads += 1;
                 reads
             })
         };
-        assert_eq!(get(&mut slot, Duration::from_secs(60)), 1);
-        assert_eq!(get(&mut slot, Duration::from_secs(60)), 1);
-        assert_eq!(get(&mut slot, Duration::ZERO), 2, "an expired reading is read again");
+        assert_eq!(get(&slot, Duration::from_secs(60)), 1);
+        assert_eq!(get(&slot, Duration::from_secs(60)), 1);
+        assert_eq!(get(&slot, Duration::ZERO), 2, "an expired reading is read again");
     }
 
     #[test]

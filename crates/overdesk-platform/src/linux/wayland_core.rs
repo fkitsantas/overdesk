@@ -397,13 +397,14 @@ impl Machine {
 
     /// Ends the activation (if any) and returns the release request.
     fn release(&mut self) -> Option<Out> {
+        // Checked before leaving Active, so an unknown desk box never drops the activation unreleased.
+        let p = self.primary?;
         let State::Active(a) = std::mem::replace(&mut self.state, State::Idle) else {
             return None;
         };
         // Releases after capture ends are never seen, so a held set kept across sessions
         // would make the next Esc stale instead of fresh.
         self.chord = EscapeChord::default();
-        let p = self.primary?;
         Some(Out::Release {
             id: a.id,
             at: a.release_at,
@@ -529,7 +530,7 @@ impl Machine {
         let State::Active(a) = &mut self.state else {
             // Keep the held set current so keys already down at the crossing count.
             if let Input::Key(evdev, pressed) = input
-                && let Some(code) = keycode_to_code(evdev + 8)
+                && let Some(code) = evdev.checked_add(8).and_then(keycode_to_code)
             {
                 self.chord.key(code, pressed);
             }
@@ -553,7 +554,7 @@ impl Machine {
             }
             Input::Key(evdev, pressed) => {
                 // X11 keycodes are evdev + 8, which the shared table is keyed by.
-                let Some(code) = keycode_to_code(evdev + 8) else {
+                let Some(code) = evdev.checked_add(8).and_then(keycode_to_code) else {
                     return;
                 };
                 if self.chord.key(code, pressed) {
@@ -978,6 +979,18 @@ mod tests {
         let out = m.step(4, Input::Swallow(false));
         assert!(matches!(out.as_slice(), [Out::Release { id: 7, .. }]));
         assert!(m.step(5, Input::Motion(1.0, 1.0)).is_empty(), "idle input is dropped");
+    }
+
+    #[test]
+    fn a_release_without_a_known_desk_box_keeps_the_activation() {
+        let mut m = armed(&[Z]);
+        cross(&mut m, 0, Edge::Left, (0.0, 10.0));
+        m.primary = None;
+        assert!(m.release().is_none());
+        assert!(
+            m.is_active(),
+            "dropping it unreleased would leave the compositor capturing"
+        );
     }
 
     #[test]

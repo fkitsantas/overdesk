@@ -98,20 +98,7 @@ impl Program<Message> for DeskMap<'_> {
             draw_screen(frame, theme, rects[0], &desk.me, on_me, true);
             draw_screen(frame, theme, rects[1], &desk.peer, !on_me, false);
             if let Some(ribbon) = ribbon {
-                frame.stroke(
-                    &ribbon.path,
-                    Stroke {
-                        style: canvas::Style::Gradient(
-                            Linear::new(ribbon.start, ribbon.end)
-                                .add_stop(0.0, VIOLET)
-                                .add_stop(1.0, INDIGO)
-                                .into(),
-                        ),
-                        width: 6.0,
-                        line_cap: canvas::LineCap::Round,
-                        ..Stroke::default()
-                    },
-                );
+                draw_ribbon(frame, ribbon);
             }
         });
         let mut frame = Frame::new(renderer, bounds.size());
@@ -122,20 +109,7 @@ impl Program<Message> for DeskMap<'_> {
             // The ribbon runs from the left-hand screen to the right-hand one.
             let toward_right = (rects[1].x > rects[0].x) == !on_me;
             let dir = if toward_right { 1.0 } else { -1.0 };
-            frame.stroke(
-                &ribbon.path,
-                Stroke {
-                    style: canvas::Style::Solid(alpha(iced::Color::WHITE, 0.9)),
-                    width: 2.5,
-                    line_cap: canvas::LineCap::Round,
-                    line_dash: canvas::LineDash {
-                        segments: &[6.0, 14.0],
-                        // Shifting the dash offset each frame makes the light travel; the sign sets its direction.
-                        offset: (-dir * self.phase * 20.0).rem_euclid(20.0) as usize,
-                    },
-                    ..Stroke::default()
-                },
-            );
+            draw_light(&mut frame, ribbon, dir, self.phase);
         }
         vec![fixed, frame.into_geometry()]
     }
@@ -225,14 +199,77 @@ fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, m
     }
 }
 
-/// A ribbon across the edge the two screens share.
-struct Ribbon {
-    /// The curve from the left-hand screen to the right-hand one.
-    path: Path,
+/// A ribbon across an edge two screens share.
+#[doc(hidden)]
+pub struct Ribbon {
+    /// The curve from the first screen to the second.
+    pub path: Path,
     /// Where it starts.
-    start: Point,
+    pub start: Point,
     /// Where it ends.
-    end: Point,
+    pub end: Point,
+}
+
+/// The ribbon from screen `a` to its neighbour `b` (the right-hand or lower one), at their
+/// rectangles on the canvas; `horizontal` when they sit side by side. A stacked pair keeps to
+/// the left and right, away from any side-by-side ribbon.
+#[doc(hidden)]
+pub fn ribbon_between(a: Rectangle, b: Rectangle, horizontal: bool) -> Ribbon {
+    // Starts low in the first screen and ends low in the second, clear of the labels.
+    let (sx, ex) = if horizontal { (0.5, 0.5) } else { (0.2, 0.8) };
+    // Never above the name and size labels (they end 46 px down), never past the bottom edge.
+    let low = |r: &Rectangle, frac: f32| (r.y + r.height * frac).max(r.y + 56.0).min(r.y + r.height - 8.0);
+    let start = Point::new(a.x + a.width * sx, low(&a, 0.82));
+    let end = Point::new(b.x + b.width * ex, low(&b, 0.72));
+    let path = Path::new(|p| {
+        p.move_to(start);
+        if horizontal {
+            let mid = (a.x + a.width + b.x) / 2.0;
+            p.bezier_curve_to(Point::new(mid, start.y), Point::new(mid, end.y), end);
+        } else {
+            let mid = (a.y + a.height + b.y) / 2.0;
+            p.bezier_curve_to(Point::new(start.x, mid), Point::new(end.x, mid), end);
+        }
+    });
+    Ribbon { path, start, end }
+}
+
+/// Strokes `ribbon` in the brand gradient.
+#[doc(hidden)]
+pub fn draw_ribbon(frame: &mut Frame, ribbon: &Ribbon) {
+    frame.stroke(
+        &ribbon.path,
+        Stroke {
+            style: canvas::Style::Gradient(
+                Linear::new(ribbon.start, ribbon.end)
+                    .add_stop(0.0, VIOLET)
+                    .add_stop(1.0, INDIGO)
+                    .into(),
+            ),
+            width: 6.0,
+            line_cap: canvas::LineCap::Round,
+            ..Stroke::default()
+        },
+    );
+}
+
+/// Strokes light flowing along `ribbon` toward its end (`dir` 1.0) or start (-1.0), `phase` in 0.0..1.0.
+#[doc(hidden)]
+pub fn draw_light(frame: &mut Frame, ribbon: &Ribbon, dir: f32, phase: f32) {
+    frame.stroke(
+        &ribbon.path,
+        Stroke {
+            style: canvas::Style::Solid(alpha(iced::Color::WHITE, 0.9)),
+            width: 2.5,
+            line_cap: canvas::LineCap::Round,
+            line_dash: canvas::LineDash {
+                segments: &[6.0, 14.0],
+                // Shifting the dash offset each frame makes the light travel; the sign sets its direction.
+                offset: (-dir * phase * 20.0).rem_euclid(20.0) as usize,
+            },
+            ..Stroke::default()
+        },
+    );
 }
 
 /// The ribbon between the screens at `rects` (this device's first), if they sit side by side and touch.
@@ -246,17 +283,7 @@ fn ribbon(rects: [Rectangle; 2], desk: &DeskPair) -> Option<Ribbon> {
     } else {
         rects
     };
-    // Starts low in the first screen and ends low in the second, clear of the labels: never above
-    // the name and size labels (they end 46 px down), never past the bottom edge.
-    let low = |r: &Rectangle, frac: f32| (r.y + r.height * frac).max(r.y + 56.0).min(r.y + r.height - 8.0);
-    let start = Point::new(a.x + a.width * 0.5, low(&a, 0.82));
-    let end = Point::new(b.x + b.width * 0.5, low(&b, 0.72));
-    let mid = (a.x + a.width + b.x) / 2.0;
-    let path = Path::new(|p| {
-        p.move_to(start);
-        p.bezier_curve_to(Point::new(mid, start.y), Point::new(mid, end.y), end);
-    });
-    Some(Ribbon { path, start, end })
+    Some(ribbon_between(a, b, true))
 }
 
 /// Whether two screens sit side by side and share an edge segment in Desk coordinates.
