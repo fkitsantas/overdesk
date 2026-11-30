@@ -21,7 +21,7 @@ use tokio::sync::watch;
 
 /// A fresh, empty store folder for one controller.
 fn store(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()));
+    let d = id_dir(name);
     let _ = std::fs::remove_dir_all(&d);
     d
 }
@@ -108,7 +108,7 @@ async fn pair_connect_and_lose_a_peer() {
 
     // The dialer remembers where the peer's screen sits, for automatic reconnects.
     // (`store()` would wipe the folder, so rebuild its path by hand.)
-    let dir = std::env::temp_dir().join(format!("overdesk-ctl-mac-{}", std::process::id()));
+    let dir = id_dir("mac");
     let sides = std::fs::read_to_string(dir.join("sides.txt")).unwrap();
     assert!(sides.trim_end().ends_with(" right"), "saved side: {sides:?}");
 
@@ -255,7 +255,7 @@ fn id_dir(name: &str) -> PathBuf {
 
 /// The id a device announces and is pinned under, read from its store folder.
 fn id_of(name: &str) -> PeerId {
-    let dir = std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()));
+    let dir = id_dir(name);
     peer_id(&Store::open(&dir).unwrap().identity().unwrap().fingerprint())
 }
 
@@ -307,7 +307,7 @@ async fn forgetting_a_computer_ends_the_session_and_removes_its_pin() {
     let (a_cmd, mut a) = spawn(config("fg-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("fg-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
-    let dir = std::env::temp_dir().join(format!("overdesk-ctl-fg-a-{}", std::process::id()));
+    let dir = id_dir("fg-a");
     // Off the runtime thread: blocking it here (opening a store can touch the keychain) stalls both live links.
     let d = dir.clone();
     let pins = tokio::task::spawn_blocking(move || Store::open(&d).unwrap().pins().unwrap().len())
@@ -325,7 +325,7 @@ async fn forgetting_a_computer_ends_the_session_and_removes_its_pin() {
         Some("fg-a forgot this computer. Pair again to reconnect.")
     );
     assert!(sb.paired.is_empty(), "B no longer lists A as paired");
-    let b_dir = std::env::temp_dir().join(format!("overdesk-ctl-fg-b-{}", std::process::id()));
+    let b_dir = id_dir("fg-b");
     assert!(Store::open(&b_dir).unwrap().pins().unwrap().is_empty());
     assert!(Store::open(&dir).unwrap().pins().unwrap().is_empty());
     let nearby_paired = a.borrow().nearby.iter().any(|d| d.paired);
@@ -615,7 +615,7 @@ async fn a_paired_device_that_is_not_nearby_is_listed_and_can_be_forgotten() {
     assert_eq!(listed[0].name.len(), 8, "named by the start of its id until heard");
     drop(cmd);
     // A saved name (control characters stripped on the way in) names it at the next start.
-    let dir = std::env::temp_dir().join(format!("overdesk-ctl-pl-a-{}", std::process::id()));
+    let dir = id_dir("pl-a");
     std::fs::write(
         dir.join("names.txt"),
         format!("{}\tOffice\u{7} PC\nnot a line\n", id.to_hex()),
@@ -635,7 +635,7 @@ async fn a_paired_device_that_is_not_nearby_is_listed_and_can_be_forgotten() {
 /// A configuration for a device whose store folder already exists (a restart).
 fn again(name: &str) -> Config {
     Config {
-        store_dir: std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id())),
+        store_dir: id_dir(name),
         listen: "127.0.0.1:0".parse().unwrap(),
         discovery: false,
         admit: None,

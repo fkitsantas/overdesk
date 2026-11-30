@@ -9,9 +9,7 @@ pub mod persist;
 mod shared;
 pub mod trust;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +21,7 @@ use overdesk_net::transport::{CloseReason, Link, Node};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -33,7 +31,7 @@ use dial::{Auto, Dial};
 use nearby::pick;
 use persist::{load_names, load_oses, load_side};
 use shared::Shared;
-use trust::{Direction, PairingWindow, PinBook};
+use trust::{Direction, PinBook};
 
 pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, session_me};
 pub use model::{
@@ -77,28 +75,15 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         address: node.local_addr().ok(),
         ..AppState::new(config.me.name.clone(), config.me.os)
     });
-    let shared = Arc::new(Shared {
+    let shared = Arc::new(Shared::new(
+        config.store_dir.clone(),
         state,
-        dir: config.store_dir.clone(),
-        closer: Mutex::new(None),
-        left: Mutex::new(BTreeSet::new()),
-        good: Mutex::default(),
-        retry_after: Mutex::new(BTreeMap::new()),
-        forgiven: Mutex::new(BTreeMap::new()),
-        network: Notify::new(),
-        book: PinBook::new(config.store_dir.clone(), Arc::new(store)),
-        names: Mutex::new(load_names(&config.store_dir)),
-        oses: Mutex::new(load_oses(&config.store_dir)),
-        window: PairingWindow::default(),
-        generation: AtomicU64::new(0),
-        save_warned: AtomicBool::new(false),
-        vpn_warned: AtomicBool::new(false),
-        vpn: overdesk_net::discovery::vpn_active,
-        found: Mutex::new(BTreeMap::new()),
-        me: config.me,
-        admit: config.admit,
+        PinBook::new(config.store_dir.clone(), Arc::new(store)),
+        (load_names(&config.store_dir), load_oses(&config.store_dir)),
+        config.me,
+        config.admit,
         platform,
-    });
+    ));
     // Devices paired in an earlier run are listed before anything is heard.
     shared.refresh_nearby();
     // A device that cannot use mDNS (no interface) has no nearby list; it is told so.
@@ -141,7 +126,12 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         None => None,
     };
     let (commands, rx) = mpsc::unbounded_channel();
-    tokio::spawn(forward_notices(Arc::downgrade(&shared)));
+    let weak = Arc::downgrade(&shared);
+    tokio::spawn(forward_notices(move |text| {
+        weak.upgrade()
+            .map(|shared| text.map(|t| shared.notify(t.into())))
+            .is_some()
+    }));
     tokio::spawn(async move {
         control(Arc::new(node), shared, rx, peer_id(&identity.fingerprint())).await;
         drop(discovery); // announced and browsing for exactly as long as the controller runs
@@ -149,15 +139,14 @@ pub async fn spawn<P: Platform + Clone + Sync>(
     Ok((commands, state_rx))
 }
 
-/// Shows each platform notice (see [`crate::native::notices`]) in the window, while the controller lives.
-async fn forward_notices<P>(shared: std::sync::Weak<Shared<P>>) {
+/// Hands each platform notice (see [`crate::native::notices`]) to `deliver` (`None`: the notice
+/// was cleared) until it answers false, which it does once the controller is gone.
+#[doc(hidden)]
+pub async fn forward_notices(mut deliver: impl FnMut(Option<&'static str>) -> bool) {
     let mut notices = crate::native::notices();
     while notices.changed().await.is_ok() {
-        let text = *notices.borrow_and_update();
-        match (shared.upgrade(), text) {
-            (None, _) => return,
-            (Some(shared), Some(text)) => shared.notify(text.into()),
-            (Some(_), None) => {}
+        if !deliver(*notices.borrow_and_update()) {
+            return;
         }
     }
 }
@@ -284,7 +273,10 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                     let shared = shared.clone();
                     AbortOnDrop(tokio::spawn(async move {
                         tokio::time::sleep_until(deadline).await;
-                        shared.set_pairing(None);
+                        // Only the window this timer opened: a later one has its own timer.
+                        if shared.window.closes_at(deadline) {
+                            shared.set_pairing(None);
+                        }
                     }))
                 });
             }
@@ -306,7 +298,8 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                     disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Forget);
                     self.suppressed = was;
                 }
-                // Last: the files are slow, and this loop starts nothing new until they are done.
+                // Last: the files are slow, and this loop starts nothing new until they are done. Not
+                // spawned: until the pin is gone the forgotten computer could still dial in and be let in.
                 shared.unpair(peer).await;
             }
         }
@@ -461,7 +454,8 @@ const SPARSE: Duration = Duration::from_secs(30);
 static NOTICED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether a line of that kind may be written at `now`, given when one last was; if so, notes it.
-fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
+#[doc(hidden)]
+pub fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
     let due = last.is_none_or(|t| now >= t + SPARSE);
     if due {
         *last = Some(now);
@@ -628,34 +622,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(&dir).expect("store");
         let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
-        let shared = Shared {
+        let mut shared = Shared::new(
+            dir.clone(),
             state,
-            book: PinBook::new(dir.clone(), Arc::new(store)),
-            names: Mutex::new(BTreeMap::new()),
-            oses: Mutex::new(BTreeMap::new()),
-            dir,
-            closer: Mutex::new(None),
-            left: Mutex::new(BTreeSet::new()),
-            good: Mutex::default(),
-            retry_after: Mutex::new(BTreeMap::new()),
-            forgiven: Mutex::new(BTreeMap::new()),
-            network: Notify::new(),
-            window: PairingWindow::default(),
-            generation: AtomicU64::new(0),
-            save_warned: AtomicBool::new(false),
-            vpn_warned: AtomicBool::new(false),
-            vpn: || false,
-            found: Mutex::new(BTreeMap::new()),
-            me: crate::Me {
+            PinBook::new(dir, Arc::new(store)),
+            Default::default(),
+            crate::Me {
                 name: "me".into(),
                 os: Os::Linux,
                 width: 1,
                 height: 1,
                 features: 0,
             },
-            admit: None,
-            platform: Silent,
-        };
+            None,
+            Silent,
+        );
+        shared.vpn = || false;
         (shared, rx)
     }
 

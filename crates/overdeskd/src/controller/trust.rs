@@ -209,7 +209,7 @@ pub struct UnexpectedPeer;
 
 impl std::fmt::Display for UnexpectedPeer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This isn't the computer you paired with. Pair it again if it was reset.")
+        f.write_str("That isn't the computer you paired with. If it was reset, forget it here and pair again.")
     }
 }
 
@@ -259,6 +259,8 @@ pub struct PairingWindow {
 
 /// How long a link let in stays recognised.
 const ADMIT_TTL: Duration = Duration::from_secs(10);
+/// How many of those one address may hold.
+const ADMIT_PER_IP: usize = 2;
 /// How many links let in are remembered at once; the oldest goes first.
 const ADMIT_MAX: usize = 8;
 
@@ -281,6 +283,12 @@ impl PairingWindow {
             let now = Instant::now();
             let mut set = self.admitted.relock();
             set.retain(|(a, t)| *a != at && now.duration_since(*t) < ADMIT_TTL);
+            // One host may hold only a few places, or it could push every other one out.
+            if set.iter().filter(|(a, _)| a.ip() == at.ip()).count() >= ADMIT_PER_IP
+                && let Some(i) = set.iter().position(|(a, _)| a.ip() == at.ip())
+            {
+                set.remove(i);
+            }
             if set.len() >= ADMIT_MAX {
                 set.remove(0);
             }
@@ -619,6 +627,21 @@ mod tests {
         w.admitted.relock()[0].1 = Instant::now() - ADMIT_TTL - Duration::from_secs(1);
         w.set(None);
         assert!(!w.admitted(a));
+    }
+
+    #[test]
+    fn one_host_cannot_push_other_admitted_links_out() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        let other: std::net::SocketAddr = "10.0.0.9:7000".parse().unwrap();
+        assert!(w.admit(other));
+        for port in 5000..5020 {
+            assert!(w.admit(std::net::SocketAddr::from(([10, 0, 0, 2], port))));
+        }
+        w.set(None);
+        assert!(w.admitted(other), "the other host's place survived");
+        let held = (5000..5020).filter(|p| w.admitted(([10, 0, 0, 2], *p).into())).count();
+        assert_eq!(held, ADMIT_PER_IP);
     }
 
     #[test]

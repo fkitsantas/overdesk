@@ -278,7 +278,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 
 ## 25. Review round 17 (added 2026-11-30)
 
-- [ ] **25.1 Keychain prompt (Mac).** Steps: lock the login keychain (Keychain Access › Lock), then open Overdesk. Expected: the keychain asks for your password; you have plenty of time to type it; Overdesk then starts normally. If you cancel, the message says to allow the keychain prompt and try again.
+- [ ] **25.1 Keychain prompt (Mac).** Steps: lock the login keychain (Keychain Access › Lock), then open Overdesk. Expected: the keychain asks for your password; you have plenty of time to type it; Overdesk then starts normally. If you cancel, the message says Overdesk couldn't read its saved security key and to allow the prompt, then try again.
 - [ ] **25.2 Memory (Mac).** Steps: open Overdesk, wait a minute, check Memory in Activity Monitor. Expected: well under 100 MB.
 - [ ] **25.3 Newer peer, older peer.** Steps: connect this build to a computer running an older Overdesk. Expected: the session works; nothing drops when one side sends something the other doesn't know.
 - [ ] **25.4 Display change on Wayland.** Steps: start a session right after logging in (Wayland). Expected: it isn't restarted by itself a few seconds later.
@@ -293,3 +293,11 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **26.4 Key held through a lost tap or hook (Mac, Windows).** Steps: hold Shift locally, cause a tap or hook loss (26.1 / 26.3), release Shift. Expected: Shift isn't stuck in local apps.
 - [ ] **26.5 Click past the edge (Mac).** Steps: drive a Mac, push its pointer past a screen edge, click. Expected: the click lands where the pointer is shown.
 - [ ] **26.6 Pairing after a stale attempt.** Steps: start pairing from another computer, cancel, wait 15 s with the window in the background, try again. Expected: no pairing prompt appears until this computer's window is in front again.
+
+## 27. Review round 19 (added 2026-11-30)
+
+- [ ] **27.1 Monitor change on Linux (X11 and Wayland).** Steps: while connected, plug in or unplug a display, or change the resolution. Expected: the link drops briefly and comes back within a few seconds; the screen edges match the new layout. With no change, the session is never restarted by itself.
+- [ ] **27.2 Stuck injector.** Steps: on the computer being controlled, make it very busy (a heavy build, or a modal system dialog), then move the mouse fast from the other computer for ten seconds. Expected: keys and clicks still arrive in order; some motion may be skipped; nothing freezes and the session stays up.
+- [ ] **27.3 Mac input permission lost and back.** Steps: while Overdesk runs, turn its Input Monitoring permission off, wait 10 s, turn it on. Expected: one recovery only (Overdesk's log shows it once, not repeatedly); crossing works again; idle CPU near 0%.
+- [ ] **27.4 Store folder open to others (Linux/Mac).** Steps: `chmod 777` the Overdesk settings folder, restart Overdesk. Expected: paired computers aren't trusted and the window says "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod 700 <folder>". After running it and restarting, they connect.
+- [ ] **27.5 Unpair, then reconnect.** Steps: forget the other computer while connected. Expected: the session ends and it can't reconnect without pairing again.

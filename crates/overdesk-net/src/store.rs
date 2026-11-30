@@ -64,9 +64,10 @@ pub enum StoreWarning {
     /// The store folder or `pins.txt` can be written by other users, so nobody there can be trusted
     /// to have left the pins alone: none are loaded. Remove their write permission to pair again.
     #[error(
-        "The Overdesk folder can be changed by other users, so no paired computers are loaded. Remove their write permission on it."
+        "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod 700 {}",
+        .0.display()
     )]
-    PinsOpenToOthers,
+    PinsOpenToOthers(PathBuf),
 }
 
 /// The effective user id of this process.
@@ -92,6 +93,12 @@ fn tighten_own_store(dir: &Path) {
     let (me, pins) = (effective_uid(), dir.join("pins.txt"));
     let owned = |m: &std::fs::Metadata| m.uid() == me;
     let Ok(dm) = std::fs::metadata(dir) else { return };
+    let mode = |m: &std::fs::Metadata| m.permissions().mode() & 0o777;
+    // Before `pins.txt` is opened at all: in a folder others can write, they could swap it for a
+    // FIFO and hang the open.
+    if !dm.is_dir() || !owned(&dm) || mode(&dm) & 0o022 != 0 {
+        return;
+    }
     let cert_ok = std::fs::symlink_metadata(dir.join("cert.der")).is_ok_and(|m| m.is_file() && owned(&m));
     // No O_NOFOLLOW (its value differs per platform and there is no libc here): a plain file is
     // seen by lstat, opened, and seen again; the same inode both times means the descriptor is
@@ -109,10 +116,9 @@ fn tighten_own_store(dir: &Path) {
         },
         _ => return,
     };
-    let mode = |m: &std::fs::Metadata| m.permissions().mode() & 0o777;
-    let writable_by_others = mode(&dm) & 0o022 != 0 || pm.as_ref().is_some_and(|m| mode(m) & 0o022 != 0);
+    let writable_by_others = pm.as_ref().is_some_and(|m| mode(m) & 0o022 != 0);
     let loose = mode(&dm) & 0o077 != 0 || pm.as_ref().is_some_and(|m| mode(m) & 0o077 != 0);
-    if !dm.is_dir() || !owned(&dm) || !cert_ok || writable_by_others || !loose {
+    if !cert_ok || writable_by_others || !loose {
         return;
     }
     let chmod_dir = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -434,8 +440,9 @@ impl Store {
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
         if self.open_to_others() {
             let mut w = self.warnings.relock();
-            if !w.contains(&StoreWarning::PinsOpenToOthers) {
-                w.push(StoreWarning::PinsOpenToOthers);
+            let warning = StoreWarning::PinsOpenToOthers(self.dir.clone());
+            if !w.contains(&warning) {
+                w.push(warning);
             }
             return Ok(BTreeSet::new());
         }
@@ -493,7 +500,7 @@ impl Store {
     /// cannot drop the ones that are there.
     fn writable_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
         if self.open_to_others() {
-            return Err(io(StoreWarning::PinsOpenToOthers.to_string()));
+            return Err(io(StoreWarning::PinsOpenToOthers(self.dir.clone()).to_string()));
         }
         self.read_pins()
     }
@@ -831,7 +838,8 @@ mod tests {
         s.pin([7; 32]).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(s.pins().unwrap().is_empty());
-        assert_eq!(s.take_warnings(), [StoreWarning::PinsOpenToOthers]);
+        let w = s.take_warnings();
+        assert!(matches!(&w[..], [StoreWarning::PinsOpenToOthers(_)]) && w[0].to_string().contains("chmod 700"));
         assert!(s.pin([9; 32]).is_err() && s.unpin([7; 32]).is_err());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
@@ -860,6 +868,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_pins_file_swapped_for_a_fifo_in_a_folder_others_can_write_never_hangs_the_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("fifo");
+        Store::open(&dir).unwrap().identity().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        if !std::process::Command::new("mkfifo")
+            .arg(dir.join("pins.txt"))
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return cleanup(dir);
+        }
+        let d = dir.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(Store::open(&d).is_ok()));
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "open hung");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_store_others_can_write_stays_refused_and_untouched() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -873,7 +903,10 @@ mod tests {
             let again = Store::open(&dir).unwrap();
             assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (dir_mode, pins_mode));
             assert!(again.pins().unwrap().is_empty());
-            assert_eq!(again.take_warnings(), [StoreWarning::PinsOpenToOthers]);
+            assert!(matches!(
+                &again.take_warnings()[..],
+                [StoreWarning::PinsOpenToOthers(_)]
+            ));
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             cleanup(dir);
         }

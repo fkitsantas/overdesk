@@ -8,6 +8,17 @@ use overdesk_core::engine::Inject;
 
 use crate::{Clipboard, Platform};
 
+/// Polls `cond` every 25 ms for up to five seconds; panics with `what` on timeout.
+pub async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
 /// A platform that does nothing, for tests that only watch what the controller publishes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Silent;

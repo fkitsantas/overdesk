@@ -53,7 +53,7 @@ fn friendly(e: &NetError) -> &'static str {
         NetError::Refused(CloseReason::PairingPaused) => {
             "The other computer isn't accepting pairing right now. Try again in a minute."
         }
-        NetError::Refused(CloseReason::NeedsPro) => "That device needs a computer running Overdesk Pro.",
+        NetError::Refused(CloseReason::NeedsPro) => "Connecting to that device needs Overdesk Pro.",
         NetError::Untrusted => "This computer isn't paired with that one. Pair them first.",
         _ => {
             "Couldn't reach the other computer. Check that Overdesk is open there and that both are on the same network."
@@ -192,8 +192,6 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     ) {
         let mut link = match link {
             Ok(l) => l,
-            // Only dials this device made are worth an error screen.
-            Err(_) if direction == Direction::Inbound => return,
             Err(e) => return self.unreachable(dial_failed(&e), RETRY_AFTER),
         };
         let peer_fp = link.peer_fingerprint();
@@ -263,6 +261,26 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         }
     }
 
+    /// Logs a failed setup of the link (an automatic dial more quietly) and says what the user reads.
+    fn setup_failed(&self, e: &DaemonError) -> String {
+        if self.auto.is_some() {
+            // Identity and unexpected-peer cases are security-relevant; the rest is routine.
+            let security = matches!(
+                e,
+                DaemonError::Session(SessionError::IdentityMismatch | SessionError::NoHello)
+            );
+            let line = format_args!("automatic dial failed: {e}");
+            if security { log::warn(line) } else { log::info(line) }
+        }
+        if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
+            log::info(format_args!("attempt failed: {e}"));
+            "The other computer runs a different version of Overdesk. Update both.".to_owned()
+        } else {
+            log::warn(format_args!("could not set up the link: {e}"));
+            "Couldn't connect to the other computer. Try again.".to_owned()
+        }
+    }
+
     /// Exchanges `Hello` and agrees on a Desk. `None` when it failed or the peer was forgotten
     /// meanwhile, with the screen already set.
     async fn establish(&self, link: Link, side: Side, peer_fp: &Fingerprint) -> Option<(Session, Layout)> {
@@ -306,31 +324,13 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                 if self.auto.is_some() {
                     // An automatic dial is silent, but this one will never work: say why.
                     log::warn(format_args!("automatic dial will not work: {e}"));
-                    shared.notify("Couldn't connect to the other computer. It stays disconnected.".into());
+                    shared.notify("That device needs Overdesk Pro, so Overdesk won't try again on its own.".into());
                 }
                 self.fail(e.to_string(), RETRY_AFTER_UNEXPECTED);
                 return None;
             }
             Err(e) => {
-                if self.auto.is_some() {
-                    // Identity and unexpected-peer cases are security-relevant; the rest is routine.
-                    let security = matches!(
-                        e,
-                        DaemonError::Session(SessionError::IdentityMismatch | SessionError::NoHello)
-                    );
-                    let line = format_args!("automatic dial failed: {e}");
-                    if security { log::warn(line) } else { log::info(line) }
-                }
-                let msg = match e {
-                    DaemonError::Session(SessionError::VersionMismatch { .. }) => {
-                        log::info(format_args!("attempt failed: {e}"));
-                        "The other computer runs a different version of Overdesk. Update both.".to_owned()
-                    }
-                    e => {
-                        log::warn(format_args!("could not set up the link: {e}"));
-                        "Couldn't connect to the other computer. Try again.".to_owned()
-                    }
-                };
+                let msg = self.setup_failed(&e);
                 self.fail(msg, RETRY_AFTER);
                 return None;
             }

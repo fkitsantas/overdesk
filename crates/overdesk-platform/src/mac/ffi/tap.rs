@@ -382,6 +382,8 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // Sleeps in the run loop until `Capture::drop` stops it.
     // A dead port leaves the loop with no sources, so `run` would return at once forever: end
     // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
+    // Whether the last look found the tap disabled (a revoked permission keeps it so).
+    let mut deaf = false;
     while !stop.load(Ordering::Relaxed) {
         // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
         // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
@@ -402,8 +404,12 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         }
         // macOS can disable a tap without telling the callback (no event arrives to carry the
         // notice): turn it back on and forget what it missed.
-        if !CGEvent::tap_is_enabled(&tap.port) {
+        let enabled = CGEvent::tap_is_enabled(&tap.port);
+        if !enabled {
             CGEvent::tap_enable(&tap.port, true);
+        }
+        if went_deaf(&mut deaf, enabled) {
+            overdesk_proto::log::warn("macOS capture: the event tap was disabled; turned it back on");
             recover_after_disable(&ctx);
         }
     }
@@ -438,6 +444,14 @@ unsafe extern "C-unwind" fn tap_callback(
         overdesk_proto::log::warn("macOS capture: the event tap callback panicked; input handed back");
         raw
     })
+}
+
+/// Whether `enabled` (what the last look found) is a fresh loss: true once when the tap goes from
+/// enabled to disabled, not on every look while it stays so.
+fn went_deaf(deaf: &mut bool, enabled: bool) -> bool {
+    let fresh = !enabled && !*deaf;
+    *deaf = !enabled;
+    fresh
 }
 
 /// Forgets what the tap could not have seen while it was off: key edges missed in that gap
@@ -746,6 +760,16 @@ fn gesture_in_pool(ev: &CGEvent, out: impl FnOnce(Gesture, Phase)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_that_stays_disabled_is_recovered_once() {
+        let mut deaf = false;
+        assert!(!went_deaf(&mut deaf, true));
+        assert!(went_deaf(&mut deaf, false));
+        assert!(!went_deaf(&mut deaf, false), "still disabled: nothing new");
+        assert!(!went_deaf(&mut deaf, true));
+        assert!(went_deaf(&mut deaf, false), "a new loss counts again");
+    }
 
     /// A tap context with an empty port, delivering into a channel.
     fn ctx(swallowing: bool) -> (TapCtx, std::sync::mpsc::Receiver<Captured>) {

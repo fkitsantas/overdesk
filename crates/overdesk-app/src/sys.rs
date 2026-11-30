@@ -20,9 +20,10 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     native::set_name_reader(device_name);
     // Both can block (the OS grants capture and injection, `scutil` answers), and neither needs
     // the other: start them together, off the async threads.
-    let (platform, name) = iced::futures::future::join(
+    let (platform, name, displays) = iced::futures::future::join3(
         tokio::task::spawn_blocking(NativePlatform::start),
         tokio::task::spawn_blocking(device_name),
+        tokio::task::spawn_blocking(|| (overdeskd::native::main_display_size(), overdeskd::native::monitors())),
     )
     .await;
     let platform = platform
@@ -31,10 +32,10 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
             "Overdesk couldn't set up keyboard and mouse sharing on this computer.".to_owned()
         })?
         .map_err(|e| start_error_text(&StartError::Input(e)))?;
-    let (width, height) = overdeskd::native::main_display_size();
+    let ((width, height), monitors) = displays.unwrap_or_default();
     overdesk_proto::log::info(format_args!(
         "displays: {}",
-        overdeskd::native::monitors()
+        monitors
             .iter()
             .map(|m| format!("{}x{}", m.w, m.h))
             .collect::<Vec<_>>()
@@ -69,9 +70,11 @@ pub(super) fn start_error_text(e: &StartError) -> String {
             "Overdesk couldn't open its network port ({PORT}). Another copy of Overdesk may already be \
              running. Close it and try again."
         ),
-        StartError::Store(_) => "Overdesk couldn't open its settings or read its key from the keychain. If a \
-             keychain prompt appeared, allow it, then try again."
-            .into(),
+        StartError::Store(_) => {
+            "Overdesk couldn't open its settings or read its saved security key. If a prompt asking for \
+             access appeared, allow it, then try again."
+                .into()
+        }
         StartError::Input(native::StartError::PermissionDenied) => {
             "Overdesk needs permission to see and control the keyboard and mouse. Allow it in System Settings, \
              then try again."
@@ -96,7 +99,8 @@ pub(super) fn command_output(program: &str, args: &[&str]) -> Option<String> {
 
 /// [`raw_device_name`] cleaned of control and direction-changing characters and cut short, since it
 /// goes to the tray, the map and the network; "This computer" when nothing is left.
-pub(super) fn device_name() -> String {
+#[doc(hidden)]
+pub fn device_name() -> String {
     clean_name(&raw_device_name())
 }
 
@@ -489,9 +493,7 @@ mod tests {
     #[test]
     fn the_tmp_folder_is_made_private_and_a_foreign_or_loose_one_is_refused() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("od-priv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let base = crate::scratch("priv");
         let uid = std::fs::metadata(&base).unwrap().uid();
         let dir = base.join("overdesk-x");
         private_folder(&dir, uid).unwrap();
@@ -555,7 +557,7 @@ mod tests {
 
     #[test]
     fn a_second_copy_does_not_get_the_lock() {
-        let dir = std::env::temp_dir().join(format!("overdesk-lock-{}", std::process::id()));
+        let dir = crate::scratch("lock");
         assert!(lock_in(&dir));
         assert!(!lock_in(&dir), "a second try in the same process is refused too");
         let other = std::fs::File::open(dir.join("overdesk.lock")).unwrap();
@@ -566,8 +568,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_second_launch_reaches_the_running_copy() {
-        let dir = std::env::temp_dir().join(format!("overdesk-wake-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch("wake");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

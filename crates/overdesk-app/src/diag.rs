@@ -141,7 +141,23 @@ fn read_logs(dir: &Path) -> String {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text + &read(log::FILE)
+    text += &read(log::FILE);
+    tail_lines(&text, MAX_BYTES).to_owned()
+}
+
+/// The last `max` bytes of `text`, starting at a line (so the scrub runs on what is kept, not on all of it).
+fn tail_lines(text: &str, max: usize) -> &str {
+    let bytes = text.as_bytes();
+    let from = match text.len().checked_sub(max) {
+        None | Some(0) => return text,
+        Some(f) if bytes[f - 1] == b'\n' => f,
+        // A cut mid-line moves on to the next line start (a newline is one byte, so a boundary).
+        Some(f) => bytes[f..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |i| f + i + 1),
+    };
+    &text[from..]
 }
 
 /// `text` with each `from` as `to`, ignoring ASCII case when `ci` (Windows paths).
@@ -325,7 +341,11 @@ impl Saved {
             text.push_str(" Attach it to your report.");
         }
         if !self.opened {
-            text.push_str(" Overdesk couldn't open it for you.");
+            text.push_str(if self.url.is_some() {
+                " Overdesk couldn't open your browser."
+            } else {
+                " Overdesk couldn't open it for you."
+            });
             if self.url.is_some() {
                 text.push_str(" Go to overdesk.org/support.");
             }
@@ -492,9 +512,7 @@ mod tests {
 
     #[test]
     fn the_logs_are_the_old_file_then_the_new_one_with_bad_bytes_replaced() {
-        let dir = std::env::temp_dir().join(format!("overdesk-diag-logs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch("diag-logs");
         std::fs::write(dir.join(log::OLD), b"old no newline").unwrap();
         std::fs::write(dir.join(log::FILE), b"new \xff\n").unwrap();
         assert_eq!(read_logs(&dir), "old no newline\nnew \u{fffd}\n");
@@ -603,6 +621,15 @@ mod tests {
     }
 
     #[test]
+    fn logs_are_cut_to_the_newest_whole_lines_before_scrubbing() {
+        assert_eq!(tail_lines("a\nb\n", 10), "a\nb\n");
+        assert_eq!(tail_lines("aaa\nbbb\nccc\n", 8), "bbb\nccc\n", "on a line start");
+        assert_eq!(tail_lines("aaa\nbbb\nccc\n", 7), "ccc\n", "mid-line moves on");
+        assert_eq!(tail_lines("ééé", 3), "", "never inside a character");
+        assert_eq!(tail_lines("x\n", 0), "");
+    }
+
+    #[test]
     fn scrub_handles_overlapping_special_empty_and_cased_names() {
         let both = ["Mac".to_owned(), "Mac mini".to_owned()];
         assert_eq!(scrub("Mac mini and Mac", &[], &both), "<device> and <device>");
@@ -634,9 +661,7 @@ mod tests {
 
     #[test]
     fn the_file_goes_to_the_first_folder_that_takes_it() {
-        let base = std::env::temp_dir().join(format!("overdesk-diag-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let base = crate::scratch("diag-save");
         let blocked = base.join("file");
         std::fs::write(&blocked, b"x").unwrap(); // a file cannot be a folder
         let (path, downloads) = write_first(
@@ -654,9 +679,7 @@ mod tests {
     #[test]
     fn saving_replaces_a_planted_link_and_an_old_loose_mode_without_following_it() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("overdesk-diag-link-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let base = crate::scratch("diag-link");
         let (target, file) = (base.join("target"), base.join("d.txt"));
         std::fs::write(&target, "mine").unwrap();
         std::os::unix::fs::symlink(&target, &file).unwrap();
@@ -691,6 +714,7 @@ mod tests {
         };
         assert!(report.notice().contains("Attach it to your report."));
         assert!(report.notice().ends_with("Go to overdesk.org/support."));
+        assert!(report.notice().contains("couldn't open your browser."));
     }
 
     #[test]

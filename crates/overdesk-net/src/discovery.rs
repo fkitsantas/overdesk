@@ -531,8 +531,9 @@ impl Browser {
     }
 }
 
-/// Passes `change` on; `false` once the receiver is gone.
-fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
+/// Passes `change` on; `false` once the receiver is gone. Exported for the Pro discovery adapters.
+#[doc(hidden)]
+pub fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
     match change {
         // A full queue drops a sighting; the next announcement refreshes the entry. A dropped
         // network change leaves others queued, which the consumer answers the same way.

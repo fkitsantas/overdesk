@@ -263,7 +263,7 @@ fn fits_frame(text: &str) -> bool {
 }
 
 /// What the user is told when a copy is too large to share.
-const CLIPBOARD_TOO_LARGE: &str = "Clipboard text too large to share (over 1 MB)";
+const CLIPBOARD_TOO_LARGE: &str = "That copy is too big to share (over 1 MB), so it stayed on this computer.";
 
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input. `None` when the read was not

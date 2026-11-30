@@ -96,23 +96,32 @@ pub fn clean_name(name: &str) -> String {
     sanitize_name(name)
 }
 
-/// Reads `names.txt` text: one `hex-id<TAB>name` per line; malformed lines are skipped.
-pub(super) fn parse_names(text: &str) -> BTreeMap<PeerId, String> {
+/// Reads a tab file: one `hex-id<TAB>value` per line, `value` through `parse`; lines that are
+/// malformed or that `parse` refuses are skipped.
+fn parse_tab<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> BTreeMap<PeerId, T> {
     text.lines()
         .filter_map(|l| {
-            let (id, name) = l.split_once('\t')?;
-            let name = clean_name(name);
-            (!name.is_empty()).then_some((PeerId::from_hex(id)?, name))
+            let (id, value) = l.split_once('\t')?;
+            Some((PeerId::from_hex(id)?, parse(value)?))
         })
         .collect()
 }
 
+/// The text of a tab file for `map`, each value through `show`.
+fn render_tab<T>(map: &BTreeMap<PeerId, T>, show: impl Fn(&T) -> String) -> String {
+    map.iter()
+        .map(|(id, v)| format!("{}\t{}\n", id.to_hex(), show(v)))
+        .collect()
+}
+
+/// Reads `names.txt` text: one `hex-id<TAB>name` per line; malformed lines are skipped.
+pub(super) fn parse_names(text: &str) -> BTreeMap<PeerId, String> {
+    parse_tab(text, |n| Some(clean_name(n)).filter(|n| !n.is_empty()))
+}
+
 /// The text of `names.txt` for `names`.
 pub fn render_names(names: &BTreeMap<PeerId, String>) -> String {
-    names
-        .iter()
-        .map(|(id, n)| format!("{}\t{}\n", id.to_hex(), clean_name(n)))
-        .collect()
+    render_tab(names, |n| clean_name(n))
 }
 
 /// The saved names, empty if the file is missing or unreadable.
@@ -164,19 +173,12 @@ pub fn forget_name(dir: &std::path::Path, names: &mut BTreeMap<PeerId, String>, 
 
 /// Reads `oses.txt` text: one `hex-id<TAB>os-id` per line; malformed lines are skipped.
 pub(super) fn parse_oses(text: &str) -> BTreeMap<PeerId, Os> {
-    text.lines()
-        .filter_map(|l| {
-            let (id, os) = l.split_once('\t')?;
-            Some((PeerId::from_hex(id)?, Os::from_id(os.trim())?))
-        })
-        .collect()
+    parse_tab(text, |os| Os::from_id(os.trim()))
 }
 
 /// The text of `oses.txt` for `oses`.
 pub fn render_oses(oses: &BTreeMap<PeerId, Os>) -> String {
-    oses.iter()
-        .map(|(id, os)| format!("{}\t{}\n", id.to_hex(), os.id()))
-        .collect()
+    render_tab(oses, |os| os.id().to_owned())
 }
 
 /// The saved OSes, empty if the file is missing or unreadable.
@@ -214,6 +216,13 @@ pub fn forget_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: Pee
 mod tests {
     use super::*;
 
+    /// A fresh, empty folder for one test, named for it and this process.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("overdesk-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn names_round_trip_and_survive_hostile_input() {
         let id = PeerId([0xab; 16]);
@@ -243,8 +252,7 @@ mod tests {
 
     #[test]
     fn learned_names_are_saved_and_forgotten() {
-        let dir = std::env::temp_dir().join(format!("overdesk-learn-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("learn");
         let (id, mut names) = (PeerId([3; 16]), BTreeMap::new());
         assert!(learn_name(&dir, &mut names, id, " Desk\n").unwrap());
         assert!(!learn_name(&dir, &mut names, id, "Desk").unwrap(), "unchanged");
@@ -264,8 +272,7 @@ mod tests {
         assert_eq!(parse_oses(&text), BTreeMap::from([(b, Os::Linux)]));
         assert!(parse_oses("").is_empty(), "an older store has no file");
 
-        let dir = std::env::temp_dir().join(format!("overdesk-oses-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("oses");
         let mut known = BTreeMap::new();
         assert!(learn_os(&dir, &mut known, a, Os::Windows).unwrap());
         assert!(!learn_os(&dir, &mut known, a, Os::Windows).unwrap(), "unchanged");
@@ -281,8 +288,7 @@ mod tests {
 
     #[test]
     fn sides_round_trip_per_peer() {
-        let dir = std::env::temp_dir().join(format!("overdesk-sides-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("sides");
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
         assert_eq!(load_side(&dir, &a), Side::Right);
         save_side(&dir, &a, Side::Left).unwrap();
@@ -296,8 +302,7 @@ mod tests {
 
     #[test]
     fn malformed_lines_keep_the_valid_ones_and_load_without_error() {
-        let dir = std::env::temp_dir().join(format!("overdesk-junk-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("junk");
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
         let sides = format!("garbage\n{} left\n{} sideways\n\n", a.to_hex(), b.to_hex());
         std::fs::write(dir.join(SIDES_FILE), sides).unwrap();
@@ -315,8 +320,7 @@ mod tests {
     #[test]
     fn a_read_only_folder_fails_the_save_and_keeps_the_old_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("overdesk-ro-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("ro");
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
         save_side(&dir, &a, Side::Left).unwrap();
         save_names(&dir, &BTreeMap::from([(a, "Old".to_owned())])).unwrap();

@@ -579,6 +579,8 @@ impl App {
                     ext.on_state(&state);
                 }
                 self.screen = Screen::Running { commands, state };
+                // A later failure is a plain failure, not a permissions one.
+                self.late_start = false;
             }
             Message::Started(Err(e)) if self.late_start => {
                 // Permissions were just granted and the start failed: reopening is the way out.
@@ -900,6 +902,17 @@ async fn relay(rx: Option<watch::Receiver<AppState>>, out: &mut iced::futures::c
 // Re-exported for the official build, which keeps its licence in the same folder as the identity.
 pub use ext::{Ctx, ExtMsg, Extension, Host, MenuItemSpec, Msg, ProUi, Slot, StatusLine};
 pub use overdeskd::store_dir;
+#[doc(hidden)]
+pub use sys::device_name;
+
+/// A fresh, empty folder for one test, named for it and this process.
+#[cfg(test)]
+pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("overdesk-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 #[cfg(test)]
 mod tests {
@@ -932,6 +945,16 @@ mod tests {
         // A failure at boot is still the plain failure screen.
         app.late_start = false;
         let _ = app.apply(Message::Started(Err("x".into())));
+        assert!(matches!(app.screen, Screen::Failed(_)));
+    }
+
+    #[test]
+    fn a_start_that_worked_clears_the_late_start_mark() {
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
+        app.late_start = true;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+        let _ = app.apply(Message::Started(Err("crashed".into())));
         assert!(matches!(app.screen, Screen::Failed(_)));
     }
 

@@ -175,7 +175,7 @@ pub(crate) fn to_local(global: i32, origin: i32) -> i32 {
     global.saturating_sub(origin)
 }
 
-/// Smallest [`move_matters`] margin, in pixels.
+/// Smallest margin of [`edge_slack`], in pixels.
 const MIN_MARGIN: i32 = 8;
 
 /// Largest [`MoveFilter`] margin. One huge jump (a warp, a remote-desktop client) must not
@@ -184,17 +184,12 @@ const MIN_MARGIN: i32 = 8;
 const MAX_MARGIN: i32 = 128;
 
 /// Whether a plain local move that left the cursor at `(x, y)` (box-relative, like `monitors`)
-/// can matter to the engine while no peer is driven: false only when the point is at least
-/// `margin` pixels inside some monitor on every side. Moves the engine must see are those near
-/// or past a monitor edge, because only a push off an edge can hand the cursor to a peer. It is
-/// decided by where the move ended, so a flick from the middle that crosses an edge in one event
-/// still counts: its point is on the edge or beyond it. A seam between two monitors counts as an
-/// edge, which is more than needed and always safe. No monitors: everything matters.
-#[cfg(test)]
-fn move_matters(monitors: &[Rect], margin: i32, x: i32, y: i32) -> bool {
-    edge_slack(monitors, margin, x, y) < 0
-}
-
+/// can matter to the engine while no peer is driven: when it is within `margin` pixels of an edge
+/// of every monitor, or outside them, [`edge_slack`] is negative. Only a push off an edge can hand
+/// the cursor to a peer; it is decided by where the move ended, so a flick across an edge in one
+/// event still counts. A seam between two monitors counts as an edge (more than needed, always
+/// safe). No monitors: everything matters.
+///
 /// How many pixels deeper than `margin` the point `(x, y)` sits inside its best-fitting monitor
 /// (negative when it is within the margin of every edge, or no monitor holds it).
 fn edge_slack(monitors: &[Rect], margin: i32, x: i32, y: i32) -> i64 {
@@ -1214,6 +1209,12 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    /// Whether a plain local move ending at `(x, y)` can matter to the engine: false only when the
+    /// point is at least `margin` pixels inside some monitor on every side (no monitors: it matters).
+    fn move_matters(monitors: &[Rect], margin: i32, x: i32, y: i32) -> bool {
+        edge_slack(monitors, margin, x, y) < 0
     }
 
     #[test]

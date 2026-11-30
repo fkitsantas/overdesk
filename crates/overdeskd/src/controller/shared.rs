@@ -104,6 +104,41 @@ pub(super) struct Shared<P> {
 }
 
 impl<P> Shared<P> {
+    /// The state of a controller that has just started: nothing running, nothing heard, the
+    /// pairing window closed, the VPN asked of the network.
+    pub(super) fn new(
+        dir: PathBuf,
+        state: watch::Sender<AppState>,
+        book: PinBook,
+        (names, oses): (BTreeMap<PeerId, String>, BTreeMap<PeerId, Os>),
+        me: Me,
+        admit: Option<Arc<dyn Admit>>,
+        platform: P,
+    ) -> Self {
+        Self {
+            dir,
+            closer: Mutex::default(),
+            left: Mutex::default(),
+            good: Mutex::default(),
+            retry_after: Mutex::default(),
+            forgiven: Mutex::default(),
+            network: Notify::new(),
+            state,
+            book,
+            names: Mutex::new(names),
+            oses: Mutex::new(oses),
+            window: PairingWindow::default(),
+            generation: AtomicU64::new(0),
+            found: Mutex::default(),
+            me,
+            admit,
+            save_warned: AtomicBool::new(false),
+            vpn_warned: AtomicBool::new(false),
+            vpn: overdesk_net::discovery::vpn_active,
+            platform,
+        }
+    }
+
     /// Opens pairing until `until`, or closes it with `None`, and tells the UI.
     pub(super) fn set_pairing(&self, until: Option<tokio::time::Instant>) {
         self.window.set(until);

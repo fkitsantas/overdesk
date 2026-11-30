@@ -94,7 +94,7 @@ fn ended_by(e: &NetError) -> Ended {
 }
 
 /// How often the display layout is compared with the one the session started with.
-const DISPLAY_EVERY: Duration = Duration::from_secs(2);
+const DISPLAY_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 
 /// The screen size and monitors a session was agreed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,12 +303,34 @@ enum Step {
     Event(Event),
     /// A reading of the local clipboard to consider sending.
     Reading(Reading),
-    /// Time to compare the display layout with the one the session started with.
-    Display,
     /// Nothing to act on; wait again.
     Skip,
     /// Every source of events is gone.
     Stop,
+}
+
+/// Compares the display layout with `layout` every [`DISPLAY_EVERY`] and fires `changed` on a
+/// lasting difference. Its own task: a slow display server (X11) stalls only this, never input.
+async fn watch_display<P: Platform + Send + Sync + 'static>(
+    platform: Arc<P>,
+    mut layout: Layout,
+    changed: oneshot::Sender<()>,
+) {
+    let mut seen = None;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + DISPLAY_EVERY, DISPLAY_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let p = platform.clone();
+        let Ok(now) = tokio::task::spawn_blocking(move || Layout::read_now(&*p)).await else {
+            continue;
+        };
+        if changed_twice(&mut seen, &mut layout, now) {
+            log::info("the display layout changed; reconnecting to announce it");
+            let _ = changed.send(());
+            return;
+        }
+    }
 }
 
 /// What the session loop waits on: local input, the peer's motion datagrams and its queued
@@ -326,8 +348,10 @@ struct Sources {
     motion_open: bool,
     /// The peer's control messages, queued by [`read_control`].
     queue: Receiver<Event>,
-    /// Ticks to look at the display layout again.
-    display: tokio::time::Interval,
+    /// Fires when [`watch_display`] saw a lasting change.
+    display_changed: oneshot::Receiver<()>,
+    /// Whether `display_changed` may still fire (a oneshot must not be polled after it completed).
+    display_open: bool,
 }
 
 /// The next local event from `local`, or never once it is closed (`open` goes false). Cancel-safe.
@@ -368,7 +392,10 @@ impl Sources {
             },
             event = self.queue.recv() => event.map_or(Step::Stop, Step::Event),
             Some(now) = clip.next_reading() => Step::Reading(now),
-            _ = self.display.tick() => Step::Display,
+            r = &mut self.display_changed, if self.display_open => {
+                self.display_open = false;
+                if r.is_ok() { Step::Stop } else { Step::Skip }
+            }
         }
     }
 }
@@ -416,6 +443,7 @@ pub async fn run_with(
     let (why, mut ended) = oneshot::channel();
     // Why a send found the link down, in case the reader has not reported yet.
     let mut from_send = None;
+    let (display_tx, display_changed) = oneshot::channel();
     let mut sources = Sources {
         local,
         carry: None,
@@ -423,13 +451,13 @@ pub async fn run_with(
         motion: rx.motion(),
         motion_open: true,
         queue,
-        display: tokio::time::interval_at(tokio::time::Instant::now() + DISPLAY_EVERY, DISPLAY_EVERY),
+        display_changed,
+        display_open: true,
     };
     // The screen size and monitors this session was agreed on: the peer was told them, and the
     // protocol has no message to change them mid-session, so a change ends the session and the
     // reconnect announces the new layout.
-    let mut layout = layout;
-    let mut changed = None;
+    let _display = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), layout, display_tx)));
     let _reader = AbortOnDrop(tokio::spawn(read_control(rx, events, why)));
     let mut clip = ClipboardPump::start(platform.clone());
     let epoch = Instant::now();
@@ -437,6 +465,25 @@ pub async fn run_with(
     let mut actions: VecDeque<Action> = VecDeque::new();
     let mut scratch: Vec<Action> = Vec::new();
     let closer = tx.closer();
+    // Performs `actions`, keeping the engine fed meanwhile; why the link is down, if a send found it so.
+    macro_rules! flush {
+        () => {
+            perform(
+                &mut actions,
+                &mut tx,
+                &*platform,
+                &mut Feed {
+                    engine: &mut engine,
+                    sources: &mut sources,
+                    closer: &closer,
+                    epoch,
+                    on_mode: &mut on_mode,
+                    scratch: &mut scratch,
+                },
+            )
+            .await
+        };
+    }
     loop {
         let event = match sources.next(&mut clip).await {
             Step::Event(event) => event,
@@ -444,32 +491,10 @@ pub async fn run_with(
                 if let Some(text) = clip.on_reading(now, &mut on_notice) {
                     actions.push_back(Action::Send(Control::Clipboard { text }));
                     // A failed send means the link is going down; the reader reports the loss.
-                    let mut feed = Feed {
-                        engine: &mut engine,
-                        sources: &mut sources,
-                        closer: &closer,
-                        epoch,
-                        on_mode: &mut on_mode,
-                        scratch: &mut scratch,
-                    };
-                    if perform(&mut actions, &mut tx, &*platform, &mut feed)
-                        .await
-                        .is_some_and(|e| {
-                            from_send = Some(e);
-                            true
-                        })
-                    {
+                    if let Some(e) = flush!() {
+                        from_send = Some(e);
                         break;
                     }
-                }
-                continue;
-            }
-            Step::Display => {
-                let p = platform.clone();
-                let now = tokio::task::spawn_blocking(move || Layout::read_now(&*p)).await;
-                if now.is_ok_and(|now| changed_twice(&mut changed, &mut layout, now)) {
-                    log::info("the display layout changed; reconnecting to announce it");
-                    break;
                 }
                 continue;
             }
@@ -496,15 +521,7 @@ pub async fn run_with(
         }
         actions.extend(scratch.drain(..));
         // A failed send ends the session after the local actions finish.
-        let mut feed = Feed {
-            engine: &mut engine,
-            sources: &mut sources,
-            closer: &closer,
-            epoch,
-            on_mode: &mut on_mode,
-            scratch: &mut scratch,
-        };
-        let down = perform(&mut actions, &mut tx, &*platform, &mut feed).await;
+        let down = flush!();
         if lost || down.is_some() {
             from_send = from_send.or(down);
             break;
@@ -638,6 +655,34 @@ mod tests {
         tx.send(mv(4, 0, 20, 5)).unwrap();
         let mut carry = Some(mv(1, 0, 17, 5));
         assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(5, 0, 20, 5)));
+    }
+
+    /// A platform whose display is slow to read and has the width in `.0`.
+    struct Slow(std::sync::atomic::AtomicU32);
+    impl crate::Clipboard for Slow {}
+    impl Platform for Slow {
+        fn swallow(&self, _: bool) {}
+        fn inject(&self, _: Inject) {}
+        fn display_size(&self) -> Option<(u32, u32)> {
+            std::thread::sleep(Duration::from_millis(30));
+            Some((self.0.load(std::sync::atomic::Ordering::SeqCst), 1080))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
+        let platform = Arc::new(Slow(1920.into()));
+        let base = Layout::read_now(&*platform);
+        let (tx, mut rx) = oneshot::channel();
+        let _watch = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), base, tx)));
+        // The slow reads never reach the caller: this task stays free while they run.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(rx.try_recv().is_err(), "no change, no report");
+        platform.0.store(2560, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("reported")
+            .expect("sent");
     }
 
     #[test]

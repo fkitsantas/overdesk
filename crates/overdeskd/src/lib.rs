@@ -20,6 +20,8 @@ pub mod testing;
 
 pub use clipboard::{CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, WRITE_EVERY, clipboard_moved, read_checked};
 pub use controller::Side;
+#[doc(hidden)]
+pub use controller::{forward_notices, sparse_due};
 pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
 pub use overdesk_core::engine::Mode;
 pub use overdesk_net::discovery::vpn_active;

@@ -11,19 +11,8 @@ use overdesk_net::transport::{CloseReason, Link};
 use overdesk_net::transport::{Identity, Node};
 use overdesk_platform::input::Captured;
 use overdesk_proto::{ClipItem, ClipKind, Control, Os};
-use overdeskd::testing::Recording;
+use overdeskd::testing::{Recording, wait_for};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side, establish, run};
-
-/// Polls `cond` every 25 ms for up to five seconds; panics with `what` on timeout.
-async fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if cond() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for {what}");
-}
 
 #[tokio::test]
 async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {

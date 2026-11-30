@@ -3,7 +3,8 @@
 
 #[cfg(feature = "pro-clipboard")]
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use overdesk_core::Rect;
@@ -88,8 +89,8 @@ fn user_text(w: &overdesk_platform::input::Warning) -> Option<&'static str> {
     use overdesk_platform::input::Warning;
     match w {
         Warning::SecureInputActive => Some(
-            "Your keyboard stays on this Mac while a password field or Secure Keyboard Entry is active. Close it, then move \
-             to the other computer again.",
+            "Your keyboard stays on this Mac while a password field or Secure Keyboard Entry is active. Finish or close it, \
+             then move to the other computer again.",
         ),
         Warning::GrabRefused => Some("Another app is holding the keyboard or mouse, so they stay on this computer."),
         _ => None,
@@ -122,13 +123,52 @@ pub struct NativePlatform {
     #[cfg(free_unix)]
     rebuild: Arc<Rebuild>,
     /// Sends actions to the injector thread.
-    inject: Sender<Inject>,
+    inject: InjectQueue,
     /// The session that currently receives captured input.
     slot: Slot,
     /// Which plain moves the capture thread may skip; see [`Platform::set_move_filter`].
     moves: Arc<MoveFilter>,
     /// Modifier and dead-key state of the character lookup, shared by every clone.
     typist: Arc<Mutex<Typist<NativeLayout>>>,
+}
+
+/// How many moves may wait for the injector thread; more are dropped.
+const INJECT_QUEUE: usize = 1024;
+
+/// The injector thread's queue. Never blocks the caller (the session loop, which must stay free to
+/// hand control back): only moves are capped, since positions are absolute and the next supersedes
+/// a dropped one; a key, a button or a release is never lost (they come at human speed).
+#[derive(Clone)]
+struct InjectQueue {
+    /// The channel to the injector thread.
+    tx: Sender<Inject>,
+    /// Moves sent and not yet taken by the injector thread.
+    moves: Arc<AtomicUsize>,
+}
+
+impl InjectQueue {
+    /// A queue and its receiving end.
+    fn new() -> (Self, Receiver<Inject>, Arc<AtomicUsize>) {
+        let (tx, rx) = channel();
+        let moves = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                tx,
+                moves: moves.clone(),
+            },
+            rx,
+            moves,
+        )
+    }
+}
+
+/// Queues `action` for the injector thread; false when that thread has ended.
+fn queue_inject(q: &InjectQueue, action: Inject) -> bool {
+    if matches!(action, Inject::Move { .. }) && q.moves.fetch_add(1, Ordering::AcqRel) >= INJECT_QUEUE {
+        q.moves.fetch_sub(1, Ordering::AcqRel);
+        return true;
+    }
+    q.tx.send(action).is_ok()
 }
 
 /// Empties `batch`, yielding its actions in order except that a run of consecutive
@@ -159,6 +199,93 @@ struct Rebuild {
     wanted: std::sync::atomic::AtomicBool,
     /// When a rebuild was last started, so a refusing portal is asked at most every [`REBUILD_EVERY`].
     last: Mutex<Option<std::time::Instant>>,
+}
+
+/// The injector thread: builds the injector, reports it ready on `ready_tx`, then performs `actions`
+/// until every sender is gone.
+fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sender<Result<(), StartError>>) {
+    #[cfg(free_unix)]
+    let made = Injector::new(&crate::store_dir(), warnings());
+    #[cfg(not(free_unix))]
+    let made = Injector::new();
+    let mut injector = match made {
+        Ok(i) => {
+            let _ = ready_tx.send(Ok(()));
+            i
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(if denied(&e) {
+                StartError::PermissionDenied
+            } else {
+                StartError::Inject(e.to_string())
+            }));
+            return;
+        }
+    };
+    let mut batch = Vec::new();
+    // When a rebuild of a dead injector was last tried, so a refusing portal is
+    // asked at most every few seconds.
+    #[cfg(free_unix)]
+    let mut tried = std::time::Instant::now();
+    // A replacement injector being built on a helper thread: the Wayland portal may
+    // wait on a consent dialog, and this loop must keep draining its queue meanwhile.
+    #[cfg(free_unix)]
+    let mut building: Option<std::sync::mpsc::Receiver<Injector>> = None;
+    while let Ok(first) = actions.recv() {
+        // A Wayland portal failure ended the injector for good: build a new one.
+        #[cfg(free_unix)]
+        if let Some(rx) = &building {
+            match rx.try_recv() {
+                Ok(fresh) => {
+                    injector = fresh;
+                    building = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => building = None,
+            }
+        } else if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
+            tried = std::time::Instant::now();
+            let (done, rx) = channel();
+            let spawned = std::thread::Builder::new()
+                .name("overdesk-inject-build".into())
+                .spawn(move || match Injector::new(&crate::store_dir(), warnings()) {
+                    Ok(fresh) => {
+                        let _ = done.send(fresh);
+                    }
+                    Err(e) => overdesk_proto::log::warn(format_args!("could not rebuild the input injector: {e}")),
+                });
+            building = spawned.is_ok().then_some(rx);
+        }
+        // Take everything queued: if the injector fell behind, only the newest
+        // of a run of moves matters (each is an absolute position).
+        batch.push(first);
+        batch.extend(actions.try_iter());
+        moves.fetch_sub(
+            batch.iter().filter(|a| matches!(a, Inject::Move { .. })).count(),
+            Ordering::AcqRel,
+        );
+        for a in coalesce_moves(&mut batch) {
+            match a {
+                Inject::Move { x, y } => injector.pointer(x as f64, y as f64),
+                Inject::Button { button, pressed } => injector.button(button, pressed),
+                Inject::Key { code, pressed } => {
+                    injector.key(code, pressed);
+                }
+                Inject::Scroll { dx, dy, unit, phase } => injector.scroll(dx, dy, unit, phase),
+                Inject::Gesture { gesture, phase } => {
+                    // Types the shortcut chosen for the gesture (a Mac's own); a pinch is replayed natively.
+                    if let Some(chord) = crate::gestures::chord_for(gesture) {
+                        injector.chord(chord);
+                        continue;
+                    }
+                    injector.gesture(gesture, phase);
+                }
+                Inject::ReleaseAll => injector.release_all(),
+                // Desktop adapters ignore typed text.
+                Inject::Text { .. } => {}
+            }
+        }
+    }
 }
 
 impl NativePlatform {
@@ -226,94 +353,12 @@ impl NativePlatform {
                 StartError::Capture(e.to_string())
             }
         })?;
-        let (inject, actions) = channel::<Inject>();
+        let (inject, actions, pending) = InjectQueue::new();
         let (ready_tx, ready) = channel::<Result<(), StartError>>();
         // The injector (a Quartz event source on macOS) stays on one thread.
         std::thread::Builder::new()
             .name("overdesk-inject".into())
-            .spawn(move || {
-                #[cfg(free_unix)]
-                let made = Injector::new(&crate::store_dir(), warnings());
-                #[cfg(not(free_unix))]
-                let made = Injector::new();
-                let mut injector = match made {
-                    Ok(i) => {
-                        let _ = ready_tx.send(Ok(()));
-                        i
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(if denied(&e) {
-                            StartError::PermissionDenied
-                        } else {
-                            StartError::Inject(e.to_string())
-                        }));
-                        return;
-                    }
-                };
-                let mut batch = Vec::new();
-                // When a rebuild of a dead injector was last tried, so a refusing portal is
-                // asked at most every few seconds.
-                #[cfg(free_unix)]
-                let mut tried = std::time::Instant::now();
-                // A replacement injector being built on a helper thread: the Wayland portal may
-                // wait on a consent dialog, and this loop must keep draining its queue meanwhile.
-                #[cfg(free_unix)]
-                let mut building: Option<std::sync::mpsc::Receiver<Injector>> = None;
-                while let Ok(first) = actions.recv() {
-                    // A Wayland portal failure ended the injector for good: build a new one.
-                    #[cfg(free_unix)]
-                    if let Some(rx) = &building {
-                        match rx.try_recv() {
-                            Ok(fresh) => {
-                                injector = fresh;
-                                building = None;
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => building = None,
-                        }
-                    } else if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
-                        tried = std::time::Instant::now();
-                        let (done, rx) = channel();
-                        let spawned =
-                            std::thread::Builder::new()
-                                .name("overdesk-inject-build".into())
-                                .spawn(move || match Injector::new(&crate::store_dir(), warnings()) {
-                                    Ok(fresh) => {
-                                        let _ = done.send(fresh);
-                                    }
-                                    Err(e) => overdesk_proto::log::warn(format_args!(
-                                        "could not rebuild the input injector: {e}"
-                                    )),
-                                });
-                        building = spawned.is_ok().then_some(rx);
-                    }
-                    // Take everything queued: if the injector fell behind, only the newest
-                    // of a run of moves matters (each is an absolute position).
-                    batch.push(first);
-                    batch.extend(actions.try_iter());
-                    for a in coalesce_moves(&mut batch) {
-                        match a {
-                            Inject::Move { x, y } => injector.pointer(x as f64, y as f64),
-                            Inject::Button { button, pressed } => injector.button(button, pressed),
-                            Inject::Key { code, pressed } => {
-                                injector.key(code, pressed);
-                            }
-                            Inject::Scroll { dx, dy, unit, phase } => injector.scroll(dx, dy, unit, phase),
-                            Inject::Gesture { gesture, phase } => {
-                                // Types the shortcut chosen for the gesture (a Mac's own); a pinch is replayed natively.
-                                if let Some(chord) = crate::gestures::chord_for(gesture) {
-                                    injector.chord(chord);
-                                    continue;
-                                }
-                                injector.gesture(gesture, phase);
-                            }
-                            Inject::ReleaseAll => injector.release_all(),
-                            // Desktop adapters ignore typed text.
-                            Inject::Text { .. } => {}
-                        }
-                    }
-                }
-            })
+            .spawn(move || injector_loop(&actions, &pending, &ready_tx))
             .map_err(|e| StartError::Thread(e.to_string()))?;
         // Wait for the injector: start() fails rather than inject into nothing.
         ready.recv().map_err(|e| StartError::Thread(e.to_string()))??;
@@ -425,7 +470,7 @@ impl Platform for NativePlatform {
 
     fn inject(&self, action: Inject) {
         static WARNED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
-        if self.inject.send(action).is_err() {
+        if !queue_inject(&self.inject, action) {
             WARNED.warn_once("the input injector thread has ended; input is dropped");
         }
     }
@@ -475,6 +520,24 @@ mod tests {
                 .is_some_and(|t| t.contains("Secure Keyboard Entry"))
         );
         assert!(user_text(&Warning::RestoreTokenNotSaved("x".into())).is_none());
+    }
+
+    #[test]
+    fn a_full_injector_queue_drops_only_moves_and_never_blocks() {
+        let (q, rx, _) = InjectQueue::new();
+        for x in 0..INJECT_QUEUE as i32 + 5 {
+            assert!(queue_inject(&q, mv(x)), "a dropped move is not an error");
+        }
+        let key = Inject::Key {
+            code: 4,
+            pressed: false,
+        };
+        assert!(queue_inject(&q, key.clone()), "a key is queued at once, never waits");
+        let got: Vec<Inject> = rx.try_iter().collect();
+        assert_eq!(got.len(), INJECT_QUEUE + 1);
+        assert_eq!(got.last(), Some(&key));
+        drop(rx);
+        assert!(!queue_inject(&q, Inject::ReleaseAll));
     }
 
     fn mv(x: i32) -> Inject {

@@ -229,7 +229,7 @@ impl App {
                 "Press {} to take back control at any time.",
                 overdeskd::escape_chord(state.os)
             ),
-            Mode::Driven => format!("{name} is controlling {me}."),
+            Mode::Driven => "Move this computer's mouse to take control back.".to_owned(),
             Mode::Local => format!("Move the cursor across the screen edge to use {name}."),
         };
         let mac = self.gestures_mac(Some(peer));
@@ -350,7 +350,9 @@ impl App {
                 Space::new().height(16).into() // the line's height, so the page does not jump
             },
             Space::new().height(10),
-            text(format!("Where is it, next to {me}?")).size(13).style(muted),
+            text(format!("Which side of {me} is the other computer on?"))
+                .size(13)
+                .style(muted),
             row![side(Side::Left, "On the left"), side(Side::Right, "On the right")].spacing(8),
             Space::new().height(6),
             // Two rows fit without scrolling; more scroll inside a fixed band so the
@@ -557,52 +559,48 @@ impl App {
     /// browser, or the Activate Pro button.
     fn licence_view<'a>(&'a self, edition: &'a Edition) -> Element<'a, Message> {
         let aside = |note: &'a str| text(note).size(13).style(muted);
+        let note = |t: String| -> Element<'a, Message> { text(t).size(13).style(muted).into() };
+        let pair = |a: Element<'a, Message>, b: Element<'a, Message>| -> Element<'a, Message> {
+            row![a, b].spacing(10).align_y(Alignment::Center).into()
+        };
         let (waiting, failed) = match &self.licence {
             Activation::Activated(email) => {
-                return row![
-                    text(format!("Pro, licensed to {email}")).size(13).style(muted),
+                return pair(
+                    note(format!("Pro, licensed to {email}")),
                     small("Restart to finish")
                         .style(style::primary)
-                        .on_press(Message::Relaunch),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .into();
+                        .on_press(Message::Relaunch)
+                        .into(),
+                );
             }
             Activation::Waiting { code, note, .. } => (Some(code), note.as_deref()),
             Activation::Failed(e) => (None, Some(e.as_str())),
             Activation::Idle => (None, None),
         };
         let main: Element<'a, Message> = match (waiting, &edition.licensed_to) {
-            (Some(code), _) => row![
-                text(format!("Finish in your browser: sign in and type the code {code}"))
-                    .size(13)
-                    .style(muted),
+            (Some(code), _) => pair(
+                note(format!("Finish in your browser: sign in and type the code {code}")),
                 small("Cancel")
                     .style(style::secondary)
-                    .on_press(Message::CancelActivate),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
+                    .on_press(Message::CancelActivate)
+                    .into(),
+            ),
             // Activate again: a computer removed from the licence, or a switch to another account (which,
             // like any activation, ends with "Restart to finish": the running licence changes on restart).
-            (None, Some(email)) => row![
-                text(format!("Pro, licensed to {email}")).size(13).style(muted),
+            (None, Some(email)) => pair(
+                note(format!("Pro, licensed to {email}")),
                 small("Activate again")
                     .style(style::secondary)
-                    .on_press(Message::Activate),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
-            (None, None) => row![
-                small("Activate Pro").style(style::primary).on_press(Message::Activate),
-                text("Sign in with the email you bought Pro with").size(13).style(muted),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
+                    .on_press(Message::Activate)
+                    .into(),
+            ),
+            (None, None) => pair(
+                small("Activate Pro")
+                    .style(style::primary)
+                    .on_press(Message::Activate)
+                    .into(),
+                note("Sign in with the email you bought Pro with".into()),
+            ),
         };
         match failed {
             Some(e) => column![main, aside(e)].spacing(4).into(),
