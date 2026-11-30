@@ -93,7 +93,7 @@ fn ended_by(e: &NetError) -> Ended {
 
 /// How many peer events may wait for the session loop before reading from the peer pauses. Small,
 /// because one clipboard event can hold a megabyte.
-const EVENT_QUEUE: usize = 64;
+const EVENT_QUEUE: usize = 8;
 /// The next local input. A run of moves already queued is merged into one (deltas added,
 /// position of the last) so a burst costs the engine one wake-up; the event that ends the run
 /// is parked in `carry` and comes out next, so order is kept. A move that turns back against the

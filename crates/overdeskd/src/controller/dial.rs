@@ -37,6 +37,9 @@ pub(super) struct Auto {
     pub(super) peer: PeerId,
     /// The phase the user was on before the attempt (`Idle` or `Lost`).
     pub(super) restore: Phase,
+    /// Whether the address dialed is a remembered one that differs from the announced one: its
+    /// failure says nothing about the announced address, which is tried at once.
+    pub(super) stale: bool,
 }
 
 /// What a person should read for a failed dial, in place of the transport's wording. Every
@@ -146,7 +149,9 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             Some(a) => {
                 // The address that worked last may be gone: fall back to what is announced.
                 self.shared.good.relock().remove(&a.peer);
-                self.shared.retry_after.relock().insert(a.peer, Instant::now() + wait);
+                if !a.stale {
+                    self.shared.retry_after.relock().insert(a.peer, Instant::now() + wait);
+                }
                 self.set(a.restore.clone(), None);
             }
         }
@@ -347,10 +352,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             _ => None,
         };
         // The name and OS the peer gave over the authenticated link are the ones to keep. The files
-        // are written on the blocking pool, in one hop: fsync must not stall the async workers.
+        // are written on the blocking pool, in one hop: fsync must not stall the async workers or Connected.
         let saver = shared.clone();
         let (id, name, os) = (s.peer, s.peer_name.clone(), s.peer_os);
-        let _ = tokio::task::spawn_blocking(move || {
+        // Not awaited: a stale generation makes the write a no-op, and Connected must not wait on fsync.
+        drop(tokio::task::spawn_blocking(move || {
             if saver.generation.load(Ordering::SeqCst) != generation {
                 return;
             }
@@ -359,8 +365,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             if let Some(side) = side {
                 saver.saved(save_side(&saver.dir, &id, side));
             }
-        })
-        .await;
+        }));
         // A peer that sent no usable name is shown as "the other computer".
         let named = !s.peer_name.trim().is_empty();
         if !named {

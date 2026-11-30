@@ -259,12 +259,9 @@ impl PairingWindow {
 
     /// Opens the window until `until`, or closes it with `None`.
     pub fn set(&self, until: Option<Instant>) {
+        // No reset here: the open app re-sends this on every focus change, so strangers' delays
+        // fade only by DECLINE_MEMORY or a successful pairing.
         let mut open = self.until.relock();
-        // Opening a closed window is the user asking to pair: whatever strangers earned must not
-        // delay them. Keeping an open window open (the periodic renewal) leaves it in place.
-        if until.is_some() && open.is_none_or(|t| t <= Instant::now()) {
-            *self.backoff.relock() = Backoff::default();
-        }
         *open = until;
     }
 
@@ -541,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_window_and_time_both_clear_the_delay() {
+    fn only_time_clears_the_delay_not_reopening_the_window() {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..=FREE_DECLINES {
@@ -555,7 +552,7 @@ mod tests {
         );
         w.set(None);
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        assert!(w.allowed(), "the user opening pairing again resets the delay");
+        assert!(!w.allowed(), "reopening the window never wipes what strangers earned");
         let mut b = Backoff::default();
         let t = Instant::now();
         for _ in 0..=FREE_DECLINES {

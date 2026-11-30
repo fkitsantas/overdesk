@@ -4,11 +4,11 @@
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
-use tokio::sync::watch;
 
 use overdesk_net::sync::Relock;
 
@@ -17,11 +17,11 @@ use crate::task::AbortOnDrop;
 
 /// How often the clipboard is checked where the OS gives no change notification but a change
 /// counter (macOS `changeCount`): a tick reads only the counter, contents when it moves.
-const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
+pub const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
 
 /// The same where there is no counter either (Wayland): every tick reads the clipboard
 /// through the portal or data-control, so it is slower.
-const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
+pub const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
 
 /// Longest the session start waits for the baseline clipboard read; a clipboard owner that
 /// never answers then counts as an unknown clipboard instead of hanging the session.
@@ -182,10 +182,16 @@ impl ClipboardSync {
 
     /// Records text the peer sent, so the change it causes here is not sent back.
     pub fn received(&mut self, text: &str) {
+        let d = digest(text);
+        // Already what this device holds: writing it changes nothing, so no echo will come and the
+        // digest would later swallow the user's own copy of the same text.
+        if self.seen == Some(d) {
+            return;
+        }
         if self.remote.len() == REMOTE_KEPT {
             self.remote.pop_front();
         }
-        self.remote.push_back(digest(text));
+        self.remote.push_back(d);
     }
 
     /// Forgets a text from [`received`](Self::received) that was replaced before it was ever
@@ -209,6 +215,48 @@ pub(crate) enum Reading {
     Unreadable,
 }
 
+/// What identifies a [`Reading`] without holding its text: the kind and the text's digest.
+type Key = (u8, Option<Digest>);
+
+/// The [`Key`] of `r`.
+fn key(r: &Reading) -> Key {
+    match r {
+        Reading::Text(t) => (0, t.as_deref().map(digest)),
+        Reading::TooLarge(d) => (1, Some(*d)),
+        Reading::Unreadable => (2, None),
+    }
+}
+
+/// The latest-wins slot between the watcher and the pump: at most one reading, taken (not cloned)
+/// by the reader, so a 1 MiB copy is held once.
+#[derive(Default)]
+struct Readings {
+    /// The newest reading not yet taken.
+    slot: Mutex<Option<Reading>>,
+    /// Wakes the reader; a permit is kept if it was not waiting.
+    wake: Notify,
+    /// Set when the watcher ends.
+    closed: AtomicBool,
+}
+
+impl Readings {
+    /// Replaces the reading not yet taken.
+    fn put(&self, r: Reading) {
+        *self.slot.relock() = Some(r);
+        self.wake.notify_one();
+    }
+}
+
+/// Closes the slot when the watcher ends, however it ends.
+struct CloseOnDrop(Arc<Readings>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.0.wake.notify_one();
+    }
+}
+
 /// Whether clipboard `text` fits one frame.
 fn fits_frame(text: &str) -> bool {
     text.len() + CLIPBOARD_FRAME_OVERHEAD <= overdesk_proto::MAX_FRAME_LEN
@@ -220,15 +268,15 @@ const CLIPBOARD_TOO_LARGE: &str = "Clipboard text too large to share (over 1 MB)
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input. `None` when the read was not
 /// clean (private, changing, failed), as opposed to `Some(Reading::Text(None))` for a clean read
-/// of no text. An oversize text is dropped here, right after the read. A text equal to `last` is
+/// of no text. An oversize text is dropped here, right after the read. A text whose key is `last` is
 /// returned without the second read, since the caller will not publish it again.
-async fn read_clean<P: Clipboard + Sync>(p: Arc<P>, last: Option<Arc<Reading>>) -> Option<Reading> {
+async fn read_clean<P: Clipboard + Sync>(p: Arc<P>, last: Option<Key>) -> Option<Reading> {
     tokio::task::spawn_blocking(move || {
         read_checked_unless(
             &*p,
             |q: &P| q.clipboard_text(),
             |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
-            |t| matches!(last.as_deref(), Some(Reading::Text(l)) if l == t),
+            |t| last == Some((0, t.as_deref().map(digest))),
         )
         .map(|t| match t {
             Some(t) if !fits_frame(&t) => Reading::TooLarge(digest(&t)),
@@ -250,8 +298,9 @@ async fn watch_clipboard<P: Clipboard + Sync>(
     platform: Arc<P>,
     watch: Option<Box<dyn Send>>,
     wake: Arc<Notify>,
-    readings: watch::Sender<Reading>,
+    readings: Arc<Readings>,
 ) {
+    let _close = CloseOnDrop(readings.clone());
     // A change counter makes a tick nearly free; without one every tick reads the clipboard.
     let every = if platform.clipboard_change_count().is_some() {
         CLIPBOARD_POLL
@@ -265,10 +314,8 @@ async fn watch_clipboard<P: Clipboard + Sync>(
         .ok()
         .flatten()
         .unwrap_or(Reading::Unreadable);
-    let mut published = Some(Arc::new(baseline.clone()));
-    if readings.send(baseline).is_err() {
-        return;
-    }
+    let mut published = Some(key(&baseline));
+    readings.put(baseline);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -280,21 +327,19 @@ async fn watch_clipboard<P: Clipboard + Sync>(
                 continue;
             }
         }
-        let reading = read_clean(platform.clone(), published.clone())
+        let reading = read_clean(platform.clone(), published)
             .await
             .unwrap_or(Reading::Text(None));
         // Where nothing moves the session is not woken for an unchanged clipboard.
-        if published.as_deref() != Some(&reading) {
-            published = Some(Arc::new(reading.clone()));
-            if readings.send(reading).is_err() {
-                break;
-            }
+        if published != Some(key(&reading)) {
+            published = Some(key(&reading));
+            readings.put(reading);
         }
     }
 }
 
 /// The shortest time between two writes of the peer's text to the OS clipboard.
-const WRITE_EVERY: Duration = Duration::from_millis(250);
+pub const WRITE_EVERY: Duration = Duration::from_millis(250);
 
 /// What the clipboard writer thread waits on: the newest text not yet applied, and whether the
 /// owner is gone.
@@ -365,7 +410,7 @@ pub(crate) struct ClipboardPump {
     _poll: AbortOnDrop,
     /// The newest reading of the local clipboard, from [`watch_clipboard`]; a newer one replaces
     /// one not yet taken, so memory stays at one text.
-    readings: watch::Receiver<Reading>,
+    readings: Arc<Readings>,
     /// Decides which readings go to the peer.
     sync: ClipboardSync,
     /// Whether the next reading is the baseline, taken by the watcher at the start.
@@ -380,12 +425,12 @@ impl ClipboardPump {
         let wake = Arc::new(Notify::new());
         let notify = wake.clone();
         let watch = platform.watch_clipboard(Box::new(move || notify.notify_one()));
-        let (readings_tx, readings) = watch::channel(Reading::Text(None));
+        let readings = Arc::<Readings>::default();
         let poll = AbortOnDrop(tokio::spawn(watch_clipboard(
             platform.clone(),
             watch,
             wake,
-            readings_tx,
+            readings.clone(),
         )));
         let writes = ClipboardWriter::spawn(platform);
         Self {
@@ -399,8 +444,16 @@ impl ClipboardPump {
 
     /// The next reading of the local clipboard; `None` once the watcher is gone. Cancel-safe.
     pub(crate) async fn next_reading(&mut self) -> Option<Reading> {
-        self.readings.changed().await.ok()?;
-        Some(self.readings.borrow_and_update().clone())
+        loop {
+            let closed = self.readings.closed.load(Ordering::SeqCst);
+            if let Some(r) = self.readings.slot.relock().take() {
+                return Some(r);
+            }
+            if closed {
+                return None;
+            }
+            self.readings.wake.notified().await;
+        }
     }
 
     /// Feeds one reading. Returns the text to send to the peer if it is a new, sendable copy;
@@ -520,12 +573,12 @@ mod tests {
     #[tokio::test]
     async fn an_unchanged_reading_is_not_read_again() {
         let p = held("same".into());
-        let last = Some(Arc::new(Reading::Text(some("same"))));
+        let last = Some(key(&Reading::Text(some("same"))));
         let got = read_clean(p.clone(), last).await;
         assert_eq!(got, Some(Reading::Text(some("same"))));
         assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         // A different previous reading gets the full stability check.
-        read_clean(p.clone(), Some(Arc::new(Reading::Text(None)))).await;
+        read_clean(p.clone(), Some(key(&Reading::Text(None)))).await;
         assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
@@ -721,15 +774,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readings_are_latest_wins() {
-        let (tx, mut rx) = watch::channel(Reading::Text(None));
+    async fn readings_are_latest_wins_taken_once_and_end_with_the_watcher() {
+        let readings = Arc::<Readings>::default();
+        let (mut pump, _) = (ClipboardPump::start(Arc::new(crate::testing::Silent)), ());
+        pump.readings = readings.clone();
+        let guard = CloseOnDrop(readings.clone());
         for i in 0..1000 {
-            tx.send(Reading::Text(Some(format!("t{i}")))).unwrap();
+            readings.put(Reading::Text(Some(format!("t{i}"))));
         }
-        rx.changed().await.unwrap();
-        assert_eq!(*rx.borrow_and_update(), Reading::Text(Some("t999".into())));
-        drop(tx);
-        assert!(rx.changed().await.is_err(), "ends with the watcher");
+        assert_eq!(pump.next_reading().await, Some(Reading::Text(Some("t999".into()))));
+        assert!(readings.slot.relock().is_none(), "taken, not cloned");
+        drop(guard);
+        assert_eq!(pump.next_reading().await, None, "ends with the watcher");
+    }
+
+    #[test]
+    fn text_already_on_the_clipboard_is_not_remembered_as_an_echo() {
+        let mut sync = ClipboardSync::new(some("same"));
+        sync.received("same");
+        assert!(sync.remote.is_empty());
+        sync.received("other");
+        assert_eq!(sync.remote.len(), 1);
     }
 
     #[test]

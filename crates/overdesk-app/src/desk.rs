@@ -141,8 +141,16 @@ impl Program<Message> for DeskMap<'_> {
     }
 }
 
-/// One screen: depth, bezel, glow when it has the cursor, face and its labels; `mine` is this device's.
-pub fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
+/// One screen: its chrome, then its labels; `mine` is this device's.
+fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
+    screen_chrome(frame, theme, r, on);
+    draw_labels(frame, theme, r, s, mine);
+}
+
+/// A screen's depth, bezel, glow when it has the cursor, face and outline, without labels: public so
+/// the Pro Desk map draws its screens the same way.
+#[doc(hidden)]
+pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, on: bool) {
     let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
     // Depth: the bezel behind the face (a stack of fake shadows cost four fills per screen on every repaint).
     let bezel = Path::rounded_rectangle(
@@ -176,12 +184,11 @@ pub fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenVie
             .with_color(if on { TEAL } else { hairline(theme) })
             .with_width(if on { 2.0 } else { 1.0 }),
     );
-    draw_labels(frame, theme, r, s, mine);
 }
 
 /// The name and size of a screen. Labels shrink, shorten or drop so
 /// they always stay inside their screen.
-pub fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, mine: bool) {
+fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, mine: bool) {
     let pad = (r.width * 0.08).clamp(6.0, 14.0);
     let room = r.width - 2.0 * pad;
     let name_size = if r.height >= 44.0 { 14.0 } else { 11.0 };
@@ -253,7 +260,7 @@ fn ribbon(rects: [Rectangle; 2], desk: &DeskPair) -> Option<Ribbon> {
 }
 
 /// Whether two screens sit side by side and share an edge segment in Desk coordinates.
-pub fn touch(a: &ScreenView, b: &ScreenView) -> bool {
+fn touch(a: &ScreenView, b: &ScreenView) -> bool {
     let (ax, ay, bx, by) = (i64::from(a.x), i64::from(a.y), i64::from(b.x), i64::from(b.y));
     let (aw, ah, bw, bh) = (i64::from(a.w), i64::from(a.h), i64::from(b.w), i64::from(b.h));
     (ax + aw == bx || bx + bw == ax) && ay.max(by) < (ay + ah).min(by + bh)
@@ -263,16 +270,23 @@ pub fn touch(a: &ScreenView, b: &ScreenView) -> bool {
 /// to fit inside the padding, every screen inset by half the gap so neighbours stay `GAP`
 /// apart. `None` when the Desk has no area.
 fn layout(desk: &DeskPair, width: f32, height: f32) -> Option<[Rectangle; 2]> {
-    let screens = [&desk.me, &desk.peer];
-    let min_x = screens.iter().map(|s| s.x as f32).fold(f32::INFINITY, f32::min);
-    let min_y = screens.iter().map(|s| s.y as f32).fold(f32::INFINITY, f32::min);
-    let max_x = screens
+    let boxes = [&desk.me, &desk.peer].map(|s| (s.x, s.y, s.w, s.h));
+    fit_rects(&boxes, width, height)?.try_into().ok()
+}
+
+/// [`layout`] for any number of `(x, y, w, h)` screens, in the order given: public so the Pro Desk
+/// map lays out its screens the same way. `None` when together they have no area.
+#[doc(hidden)]
+pub fn fit_rects(boxes: &[(i32, i32, u32, u32)], width: f32, height: f32) -> Option<Vec<Rectangle>> {
+    let min_x = boxes.iter().map(|b| b.0 as f32).fold(f32::INFINITY, f32::min);
+    let min_y = boxes.iter().map(|b| b.1 as f32).fold(f32::INFINITY, f32::min);
+    let max_x = boxes
         .iter()
-        .map(|s| s.x as f32 + s.w as f32)
+        .map(|b| b.0 as f32 + b.2 as f32)
         .fold(f32::NEG_INFINITY, f32::max);
-    let max_y = screens
+    let max_y = boxes
         .iter()
-        .map(|s| s.y as f32 + s.h as f32)
+        .map(|b| b.1 as f32 + b.3 as f32)
         .fold(f32::NEG_INFINITY, f32::max);
     let (dx, dy) = (max_x - min_x, max_y - min_y);
     if !(dx > 0.0 && dy > 0.0) {
@@ -285,15 +299,20 @@ fn layout(desk: &DeskPair, width: f32, height: f32) -> Option<[Rectangle; 2]> {
         .max(0.0);
     let (ox, oy) = ((width - dx * scale) / 2.0, (height - dy * scale) / 2.0);
     let half = GAP / 2.0;
-    Some(screens.map(|s| {
-        Rectangle::new(
-            Point::new(
-                ox + (s.x as f32 - min_x) * scale + half,
-                oy + (s.y as f32 - min_y) * scale + half,
-            ),
-            Size::new((s.w as f32 * scale - GAP).max(0.0), (s.h as f32 * scale - GAP).max(0.0)),
-        )
-    }))
+    Some(
+        boxes
+            .iter()
+            .map(|&(x, y, w, h)| {
+                Rectangle::new(
+                    Point::new(
+                        ox + (x as f32 - min_x) * scale + half,
+                        oy + (y as f32 - min_y) * scale + half,
+                    ),
+                    Size::new((w as f32 * scale - GAP).max(0.0), (h as f32 * scale - GAP).max(0.0)),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// Width in pixels of `text` on one line in `font` at `size`, as the renderer will lay it out.

@@ -15,9 +15,9 @@ use crate::INTER;
 /// A label shortened with an ellipsis to fit a width, remembered: the Desk map's own helper, public for the Pro Desk map.
 #[doc(hidden)]
 pub use crate::desk::fit;
-/// The Desk map's drawing helpers (one screen, its labels, whether two screens share an edge), public so the Pro Desk map can reuse them instead of copying.
+/// The Desk map's screen chrome and layout, public so the Pro Desk map can reuse them instead of copying.
 #[doc(hidden)]
-pub use crate::desk::{draw_labels, draw_screen, touch};
+pub use crate::desk::{fit_rects, screen_chrome};
 pub use crate::icons::{Icon, Logo};
 pub use crate::style;
 

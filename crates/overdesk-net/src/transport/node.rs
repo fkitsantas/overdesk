@@ -23,11 +23,11 @@ use crate::sync::Relock;
 pub(crate) const ALPN: &[u8] = b"overdesk/1";
 /// Interval between QUIC keep-alive packets, so an idle but healthy link never reaches
 /// [`IDLE_TIMEOUT`].
-const KEEP_ALIVE: Duration = Duration::from_secs(1);
+const KEEP_ALIVE: Duration = Duration::from_millis(1500);
 /// Time without any packet from the peer after which the connection is declared lost: a
-/// vanished peer (crash, sleep, cable) is noticed within ~3 s, so its held keys are
+/// vanished peer (crash, sleep, cable) is noticed within ~5 s (a Wi-Fi roam or power-save stall shorter than that keeps the session), so its held keys are
 /// released and swallowed input comes back quickly.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// First byte on the control stream. QUIC only announces a stream to the peer once data
 /// is written, so the dialer sends this immediately; it doubles as a stream-format version.
 pub(super) const STREAM_PREAMBLE: u8 = 1;
@@ -66,7 +66,7 @@ const CLOSE_SHUTDOWN: u32 = 0;
 fn transport(transfers: bool) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.keep_alive_interval(Some(KEEP_ALIVE));
-    t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("3 s fits a QUIC varint")));
+    t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("5 s fits a QUIC varint")));
     // One control stream per connection and windows just above one frame: quinn's
     // defaults (100+100 streams, unbounded connection window) let any peer that merely
     // completes TLS make us buffer hundreds of megabytes.

@@ -30,6 +30,7 @@ use tokio::time::Instant;
 use crate::Platform;
 use crate::task::AbortOnDrop;
 use dial::{Auto, Dial};
+use nearby::pick;
 use persist::{load_names, load_oses, load_side};
 use shared::Shared;
 use trust::{Direction, PairingWindow, PinBook};
@@ -40,6 +41,10 @@ pub use model::{
     StartError, UnknownSide, ends_attempt,
 };
 pub use nearby::{apply, auto_target, nearby_list, paired_list};
+
+/// How long without a session before the higher id dials too, for the case where the lower one
+/// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
+const HIGHER_DIALS_AFTER: Duration = Duration::from_secs(30);
 
 /// How often a polling controller (Overdesk Pro's) looks for a paired device to reconnect to. The
 /// open controller does not poll: it looks when something changes and when a backoff ends.
@@ -169,8 +174,13 @@ struct Supervisor<P> {
     suppressed: bool,
     /// The peer the running attempt is aimed at; `None` when unknown (an inbound claim, a first pairing).
     aimed: Option<PeerId>,
+    /// Whether the running attempt is an inbound one from a device that is not paired; the user's
+    /// own Connect is never one.
+    stranger: bool,
     /// Closes the pairing window when it runs out; replaced by each [`Command::AllowPairing`].
     pairing_timer: Option<AbortOnDrop>,
+    /// Since when no session has been up; `None` while connected.
+    down_since: Option<Instant>,
 }
 
 impl<P: Platform + Clone + Sync> Supervisor<P> {
@@ -179,11 +189,11 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         self.active.as_ref().is_some_and(|h| !h.0.is_finished())
     }
 
-    /// Whether the running task is only a first-contact attempt (aimed at nobody known, still
-    /// connecting or pairing), which a paired peer or the user's own Connect may displace: a
+    /// Whether the running task is only an inbound attempt from an unpaired device (still connecting
+    /// or pairing), which a paired peer or the user's own Connect may displace: a
     /// stranger stalling at the code must not keep the one supervisor slot.
     fn displaceable(&self) -> bool {
-        self.aimed.is_none()
+        self.stranger
             && matches!(
                 self.shared.state.borrow().phase,
                 Phase::Connecting { .. } | Phase::Pairing { .. }
@@ -204,20 +214,28 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             if self.busy() || self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. }) {
                 return;
             }
-            auto_target(
+            let now = Instant::now();
+            pick(
                 my_id,
                 &state.nearby,
                 &self.shared.retry_after.relock(),
                 &self.shared.left.relock(),
-                Instant::now(),
+                now,
+                self.down_since.is_some_and(|t| now >= t + HIGHER_DIALS_AFTER),
             )
             .map(|t| (t, state.phase.clone()))
         };
         if let Some((t, restore)) = picked {
             let side = load_side(&self.shared.dir, &t.id);
-            let address = self.shared.good.relock().get(&t.id).copied().unwrap_or(t.address);
+            let good = self.shared.good.relock().get(&t.id).copied();
+            let address = good.unwrap_or(t.address);
             self.aimed = Some(t.id);
-            let auto = Auto { peer: t.id, restore };
+            self.stranger = false;
+            let auto = Auto {
+                peer: t.id,
+                restore,
+                stale: address != t.address,
+            };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,
                 &self.shared,
@@ -245,6 +263,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 self.suppressed = false;
                 shared.left.relock().clear();
                 self.aimed = expect;
+                self.stranger = false;
                 self.active = Some(AbortOnDrop(dial(&self.node, shared, address, side, expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
@@ -294,13 +313,21 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     }
 
     /// Takes an inbound link that passed setup: starts its session, or turns it away if busy.
-    fn claim(&mut self, link: Link) {
-        if self.busy() && !(self.displaceable() && self.shared.pins().contains(&link.peer_fingerprint())) {
+    fn claim(&mut self, link: Link, my_id: PeerId) {
+        let peer = peer_id(&link.peer_fingerprint());
+        // Both dialed at once: the lower id gives up its own attempt for the higher one's, so one
+        // session results instead of two refusals.
+        let crossed = my_id < peer
+            && self.aimed == Some(peer)
+            && matches!(self.shared.state.borrow().phase, Phase::Connecting { .. })
+            && self.shared.pins().contains(&link.peer_fingerprint());
+        if self.busy() && !crossed && !(self.displaceable() && self.shared.pins().contains(&link.peer_fingerprint())) {
             link.close(CloseReason::Busy);
             return;
         }
         // Show the attempt right away, so a stalled inbound setup is not invisible.
         self.aimed = None;
+        self.stranger = !self.shared.pins().contains(&link.peer_fingerprint());
         log::info(format_args!("incoming connection from {}", link.remote_address().ip()));
         let generation = self.shared.begin(Phase::Connecting {
             host: link.remote_address().ip().to_string(),
@@ -329,7 +356,9 @@ async fn control<P: Platform + Clone + Sync>(
         active: None,
         suppressed: false,
         aimed: None,
+        stranger: false,
         pairing_timer: None,
+        down_since: None,
     };
     // Inbound links that passed setup and the pin or pairing-window check, awaiting a claim. Bounded:
     // a stranger flooding the port must not queue links without limit.
@@ -340,6 +369,11 @@ async fn control<P: Platform + Clone + Sync>(
     let mut phase = ctl.shared.state.subscribe();
     loop {
         let connected = matches!(phase.borrow_and_update().phase, Phase::Connected { .. });
+        ctl.down_since = if connected {
+            None
+        } else {
+            Some(ctl.down_since.unwrap_or_else(Instant::now))
+        };
         if connected {
             // As `auto_dial` used to find out at a tick: the user wants these two together.
             ctl.suppressed = false;
@@ -358,6 +392,20 @@ async fn control<P: Platform + Clone + Sync>(
                     .copied()
             })
             .flatten();
+        // The moment the higher id may dial too, if a paired device with a lower id is in view.
+        let retry_at = retry_at
+            .into_iter()
+            .chain(ctl.down_since.map(|t| t + HIGHER_DIALS_AFTER).filter(|t| {
+                *t > Instant::now()
+                    && ctl
+                        .shared
+                        .state
+                        .borrow()
+                        .nearby
+                        .iter()
+                        .any(|d| d.paired && d.id < my_id)
+            }))
+            .min();
         tokio::select! {
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {}
             Ok(()) = phase.changed() => {}
@@ -393,7 +441,7 @@ async fn control<P: Platform + Clone + Sync>(
                     }
                 });
             }
-            Some(link) = claims.recv() => ctl.claim(link),
+            Some(link) = claims.recv() => ctl.claim(link, my_id),
         }
     }
     // The UI is gone: free the port rather than wait for every link handle to drop.
@@ -683,7 +731,9 @@ mod tests {
             active: None,
             suppressed: false,
             aimed: None,
+            stranger: false,
             pairing_timer: None,
+            down_since: None,
         };
         (sup, rx)
     }
@@ -722,10 +772,14 @@ mod tests {
                 host: "10.0.0.9".into(),
             },
         );
+        assert!(!sup.displaceable(), "the user's own attempt stays");
+        sup.stranger = true;
         assert!(sup.displaceable(), "a stranger's attempt");
         sup.aimed = Some(OTHER);
+        sup.stranger = false;
         assert!(!sup.displaceable(), "a dial to a paired peer stays");
         sup.aimed = None;
+        sup.stranger = true;
         set(&sup, connected_to(OTHER));
         assert!(!sup.displaceable(), "a live session stays");
     }
@@ -789,9 +843,15 @@ mod tests {
 
     /// A failed dial to `OTHER`, automatic or manual, with a VPN up or not.
     async fn failed_dial(shared: &Arc<Shared<Silent>>, auto: bool) {
+        failed_dial_stale(shared, auto, false).await;
+    }
+
+    /// [`failed_dial`], where an automatic one dialed a remembered address, if `stale`.
+    async fn failed_dial_stale(shared: &Arc<Shared<Silent>>, auto: bool, stale: bool) {
         let auto = auto.then_some(Auto {
             peer: OTHER,
             restore: Phase::Idle,
+            stale,
         });
         let dial = Dial::new(
             shared.clone(),
@@ -806,6 +866,21 @@ mod tests {
             Some(OTHER),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_remembered_address_is_forgotten_and_the_announced_one_tried_at_once() {
+        let (sh, _rx) = shared("stale-good");
+        let sh = Arc::new(sh);
+        let at = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+        sh.good.relock().insert(OTHER, at);
+        failed_dial_stale(&sh, true, true).await;
+        assert!(sh.good.relock().is_empty() && sh.retry_after.relock().is_empty());
+        failed_dial_stale(&sh, true, false).await;
+        assert!(
+            sh.retry_after.relock().contains_key(&OTHER),
+            "the announced address backs off"
+        );
     }
 
     #[tokio::test]

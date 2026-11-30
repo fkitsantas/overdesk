@@ -58,6 +58,12 @@ pub enum StoreWarning {
     /// The system keyring could not be used, so a secret is kept in a private file instead.
     #[error("The system keyring could not be reached, so a secret is kept in a private file instead.")]
     KeptInFile,
+    /// The store folder or `pins.txt` can be written by other users, so nobody there can be trusted
+    /// to have left the pins alone: none are loaded. Remove their write permission to pair again.
+    #[error(
+        "The Overdesk folder can be changed by other users, so no paired computers are loaded. Remove their write permission on it."
+    )]
+    PinsOpenToOthers,
 }
 
 /// Writes via a uniquely named temp file and rename, so a crash mid-write never leaves a
@@ -349,6 +355,32 @@ impl Store {
     /// skipped (an unreadable pin is simply not trusted), so one bad line never blocks
     /// [`Store::pin`] and [`Store::unpin`].
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
+        if self.open_to_others() {
+            let mut w = self.warnings.relock();
+            if !w.contains(&StoreWarning::PinsOpenToOthers) {
+                w.push(StoreWarning::PinsOpenToOthers);
+            }
+            return Ok(BTreeSet::new());
+        }
+        self.read_pins()
+    }
+
+    /// Whether another user could add a pin: the folder or `pins.txt` is writable by group or others.
+    #[cfg(unix)]
+    fn open_to_others(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let loose = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o022 != 0);
+        loose(&self.dir) || loose(&self.dir.join("pins.txt"))
+    }
+
+    /// Whether another user could add a pin; the Windows profile folder is already per-user.
+    #[cfg(not(unix))]
+    fn open_to_others(&self) -> bool {
+        false
+    }
+
+    /// Reads `pins.txt` whatever its permissions.
+    fn read_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
         let text = match std::fs::read_to_string(self.dir.join("pins.txt")) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
@@ -380,6 +412,15 @@ impl Store {
         Ok(f)
     }
 
+    /// The pins to change: an error, never an empty set, when they are not loaded, so a rewrite
+    /// cannot drop the ones that are there.
+    fn writable_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
+        if self.open_to_others() {
+            return Err(io(StoreWarning::PinsOpenToOthers.to_string()));
+        }
+        self.read_pins()
+    }
+
     /// Rewrites `pins.txt` atomically with `pins`, one hex fingerprint per line.
     fn write_pins(&self, pins: &BTreeSet<Fingerprint>) -> Result<(), NetError> {
         let text: String = pins.iter().map(|p| hex(p) + "\n").collect();
@@ -395,7 +436,7 @@ impl Store {
     /// be written.
     pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
         let _dir = self.lock_dir()?;
-        let mut pins = self.pins()?;
+        let mut pins = self.writable_pins()?;
         pins.insert(fp);
         self.write_pins(&pins)
     }
@@ -409,7 +450,7 @@ impl Store {
     /// be written.
     pub fn unpin(&self, fp: Fingerprint) -> Result<(), NetError> {
         let _dir = self.lock_dir()?;
-        let mut pins = self.pins()?;
+        let mut pins = self.writable_pins()?;
         if !pins.remove(&fp) {
             return Ok(());
         }
@@ -701,6 +742,24 @@ mod tests {
         s.identity().unwrap();
         std::fs::write(dir.join("key.dpapi"), b"not a blob").unwrap();
         assert!(s.identity().is_err());
+        cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pins_in_a_folder_others_can_write_are_not_loaded_and_not_rewritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("openpins");
+        let s = Store::open(&dir).unwrap();
+        s.pin([7; 32]).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(s.pins().unwrap().is_empty());
+        assert_eq!(s.take_warnings(), [StoreWarning::PinsOpenToOthers]);
+        assert!(s.pin([9; 32]).is_err() && s.unpin([7; 32]).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
+        std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(s.pins().unwrap().is_empty());
         cleanup(dir);
     }
 

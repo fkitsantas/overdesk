@@ -72,10 +72,11 @@ fn store_dir_from(
     })
 }
 
-/// `new`, unless it does not exist yet and the `old` folder does: the user's pairings are there.
+/// `new`, unless it does not exist yet and the `old` folder holds a device identity (`cert.der`):
+/// the user's pairings are there, and an unrelated folder of that name is not adopted.
 fn prefer_existing_old(new: PathBuf, old: Option<PathBuf>) -> PathBuf {
     match old {
-        Some(old) if !new.exists() && old.is_dir() => old,
+        Some(old) if !new.exists() && old.join("cert.der").is_file() => old,
         _ => new,
     }
 }
@@ -148,6 +149,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("overdesk-env-{}", std::process::id()));
         let (new, old) = (root.join("new"), root.join("old"));
         std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(
+            prefer_existing_old(new.clone(), Some(old.clone())),
+            new,
+            "an unrelated folder of that name is not adopted"
+        );
+        std::fs::write(old.join("cert.der"), b"x").unwrap();
         assert_eq!(prefer_existing_old(new.clone(), Some(old.clone())), old);
         std::fs::create_dir_all(&new).unwrap();
         assert_eq!(

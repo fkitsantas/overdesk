@@ -18,7 +18,7 @@ mod task;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use clipboard::{ClipboardSync, clipboard_moved, read_checked};
+pub use clipboard::{CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, WRITE_EVERY, clipboard_moved, read_checked};
 pub use controller::Side;
 pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
 pub use overdesk_core::engine::Mode;

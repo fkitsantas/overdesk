@@ -255,3 +255,11 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **22.5 Reconnect after Wi-Fi loss and sleep.** Steps: sleep one computer for a minute, or drop Wi-Fi; wake it. Expected: they reconnect within seconds, even on weak Wi-Fi.
 - [ ] **22.6 Permissions on a new Mac.** Steps: first launch, grant both permissions. Expected: Overdesk starts by itself, or asks to be reopened if macOS needs it; never the "couldn't set up" screen.
 - [ ] **22.7 Sign-in code in another browser (website).** Steps: request a sign-in code in one browser and type it in another. Expected: "That code was requested in a different browser. Request a new code here."
+
+## 23. Review round 15 (added 2026-11-30)
+
+- [ ] **23.1 Reconnect from either side.** Steps: on the computer with the lower id, block inbound UDP in its firewall; restart Overdesk on the other. Expected: within about 30 s they reconnect anyway (the other side dials).
+- [ ] **23.2 Wi-Fi stall.** Steps: while connected, walk the laptop to a weak Wi-Fi spot or toggle power saving so the link stalls for 3-4 s. Expected: the session survives; held keys are not released mid-typing.
+- [ ] **23.3 Large copy memory.** Steps: copy a ~1 MB text on one computer, paste on the other; watch Overdesk's memory in Activity Monitor/Task Manager. Expected: it rises by about 1-2 MB at most and stays there, not more.
+- [ ] **23.4 Own pairing is never cancelled.** Steps: start pairing a new computer from this one; while the code is showing, wake your other paired computer. Expected: the pairing on screen continues.
+- [ ] **23.5 Sign-in while someone else asks.** Steps (website): request a sign-in code; from another browser request three codes for the same address. Expected: your first code still works in your browser.

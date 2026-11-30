@@ -25,9 +25,22 @@ pub fn auto_target(
     left: &BTreeSet<PeerId>,
     now: Instant,
 ) -> Option<NearbyDevice> {
+    pick(me, nearby, retry_after, left, now, false)
+}
+
+/// [`auto_target`], and with `either` also the devices with a lower id: where inbound traffic
+/// to the lower one is blocked, the higher one is the only side that can reconnect.
+pub(super) fn pick(
+    me: PeerId,
+    nearby: &[NearbyDevice],
+    retry_after: &BTreeMap<PeerId, Instant>,
+    left: &BTreeSet<PeerId>,
+    now: Instant,
+    either: bool,
+) -> Option<NearbyDevice> {
     nearby
         .iter()
-        .filter(|d| d.paired && d.id > me && !left.contains(&d.id))
+        .filter(|d| d.paired && (either || d.id > me) && d.id != me && !left.contains(&d.id))
         .filter(|d| retry_after.get(&d.id).is_none_or(|t| now >= *t))
         .min_by_key(|d| d.id)
         .cloned()
@@ -230,6 +243,9 @@ mod tests {
         assert_eq!(t.map(|d| d.id), Some(PeerId([7; 16])));
         // The higher side never dials.
         assert!(auto_target(PeerId([9; 16]), &nearby, &none, &left, now).is_none());
+        // Unless it has been without a session for a while: then the lowest paired one, either side.
+        let t = pick(PeerId([9; 16]), &nearby, &none, &left, now, true);
+        assert_eq!(t.map(|d| d.id), Some(PeerId([1; 16])));
     }
 
     #[test]
