@@ -37,6 +37,23 @@ fn add_notice(slot: &mut Option<String>, text: String) -> bool {
     true
 }
 
+/// Runs `learn` (which saves a file, syncing it) on a copy of `map`, so the lock that async paths
+/// take is never held across the disk, then puts `id`'s entry back if `learn` changed anything.
+fn learn_outside_lock<V: Clone>(
+    map: &Mutex<BTreeMap<PeerId, V>>,
+    id: PeerId,
+    learn: impl FnOnce(&mut BTreeMap<PeerId, V>) -> Result<bool, NetError>,
+) -> Result<bool, NetError> {
+    let mut copy = map.relock().clone();
+    let learned = learn(&mut copy);
+    if !matches!(learned, Ok(false))
+        && let Some(v) = copy.remove(&id)
+    {
+        map.relock().insert(id, v);
+    }
+    learned
+}
+
 /// Everything a session task needs from the controller.
 pub(super) struct Shared<P> {
     /// The store folder, which also holds [`SIDES_FILE`](super::persist::SIDES_FILE).
@@ -46,6 +63,9 @@ pub(super) struct Shared<P> {
     /// Peers that disconnected on purpose; not redialed until they leave and reappear
     /// on the network, or the user connects manually.
     pub(super) left: Mutex<BTreeSet<PeerId>>,
+    /// The address each paired peer's last session was dialed at: tried first, since an
+    /// announcement on the network is unauthenticated and may be forged.
+    pub(super) good: Mutex<BTreeMap<PeerId, std::net::SocketAddrV4>>,
     /// Earliest time an automatic dial to a peer may be retried after a failure.
     pub(super) retry_after: Mutex<BTreeMap<PeerId, Instant>>,
     /// When a peer last skipped its backoff by moving (see [`super::trust::forgive_move`]).
@@ -108,15 +128,14 @@ impl<P> Shared<P> {
     /// Remembers `name` for `id` as heard from the peer itself over its authenticated link,
     /// replacing whatever was known, and keeps it across restarts.
     pub(super) fn learn_name(&self, id: PeerId, name: &str) {
-        // Not inline: the guard must be gone before `learned` refreshes the lists.
-        let learned = learn_name(&self.dir, &mut self.names.relock(), id, name);
+        let learned = learn_outside_lock(&self.names, id, |names| learn_name(&self.dir, names, id, name));
         self.learned(learned);
     }
 
     /// Remembers `os` for `id` as heard from the peer itself over its authenticated link, and
     /// keeps it across restarts.
     pub(super) fn learn_os(&self, id: PeerId, os: Os) {
-        let learned = learn_os(&self.dir, &mut self.oses.relock(), id, os);
+        let learned = learn_outside_lock(&self.oses, id, |oses| learn_os(&self.dir, oses, id, os));
         self.learned(learned);
     }
 
@@ -142,7 +161,11 @@ impl<P> Shared<P> {
         let (moved, changed) = {
             let mut found = self.found.relock();
             let before = found.get(&id).cloned();
-            let moved = apply_capped(&mut found, change, &pins);
+            let connected = match &self.state.borrow().phase {
+                Phase::Connected { peer, .. } => Some(peer.id),
+                _ => None,
+            };
+            let moved = apply_capped(&mut found, change, &pins, connected);
             (moved, found.get(&id) != before.as_ref())
         };
         if let Some(id) = moved {
@@ -258,7 +281,24 @@ impl<P: Send + Sync + 'static> Shared<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::add_notice;
+    use super::{add_notice, learn_outside_lock};
+    use overdesk_proto::PeerId;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[test]
+    fn learning_does_not_hold_the_lock_while_saving() {
+        let map = Mutex::new(BTreeMap::new());
+        let id = PeerId([1; 16]);
+        let learned = learn_outside_lock(&map, id, |m| {
+            assert!(map.try_lock().is_ok(), "free while the file is written");
+            m.insert(id, 7);
+            Ok(true)
+        });
+        assert!(learned.unwrap());
+        assert_eq!(map.lock().unwrap()[&id], 7);
+        assert!(!learn_outside_lock(&map, id, |_| Ok(false)).unwrap());
+    }
 
     #[test]
     fn a_new_notice_joins_one_not_yet_read_instead_of_replacing_it() {

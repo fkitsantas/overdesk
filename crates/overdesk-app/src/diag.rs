@@ -161,17 +161,18 @@ fn replace_all(text: &str, from: &str, to: &str, ci: bool) -> String {
     out + &text[at..]
 }
 
-/// `text` with each whole-word occurrence of `name` (not touching a letter or digit either side)
+/// `text` with each whole-word occurrence of `name`, any letter case (not touching a letter or digit either side)
 /// as `<device>`, so a computer named "Mac" leaves "Machine" alone.
 fn replace_word(text: &str, name: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let (hay, needle) = (text.to_ascii_lowercase(), name.to_ascii_lowercase()); // same byte offsets
     let mut at = 0;
-    while let Some(i) = text[at..].find(name) {
+    while let Some(i) = hay[at..].find(&needle) {
         let (start, end) = (at + i, at + i + name.len());
         let word = !text[..start].chars().next_back().is_some_and(char::is_alphanumeric)
             && !text[end..].chars().next().is_some_and(char::is_alphanumeric);
         out.push_str(&text[at..start]);
-        out.push_str(if word { "<device>" } else { name });
+        out.push_str(if word { "<device>" } else { &text[start..end] });
         at = end;
     }
     out + &text[at..]
@@ -220,7 +221,14 @@ fn scrub(text: &str, prefixes: &[&Path], names: &[String]) -> String {
             _ => (token, ""),
         };
         let core = body.trim_end_matches(['.', ':']);
-        if is_ip(core) {
+        // Letters glued to the left ("abc10.0.0.5") are hex digits to the split but not part of an address.
+        let at = if is_ip(core) {
+            0
+        } else {
+            core.rfind(|c: char| c.is_ascii_alphabetic()).map_or(0, |i| i + 1)
+        };
+        if at > 0 && is_ip(&core[at..]) || at == 0 && is_ip(core) {
+            out.push_str(&core[..at]);
             out.push_str("<ip>");
             out.push_str(&body[core.len()..]);
         } else {
@@ -583,6 +591,15 @@ mod tests {
             scrub(line, &[], &[]),
             "12:00 peer introduced: ab12 \"<device>\", Windows, screen 1x1\nnext \"Old Laptop\"\n"
         );
+    }
+
+    #[test]
+    fn names_match_in_any_case_and_an_address_glued_to_letters_still_goes() {
+        let names = vec!["Ada's Mac".to_string()];
+        assert_eq!(scrub("paired ADA'S MAC ok", &[], &names), "paired <device> ok");
+        assert_eq!(scrub("from abc10.0.0.5 ok", &[], &[]), "from abc<ip> ok");
+        assert_eq!(scrub("at x10.0.0.5:24801.", &[], &[]), "at x<ip>.");
+        assert_eq!(scrub("beef ab1c 10.0.0.5", &[], &[]), "beef ab1c <ip>");
     }
 
     #[test]

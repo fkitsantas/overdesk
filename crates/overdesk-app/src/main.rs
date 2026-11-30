@@ -5,7 +5,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 fn main() -> iced::Result {
-    overdesk_proto::log::init(&overdeskd::store_dir());
+    let dir = match overdeskd::try_store_dir() {
+        Ok(dir) => dir,
+        // No home folder to keep the settings in: nothing to log to either, so say it and stop.
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    overdesk_proto::log::init(&dir);
     // Before any window exists: Windows refuses the change afterwards.
     #[cfg(windows)]
     if let Some(w) = overdesk_platform::win::ffi::ensure_dpi_aware() {

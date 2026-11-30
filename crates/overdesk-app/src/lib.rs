@@ -347,6 +347,9 @@ struct App {
     answered: bool,
     /// Whether the "Paired devices" section is expanded.
     show_paired: bool,
+    /// The controller was started by the permissions poll and failed: macOS often wants a relaunch
+    /// before an event tap works, so the permissions screen then asks for one instead of retrying.
+    late_start: bool,
     /// The paired device whose Forget is waiting for the user's confirmation.
     confirm_forget: Option<PeerId>,
     /// Whether the window has focus. Pairing opens only while it does: pairing needs
@@ -476,6 +479,7 @@ impl App {
             visible: !background(),
             answered: false,
             show_paired: false,
+            late_start: false,
             confirm_forget: None,
             focused: false,
             tray: None,
@@ -575,6 +579,14 @@ impl App {
                     ext.on_state(&state);
                 }
                 self.screen = Screen::Running { commands, state };
+            }
+            Message::Started(Err(e)) if self.late_start => {
+                // Permissions were just granted and the start failed: reopening is the way out.
+                overdesk_proto::log::warn(format_args!("start after granting permissions failed: {e}"));
+                self.screen = Screen::Permissions {
+                    input_monitoring: true,
+                    accessibility: true,
+                };
             }
             Message::Started(Err(e)) => self.screen = Screen::Failed(e),
             Message::Retry => {
@@ -773,8 +785,10 @@ impl App {
         } = &mut self.screen
         {
             (*input_monitoring, *accessibility) = permissions();
-            if *input_monitoring && *accessibility {
-                // Both granted: start the controller as `boot` does, no relaunch needed.
+            if *input_monitoring && *accessibility && !self.late_start {
+                // Both granted: try to start the controller as `boot` does; if the start fails the
+                // screen asks for a relaunch (see `late_start`).
+                self.late_start = true;
                 self.screen = Screen::Starting;
                 return Task::perform(start(), Message::Started);
             }
@@ -895,6 +909,30 @@ mod tests {
     /// A peer id made of one repeated byte.
     fn id_of(n: u8) -> PeerId {
         PeerId([n; 16])
+    }
+
+    #[test]
+    fn a_failed_start_after_granting_permissions_asks_for_a_reopen_and_is_not_retried() {
+        let mut app = App::boot().0;
+        app.screen = Screen::Starting;
+        app.late_start = true;
+        let _ = app.apply(Message::Started(Err("denied".into())));
+        assert!(matches!(
+            app.screen,
+            Screen::Permissions {
+                input_monitoring: true,
+                accessibility: true
+            }
+        ));
+        let _ = app.poll_permissions();
+        assert!(
+            matches!(app.screen, Screen::Permissions { .. }),
+            "the poll must not start it again"
+        );
+        // A failure at boot is still the plain failure screen.
+        app.late_start = false;
+        let _ = app.apply(Message::Started(Err("x".into())));
+        assert!(matches!(app.screen, Screen::Failed(_)));
     }
 
     #[test]

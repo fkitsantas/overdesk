@@ -27,6 +27,9 @@ use super::model::Phase;
 /// Declined pairing codes allowed before each further one delays the next pairing.
 const FREE_DECLINES: u32 = 5;
 
+/// How long a decline counts against later pairings; a quiet spell wipes the slate.
+const DECLINE_MEMORY: Duration = Duration::from_secs(600);
+
 /// How long inbound pairing is refused after `over` declines past [`FREE_DECLINES`]:
 /// 10 s, then 30 s, then a 60 s cap.
 fn pairing_backoff(over: u32) -> Duration {
@@ -48,6 +51,8 @@ pub(super) struct Backoff {
     declined: u32,
     /// Inbound pairing is refused until then.
     until: Option<Instant>,
+    /// When the last decline was counted; declines older than [`DECLINE_MEMORY`] are forgotten.
+    last: Option<Instant>,
 }
 
 impl Backoff {
@@ -58,6 +63,10 @@ impl Backoff {
 
     /// Counts a declined prompt and starts the delay it has earned.
     pub(super) fn decline(&mut self, now: Instant) {
+        if self.last.is_some_and(|t| now.duration_since(t) > DECLINE_MEMORY) {
+            self.declined = 0;
+        }
+        self.last = Some(now);
         self.declined = self.declined.saturating_add(1);
         let over = self.declined.saturating_sub(FREE_DECLINES);
         self.until = Some(now + pairing_backoff(over));
@@ -250,6 +259,10 @@ impl PairingWindow {
 
     /// Opens the window until `until`, or closes it with `None`.
     pub fn set(&self, until: Option<Instant>) {
+        if until.is_some() {
+            // The user opened pairing: whatever strangers earned, it must not delay them.
+            *self.backoff.relock() = Backoff::default();
+        }
         *self.until.relock() = until;
     }
 
@@ -523,6 +536,29 @@ mod tests {
         assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
         assert!(!w.allowed());
+    }
+
+    #[test]
+    fn opening_the_window_and_time_both_clear_the_delay() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        for _ in 0..=FREE_DECLINES {
+            w.record(&Err(SessionError::Declined), true);
+        }
+        assert!(!w.allowed());
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(w.allowed(), "the user opening pairing resets the delay");
+        let mut b = Backoff::default();
+        let t = Instant::now();
+        for _ in 0..=FREE_DECLINES {
+            b.decline(t);
+        }
+        assert!(b.blocked(t));
+        b.decline(t + DECLINE_MEMORY + Duration::from_secs(1));
+        assert!(
+            !b.blocked(t + DECLINE_MEMORY + Duration::from_secs(1)),
+            "old declines are forgotten"
+        );
     }
 
     #[test]

@@ -76,21 +76,30 @@ pub(super) fn drop_at(found: &mut BTreeMap<PeerId, Nearby>, id: PeerId, at: std:
         && found.remove(&id).is_some()
 }
 
-/// Like [`apply`], but a device that is not paired is ignored once [`MAX_UNPAIRED_NEARBY`]
-/// others are remembered, so announcements from a hostile network cannot grow the list without
-/// bound. Paired devices are always kept. Returns what [`apply`] does.
+/// Like [`apply`], but a device that is not paired displaces the first unpaired one (by id) once
+/// [`MAX_UNPAIRED_NEARBY`] are remembered, so announcements from a hostile network cannot grow
+/// the list without bound and a new real device is never ignored. Paired devices are always kept,
+/// and a `Lost` for the `connected` peer is ignored: it is plainly there, and a forged goodbye
+/// must not hide it. Returns what [`apply`] does.
 pub(super) fn apply_capped(
     found: &mut BTreeMap<PeerId, Nearby>,
     change: Change,
     pins: &BTreeSet<Fingerprint>,
+    connected: Option<PeerId>,
 ) -> Option<PeerId> {
+    if matches!(&change, Change::Lost(id) if Some(*id) == connected) {
+        return None;
+    }
     if let Change::Found(n) = &change
         && !found.contains_key(&n.id)
     {
         let paired: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
         let unpaired = found.keys().filter(|id| !paired.contains(id)).count();
-        if unpaired >= MAX_UNPAIRED_NEARBY && !paired.contains(&n.id) {
-            return None;
+        if unpaired >= MAX_UNPAIRED_NEARBY
+            && !paired.contains(&n.id)
+            && let Some(evict) = found.keys().find(|id| !paired.contains(id)).copied()
+        {
+            found.remove(&evict);
         }
     }
     apply(found, change)
@@ -176,16 +185,26 @@ mod tests {
         let pins = BTreeSet::from([fp]);
         let id = |n: u8| PeerId([n; 16]);
         for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 10) {
-            apply_capped(&mut found, Change::Found(seen(n, "x")), &pins);
+            apply_capped(&mut found, Change::Found(seen(n, "x")), &pins, None);
         }
         assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
-        apply_capped(&mut found, Change::Found(seen(200, "mine")), &pins);
+        assert!(
+            found.contains_key(&id(MAX_UNPAIRED_NEARBY as u8 + 9)),
+            "the newest is listed, not ignored"
+        );
+        assert!(!found.contains_key(&id(0)), "an older one made room");
+        apply_capped(&mut found, Change::Found(seen(200, "mine")), &pins, None);
         assert!(found.contains_key(&id(200)), "a paired device is kept");
         // Re-announcing one already known is not a new entry.
-        apply_capped(&mut found, Change::Found(seen(3, "renamed")), &pins);
-        assert_eq!(found[&id(3)].name, "renamed");
-        apply_capped(&mut found, Change::Lost(id(3)), &pins);
-        assert!(!found.contains_key(&id(3)));
+        apply_capped(&mut found, Change::Found(seen(70, "renamed")), &pins, None);
+        assert_eq!(found[&id(70)].name, "renamed");
+        apply_capped(&mut found, Change::Lost(id(70)), &pins, Some(id(71)));
+        assert!(!found.contains_key(&id(70)));
+        apply_capped(&mut found, Change::Lost(id(71)), &pins, Some(id(71)));
+        assert!(
+            found.contains_key(&id(71)),
+            "a goodbye for the connected peer is ignored"
+        );
     }
 
     #[test]

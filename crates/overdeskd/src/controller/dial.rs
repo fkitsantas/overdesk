@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One connection attempt, from a link to the end of its session.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -143,6 +144,8 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         match &self.auto {
             None => self.error(msg),
             Some(a) => {
+                // The address that worked last may be gone: fall back to what is announced.
+                self.shared.good.relock().remove(&a.peer);
                 self.shared.retry_after.relock().insert(a.peer, Instant::now() + wait);
                 self.set(a.restore.clone(), None);
             }
@@ -186,6 +189,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             Err(e) => return self.unreachable(dial_failed(&e), RETRY_AFTER),
         };
         let peer_fp = link.peer_fingerprint();
+        let from = link.remote_address();
         if let Err(unexpected) = check_expected(expect, &peer_fp, &self.shared.pins()) {
             // Someone else answered at the announced address: never offer to pair with them.
             link.close(CloseReason::UnexpectedPeer);
@@ -204,9 +208,15 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         if !self.shared.pins().contains(&peer_fp) && !self.pair(&mut link, direction).await {
             return;
         }
+        let shared = &self.shared;
         let Some(session) = self.establish(link, side, &peer_fp).await else {
             return;
         };
+        // This session starts, so a lost goodbye from before no longer stops reconnecting.
+        shared.left.relock().remove(&session.peer);
+        if let (Direction::Outbound, SocketAddr::V4(at)) = (direction, from) {
+            shared.good.relock().insert(session.peer, at);
+        }
         self.serve(session, &peer_fp).await;
     }
 

@@ -439,7 +439,6 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 });
             }
             if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && (dx, dy) != (0, 0) {
-                let (x, y) = cursor_local();
                 CTX.with_borrow_mut(|c| {
                     if let Some(ctx) = c {
                         // Raw deltas skip the user's pointer settings; apply them so a peer
@@ -448,8 +447,14 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         let dt_ms = now.duration_since(ctx.last_move).as_secs_f64() * 1000.0;
                         ctx.last_move = now;
                         let (dx, dy) = ctx.ballistics.apply(dx, dy, dt_ms);
+                        let swallowing = ctx.swallow.load(Ordering::Relaxed);
+                        // Mid-screen and short: no need to read the cursor at all.
+                        if ctx.tx.skips_move(dx, dy, swallowing) {
+                            return;
+                        }
+                        let (x, y) = cursor_local();
                         // Far from every edge the engine has no use for a move: skip the send.
-                        if ctx.tx.wants_move(dx, dy, x, y, ctx.swallow.load(Ordering::Relaxed)) {
+                        if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
                             send(ctx, Captured::Moved { dx, dy, x, y });
                         }
                     }

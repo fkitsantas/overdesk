@@ -58,6 +58,11 @@ thread_local! {
     static GENERIC_DOWN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Forgets which modifiers a generic-flag-only event pressed on this thread (the tap lost events).
+pub fn forget_generic_downs() {
+    GENERIC_DOWN.with(|d| d.borrow_mut().clear());
+}
+
 /// A modifier transition decoded from a `kCGEventFlagsChanged` event.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModChange {

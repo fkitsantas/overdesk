@@ -239,12 +239,34 @@ fn endpoint(dir: &std::path::Path) -> std::path::PathBuf {
     }
     // Too long: a short per-user path, named for the store folder's owner (the store is private to this user).
     let uid = std::fs::metadata(dir).map_or(0, |m| m.uid());
-    let name = format!("overdesk-{uid}.sock");
+    let name = "overdesk.sock";
     let run = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from); // 0700 and ours, where it exists
     let short = run
         .filter(|r| r.as_os_str().len() + name.len() < FITS)
-        .map(|r| r.join(&name));
-    short.unwrap_or_else(|| std::path::Path::new("/tmp").join(name))
+        .map(|r| r.join(name));
+    // Under /tmp the socket lives in a private folder of its own (see `private_folder`).
+    short.unwrap_or_else(|| std::path::Path::new("/tmp").join(format!("overdesk-{uid}")).join(name))
+}
+
+/// Makes `dir` (0700) if missing, and accepts it only when it is a real folder (not a link) of the
+/// user `uid` with no access for anyone else: another user may have created the name first in `/tmp`.
+#[cfg(unix)]
+fn private_folder(dir: &std::path::Path, uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    if m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "{} is not a private folder of this user",
+            dir.display()
+        )))
+    }
 }
 
 /// Where the running copy listens: a pipe named for this user. Windows' default pipe security gives
@@ -273,10 +295,14 @@ fn notify_running(dir: &std::path::Path) {
 /// Binds the endpoint. Only the lock holder calls this, so a socket file left by a crash is stale.
 #[cfg(unix)]
 fn listen(dir: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::MetadataExt;
     let path = endpoint(dir);
+    // Only the /tmp fallback sits in a folder of its own; there it must be ours before anything is bound.
+    if let Some(parent) = path.parent().filter(|p| *p != dir && p.starts_with("/tmp")) {
+        private_folder(parent, std::fs::metadata(dir)?.uid())?;
+    }
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)?;
-    // Under /tmp the file is in a shared folder: only the owner may connect.
     let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
     Ok(listener)
 }
@@ -309,6 +335,18 @@ pub(super) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
                     .create(endpoint(&dir))
                     .map(|next| drop(std::mem::replace(&mut server, next)))
             });
+            // `server` is still the connected instance if the next one could not be made: it would
+            // answer "connected" at once, every time. Rebuild it before the loop goes on.
+            #[cfg(windows)]
+            if ok.is_err() {
+                match tokio::net::windows::named_pipe::ServerOptions::new().create(endpoint(&dir)) {
+                    Ok(fresh) => server = fresh,
+                    Err(e) => {
+                        overdesk_proto::log::warn(format_args!("single instance: pipe lost: {e}"));
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+            }
             match ok {
                 // The caller going away ends the listener; an error (a dropped connection, no file
                 // descriptors for a moment) must not, or a second launch would never be answered again.
@@ -439,7 +477,32 @@ mod tests {
         let long = std::path::PathBuf::from(format!("/tmp/{}", "d".repeat(120)));
         let path = endpoint(&long);
         assert!(path.as_os_str().len() < 104, "{path:?}");
-        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("overdesk-"));
+        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("overdesk"));
+        assert!(
+            path.starts_with("/tmp") || std::env::var_os("XDG_RUNTIME_DIR").is_some(),
+            "{path:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_tmp_folder_is_made_private_and_a_foreign_or_loose_one_is_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("od-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let uid = std::fs::metadata(&base).unwrap().uid();
+        let dir = base.join("overdesk-x");
+        private_folder(&dir, uid).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        private_folder(&dir, uid).expect("an existing private folder is fine");
+        assert!(private_folder(&dir, uid + 1).is_err(), "someone else's folder");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_folder(&dir, uid).is_err(), "a folder others can enter");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(private_folder(&link, uid).is_err(), "a link");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

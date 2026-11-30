@@ -37,7 +37,7 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`SETUP_TIMEOUT`]: stalled handshakes hold shared slots ([`MAX_HANDSHAKES`]) and a host with a
 /// few addresses could otherwise keep paired peers out for the whole setup time.
 #[doc(hidden)]
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 /// quinn's bound on incoming connections it has received but we have not yet accepted
 /// or refused. It does not bound handshakes in flight once accepted; see
 /// [`MAX_HANDSHAKES`].
@@ -49,6 +49,20 @@ const MAX_HANDSHAKES: usize = 16;
 /// Handshakes in flight allowed from one source IP, so one host cannot fill
 /// [`MAX_HANDSHAKES`] and lock out the device the user is pairing.
 const MAX_HANDSHAKES_PER_IP: usize = 4;
+/// Handshakes in flight allowed from one /24, so one subnet cannot hold every slot either.
+const MAX_HANDSHAKES_PER_SUBNET: usize = 6;
+
+/// Whether `from`'s /24 already holds [`MAX_HANDSHAKES_PER_SUBNET`] slots in `by_ip`.
+fn subnet_full(by_ip: &HashMap<Ipv4Addr, usize>, from: Ipv4Addr) -> bool {
+    let net = |ip: Ipv4Addr| ip.octets()[..3].to_owned();
+    let n = net(from);
+    by_ip
+        .iter()
+        .filter(|(ip, _)| net(**ip) == n)
+        .map(|(_, c)| c)
+        .sum::<usize>()
+        >= MAX_HANDSHAKES_PER_SUBNET
+}
 /// Upper bound on links from peers that are not pinned, from the end of their setup until
 /// they are trusted or dropped. Pinned peers are never charged, so strangers who stall in
 /// pairing cannot lock out a paired device's reconnect.
@@ -416,8 +430,8 @@ impl Node {
 
     /// Waits for the next incoming connection and returns its setup as a separate
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
-    /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 1.5 s.
-    /// At most 16 setups are in flight per node and 4 per source IP; the excess is refused
+    /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 4 s.
+    /// At most 16 setups are in flight per node, 6 per /24 and 4 per source IP; the excess is refused
     /// outright, and the slot is released as soon as setup ends. A link whose peer `pinned`
     /// does not accept then holds one of 8 unpaired slots (2 per source IP) until
     /// [`Link::trust`] succeeds or it drops, and is closed with `Err` if none is free; a pinned
@@ -433,7 +447,9 @@ impl Node {
             };
             let slot = self
                 .admission
-                .enter(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)?;
+                .enter_unless(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP, |by_ip| {
+                    subnet_full(by_ip, *from.ip())
+                })?;
             Some((slot, *from.ip()))
         })
         .await?;
@@ -488,6 +504,18 @@ mod tests {
         assert!(adm.enter(b, 3, 2).is_none(), "total cap");
         drop(held);
         assert!(adm.enter(a, 3, 2).is_some(), "slots free on drop");
+    }
+
+    #[test]
+    fn one_subnet_cannot_fill_the_handshake_slots() {
+        let adm = Arc::new(Admission::<Ipv4Addr>::default());
+        let ip = |d| Ipv4Addr::new(10, 0, 0, d);
+        let _held: Vec<_> = (1..=6)
+            .map(|d| adm.enter_unless(ip(d), 16, 4, |m| subnet_full(m, ip(d))).unwrap())
+            .collect();
+        assert!(adm.enter_unless(ip(7), 16, 4, |m| subnet_full(m, ip(7))).is_none());
+        let other = Ipv4Addr::new(10, 0, 1, 1);
+        assert!(adm.enter_unless(other, 16, 4, |m| subnet_full(m, other)).is_some());
     }
 
     #[tokio::test]

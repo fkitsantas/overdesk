@@ -245,3 +245,13 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **21.7 Fake Shift (Windows).** Steps: with NumLock on, hold Shift and press arrow keys on the numpad while driving the Mac. Expected: text is selected on the Mac.
 - [ ] **21.8 Japanese kana key (Linux).** Steps: if you have a JIS keyboard, press the kana key while driving another computer. Expected: it toggles kana there.
 - [ ] **21.9 Long store path (Linux).** Steps: set OVERDESK_HOME to a folder with a very long path, start Overdesk, then start it again. Expected: the window comes forward.
+
+## 22. Review round 14 (added 2026-11-30)
+
+- [ ] **22.1 Resting hand while driven.** Steps: let the other computer drive this one; rest a hand on this computer's mouse or trackpad (tiny jitter) for a few minutes. Expected: control stays with the other computer until you deliberately move this mouse.
+- [ ] **22.2 Long drag.** Steps: on this computer start a slow drag (hold the button for 10+ s) while the other computer pushes its cursor across. Expected: the drag is never interrupted.
+- [ ] **22.3 Someone else grabs while you use the mouse mid-screen.** Steps: use this computer's mouse in the middle of the screen while the other computer pushes across. Expected: this computer keeps control.
+- [ ] **22.4 Pairing after strangers.** Steps: decline several pairing codes from a stranger, then click Pair a device and pair your own computer. Expected: it pairs at once.
+- [ ] **22.5 Reconnect after Wi-Fi loss and sleep.** Steps: sleep one computer for a minute, or drop Wi-Fi; wake it. Expected: they reconnect within seconds, even on weak Wi-Fi.
+- [ ] **22.6 Permissions on a new Mac.** Steps: first launch, grant both permissions. Expected: Overdesk starts by itself, or asks to be reopened if macOS needs it; never the "couldn't set up" screen.
+- [ ] **22.7 Sign-in code in another browser (website).** Steps: request a sign-in code in one browser and type it in another. Expected: "That code was requested in a different browser. Request a new code here."

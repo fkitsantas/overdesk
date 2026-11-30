@@ -24,7 +24,9 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use super::display::desktop_bounds;
 use super::{Captured, INJECTED_TAG, MacError, permissions};
 use crate::input::{EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, to_local};
-use crate::mac::events::{DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, modifier_change, phase_from_cg};
+use crate::mac::events::{
+    DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, forget_generic_downs, modifier_change, phase_from_cg,
+};
 use crate::mac::keymap::vk_to_code;
 
 /// The callback's real signature: the event is a raw pointer, since it may be null for tap-disabled types.
@@ -75,18 +77,13 @@ unsafe extern "C" {
 const SECURE_CHECK_EVERY: Duration = Duration::from_millis(250);
 
 /// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] wakes it sooner.
-const IDLE_TICK: Duration = Duration::from_secs(2);
-
-/// Whether the swallow flag has to be cleared: input is (or is about to be) swallowed while
-/// Secure Event Input hides the keys from the tap, so they would land in the local field.
-fn secure_input_blocks(swallowing: bool, secure: bool) -> bool {
-    swallowing && secure
-}
+const IDLE_TICK: Duration = Duration::from_secs(30);
 
 /// Ends a swallow that Secure Event Input makes unsafe: clears `swallow`, warns, and sends
 /// [`Captured::Escape`] so the engine takes input back. Returns whether it did.
 fn end_swallow_if_secure(tx: &Sink, swallow: &AtomicBool, secure: bool) -> bool {
-    if !secure_input_blocks(swallow.load(Ordering::Relaxed), secure) {
+    // Swallowing while Secure Event Input hides the keys from the tap would land them in the local field.
+    if !(secure && swallow.load(Ordering::Relaxed)) {
         return false;
     }
     swallow.store(false, Ordering::Relaxed);
@@ -443,6 +440,7 @@ fn recover_after_disable(ctx: &TapCtx) {
     *ctx.chord.borrow_mut() = EscapeChord::default();
     *ctx.local.borrow_mut() = LocalDowns::default();
     ctx.dock.borrow_mut().reset();
+    forget_generic_downs();
     if ctx.swallow.swap(false, Ordering::Relaxed) {
         let _ = ctx.tx.send(Captured::Escape);
     }
@@ -646,6 +644,8 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
                 None => None,
             }
         }
+        // The open engine only uses scroll and gestures while driving, so Local mode skips the work.
+        CGEventType::ScrollWheel if !ctx.swallow.load(Ordering::Relaxed) => None,
         CGEventType::ScrollWheel => {
             let phase = phase_from_cg(
                 field(ev, CGEventField::ScrollWheelEventScrollPhase),
@@ -674,6 +674,7 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
             None
         }
         // A Dock swipe shares type 30 with magnify; AppKit would decode it as a zero magnify.
+        CGEventType(18 | 29 | 30 | 31 | 32) if !ctx.swallow.load(Ordering::Relaxed) => None,
         CGEventType(30) if is_dock_swipe(ty, ev) => {
             let progress = CGEvent::double_value_field(Some(ev), DOCK_PROGRESS);
             let sample = DockSample {
@@ -760,9 +761,6 @@ mod tests {
 
     #[test]
     fn secure_input_ends_a_swallow_with_a_warning_and_an_escape() {
-        assert!(secure_input_blocks(true, true));
-        assert!(!secure_input_blocks(true, false));
-        assert!(!secure_input_blocks(false, true));
         let (ctx, rx) = ctx(true);
         assert!(!end_swallow_if_secure(&ctx.tx, &ctx.swallow, false));
         assert!(ctx.swallow.load(Ordering::Relaxed));

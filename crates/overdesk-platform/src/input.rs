@@ -2,7 +2,7 @@
 //! Platform-neutral captured input, shared by every OS adapter and the engine.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -135,16 +135,35 @@ const MAX_MARGIN: i32 = 128;
 /// decided by where the move ended, so a flick from the middle that crosses an edge in one event
 /// still counts: its point is on the edge or beyond it. A seam between two monitors counts as an
 /// edge, which is more than needed and always safe. No monitors: everything matters.
-pub(crate) fn move_matters(monitors: &[Rect], margin: i32, x: i32, y: i32) -> bool {
-    let margin = i64::from(margin.max(0));
-    let (x, y) = (i64::from(x), i64::from(y));
-    !monitors.iter().any(|m| {
-        x - i64::from(m.x) >= margin
-            && m.right() - 1 - x >= margin
-            && y - i64::from(m.y) >= margin
-            && m.bottom() - 1 - y >= margin
-    })
+#[cfg(test)]
+fn move_matters(monitors: &[Rect], margin: i32, x: i32, y: i32) -> bool {
+    edge_slack(monitors, margin, x, y) < 0
 }
+
+/// How many pixels deeper than `margin` the point `(x, y)` sits inside its best-fitting monitor
+/// (negative when it is within the margin of every edge, or no monitor holds it).
+fn edge_slack(monitors: &[Rect], margin: i32, x: i32, y: i32) -> i64 {
+    let (x, y) = (i64::from(x), i64::from(y));
+    monitors
+        .iter()
+        .map(|m| {
+            (x - i64::from(m.x))
+                .min(m.right() - 1 - x)
+                .min(y - i64::from(m.y))
+                .min(m.bottom() - 1 - y)
+        })
+        .max()
+        .map_or(-1, |depth| depth - i64::from(margin.max(0)))
+}
+
+/// Milliseconds since the first call, plus one so that 0 can mean "never".
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// How often one mid-screen move is still forwarded, so the engine sees local mouse use.
+const MID_SCREEN_EVERY_MS: u64 = 250;
 
 /// Lets a capture backend skip plain moves the engine cannot use, which are almost all of them
 /// while the cursor stays on this device: the daemon publishes the monitors while the engine is
@@ -161,6 +180,11 @@ pub struct MoveFilter {
     monitors: RwLock<Vec<Rect>>,
     /// The largest per-event delta seen since the set was published, which sizes the margin.
     seen: AtomicI32,
+    /// Pixels the cursor may still travel from its last known mid-screen spot before it could be
+    /// within the margin of an edge; lets [`MoveFilter::skips`] drop moves without a cursor query.
+    slack: AtomicI64,
+    /// When (see [`now_ms`]) a mid-screen move was last forwarded; 0 for never.
+    passed: AtomicU64,
 }
 
 impl MoveFilter {
@@ -170,19 +194,60 @@ impl MoveFilter {
         held.clear();
         held.extend_from_slice(monitors.unwrap_or_default());
         self.seen.store(0, Ordering::Relaxed);
+        self.slack.store(0, Ordering::Relaxed);
         self.active
             .store(monitors.is_some_and(|m| !m.is_empty()), Ordering::Release);
     }
 
+    /// Whether the move by `(dx, dy)` can be dropped without even asking where the cursor is: it
+    /// started mid-screen, is too short to reach the margin, and a mid-screen move went through
+    /// lately. Cheap (atomics only); false means "query the cursor and call [`MoveFilter::wants`]".
+    pub fn skips(&self, dx: i32, dy: i32, swallowing: bool) -> bool {
+        self.skips_at(dx, dy, swallowing, now_ms())
+    }
+
+    /// [`MoveFilter::skips`] at time `now`.
+    fn skips_at(&self, dx: i32, dy: i32, swallowing: bool, now: u64) -> bool {
+        if swallowing || !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = dx.unsigned_abs().max(dy.unsigned_abs()).min(MAX_MARGIN as u32) as i32;
+        self.seen.fetch_max(step, Ordering::Relaxed);
+        let left = self.slack.load(Ordering::Relaxed) - i64::from(step);
+        let lately = now.saturating_sub(self.passed.load(Ordering::Relaxed)) < MID_SCREEN_EVERY_MS;
+        // Still `step` deeper than needed, so a bigger margin from this step cannot matter either.
+        let skip = lately && left >= i64::from(step);
+        if skip {
+            self.slack.store(left, Ordering::Relaxed);
+        }
+        skip
+    }
+
     /// Whether the move by `(dx, dy)` to `(x, y)` must be forwarded. Always while `swallowing`.
+    /// Mid-screen moves are dropped except one per `MID_SCREEN_EVERY_MS`.
     pub fn wants(&self, dx: i32, dy: i32, x: i32, y: i32, swallowing: bool) -> bool {
+        self.wants_at(dx, dy, x, y, swallowing, now_ms())
+    }
+
+    /// [`MoveFilter::wants`] at time `now`.
+    fn wants_at(&self, dx: i32, dy: i32, x: i32, y: i32, swallowing: bool, now: u64) -> bool {
         if swallowing || !self.active.load(Ordering::Acquire) {
             return true;
         }
         let step = dx.unsigned_abs().max(dy.unsigned_abs()).min(MAX_MARGIN as u32) as i32;
         let margin = self.seen.fetch_max(step, Ordering::Relaxed).max(step).max(MIN_MARGIN);
         let monitors = self.monitors.read().unwrap_or_else(PoisonError::into_inner);
-        move_matters(&monitors, margin, x, y)
+        let slack = edge_slack(&monitors, margin, x, y);
+        self.slack.store(slack.max(0), Ordering::Relaxed);
+        if slack < 0 {
+            return true;
+        }
+        let last = self.passed.load(Ordering::Relaxed);
+        let due = last == 0 || now.saturating_sub(last) >= MID_SCREEN_EVERY_MS;
+        if due {
+            self.passed.store(now, Ordering::Relaxed);
+        }
+        due
     }
 }
 
@@ -329,6 +394,11 @@ impl Sink {
     pub fn with_move_filter(mut self, moves: Arc<MoveFilter>) -> Self {
         self.moves = moves;
         self
+    }
+
+    /// Whether a move can be dropped before the cursor is even read; see [`MoveFilter::skips`].
+    pub fn skips_move(&self, dx: i32, dy: i32, swallowing: bool) -> bool {
+        self.moves.skips(dx, dy, swallowing)
     }
 
     /// Whether a move must be sent; see [`MoveFilter::wants`]. Without a filter, always.
@@ -1070,32 +1140,76 @@ mod tests {
         assert!(move_matters(&m, 8, 500, 1000), "inside the hole itself");
     }
 
+    /// A filter's `wants_at` at time 1 (the first mid-screen move of a test is due).
+    fn at(f: &MoveFilter, dx: i32, x: i32, y: i32, swallowing: bool, t: u64) -> bool {
+        f.wants_at(dx, 0, x, y, swallowing, t)
+    }
+
     #[test]
     fn the_filter_forwards_everything_until_a_set_is_published_and_while_swallowing() {
         let f = MoveFilter::default();
-        assert!(f.wants(1, 0, 500, 400, false), "nothing published");
+        assert!(at(&f, 1, 500, 400, false, 1), "nothing published");
         f.set(Some(&[rect(0, 0, 1000, 800)]));
-        assert!(!f.wants(1, 0, 500, 400, false));
-        assert!(f.wants(1, 0, 500, 400, true), "swallowing forwards all");
-        assert!(f.wants(1, 0, 3, 400, false));
+        assert!(at(&f, 1, 500, 400, false, 1), "the first mid-screen move is due");
+        assert!(!at(&f, 1, 500, 400, false, 2));
+        assert!(at(&f, 1, 500, 400, true, 2), "swallowing forwards all");
+        assert!(at(&f, 1, 3, 400, false, 2));
         f.set(None);
-        assert!(f.wants(1, 0, 500, 400, false), "withdrawn");
+        assert!(at(&f, 1, 500, 400, false, 2), "withdrawn");
         f.set(Some(&[]));
-        assert!(f.wants(1, 0, 500, 400, false), "an empty set is no set");
+        assert!(at(&f, 1, 500, 400, false, 2), "an empty set is no set");
+    }
+
+    #[test]
+    fn one_mid_screen_move_per_interval_is_let_through() {
+        let f = MoveFilter::default();
+        f.set(Some(&[rect(0, 0, 1000, 800)]));
+        assert!(at(&f, 1, 500, 400, false, 10));
+        assert!(!at(&f, 1, 500, 400, false, 10 + MID_SCREEN_EVERY_MS - 1));
+        assert!(at(&f, 1, 500, 400, false, 10 + MID_SCREEN_EVERY_MS));
+    }
+
+    #[test]
+    fn short_moves_are_skipped_without_a_cursor_query_only_while_safe() {
+        let f = MoveFilter::default();
+        assert!(!f.skips_at(1, 0, false, 5), "no set: query");
+        f.set(Some(&[rect(0, 0, 1000, 800)]));
+        assert!(!f.skips_at(1, 0, false, 5), "nothing known yet: query");
+        assert!(at(&f, 1, 500, 400, false, 5), "known mid-screen, forwarded once");
+        assert!(
+            f.skips_at(1, 0, false, 6),
+            "deep inside and a mid-screen move was lately"
+        );
+        assert!(!f.skips_at(1, 0, true, 6), "swallowing: query");
+        assert!(
+            !f.skips_at(1, 0, false, 5 + MID_SCREEN_EVERY_MS),
+            "another is due: query"
+        );
+        // Walk toward the left edge with 1 px steps: it must ask again before the margin.
+        let f = MoveFilter::default();
+        f.set(Some(&[rect(0, 0, 1000, 800)]));
+        assert!(at(&f, 1, 30, 400, false, 5));
+        let skipped = (0..40).take_while(|_| f.skips_at(1, 0, false, 6)).count();
+        assert!(
+            skipped < 22,
+            "30 px in, margin 8: at most 22 px of travel unseen, got {skipped}"
+        );
+        assert!(skipped > 0);
     }
 
     #[test]
     fn the_margin_grows_with_the_largest_step_seen_and_is_capped() {
         let f = MoveFilter::default();
         f.set(Some(&[rect(0, 0, 1000, 800)]));
-        assert!(!f.wants(1, 0, 20, 400, false), "20 px in, margin 8");
-        assert!(!f.wants(30, 0, 500, 400, false));
-        assert!(f.wants(1, 0, 20, 400, false), "a 30 px step was seen: margin 30");
-        f.wants(100_000, 0, 500, 400, false);
-        assert!(f.wants(1, 0, 127, 400, false), "capped at 128, not 100000");
-        assert!(!f.wants(1, 0, 129, 400, false));
+        assert!(at(&f, 1, 20, 400, false, 1), "the first mid-screen move is due");
+        assert!(!at(&f, 1, 20, 400, false, 2), "20 px in, margin 8");
+        assert!(!at(&f, 30, 500, 400, false, 3));
+        assert!(at(&f, 1, 20, 400, false, 3), "a 30 px step was seen: margin 30");
+        at(&f, 100_000, 500, 400, false, 3);
+        assert!(at(&f, 1, 127, 400, false, 3), "capped at 128, not 100000");
+        assert!(!at(&f, 1, 129, 400, false, 4));
         f.set(Some(&[rect(0, 0, 1000, 800)]));
-        assert!(!f.wants(1, 0, 20, 400, false), "republishing forgets the steps");
+        assert!(!at(&f, 1, 20, 400, false, 5), "republishing forgets the steps");
     }
 
     #[test]

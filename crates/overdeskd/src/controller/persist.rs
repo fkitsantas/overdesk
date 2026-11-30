@@ -51,6 +51,9 @@ pub(super) fn load_side(dir: &std::path::Path, peer: &PeerId) -> Side {
 /// Rewrites the sides file without `peer`'s line, and with `side` for it if given, via a temp file
 /// and rename, so a crash never leaves it half-written. A file that would not change is not written.
 fn rewrite_side(dir: &std::path::Path, peer: &PeerId, side: Option<Side>) -> Result<(), NetError> {
+    // One rewrite at a time: a Forget racing a session's start must not undo the other's line.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = peer.to_hex();
     let path = dir.join(SIDES_FILE);
     // Only a missing file is empty: rewriting after any other read error would erase the other peers' sides.

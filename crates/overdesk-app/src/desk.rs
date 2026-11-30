@@ -68,7 +68,7 @@ impl Program<Message> for DeskMap<'_> {
         let dark = is_dark(theme);
         let on_me = !matches!(self.mode, Mode::Driving);
         // The screens and ribbon change only with the Desk, the cursor, the theme or the size: neither
-        // they nor their layout are redone 30 times a second for the light that flows along them.
+        // they nor their layout are redone on every animation frame for the light that flows along them.
         let mut memo = state.key.borrow_mut();
         let size = bounds.size();
         if !memo

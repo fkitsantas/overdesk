@@ -7,26 +7,55 @@ use overdesk_net::store::Store;
 use overdesk_net::transport::{Identity, NetError};
 use overdesk_proto::{Os, log};
 
+/// There is no folder to keep pairings in: neither `OVERDESK_HOME` nor the user's home is set. Its
+/// text is a sentence for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoHome;
+
+impl std::fmt::Display for NoHome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Overdesk can't find your home folder to keep its settings in. Set OVERDESK_HOME to a folder and start it again.")
+    }
+}
+
 /// Where the identity and pinned peers live: `OVERDESK_HOME`, or the per-OS default under `APPDATA`
 /// on Windows and `HOME` elsewhere (one variable per OS, so a shell and Explorer find the same
-/// folder). The one definition, shared by the app and the command-line daemon so both find the same
-/// pairings.
+/// folder). On Windows an older `Overdesk` folder under `HOME` or `USERPROFILE` is kept in use
+/// while the new one does not exist, so earlier pairings survive. The one definition, shared by
+/// the app and the command-line daemon so both find the same pairings.
 ///
-/// # Panics
+/// # Errors
 ///
-/// If neither `OVERDESK_HOME` nor the user's home folder is set: pairings are never put in a shared
-/// folder such as the temp one, so the program cannot run without a place of its own.
-pub fn store_dir() -> PathBuf {
+/// [`NoHome`] if neither `OVERDESK_HOME` nor the user's home folder is set: pairings are never put
+/// in a shared folder such as the temp one.
+pub fn try_store_dir() -> Result<PathBuf, NoHome> {
+    let old = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     store_dir_from(
         std::env::var_os("OVERDESK_HOME"),
         std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" }),
+        old,
     )
-    .expect("Overdesk needs a home folder: set HOME (APPDATA on Windows) or OVERDESK_HOME")
+    .ok_or(NoHome)
 }
 
-/// [`store_dir`] with the environment passed in; `None` without either variable. Never the temp
-/// or working folder, so pairings are not scattered around the disk or left readable by others.
-fn store_dir_from(overridden: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// [`try_store_dir`] for callers that cannot go on without it.
+///
+/// # Panics
+///
+/// With the [`NoHome`] sentence if there is no folder; programs call [`try_store_dir`] first and
+/// show that sentence instead.
+pub fn store_dir() -> PathBuf {
+    try_store_dir().unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`try_store_dir`] with the environment passed in (`old_home` is where Windows once kept it);
+/// `None` without either variable. Never the temp or working folder, so pairings are not
+/// scattered around the disk or left readable by others.
+fn store_dir_from(
+    overridden: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    old_home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
     if let Some(dir) = overridden.filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }
@@ -34,10 +63,21 @@ fn store_dir_from(overridden: Option<std::ffi::OsString>, home: Option<std::ffi:
     Some(if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Overdesk")
     } else if cfg!(windows) {
-        home.join("Overdesk")
+        let old = old_home
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("Overdesk"));
+        prefer_existing_old(home.join("Overdesk"), old)
     } else {
         home.join(".overdesk")
     })
+}
+
+/// `new`, unless it does not exist yet and the `old` folder does: the user's pairings are there.
+fn prefer_existing_old(new: PathBuf, old: Option<PathBuf>) -> PathBuf {
+    match old {
+        Some(old) if !new.exists() && old.is_dir() => old,
+        _ => new,
+    }
 }
 
 /// [`Store::identity`], then logs what the key store worked around on the way. The one place
@@ -96,10 +136,26 @@ mod tests {
 
     #[test]
     fn store_dir_prefers_the_override_and_never_falls_back_to_a_shared_folder() {
-        let dir = |o: Option<&str>, h: Option<&str>| store_dir_from(o.map(Into::into), h.map(Into::into));
+        let dir = |o: Option<&str>, h: Option<&str>| store_dir_from(o.map(Into::into), h.map(Into::into), None);
         assert_eq!(dir(Some("/x"), Some("/home/a")), Some(PathBuf::from("/x")));
         assert!(dir(None, Some("/home/a")).unwrap().starts_with("/home/a"));
         assert_eq!(dir(None, None), None);
         assert_eq!(dir(Some(""), Some("")), None, "empty variables count as unset");
+    }
+
+    #[test]
+    fn an_older_windows_store_is_kept_until_the_new_one_exists() {
+        let root = std::env::temp_dir().join(format!("overdesk-env-{}", std::process::id()));
+        let (new, old) = (root.join("new"), root.join("old"));
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(prefer_existing_old(new.clone(), Some(old.clone())), old);
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(
+            prefer_existing_old(new.clone(), Some(old)),
+            new,
+            "the new one wins once it exists"
+        );
+        assert_eq!(prefer_existing_old(new.clone(), None), new);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

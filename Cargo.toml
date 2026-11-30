@@ -63,3 +63,7 @@ opt-level = 3
 
 [profile.release.package.serde]
 opt-level = 3
+
+# serde's visitor code (the control-frame decode) lives here: 16 -> 6.5 ns per frame at full speed.
+[profile.release.package.serde_core]
+opt-level = 3

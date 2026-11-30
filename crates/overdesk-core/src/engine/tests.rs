@@ -481,49 +481,69 @@ fn local_mouse_movement_blocks_a_refocus_inside_the_cooldown() {
 }
 
 #[test]
-fn a_peer_that_keeps_retaking_focus_meets_a_longer_cooldown() {
+fn a_peer_that_keeps_regrabbing_inside_the_cooldown_meets_a_longer_one_up_to_the_cap() {
     let mut e = engine(PC);
+    e.handle(mv(9, 0, 5, 5), 0); // local activity
+    e.handle(focus(PC, 0, 450, 1), REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven);
     let mut now = 10_000;
-    let mut seq = 0;
-    // Each round: the user takes focus back by motion, then the peer re-takes it after a pause.
-    let mut waits = Vec::new();
-    for _ in 0..8 {
-        seq += 1;
-        // Find the shortest pause after which the peer succeeds.
-        let mut pause = 0;
-        loop {
-            e.handle(mv(9, 0, 5, 5), now);
-            if e.mode() == Mode::Driven {
-                unreachable!("takeover by motion must leave Driven");
-            }
-            let out = e.handle(focus(PC, 0, 450, seq), now + pause);
-            if e.mode() == Mode::Driven {
-                let _ = out;
-                break;
-            }
-            pause += 250;
-        }
-        waits.push(pause);
-        now += pause + 1000;
+    e.handle(mv(9, 0, 5, 5), now); // the user takes control back
+    assert_eq!(e.mode(), Mode::Local);
+    let mut last = 0;
+    for seq in 2..12 {
+        now += 100;
+        e.handle(focus(PC, 0, 450, seq), now);
+        assert_eq!(e.mode(), Mode::Local, "refused inside the cooldown");
+        last = e.refocus_cooldown_ms;
     }
-    assert_eq!(waits[0], REFOCUS_COOLDOWN_MS);
-    assert!(waits.windows(2).all(|w| w[1] >= w[0]), "{waits:?}");
-    assert!(waits[3] >= 4 * REFOCUS_COOLDOWN_MS, "{waits:?}");
-    assert!(*waits.last().unwrap() <= REFOCUS_COOLDOWN_MAX_MS, "{waits:?}");
+    assert_eq!(last, REFOCUS_COOLDOWN_MAX_MS);
+    // Still refused just before the cap passes, taken after it.
+    e.handle(focus(PC, 0, 450, 20), 10_000 + REFOCUS_COOLDOWN_MAX_MS - 1);
+    assert_eq!(e.mode(), Mode::Local);
+    e.handle(focus(PC, 0, 450, 21), 10_000 + REFOCUS_COOLDOWN_MAX_MS);
+    assert_eq!(e.mode(), Mode::Driven);
+    assert_eq!(e.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS, "an accepted grab resets it");
 }
 
 #[test]
-fn the_cooldown_resets_after_a_calm_minute() {
+fn alternating_crossings_with_local_activity_never_lengthen_the_cooldown() {
     let mut e = engine(PC);
-    for i in 0..4u32 {
-        e.handle(mv(9, 0, 5, 5), 10_000 + u64::from(i) * 100_000);
-        e.handle(focus(PC, 0, 450, i), 10_000 + u64::from(i) * 100_000 + 40_000);
+    let mut now = 10_000;
+    for seq in 0..20 {
+        e.handle(mv(9, 0, 5, 5), now); // local activity (or a takeover once driven)
+        now += REFOCUS_COOLDOWN_MS;
+        e.handle(focus(PC, 0, 450, seq), now);
         assert_eq!(e.mode(), Mode::Driven);
+        assert_eq!(e.refocus_cooldown_ms, REFOCUS_COOLDOWN_MS);
+        now += TAKEOVER_HOLD_MS + 1;
     }
-    e.handle(mv(9, 0, 5, 5), 500_000);
-    assert_eq!(e.mode(), Mode::Local);
-    e.handle(focus(PC, 0, 450, 9), 500_000 + REFOCUS_COOLDOWN_MS);
-    assert_eq!(e.mode(), Mode::Driven, "calm resets to the base cooldown");
+}
+
+#[test]
+fn sparse_sensor_noise_never_takes_over_but_a_small_push_does() {
+    let mut e = driven(0);
+    for i in 1..600u64 {
+        e.handle(mv(1, 0, 5, 5), i * 400); // one pixel every 400 ms for four minutes
+    }
+    assert_eq!(e.mode(), Mode::Driven);
+    e.handle(mv(1, 1, 5, 5), 300_000);
+    e.handle(mv(1, 0, 5, 5), 300_100);
+    assert_eq!(e.mode(), Mode::Local, "3 px within a window is deliberate");
+}
+
+#[test]
+fn a_lost_button_release_stops_blocking_a_refocus() {
+    let mut e = engine(PC);
+    e.handle(btn(Button::Left, true), 1000); // the release never arrives
+    e.handle(focus(PC, 0, 450, 1), 1000 + BUTTON_STALE_MS - 1);
+    assert_eq!(e.mode(), Mode::Local, "a fresh hold still blocks");
+    e.handle(focus(PC, 0, 450, 2), 1000 + BUTTON_STALE_MS);
+    assert_eq!(e.mode(), Mode::Driven);
+    let mut e = engine(PC);
+    e.handle(btn(Button::Left, true), 1000);
+    e.handle(Event::Escape, 1001);
+    e.handle(focus(PC, 0, 450, 1), 1000 + REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven, "escape forgets held buttons");
 }
 
 #[test]
@@ -860,26 +880,6 @@ fn an_accepted_focus_while_driving_injects_only_the_entry_point() {
 }
 
 #[test]
-fn a_stale_escalated_cooldown_is_forgotten_after_a_calm_minute() {
-    let mut e = engine(PC);
-    let mut now = 10_000;
-    for seq in 0..6 {
-        e.handle(mv(9, 0, 5, 5), now);
-        now += 20_000;
-        e.handle(focus(PC, 0, 450, seq), now);
-        now += 5000;
-        assert_eq!(e.mode(), Mode::Driven, "round {seq}");
-    }
-    assert!(e.refocus_cooldown_ms > REFOCUS_COOLDOWN_MS);
-    // Taken back for good, then quiet for longer than the calm period.
-    e.handle(mv(9, 0, 5, 5), now);
-    now += REFOCUS_CALM_MS + 1;
-    e.handle(mv(9, 0, 5, 5), now);
-    e.handle(focus(PC, 0, 450, 99), now + REFOCUS_COOLDOWN_MS);
-    assert_eq!(e.mode(), Mode::Driven);
-}
-
-#[test]
 fn the_users_own_crossings_back_and_forth_never_grow_the_cooldown() {
     let mut e = engine(PC);
     for i in 0..12u32 {
@@ -894,12 +894,24 @@ fn the_users_own_crossings_back_and_forth_never_grow_the_cooldown() {
 }
 
 #[test]
-fn a_held_local_button_refuses_a_refocus_however_old_it_is() {
+fn a_held_local_button_refuses_a_refocus_until_its_hold_is_stale() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 0);
-    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), 60_000)).is_some());
+    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), BUTTON_STALE_MS - 1)).is_some());
     assert_eq!(e.mode(), Mode::Local);
-    e.handle(btn(Button::Left, false), 60_001);
+    e.handle(btn(Button::Left, false), BUTTON_STALE_MS);
     e.handle(focus(PC, 0, 450, 2), 70_000);
     assert_eq!(e.mode(), Mode::Driven);
+}
+
+#[test]
+fn a_long_drag_with_motion_refuses_a_refocus_throughout() {
+    let mut e = engine(PC);
+    e.handle(btn(Button::Left, true), 0);
+    for i in 1..=100u32 {
+        let now = u64::from(i) * 100;
+        e.handle(mv(1, 0, 100, 100), now);
+        e.handle(focus(PC, 0, 450, i), now);
+        assert_eq!(e.mode(), Mode::Local, "at {now} ms");
+    }
 }

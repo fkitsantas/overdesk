@@ -25,7 +25,7 @@ use overdesk_proto::{Os, log};
 use overdeskd::controller::trust::{Direction, PairingWindow, PinBook, Unpaired, pair_with_user};
 use overdeskd::controller::{Phase, session_me};
 use overdeskd::{
-    Clipboard, Platform, Side, escape_chord, establish, load_identity, redact_action, run, store_dir, this_os,
+    Clipboard, Platform, Side, escape_chord, establish, load_identity, redact_action, run, this_os, try_store_dir,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::Instant;
@@ -207,7 +207,7 @@ async fn session<P: Platform + Sync>(mut link: Link, direction: Direction, setup
 
 /// Opens the store, binds a node, then dials once or accepts sessions until stopped.
 async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Result<(), String> {
-    let dir = store_dir();
+    let dir = try_store_dir().map_err(|e| e.to_string())?;
     let store = Store::open(&dir).map_err(|e| e.to_string())?;
     let id = load_identity(&store).map_err(|e| e.to_string())?;
     let book = PinBook::new(dir, Arc::new(store));
@@ -286,7 +286,13 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
 /// Parses arguments, arms the optional exit timer, and serves on the chosen platform.
 #[tokio::main]
 async fn main() -> ExitCode {
-    log::init(&store_dir());
+    match try_store_dir() {
+        Ok(dir) => log::init(&dir),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let args = match parse() {
         Ok(a) => a,
         Err(e) => {

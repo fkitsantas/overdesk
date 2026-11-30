@@ -83,7 +83,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
         let mut f = opts.open(&tmp).map_err(io)?;
         std::io::Write::write_all(&mut f, bytes).map_err(io)?;
         f.sync_all().map_err(io)?;
-        std::fs::rename(&tmp, path).map_err(io)
+        rename_retrying(&tmp, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -98,6 +98,21 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
         }
     }
     Ok(())
+}
+
+/// Renames `from` over `to`, trying again a few times: on Windows a virus scanner or indexer
+/// holding either file fails the rename for a moment. Blocks, like the rest of the write.
+fn rename_retrying(from: &Path, to: &Path) -> Result<(), NetError> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(_) if tries < 3 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done.map_err(io),
+        }
+    }
 }
 
 /// Accepts only names that are safe as a file name and a key store attribute.
@@ -138,8 +153,8 @@ impl Store {
     /// Secret Service attribute do not change with how the caller spelled the path
     /// (relative, symlinked, trailing slash).
     ///
-    /// On Unix the directory mode is reset to 0700 every time, so loosened permissions
-    /// are tightened again.
+    /// On Unix a directory this call creates is made 0700; an existing one is never changed
+    /// (it may be the user's home) and only warned about in the log if group or others can enter it.
     ///
     /// # Errors
     ///
@@ -147,13 +162,20 @@ impl Store {
     /// set.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, NetError> {
         let given = dir.into();
+        let existed = given.is_dir();
         std::fs::create_dir_all(&given).map_err(io)?;
         let dir = std::fs::canonicalize(&given).map_err(io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+            if !existed {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+            } else if std::fs::metadata(&dir).map_err(io)?.permissions().mode() & 0o077 != 0 {
+                overdesk_proto::log::warn(format!("the store folder {} is open to other users", dir.display()));
+            }
         }
+        #[cfg(not(unix))]
+        let _ = existed;
         Ok(Self {
             dir,
             given,
@@ -487,6 +509,26 @@ mod tests {
         let first = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
         let again = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
         assert_eq!(first, again);
+        cleanup(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_folder_keeps_its_mode_and_a_new_one_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Store::open(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&dir),
+            0o755,
+            "a folder that was already there is not the store's to chmod"
+        );
+        let fresh = dir.join("fresh");
+        Store::open(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
         cleanup(dir);
     }
 

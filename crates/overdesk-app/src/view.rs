@@ -41,7 +41,7 @@ impl App {
             Screen::Permissions {
                 input_monitoring,
                 accessibility,
-            } => permissions_view(*input_monitoring, *accessibility),
+            } => permissions_view(*input_monitoring, *accessibility, self.late_start),
             Screen::Starting => text("Starting…").style(muted).into(),
             Screen::Failed(e) => column![
                 title("Overdesk couldn't start"),
@@ -644,7 +644,7 @@ fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
 }
 
 /// The macOS permissions screen: one row per permission, then a button to reopen.
-fn permissions_view<'a>(input_monitoring: bool, accessibility: bool) -> Element<'a, Message> {
+fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: bool) -> Element<'a, Message> {
     let item = |granted: bool, name: &'a str, why: &'a str, which: Permission| {
         let state: Element<'a, Message> = if granted {
             text("Granted").color(style::TEAL).into()
@@ -686,7 +686,12 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool) -> Element<
         ),
         Space::new().height(8),
         row![
-            text("After granting both, reopen Overdesk.").style(muted),
+            text(if reopen {
+                "Reopen Overdesk to finish."
+            } else {
+                "Overdesk starts by itself once both are granted. If it doesn't, reopen it."
+            })
+            .style(muted),
             Space::new().width(Fill),
             big("Reopen Overdesk").style(style::primary).on_press(Message::Relaunch),
         ]

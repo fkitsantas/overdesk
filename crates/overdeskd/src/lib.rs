@@ -20,7 +20,7 @@ pub mod testing;
 
 pub use clipboard::{ClipboardSync, clipboard_moved, read_checked};
 pub use controller::Side;
-pub use env::{escape_chord, load_identity, store_dir, this_os};
+pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
 pub use overdesk_core::engine::Mode;
 pub use overdesk_net::discovery::vpn_active;
 pub use overdesk_net::session::Me;

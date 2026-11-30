@@ -545,6 +545,10 @@ impl Thread {
         if dx == 0 && dy == 0 {
             return true;
         }
+        // Mid-screen and short: no need to ask the server where the pointer is.
+        if self.tx.skips_move(dx, dy, self.frozen.is_some()) {
+            return true;
+        }
         let (x, y) = match self.frozen {
             Some((x, y)) => {
                 let _ = self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, x, y);
@@ -567,7 +571,8 @@ impl Thread {
             return self.send(Captured::Button { button, pressed });
         }
         match wheel_from_x(n) {
-            Some((dx, dy)) if pressed => self.send(Captured::Scroll {
+            // The open engine only uses scrolling while driving (swallowing).
+            Some((dx, dy)) if pressed && self.frozen.is_some() => self.send(Captured::Scroll {
                 dx,
                 dy,
                 unit: ScrollUnit::Notch120,

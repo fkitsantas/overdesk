@@ -322,6 +322,11 @@ pub fn compose(accent: char, next: char) -> String {
 
 /// `text` typed after a dead key `pending` (taken, so it is used once): the first character
 /// composes with the accent, the rest follows.
+///
+/// shortcut: a control character (Enter, Tab, Backspace) after a dead key gives `"´\r"`, which
+/// `key_text_is_valid` rejects, so the plain key goes alone and the accent is lost. Returning the
+/// accent alone would instead replace the key (a `KeyChar::Text` is sent in its place), losing
+/// Enter. Both need a two-part `KeyChar`; upgrade if users report it.
 pub fn compose_pending(pending: &mut Option<char>, text: String) -> String {
     let Some(accent) = pending.take() else { return text };
     let mut chars = text.chars();

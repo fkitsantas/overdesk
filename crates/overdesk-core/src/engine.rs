@@ -21,12 +21,15 @@ pub(crate) const TAKEOVER_HOLD_MS: u64 = 300;
 /// After a local key or button press, or a local takeover, a peer's `Focus` naming this device is
 /// ignored for this long, so a peer cannot re-grab focus right after the user takes it back.
 pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
-/// Ceiling of the refocus cooldown once the peer keeps taking focus.
-pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 30_000;
-/// A peer takeover this soon after the previous one doubles the cooldown; a longer calm resets it.
-pub(crate) const REFOCUS_CALM_MS: u64 = 60_000;
-/// Local motion smaller than this (|dx| + |dy|) while driven is jitter, not a takeover.
+/// Ceiling of the refocus cooldown once the peer keeps re-grabbing focus inside it.
+pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 5000;
+/// Local motion smaller than this (|dx| + |dy|) within [`TAKEOVER_WINDOW_MS`] while driven is
+/// jitter, not a takeover.
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
+/// Local motion is summed over windows this long, so sparse sensor noise never adds up.
+pub(crate) const TAKEOVER_WINDOW_MS: u64 = 500;
+/// A held local button with no button event for this long is taken as a lost release.
+pub(crate) const BUTTON_STALE_MS: u64 = 5000;
 
 /// Input the daemon feeds into [`Engine::handle_into`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +181,8 @@ pub struct Engine {
     sent_buttons: Vec<Button>,
     /// Buttons held on this device's own hardware.
     local_buttons: Vec<Button>,
+    /// `now_ms` of the last local button event; a hold older than [`BUTTON_STALE_MS`] is a lost release.
+    last_button_ms: u64,
     /// Sequence number of the next outgoing motion datagram; wraps freely.
     seq: u32,
     /// Filters incoming motion datagrams from the driving peer to the current focus period.
@@ -188,16 +193,15 @@ pub struct Engine {
     /// When the user last pressed a key or button, or took focus back; `None` before any.
     last_local_ms: Option<u64>,
     /// How long after local activity a peer's `Focus` is refused now; starts at
-    /// [`REFOCUS_COOLDOWN_MS`] and doubles each time the peer grabs focus again within
-    /// [`REFOCUS_CALM_MS`] after this device took control back. Stale once the calm period
-    /// has passed: read it through [`Engine::refocus_cooldown`].
+    /// [`REFOCUS_COOLDOWN_MS`], doubles (up to [`REFOCUS_COOLDOWN_MAX_MS`]) each time the peer
+    /// re-grabs inside it after the user took control back, and resets once a grab is accepted.
     refocus_cooldown_ms: u64,
-    /// The last time this device was driven ended by its own user taking control back.
-    retaken: bool,
-    /// `now_ms` of the last time this device accepted the peer's `Focus`; `None` before any.
-    last_grab_ms: Option<u64>,
-    /// Local motion (|dx| + |dy|, summed) since this device was last driven; slow drifts count.
+    /// When this device's user last took control back from the peer, until a grab is accepted.
+    retaken_ms: Option<u64>,
+    /// Local motion (|dx| + |dy|, summed) in the current [`TAKEOVER_WINDOW_MS`] window while driven.
     moved: u64,
+    /// `now_ms` when that window began.
+    move_start_ms: u64,
 }
 
 impl Engine {
@@ -226,14 +230,15 @@ impl Engine {
             sent_keys: BTreeSet::new(),
             sent_buttons: Vec::new(),
             local_buttons: Vec::new(),
+            last_button_ms: 0,
             seq: 0,
             gate: SeqGate::default(),
             mode_since_ms: 0,
             last_local_ms: None,
             refocus_cooldown_ms: REFOCUS_COOLDOWN_MS,
-            retaken: false,
-            last_grab_ms: None,
+            retaken_ms: None,
             moved: 0,
+            move_start_ms: 0,
         })
     }
 
@@ -266,6 +271,15 @@ impl Engine {
         // while driven, which takes over, still holds the drag guard until it is released.
         if let Event::LocalButton { button, pressed } = event {
             Self::toggle(&mut self.local_buttons, button, pressed);
+            self.last_button_ms = now_ms;
+        }
+        // A drag in motion is a live hold, not a lost release.
+        if matches!(event, Event::LocalMove { .. }) && !self.local_buttons.is_empty() {
+            self.last_button_ms = now_ms;
+        }
+        // The failsafe chord is the way out of a stuck state, such as a release the hook lost.
+        if event == Event::Escape {
+            self.local_buttons.clear();
         }
         // Motion in Local mode counts too (driven jitter has its own rules; driving is the user
         // leaving), so a user at the mouse is never grabbed from within the cooldown.
@@ -324,6 +338,7 @@ impl Engine {
         self.mode = Mode::Driven;
         self.mode_since_ms = now_ms;
         self.moved = 0;
+        self.move_start_ms = now_ms;
         self.gate.start_at(seq);
         out.push(self.place(x, y));
     }
@@ -379,38 +394,25 @@ impl Engine {
         }
     }
 
-    /// The refocus cooldown in force at `now_ms`: the base one when the last grab is past the calm period.
-    fn refocus_cooldown(&self, now_ms: u64) -> u64 {
-        match self.last_grab_ms {
-            Some(t) if now_ms.saturating_sub(t) < REFOCUS_CALM_MS => self.refocus_cooldown_ms,
-            _ => REFOCUS_COOLDOWN_MS,
-        }
-    }
-
     /// The peer hands focus to this device: taken (true), unless the user is at the mouse or
     /// pressed something just now (false, and the peer is told).
     fn accept_focus(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) -> bool {
-        let cooldown = self.refocus_cooldown(now_ms);
+        let cooldown = self.refocus_cooldown_ms;
         // Saturating: a clock that steps backwards must not underflow.
-        let cooling =
-            !self.local_buttons.is_empty() || self.last_local_ms.is_some_and(|t| now_ms.saturating_sub(t) < cooldown);
-        if cooling {
+        let since = |t: u64| now_ms.saturating_sub(t);
+        let button_held = !self.local_buttons.is_empty() && since(self.last_button_ms) < BUTTON_STALE_MS;
+        if button_held || self.last_local_ms.is_some_and(|t| since(t) < cooldown) {
+            // A peer that re-grabs inside the cooldown after the user retook control meets a longer one.
+            if self.retaken_ms.is_some_and(|t| since(t) < cooldown) {
+                self.refocus_cooldown_ms = cooldown.saturating_mul(2).min(REFOCUS_COOLDOWN_MAX_MS);
+            }
             // Say so, or the sender stays Driving and swallows its user's input.
             let (x, y) = self.switcher.local();
             self.send_focus(self.me, x, y, out);
             return false;
         }
-        // A peer that keeps grabbing focus back from a user who retook it meets a longer cooldown.
-        let repeat = self
-            .last_grab_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_CALM_MS);
-        self.refocus_cooldown_ms = if self.retaken && repeat {
-            cooldown.saturating_mul(2).min(REFOCUS_COOLDOWN_MAX_MS)
-        } else {
-            cooldown
-        };
-        self.retaken = false;
-        self.last_grab_ms = Some(now_ms);
+        self.refocus_cooldown_ms = REFOCUS_COOLDOWN_MS;
+        self.retaken_ms = None;
         self.enter_driven(x, y, seq, now_ms, out);
         true
     }
@@ -513,8 +515,7 @@ impl Engine {
     fn driving_peer_lost(&mut self, out: &mut Vec<Action>) {
         self.sent_keys.clear();
         self.sent_buttons.clear();
-        out.push(Action::Swallow(false));
-        self.mode = Mode::Local;
+        self.leave_driving(out);
     }
 
     /// Handles `event` in [`Mode::Driven`]: injects the peer's input, and lets local input
@@ -525,7 +526,7 @@ impl Engine {
         // Local input wins: release everything injected and tell the peer focus is here.
         let takeover = |me: &mut Self, x: i32, y: i32, out: &mut Vec<Action>| {
             me.last_local_ms = Some(now_ms);
-            me.retaken = true;
+            me.retaken_ms = Some(now_ms);
             me.switcher.set_mine(x, y);
             me.go_local(out);
             me.send_focus(me.me, x, y, out);
@@ -561,6 +562,9 @@ impl Engine {
             }
             Event::PeerLost => self.go_local(out),
             Event::LocalMove { dx, dy, x, y } => {
+                if now_ms.saturating_sub(self.move_start_ms) >= TAKEOVER_WINDOW_MS {
+                    (self.moved, self.move_start_ms) = (0, now_ms);
+                }
                 self.moved = self
                     .moved
                     .saturating_add(u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs()));

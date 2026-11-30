@@ -77,6 +77,7 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         dir: config.store_dir.clone(),
         closer: Mutex::new(None),
         left: Mutex::new(BTreeSet::new()),
+        good: Mutex::default(),
         retry_after: Mutex::new(BTreeMap::new()),
         forgiven: Mutex::new(BTreeMap::new()),
         network: Notify::new(),
@@ -178,6 +179,17 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         self.active.as_ref().is_some_and(|h| !h.0.is_finished())
     }
 
+    /// Whether the running task is only a first-contact attempt (aimed at nobody known, still
+    /// connecting or pairing), which a paired peer or the user's own Connect may displace: a
+    /// stranger stalling at the code must not keep the one supervisor slot.
+    fn displaceable(&self) -> bool {
+        self.aimed.is_none()
+            && matches!(
+                self.shared.state.borrow().phase,
+                Phase::Connecting { .. } | Phase::Pairing { .. }
+            )
+    }
+
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
     /// session runs, the user disconnected or the phase is not idle.
     fn auto_dial(&mut self, my_id: PeerId) {
@@ -203,12 +215,13 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         };
         if let Some((t, restore)) = picked {
             let side = load_side(&self.shared.dir, &t.id);
+            let address = self.shared.good.relock().get(&t.id).copied().unwrap_or(t.address);
             self.aimed = Some(t.id);
             let auto = Auto { peer: t.id, restore };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,
                 &self.shared,
-                t.address,
+                address,
                 side,
                 Some(t.id),
                 Some(auto),
@@ -228,7 +241,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     async fn command(&mut self, cmd: Command) {
         let shared = &self.shared;
         match cmd {
-            Command::Connect { address, side, expect } if !self.busy() => {
+            Command::Connect { address, side, expect } if !self.busy() || self.displaceable() => {
                 self.suppressed = false;
                 shared.left.relock().clear();
                 self.aimed = expect;
@@ -282,7 +295,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
 
     /// Takes an inbound link that passed setup: starts its session, or turns it away if busy.
     fn claim(&mut self, link: Link) {
-        if self.busy() {
+        if self.busy() && !(self.displaceable() && self.shared.pins().contains(&link.peer_fingerprint())) {
             link.close(CloseReason::Busy);
             return;
         }
@@ -566,6 +579,7 @@ mod tests {
             dir,
             closer: Mutex::new(None),
             left: Mutex::new(BTreeSet::new()),
+            good: Mutex::default(),
             retry_after: Mutex::new(BTreeMap::new()),
             forgiven: Mutex::new(BTreeMap::new()),
             network: Notify::new(),
@@ -695,6 +709,25 @@ mod tests {
         sup.command(Command::AllowPairing(true)).await;
         tokio::task::yield_now().await;
         assert!(first.is_finished(), "the replaced timer is gone");
+    }
+
+    #[tokio::test]
+    async fn only_a_first_contact_attempt_can_be_displaced() {
+        let (mut sup, _rx) = backing_off("displace", Phase::Idle);
+        sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+        let set = |sup: &Supervisor<Silent>, phase| sup.shared.state.send_modify(|s| s.phase = phase);
+        set(
+            &sup,
+            Phase::Connecting {
+                host: "10.0.0.9".into(),
+            },
+        );
+        assert!(sup.displaceable(), "a stranger's attempt");
+        sup.aimed = Some(OTHER);
+        assert!(!sup.displaceable(), "a dial to a paired peer stays");
+        sup.aimed = None;
+        set(&sup, connected_to(OTHER));
+        assert!(!sup.displaceable(), "a live session stays");
     }
 
     #[tokio::test]
