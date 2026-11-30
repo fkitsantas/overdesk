@@ -286,6 +286,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
 /// Parses arguments, arms the optional exit timer, and serves on the chosen platform.
 #[tokio::main]
 async fn main() -> ExitCode {
+    overdesk_net::store::keychain_helper_main(); // first: a Keychain helper child does one call and exits
     match try_store_dir() {
         Ok(dir) => log::init(&dir),
         Err(e) => {

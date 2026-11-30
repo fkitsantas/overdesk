@@ -17,11 +17,11 @@ use crate::transport::NetError;
 use zeroize::Zeroizing;
 
 /// Keychain service name of the device key on macOS.
-#[cfg(any(target_os = "macos", free_unix))]
+#[cfg(any(target_os = "macos", free_unix, test))]
 const SERVICE: &str = "org.overdesk.Overdesk.device-key";
 
 /// Service name of the named secrets (`Store::save_secret`), apart from the device key's.
-#[cfg(any(target_os = "macos", free_unix))]
+#[cfg(any(target_os = "macos", free_unix, test))]
 const SECRETS: &str = "org.overdesk.Overdesk.secret";
 
 /// Deletes the `key.der` of `dir`, which only duplicates the key the OS store holds. A failed
@@ -143,14 +143,175 @@ mod fake {
     }
 }
 
-/// macOS: Keychain generic password.
+/// The frames between the app and its short-lived Keychain helper process (macOS). The first
+/// Keychain call makes the Security framework read the whole login keychain file into memory
+/// and keep it, so the calls run in a child of the same executable whose memory dies with it.
+///
+/// Request (stdin): `op u8, service u16+bytes, account u16+bytes, secret u32+bytes`.
+/// Reply (stdout): `status u8, payload u32+bytes`. Integers are big-endian.
+#[cfg(any(target_os = "macos", test))]
+mod helper {
+    use super::{SECRETS, SERVICE};
+    use std::io::Read;
+    use zeroize::Zeroizing;
+
+    /// Most bytes of a secret or reply payload; a PKCS#8 key is about 140.
+    pub(super) const MAX: usize = 16 * 1024;
+
+    /// The reply status of a success.
+    pub(super) const OK: u8 = 0;
+    /// The reply status of "no such item".
+    pub(super) const NOT_FOUND: u8 = 1;
+    /// The reply status of a failure; the payload is the message.
+    pub(super) const FAILED: u8 = 2;
+
+    /// What the helper does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Op {
+        /// Read the item.
+        Load = 1,
+        /// Create or replace the item.
+        Save = 2,
+        /// Remove the item.
+        Delete = 3,
+    }
+
+    /// One validated request.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Request {
+        /// The operation.
+        pub op: Op,
+        /// The Keychain service: always [`SERVICE`] or [`SECRETS`].
+        pub service: String,
+        /// The Keychain account: an absolute store path, as the code builds it.
+        pub account: String,
+        /// The secret to save; empty otherwise.
+        pub secret: Zeroizing<Vec<u8>>,
+    }
+
+    /// Appends `bytes` with a length prefix of `N` bytes.
+    fn put<const N: usize>(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes();
+        out.extend_from_slice(&len[4 - N..]);
+        out.extend_from_slice(bytes);
+    }
+
+    /// Encodes a request.
+    pub(super) fn encode_request(op: Op, service: &str, account: &str, secret: &[u8]) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(vec![op as u8]);
+        put::<2>(&mut out, service.as_bytes());
+        put::<2>(&mut out, account.as_bytes());
+        put::<4>(&mut out, secret);
+        out
+    }
+
+    /// Reads a length prefix of `N` bytes and then that many bytes, at most `max`.
+    fn take<const N: usize>(r: &mut impl Read, max: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+        let mut len = [0u8; 4];
+        r.read_exact(&mut len[4 - N..]).map_err(|e| e.to_string())?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > max {
+            return Err("frame too large".into());
+        }
+        let mut v = Zeroizing::new(vec![0u8; len]);
+        r.read_exact(&mut v).map_err(|e| e.to_string())?;
+        Ok(v)
+    }
+
+    /// Decodes a request, refusing any service but the two this code uses, and any account that
+    /// is not an absolute path (the helper can then read no item the app does not own).
+    pub(super) fn decode_request(mut r: impl Read) -> Result<Request, String> {
+        let mut op = [0u8; 1];
+        r.read_exact(&mut op).map_err(|e| e.to_string())?;
+        let op = match op[0] {
+            1 => Op::Load,
+            2 => Op::Save,
+            3 => Op::Delete,
+            _ => return Err("unknown operation".into()),
+        };
+        let text = |v: Zeroizing<Vec<u8>>| String::from_utf8(v.to_vec()).map_err(|_| "not text".to_owned());
+        let service = text(take::<2>(&mut r, 256)?)?;
+        if service != SERVICE && service != SECRETS {
+            return Err("service refused".into());
+        }
+        let account = text(take::<2>(&mut r, 4096)?)?;
+        if !account.starts_with('/') {
+            return Err("account refused".into());
+        }
+        let secret = take::<4>(&mut r, MAX)?;
+        Ok(Request {
+            op,
+            service,
+            account,
+            secret,
+        })
+    }
+
+    /// Encodes a reply.
+    pub(super) fn encode_reply(status: u8, payload: &[u8]) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(vec![status]);
+        put::<4>(&mut out, payload);
+        out
+    }
+
+    /// Decodes a reply into its status and payload; trailing bytes are an error.
+    pub(super) fn decode_reply(bytes: &[u8]) -> Result<(u8, Zeroizing<Vec<u8>>), String> {
+        let mut r = bytes;
+        let mut status = [0u8; 1];
+        r.read_exact(&mut status).map_err(|e| e.to_string())?;
+        let payload = take::<4>(&mut r, MAX)?;
+        if r.is_empty() {
+            Ok((status[0], payload))
+        } else {
+            Err("trailing bytes".into())
+        }
+    }
+}
+
+/// Environment variable that makes a process the Keychain helper (see [`keychain_helper_main`]).
+#[cfg(target_os = "macos")]
+const HELPER_ENV: &str = "OVERDESK_KEYCHAIN_HELPER";
+
+/// Whether the process called [`keychain_helper_main`], so its own executable can serve as the
+/// helper. Test binaries and examples never do, and use the Keychain in-process.
+#[cfg(target_os = "macos")]
+static HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call first thing in `main` of every binary that opens a [`Store`](super::Store).
+///
+/// On macOS the Security framework keeps the whole login keychain in memory after the first
+/// call, so the app runs its Keychain calls in a short-lived child of its own executable. The
+/// child is started with `OVERDESK_KEYCHAIN_HELPER` set; here it does the one operation
+/// requested on stdin, writes the reply to stdout and exits. In any other process this only
+/// marks the executable as able to be the helper. On other platforms it does nothing.
+#[doc(hidden)]
+pub fn keychain_helper_main() {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os(HELPER_ENV).is_some() {
+            imp::serve();
+            std::process::exit(0);
+        }
+        HELPER_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// macOS: Keychain generic password, through the helper process.
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing};
+    use super::helper::{self, FAILED, NOT_FOUND, OK, Op};
+    use super::{HELPER_ENV, HELPER_READY, NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing};
     use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::{Once, atomic::Ordering, mpsc};
+    use std::time::Duration;
 
     /// `errSecItemNotFound`.
-    const NOT_FOUND: i32 = -25300;
+    const NOT_FOUND_CODE: i32 = -25300;
+
+    /// How long the helper may take; an unlock prompt left unanswered ends this way.
+    const TIMEOUT: Duration = Duration::from_secs(10);
 
     /// The Keychain service and account: the device key's are the store's directory path,
     /// a named secret's add `#name` under its own service.
@@ -167,17 +328,129 @@ mod imp {
         NetError::Io(format!("keychain: {e}"))
     }
 
+    /// Runs one request in this process: the helper's work, and the fallback.
+    fn direct(req: &helper::Request) -> (u8, Zeroizing<Vec<u8>>) {
+        let fail = |e: &security_framework::base::Error| (FAILED, Zeroizing::new(err(e).to_string().into_bytes()));
+        let empty = || Zeroizing::new(Vec::new());
+        match req.op {
+            Op::Load => match get_generic_password(&req.service, &req.account) {
+                Ok(k) => (OK, Zeroizing::new(k)),
+                Err(e) if e.code() == NOT_FOUND_CODE => (NOT_FOUND, empty()),
+                Err(e) => fail(&e),
+            },
+            Op::Save => match set_generic_password(&req.service, &req.account, &req.secret) {
+                Ok(()) => (OK, empty()),
+                Err(e) => fail(&e),
+            },
+            Op::Delete => match delete_generic_password(&req.service, &req.account) {
+                Err(e) if e.code() != NOT_FOUND_CODE => fail(&e),
+                _ => (OK, empty()),
+            },
+        }
+    }
+
+    /// The helper process: one request from stdin, one reply on stdout. Nothing is logged.
+    pub(super) fn serve() {
+        let (status, payload) = match helper::decode_request(std::io::stdin().lock()) {
+            Ok(req) => direct(&req),
+            Err(e) => (FAILED, Zeroizing::new(e.into_bytes())),
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&helper::encode_reply(status, &payload));
+        let _ = out.flush();
+    }
+
+    /// Why [`via_child`] gave no reply.
+    enum ChildError {
+        /// The helper could not be started: the caller may use the Keychain in-process.
+        Spawn(String),
+        /// The helper ran and failed.
+        Failed(String),
+    }
+
+    /// Runs one request in a child of this executable and returns its reply.
+    fn via_child(req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
+        let exe = std::env::current_exe().map_err(|e| ChildError::Spawn(e.to_string()))?;
+        let mut child = Command::new(exe)
+            .env(HELPER_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| ChildError::Spawn(e.to_string()))?;
+        let failed = |child: &mut std::process::Child, m: String| {
+            let _ = child.kill();
+            let _ = child.wait();
+            ChildError::Failed(m)
+        };
+        let frame = helper::encode_request(req.op, &req.service, &req.account, &req.secret);
+        // The request is far below the pipe's buffer, so this cannot block on a stuck child.
+        let wrote = child.stdin.take().map(|mut s| s.write_all(&frame));
+        if !matches!(wrote, Some(Ok(()))) {
+            return Err(failed(&mut child, "keychain helper: request not delivered".into()));
+        }
+        let Some(stdout) = child.stdout.take() else {
+            return Err(failed(&mut child, "keychain helper: no output".into()));
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Zeroizing::new(Vec::new());
+            let r = stdout.take(helper::MAX as u64 + 16).read_to_end(&mut buf);
+            let _ = tx.send(r.map(|_| buf));
+        });
+        let bytes = match rx.recv_timeout(TIMEOUT) {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err(failed(&mut child, format!("keychain helper: {e}"))),
+            Err(_) => return Err(failed(&mut child, "keychain helper: timed out".into())),
+        };
+        let _ = child.wait();
+        helper::decode_reply(&bytes).map_err(|e| ChildError::Failed(format!("keychain helper: {e}")))
+    }
+
+    /// Runs one request: in the helper when this process can have one, in-process if it cannot start.
+    fn run(op: Op, dir: &Path, name: Option<&str>, secret: &[u8]) -> Result<(u8, Zeroizing<Vec<u8>>), NetError> {
+        let (service, account) = target(dir, name);
+        let req = helper::Request {
+            op,
+            service: service.to_owned(),
+            account,
+            secret: Zeroizing::new(secret.to_vec()),
+        };
+        if HELPER_READY.load(Ordering::Relaxed) {
+            match via_child(&req) {
+                Ok(reply) => return Ok(reply),
+                Err(ChildError::Failed(m)) => return Err(NetError::Io(m)),
+                Err(ChildError::Spawn(m)) => {
+                    static ONCE: Once = Once::new();
+                    ONCE.call_once(|| {
+                        overdesk_proto::log::warn(format_args!(
+                            "keychain helper not started ({m}); using the Keychain in-process"
+                        ));
+                    });
+                }
+            }
+        }
+        Ok(direct(&req))
+    }
+
+    /// Maps a reply that should carry no payload to a result.
+    fn unit((status, payload): (u8, Zeroizing<Vec<u8>>)) -> Result<(), NetError> {
+        match status {
+            OK | NOT_FOUND => Ok(()),
+            _ => Err(NetError::Io(String::from_utf8_lossy(&payload).into_owned())),
+        }
+    }
+
     /// Backend of [`super::load`]; the Keychain has nothing to warn about.
     pub(crate) fn load(
         dir: &Path,
         name: Option<&str>,
         _w: &mut Vec<StoreWarning>,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        let (service, account) = target(dir, name);
-        match get_generic_password(service, &account) {
-            Ok(k) => Ok(Some(Zeroizing::new(k))),
-            Err(e) if e.code() == NOT_FOUND => Ok(None),
-            Err(e) => Err(err(&e)),
+        match run(Op::Load, dir, name, &[])? {
+            (OK, k) => Ok(Some(k)),
+            (NOT_FOUND, _) => Ok(None),
+            (_, m) => Err(NetError::Io(String::from_utf8_lossy(&m).into_owned())),
         }
     }
 
@@ -188,17 +461,12 @@ mod imp {
         secret: &[u8],
         _w: &mut Vec<StoreWarning>,
     ) -> Result<(), NetError> {
-        let (service, account) = target(dir, name);
-        set_generic_password(service, &account, secret).map_err(|e| err(&e))
+        unit(run(Op::Save, dir, name, secret)?)
     }
 
     /// Backend of [`super::delete`].
     pub(crate) fn delete(dir: &Path, name: Option<&str>) -> Result<(), NetError> {
-        let (service, account) = target(dir, name);
-        match delete_generic_password(service, &account) {
-            Err(e) if e.code() != NOT_FOUND => Err(err(&e)),
-            _ => Ok(()),
-        }
+        unit(run(Op::Delete, dir, name, &[])?)
     }
 }
 
@@ -591,6 +859,40 @@ mod tests {
         assert_eq!(plan(Some(false), false), Plan::UseFile);
         assert_eq!(plan(None, true), Plan::UseFile);
         assert_eq!(plan(None, false), Plan::UseFile);
+    }
+
+    /// Frames survive a round trip, and the helper refuses any other service or a relative account.
+    #[test]
+    fn helper_frames_round_trip_and_refuse_other_services() {
+        use super::helper::{Op, decode_reply, decode_request, encode_reply, encode_request};
+        let frame = encode_request(Op::Save, super::SERVICE, "/a/b", b"secret");
+        let req = decode_request(&frame[..]).unwrap();
+        assert_eq!(
+            (req.op, req.service.as_str(), req.account.as_str()),
+            (Op::Save, super::SERVICE, "/a/b")
+        );
+        assert_eq!(req.secret.as_slice(), b"secret");
+        let named = encode_request(Op::Load, super::SECRETS, "/a/b#n", &[]);
+        assert!(decode_request(&named[..]).is_ok());
+        for bad in [
+            encode_request(Op::Load, "com.apple.other", "/a/b", &[]),
+            encode_request(Op::Load, super::SERVICE, "relative", &[]),
+            encode_request(Op::Load, super::SERVICE, "", &[]),
+        ] {
+            assert!(decode_request(&bad[..]).is_err());
+        }
+        assert!(decode_request(&frame[..frame.len() - 1]).is_err(), "truncated");
+        assert!(decode_request(&[9u8][..]).is_err(), "unknown op");
+        let mut big = frame.to_vec();
+        let n = big.len();
+        big[n - 10..n - 6].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_request(&big[..]).is_err(), "oversized secret");
+        let reply = encode_reply(super::helper::OK, b"key");
+        let (status, payload) = decode_reply(&reply).unwrap();
+        assert_eq!((status, payload.as_slice()), (super::helper::OK, &b"key"[..]));
+        assert_ne!(super::helper::NOT_FOUND, super::helper::FAILED);
+        assert!(decode_reply(&reply[..2]).is_err());
+        assert!(decode_reply(&[&reply[..], &[0]].concat()).is_err());
     }
 
     /// The legacy file goes only when the OS store gave back the identical key; every other

@@ -9,6 +9,9 @@
 
 mod keystore;
 
+#[doc(hidden)]
+pub use keystore::keychain_helper_main;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

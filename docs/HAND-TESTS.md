@@ -272,3 +272,4 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **24.4 Pen or touch screen (Windows).** Steps: move with a pen or touch to the edge. Expected: same as 24.3.
 - [ ] **24.5 Stranger keeps pairing.** Steps: decline more than five codes from a stranger. Expected: this window says "Someone on your network keeps trying to pair with this computer. Pairing will open again in N seconds."; your own computer trying then sees "The other computer isn't accepting pairing right now. Try again in a minute."
 - [ ] **24.6 Store folder permissions (Linux).** Steps: chmod 775 the Overdesk folder, restart Overdesk. Expected: paired computers still connect; the folder is back to 700.
+- [ ] **24.7 Memory after the Keychain change (Mac).** Steps: open Overdesk (and Overdesk Pro), wait a minute, check Memory in Activity Monitor. Expected: tens of MB less than before (the whole login keychain is no longer kept in memory); no Keychain prompt appears.

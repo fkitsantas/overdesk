@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 fn main() -> iced::Result {
+    overdesk_net::store::keychain_helper_main(); // first: a Keychain helper child does one call and exits
     let dir = match overdeskd::try_store_dir() {
         Ok(dir) => dir,
         // No home folder to keep the settings in: nothing to log to either, so say it and stop.
