@@ -272,6 +272,12 @@ mod helper {
 #[cfg(target_os = "macos")]
 const HELPER_ENV: &str = "OVERDESK_KEYCHAIN_HELPER";
 
+/// Whether two paths name the same existing file once symlinks are resolved; unresolvable is "no".
+#[cfg(any(target_os = "macos", test))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Whether the process called [`keychain_helper_main`], so its own executable can serve as the
 /// helper. Test binaries and examples never do, and use the Keychain in-process.
 #[cfg(target_os = "macos")]
@@ -289,6 +295,10 @@ pub fn keychain_helper_main() {
     #[cfg(target_os = "macos")]
     {
         if std::env::var_os(HELPER_ENV).is_some() {
+            // Anyone can set the variable: only a parent running this very executable gets a reply.
+            if !imp::parent_is_this_executable() {
+                std::process::exit(1);
+            }
             imp::serve();
             std::process::exit(0);
         }
@@ -347,6 +357,34 @@ mod imp {
                 _ => (OK, empty()),
             },
         }
+    }
+
+    /// Whether the parent process runs the same executable file as this one. Any failure is "no".
+    pub(super) fn parent_is_this_executable() -> bool {
+        let Ok(me) = std::env::current_exe() else {
+            return false;
+        };
+        parent_exe().is_some_and(|parent| super::same_file(&parent, &me))
+    }
+
+    /// The executable path of the parent process, if the system tells.
+    #[allow(unsafe_code)] // one libproc call into a buffer owned here
+    fn parent_exe() -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        /// `PROC_PIDPATHINFO_MAXSIZE` from `<libproc.h>`: `4 * MAXPATHLEN`.
+        const PATH_MAX: usize = 4096;
+        unsafe extern "C" {
+            /// `int proc_pidpath(int pid, void *buffer, uint32_t buffersize)` in the system's libproc
+            /// (part of libSystem, linked by default): the path length, or 0 on failure.
+            fn proc_pidpath(pid: std::ffi::c_int, buffer: *mut std::ffi::c_void, size: u32) -> std::ffi::c_int;
+        }
+        let pid = std::ffi::c_int::try_from(std::os::unix::process::parent_id()).ok()?;
+        let mut buf = vec![0u8; PATH_MAX];
+        // SAFETY: `buf` is a live, writable allocation of exactly the `size` passed (PATH_MAX fits
+        // u32); proc_pidpath writes at most that many bytes and keeps no pointer after returning.
+        let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), PATH_MAX as u32) };
+        let n = usize::try_from(n).ok().filter(|n| (1..=PATH_MAX).contains(n))?;
+        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
     }
 
     /// The helper process: one request from stdin, one reply on stdout. Nothing is logged.
@@ -859,6 +897,29 @@ mod tests {
         assert_eq!(plan(Some(false), false), Plan::UseFile);
         assert_eq!(plan(None, true), Plan::UseFile);
         assert_eq!(plan(None, false), Plan::UseFile);
+    }
+
+    /// Paths match only when they resolve to one existing file.
+    #[test]
+    fn same_file_compares_resolved_paths() {
+        let d = std::env::temp_dir().join(format!("od-samefile-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&a, d.join("link")).unwrap();
+            assert!(super::same_file(&a, &d.join("link")));
+        }
+        assert!(super::same_file(
+            &a,
+            &d.join("..").join(d.file_name().unwrap()).join("a")
+        ));
+        assert!(!super::same_file(&a, &b));
+        assert!(!super::same_file(&a, &d.join("missing")));
+        assert!(!super::same_file(&d.join("missing"), &d.join("missing")));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Frames survive a round trip, and the helper refuses any other service or a relative account.

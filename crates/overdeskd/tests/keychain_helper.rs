@@ -21,8 +21,9 @@ fn request(op: u8, service: &str, account: &str, secret: &[u8]) -> Vec<u8> {
     f
 }
 
-/// Runs the helper on one request; returns the reply's status and payload.
-fn helper(frame: &[u8]) -> (u8, Vec<u8>) {
+/// Starts the helper from this test binary (a foreign parent) with `frame`; returns what it printed
+/// and whether it exited successfully.
+fn helper(frame: &[u8]) -> (Vec<u8>, bool) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_overdeskd"))
         .env("OVERDESK_KEYCHAIN_HELPER", "1")
         .stdin(Stdio::piped())
@@ -30,31 +31,23 @@ fn helper(frame: &[u8]) -> (u8, Vec<u8>) {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(frame).unwrap();
+    // The helper may exit before reading: a broken pipe here is fine.
+    let _ = child.stdin.take().unwrap().write_all(frame);
     let mut out = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
-    assert!(child.wait().unwrap().success());
-    assert_eq!(
-        out.len(),
-        5 + u32::from_be_bytes(out[1..5].try_into().unwrap()) as usize
-    );
-    (out[0], out[5..].to_vec())
+    (out, child.wait().unwrap().success())
 }
 
+/// A process that is not the Overdesk executable gets nothing, even for a valid request on an
+/// item that exists. The success path is `overdesk-net`'s `tests/keychain_helper.rs`.
 #[test]
-fn the_helper_saves_loads_and_deletes_one_item_and_refuses_other_services() {
+fn the_helper_refuses_a_parent_that_is_not_the_same_executable() {
     let account = format!(
         "{}/overdesk-helper-test-{}",
         std::env::temp_dir().display(),
         std::process::id()
     );
-    let (load, save, delete) = (1, 2, 3);
-    assert_eq!(helper(&request(load, SERVICE, &account, &[])).0, 1, "not found first");
-    assert_eq!(helper(&request(save, SERVICE, &account, b"key bytes")).0, 0);
-    let got = helper(&request(load, SERVICE, &account, &[]));
-    assert_eq!(got, (0, b"key bytes".to_vec()));
-    // Another service is refused before the Keychain is touched.
-    assert_eq!(helper(&request(load, "com.apple.other", &account, &[])).0, 2);
-    assert_eq!(helper(&request(delete, SERVICE, &account, &[])).0, 0);
-    assert_eq!(helper(&request(load, SERVICE, &account, &[])).0, 1, "gone");
+    let (out, ok) = helper(&request(1, SERVICE, &account, &[]));
+    assert!(out.is_empty(), "no reply at all");
+    assert!(!ok);
 }
