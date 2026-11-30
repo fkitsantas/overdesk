@@ -259,11 +259,13 @@ impl PairingWindow {
 
     /// Opens the window until `until`, or closes it with `None`.
     pub fn set(&self, until: Option<Instant>) {
-        if until.is_some() {
-            // The user opened pairing: whatever strangers earned, it must not delay them.
+        let mut open = self.until.relock();
+        // Opening a closed window is the user asking to pair: whatever strangers earned must not
+        // delay them. Keeping an open window open (the periodic renewal) leaves it in place.
+        if until.is_some() && open.is_none_or(|t| t <= Instant::now()) {
             *self.backoff.relock() = Backoff::default();
         }
-        *self.until.relock() = until;
+        *open = until;
     }
 
     /// Whether the window is still the one that closes at `deadline`, that is, nobody re-armed
@@ -547,7 +549,13 @@ mod tests {
         }
         assert!(!w.allowed());
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        assert!(w.allowed(), "the user opening pairing resets the delay");
+        assert!(
+            !w.allowed(),
+            "renewing a window that is still open keeps what strangers earned"
+        );
+        w.set(None);
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(w.allowed(), "the user opening pairing again resets the delay");
         let mut b = Backoff::default();
         let t = Instant::now();
         for _ in 0..=FREE_DECLINES {

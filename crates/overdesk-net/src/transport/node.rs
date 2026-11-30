@@ -49,20 +49,6 @@ const MAX_HANDSHAKES: usize = 16;
 /// Handshakes in flight allowed from one source IP, so one host cannot fill
 /// [`MAX_HANDSHAKES`] and lock out the device the user is pairing.
 const MAX_HANDSHAKES_PER_IP: usize = 4;
-/// Handshakes in flight allowed from one /24, so one subnet cannot hold every slot either.
-const MAX_HANDSHAKES_PER_SUBNET: usize = 6;
-
-/// Whether `from`'s /24 already holds [`MAX_HANDSHAKES_PER_SUBNET`] slots in `by_ip`.
-fn subnet_full(by_ip: &HashMap<Ipv4Addr, usize>, from: Ipv4Addr) -> bool {
-    let net = |ip: Ipv4Addr| ip.octets()[..3].to_owned();
-    let n = net(from);
-    by_ip
-        .iter()
-        .filter(|(ip, _)| net(**ip) == n)
-        .map(|(_, c)| c)
-        .sum::<usize>()
-        >= MAX_HANDSHAKES_PER_SUBNET
-}
 /// Upper bound on links from peers that are not pinned, from the end of their setup until
 /// they are trusted or dropped. Pinned peers are never charged, so strangers who stall in
 /// pairing cannot lock out a paired device's reconnect.
@@ -447,9 +433,7 @@ impl Node {
             };
             let slot = self
                 .admission
-                .enter_unless(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP, |by_ip| {
-                    subnet_full(by_ip, *from.ip())
-                })?;
+                .enter(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)?;
             Some((slot, *from.ip()))
         })
         .await?;
@@ -504,18 +488,6 @@ mod tests {
         assert!(adm.enter(b, 3, 2).is_none(), "total cap");
         drop(held);
         assert!(adm.enter(a, 3, 2).is_some(), "slots free on drop");
-    }
-
-    #[test]
-    fn one_subnet_cannot_fill_the_handshake_slots() {
-        let adm = Arc::new(Admission::<Ipv4Addr>::default());
-        let ip = |d| Ipv4Addr::new(10, 0, 0, d);
-        let _held: Vec<_> = (1..=6)
-            .map(|d| adm.enter_unless(ip(d), 16, 4, |m| subnet_full(m, ip(d))).unwrap())
-            .collect();
-        assert!(adm.enter_unless(ip(7), 16, 4, |m| subnet_full(m, ip(7))).is_none());
-        let other = Ipv4Addr::new(10, 0, 1, 1);
-        assert!(adm.enter_unless(other, 16, 4, |m| subnet_full(m, other)).is_some());
     }
 
     #[tokio::test]
