@@ -161,6 +161,22 @@ fn replace_all(text: &str, from: &str, to: &str, ci: bool) -> String {
     out + &text[at..]
 }
 
+/// `text` with each whole-word occurrence of `name` (not touching a letter or digit either side)
+/// as `<device>`, so a computer named "Mac" leaves "Machine" alone.
+fn replace_word(text: &str, name: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = text[at..].find(name) {
+        let (start, end) = (at + i, at + i + name.len());
+        let word = !text[..start].chars().next_back().is_some_and(char::is_alphanumeric)
+            && !text[end..].chars().next().is_some_and(char::is_alphanumeric);
+        out.push_str(&text[at..start]);
+        out.push_str(if word { "<device>" } else { name });
+        at = end;
+    }
+    out + &text[at..]
+}
+
 /// `text` with each of `prefixes` (the store and home folders, which carry the user's name) as `~`,
 /// each of `names` (device names, which the header leaves out) as `<device>` and every IP address,
 /// with or without a port, as `<ip>`: the log names peers and paths a support file should not.
@@ -174,7 +190,7 @@ fn scrub(text: &str, prefixes: &[&Path], names: &[String]) -> String {
     let mut names: Vec<&String> = names.iter().filter(|n| n.chars().count() > 2).collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     for n in names {
-        text = text.replace(n.as_str(), "<device>");
+        text = replace_word(&text, n);
     }
     let is_ip = |t: &str| {
         t.parse::<std::net::IpAddr>().is_ok()
@@ -524,6 +540,11 @@ mod tests {
         assert_eq!(
             scrub("paired Ada's Mac, Ada, PC ok", &[], &names),
             "paired <device>, <device>, PC ok"
+        );
+        let mac = ["Mac".to_owned()];
+        assert_eq!(
+            scrub("Mac, Machine, a Mac.", &[], &mac),
+            "<device>, Machine, a <device>."
         );
         assert_eq!(
             replace_all(r"C:\USERS\Ada\x c:\users\ada", r"C:\Users\Ada", "~", true),

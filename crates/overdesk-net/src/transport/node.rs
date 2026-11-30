@@ -20,7 +20,7 @@ use crate::sync::Relock;
 /// ALPN protocol identifier negotiated in the TLS handshake. Both sides offer only this
 /// value, so a connection from any other QUIC application fails during the handshake
 /// instead of reaching the Overdesk framing layer.
-pub const ALPN: &[u8] = b"overdesk/1";
+pub(crate) const ALPN: &[u8] = b"overdesk/1";
 /// Interval between QUIC keep-alive packets, so an idle but healthy link never reaches
 /// [`IDLE_TIMEOUT`].
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
@@ -209,7 +209,7 @@ pub fn endpoint_configs(
 impl Node {
     /// Binds a UDP socket at `addr` (IPv4) and configures it to accept and dial with
     /// `identity`. Only TLS 1.3 is offered, client certificates are mandatory, and only
-    /// the [`ALPN`] protocol is negotiated.
+    /// the `ALPN` protocol is negotiated.
     ///
     /// # Errors
     ///

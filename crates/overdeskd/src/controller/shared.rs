@@ -148,8 +148,10 @@ impl<P> Shared<P> {
     /// up with it stale, so it cannot finish connecting with the old trust.
     pub(super) fn unpair(&self, peer: PeerId) {
         self.book.revoke();
-        self.book
-            .unpin_peer(peer, |e| self.notify(format!("Couldn't forget that computer: {e}")));
+        self.book.unpin_peer(peer, |e| {
+            log::warn(format_args!("could not forget a computer: {e}"));
+            self.notify("Couldn't forget that computer. Try again.".into());
+        });
         self.saved(forget_name(&self.dir, &mut self.names.relock(), peer));
         self.saved(forget_os(&self.dir, &mut self.oses.relock(), peer));
         self.saved(forget_side(&self.dir, &peer));

@@ -71,7 +71,7 @@ pub enum PairError {
 /// It committed to its nonce first and reveals it only after receiving the listener's,
 /// so it cannot choose its nonce to steer the code. Each step consumes the state, so a
 /// second nonce or a second reveal cannot be expressed.
-pub struct Dialer {
+pub(crate) struct Dialer {
     /// This side's secret nonce, hidden behind the commitment until the reveal.
     nonce: Nonce,
     /// This device's certificate fingerprint, as seen on this connection.
@@ -85,7 +85,7 @@ impl Dialer {
     /// send first.
     ///
     /// `nonce` must be fresh random bytes for every attempt.
-    pub fn new(nonce: Nonce, dialer_fp: Fingerprint, listener_fp: Fingerprint) -> (Self, Pairing) {
+    pub(crate) fn new(nonce: Nonce, dialer_fp: Fingerprint, listener_fp: Fingerprint) -> (Self, Pairing) {
         let commit = Pairing::Commit {
             digest: commitment(&nonce, &dialer_fp),
         };
@@ -105,7 +105,7 @@ impl Dialer {
     /// # Errors
     ///
     /// Returns [`PairError::Unexpected`] if `msg` is not a `Nonce`.
-    pub fn on_nonce(self, msg: &Pairing) -> Result<(Pairing, u32), PairError> {
+    pub(crate) fn on_nonce(self, msg: &Pairing) -> Result<(Pairing, u32), PairError> {
         let Pairing::Nonce { nonce: theirs } = msg else {
             return Err(PairError::Unexpected);
         };
@@ -118,7 +118,7 @@ impl Dialer {
 ///
 /// It sends its nonce only after it holds the dialer's commitment, and checks the
 /// reveal against that commitment before producing a code.
-pub struct Listener {
+pub(crate) struct Listener {
     /// This side's nonce; sent in the clear once the commitment has arrived.
     nonce: Nonce,
     /// The peer's certificate fingerprint, as seen on this connection.
@@ -128,7 +128,7 @@ pub struct Listener {
 }
 
 /// The listener after it answered the dialer's `Commit`, waiting for the `Reveal`.
-pub struct AwaitReveal {
+pub(crate) struct AwaitReveal {
     /// The listener this came from.
     listener: Listener,
     /// The dialer's commitment.
@@ -139,7 +139,7 @@ impl Listener {
     /// Starts an attempt that waits for the dialer's `Commit`.
     ///
     /// `nonce` must be fresh random bytes for every attempt.
-    pub fn new(nonce: Nonce, dialer_fp: Fingerprint, listener_fp: Fingerprint) -> Self {
+    pub(crate) fn new(nonce: Nonce, dialer_fp: Fingerprint, listener_fp: Fingerprint) -> Self {
         Self {
             nonce,
             dialer_fp,
@@ -153,7 +153,7 @@ impl Listener {
     /// # Errors
     ///
     /// Returns [`PairError::Unexpected`] if `msg` is not a `Commit`.
-    pub fn on_commit(self, msg: &Pairing) -> Result<(AwaitReveal, Pairing), PairError> {
+    pub(crate) fn on_commit(self, msg: &Pairing) -> Result<(AwaitReveal, Pairing), PairError> {
         let Pairing::Commit { digest } = msg else {
             return Err(PairError::Unexpected);
         };
@@ -176,7 +176,7 @@ impl AwaitReveal {
     ///
     /// Returns [`PairError::BadReveal`] if the revealed nonce does not open the
     /// commitment, and [`PairError::Unexpected`] if `msg` is not a `Reveal`.
-    pub fn on_reveal(self, msg: &Pairing) -> Result<u32, PairError> {
+    pub(crate) fn on_reveal(self, msg: &Pairing) -> Result<u32, PairError> {
         let Pairing::Reveal { nonce: theirs } = msg else {
             return Err(PairError::Unexpected);
         };

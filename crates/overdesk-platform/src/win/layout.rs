@@ -100,7 +100,7 @@ fn down(vk: i32) -> bool {
 }
 
 /// The modifier keys and Caps Lock as the OS sees them now. Safe from any thread.
-pub fn os_mods() -> OsMods {
+pub(crate) fn os_mods() -> OsMods {
     let alt_gr = down(VK_RMENU);
     OsMods {
         shift: down(VK_SHIFT as i32),

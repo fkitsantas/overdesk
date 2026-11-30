@@ -21,4 +21,4 @@ pub use identity::Identity;
 pub use link::{Link, Role};
 #[doc(hidden)]
 pub use node::endpoint_configs;
-pub use node::{ALPN, Node, SETUP_TIMEOUT};
+pub use node::{Node, SETUP_TIMEOUT};

@@ -14,10 +14,10 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 pub const PX_PER_NOTCH: i32 = 60;
 
 /// One wheel notch in the 1/120 units of [`ScrollUnit::Notch120`].
-pub const UNITS_PER_NOTCH: i32 = 120;
+pub(crate) const UNITS_PER_NOTCH: i32 = 120;
 
 /// A scroll delta in `unit`s as 1/120 wheel notches (what Windows and X11 wheels speak).
-pub fn to_units(delta: i32, unit: ScrollUnit) -> i32 {
+pub(crate) fn to_units(delta: i32, unit: ScrollUnit) -> i32 {
     match unit {
         ScrollUnit::Pixel => delta.saturating_mul(UNITS_PER_NOTCH) / PX_PER_NOTCH,
         ScrollUnit::Notch120 => delta,
@@ -56,7 +56,7 @@ impl Notches {
 /// Carries fractional mouse deltas between events so slow, precise trackpad and
 /// Magic Mouse motion is not rounded away.
 #[derive(Debug, Default)]
-pub struct Subpixel {
+pub(crate) struct Subpixel {
     // Fixed point in 1/1024 px: float remainders drift (0.2 - 1.2 != -1.0).
     /// Horizontal remainder not yet emitted, in 1/1024 px; always `-1024 < rx < 1024`.
     rx: i64,
@@ -85,7 +85,7 @@ impl Subpixel {
 /// "screen" on the Desk: capture reports positions relative to its origin and injection
 /// adds the origin back, so OS origins may be negative. The monitors need not fill it;
 /// the engine gets their rectangles from [`box_relative`] for the holes.
-pub fn bounding_box(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
+pub(crate) fn bounding_box(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     rects.into_iter().fold(None, |acc, rect| {
         let Some(acc) = acc else {
             return Some(rect);
@@ -102,7 +102,7 @@ pub fn bounding_box(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
 }
 
 /// `rects` relative to their own [`bounding_box`] origin, the form the engine takes.
-pub fn box_relative(rects: &[Rect]) -> Vec<Rect> {
+pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
     let (ox, oy) = bounding_box(rects.iter().copied()).map_or((0, 0), |b| (b.x, b.y));
     rects
         .iter()
@@ -115,7 +115,7 @@ pub fn box_relative(rects: &[Rect]) -> Vec<Rect> {
 }
 
 /// Global OS coordinates to box-relative ones (`origin` is the box's top-left).
-pub fn to_local(global: i32, origin: i32) -> i32 {
+pub(crate) fn to_local(global: i32, origin: i32) -> i32 {
     global.saturating_sub(origin)
 }
 
@@ -134,7 +134,7 @@ const MAX_MARGIN: i32 = 128;
 /// decided by where the move ended, so a flick from the middle that crosses an edge in one event
 /// still counts: its point is on the edge or beyond it. A seam between two monitors counts as an
 /// edge, which is more than needed and always safe. No monitors: everything matters.
-pub fn move_matters(monitors: &[Rect], margin: i32, x: i32, y: i32) -> bool {
+pub(crate) fn move_matters(monitors: &[Rect], margin: i32, x: i32, y: i32) -> bool {
     let margin = i64::from(margin.max(0));
     let (x, y) = (i64::from(x), i64::from(y));
     !monitors.iter().any(|m| {
@@ -401,7 +401,7 @@ impl<T: Copy> Default for Stamped<T> {
 }
 
 /// Overdesk code of the left Control key (HID usage), held while a pinch is replayed as a wheel.
-pub const CTRL_KEY: u32 = 0xE0;
+pub(crate) const CTRL_KEY: u32 = 0xE0;
 
 /// Overdesk code (HID usage) of Caps Lock.
 pub const CAPS_CODE: u32 = 0x39;
@@ -682,7 +682,7 @@ impl GestureAction {
 
 /// The key events that type `chord` on top of what is already held: presses in order, skipping
 /// keys the remote user holds (so their hold is not broken), then releases in reverse.
-pub fn chord_events(chord: &[u32], held: impl Fn(u32) -> bool) -> Vec<(u32, bool)> {
+pub(crate) fn chord_events(chord: &[u32], held: impl Fn(u32) -> bool) -> Vec<(u32, bool)> {
     let ours: Vec<u32> = chord.iter().copied().filter(|c| !held(*c)).collect();
     ours.iter()
         .map(|c| (*c, true))
@@ -692,7 +692,12 @@ pub fn chord_events(chord: &[u32], held: impl Fn(u32) -> bool) -> Vec<(u32, bool
 
 /// Types `chord` on injector `s` through its tracked `key` sender; `held` tells which keys the
 /// remote user already holds (see [`chord_events`]).
-pub fn type_chord<S>(s: &mut S, chord: &[u32], held: impl Fn(&S, u32) -> bool, key: fn(&mut S, u32, bool) -> bool) {
+pub(crate) fn type_chord<S>(
+    s: &mut S,
+    chord: &[u32],
+    held: impl Fn(&S, u32) -> bool,
+    key: fn(&mut S, u32, bool) -> bool,
+) {
     for (code, pressed) in chord_events(chord, |c| held(s, c)) {
         key(s, code, pressed);
     }
@@ -700,7 +705,7 @@ pub fn type_chord<S>(s: &mut S, chord: &[u32], held: impl Fn(&S, u32) -> bool, k
 
 /// Releases everything injector `s` holds: keys newest first, then buttons. `held` snapshots
 /// them (see [`Pressed::snapshot`]), `key` and `button` are its tracked senders.
-pub fn release_held<S>(
+pub(crate) fn release_held<S>(
     s: &mut S,
     held: impl Fn(&S) -> (Vec<u32>, Vec<Button>),
     key: fn(&mut S, u32, bool) -> bool,
@@ -730,7 +735,7 @@ pub fn with_ctrl<S>(s: &mut S, ctrl_held: bool, key: fn(&mut S, u32, bool) -> bo
 /// Control+Option/Alt+Command/Win+Escape, left or right modifiers. Detected in the
 /// capture layer itself so a hung engine or dead peer can never lock the user out.
 #[derive(Debug, Default)]
-pub struct EscapeChord {
+pub(crate) struct EscapeChord {
     /// Overdesk codes of every key currently held down, as seen by this detector.
     held: BTreeSet<u32>,
 }

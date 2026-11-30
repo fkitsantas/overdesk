@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Injection: `SendInput` for pointer, buttons, keys and scroll.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -59,21 +57,21 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
     };
     let ok = sent as usize == inputs.len();
     // Log on the first failure only; a success re-arms it.
-    if !ok && !FAILING.swap(true, Ordering::Relaxed) {
+    if ok {
+        FAILING.clear();
+    } else {
         // SAFETY: a plain query, read straight after the failing call.
         let err = unsafe { GetLastError() };
-        overdesk_proto::log::warn(format_args!(
+        FAILING.warn_once(format_args!(
             "SendInput injected {sent} of {} events: error {err}",
             inputs.len()
         ));
-    } else if ok {
-        FAILING.store(false, Ordering::Relaxed);
     }
     ok
 }
 
 /// Whether the last `SendInput` fell short, so a blocked target logs once.
-static FAILING: AtomicBool = AtomicBool::new(false);
+static FAILING: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
 
 impl Injector {
     /// Creates an injector for the virtual screen. Never fails on Windows; the

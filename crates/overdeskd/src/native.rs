@@ -385,9 +385,9 @@ impl Platform for NativePlatform {
     }
 
     fn inject(&self, action: Action) {
-        static WARNED: std::sync::Once = std::sync::Once::new();
+        static WARNED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
         if self.inject.send(action).is_err() {
-            WARNED.call_once(|| overdesk_proto::log::warn("the input injector thread has ended; input is dropped"));
+            WARNED.warn_once("the input injector thread has ended; input is dropped");
         }
     }
 

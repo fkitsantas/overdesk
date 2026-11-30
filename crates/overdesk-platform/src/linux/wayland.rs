@@ -520,7 +520,7 @@ pub struct Injector {
     /// Scratch for the portal scrolls of one `scroll` call.
     scrolls: Vec<ScrollOut>,
     /// Whether a dropped key or button was already logged.
-    drop_logged: bool,
+    drop_logged: overdesk_proto::log::Latch,
 }
 
 impl Injector {
@@ -543,7 +543,7 @@ impl Injector {
             pinch: Notches::default(),
             moves: Vec::new(),
             scrolls: Vec::new(),
-            drop_logged: false,
+            drop_logged: overdesk_proto::log::Latch::new(),
         })
     }
 
@@ -560,9 +560,8 @@ impl Injector {
 
     /// Logs the first key or button the queue dropped.
     fn dropped(&mut self) {
-        if !std::mem::replace(&mut self.drop_logged, true) {
-            overdesk_proto::log::warn("Wayland: the input queue is full; a key or button was dropped");
-        }
+        self.drop_logged
+            .warn_once("Wayland: the input queue is full; a key or button was dropped");
     }
 
     /// Where the pointer is according to what this adapter has done; `(0, 0)` if unknown.
@@ -588,6 +587,7 @@ impl Injector {
         // Tracked only once posted, so a dropped release stays held for `release_all`.
         if Self::post(&self.tx, Msg::Button(code, pressed)) {
             self.buttons.set(button, pressed);
+            self.drop_logged.clear(); // re-armed: a later drop is logged again
         } else {
             self.dropped();
             if pressed {
@@ -605,6 +605,7 @@ impl Injector {
         // so a dropped release stays held for `release_all`.
         if Self::post(&self.tx, Msg::Key(i32::from(keycode) - 8, pressed)) {
             self.keys.set(code, pressed);
+            self.drop_logged.clear();
         } else {
             self.dropped();
             if pressed {

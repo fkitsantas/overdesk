@@ -150,7 +150,7 @@ const INJECT_ALIASES: &[(u32, u16)] = &[
 ];
 
 /// Translates an X11 keycode to its Overdesk code, or `None` for keys Overdesk does not map.
-pub fn keycode_to_code(keycode: u32) -> Option<u32> {
+pub(crate) fn keycode_to_code(keycode: u32) -> Option<u32> {
     let evdev = keycode.checked_sub(EVDEV_OFFSET)?;
     KEYS.iter().find(|k| u32::from(k.0) == evdev).map(|k| k.1)
 }

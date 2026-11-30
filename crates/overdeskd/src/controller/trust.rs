@@ -359,8 +359,10 @@ pub async fn pair_with_user(
     match paired {
         Ok(fp) => {
             on_paired();
-            book.pin(fp)
-                .map_err(|e| Unpaired::Failed(format!("Couldn't save the pairing: {e}")))
+            book.pin(fp).map_err(|e| {
+                log::warn(format_args!("could not save the pairing: {e}"));
+                Unpaired::Failed("Couldn't save the pairing. Try again.".into())
+            })
         }
         Err(SessionError::Declined) => Err(Unpaired::Failed("Pairing was cancelled on one of the devices.".into())),
         Err(e) => {

@@ -20,15 +20,21 @@ pub(super) const NAMES_FILE: &str = "names.txt";
 /// learned from its authenticated `Hello`. Older stores lack it, which only means no OS is known.
 pub(super) const OSES_FILE: &str = "oses.txt";
 
-/// The text of `path`, empty if it is missing; any other read error is logged and also reads as empty.
-fn read_or_empty(path: &std::path::Path) -> String {
+/// The text of `path`, empty if it is missing. Callers that rewrite the file must not go on after
+/// any other error: that would erase what could not be read.
+fn read_existing(path: &std::path::Path) -> std::io::Result<String> {
     match std::fs::read_to_string(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            log::warn(format_args!("could not read a store file: {e}"));
-            String::new()
-        }
-        text => text.unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        text => text,
     }
+}
+
+/// [`read_existing`], with any error logged and read as empty.
+fn read_or_empty(path: &std::path::Path) -> String {
+    read_existing(path).unwrap_or_else(|e| {
+        log::warn(format_args!("could not read a store file: {e}"));
+        String::new()
+    })
 }
 
 /// The saved side of `peer`'s screen, `Right` if none was saved or the file is unreadable.
@@ -51,10 +57,7 @@ pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Res
     let key = peer.to_hex();
     let path = dir.join(SIDES_FILE);
     // Only a missing file is empty: rewriting after any other read error would erase the other peers' sides.
-    let old = match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        old => old.map_err(|e| NetError::Io(e.to_string()))?,
-    };
+    let old = read_existing(&path).map_err(|e| NetError::Io(e.to_string()))?;
     let mut text: String = old
         .lines()
         .filter(|l| !l.starts_with(key.as_str()))
@@ -72,10 +75,7 @@ pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Res
 pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), NetError> {
     let key = peer.to_hex();
     let path = dir.join(SIDES_FILE);
-    let old = match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        old => old.map_err(|e| NetError::Io(e.to_string()))?,
-    };
+    let old = read_existing(&path).map_err(|e| NetError::Io(e.to_string()))?;
     let text: String = old
         .lines()
         .filter(|l| !l.starts_with(key.as_str()))

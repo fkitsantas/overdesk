@@ -98,7 +98,7 @@ struct HookClock {
     /// The last report from a physical device, `None` until one arrives.
     raw: Cell<Option<Instant>>,
     /// Whether the last installation failed, so a failure that repeats every tick logs once.
-    failing: Cell<bool>,
+    failing: overdesk_proto::log::Latch,
 }
 
 impl HookClock {
@@ -107,7 +107,7 @@ impl HookClock {
         Self {
             hook: Cell::new(Instant::now()),
             raw: Cell::new(None),
-            failing: Cell::new(false),
+            failing: overdesk_proto::log::Latch::new(),
         }
     }
 }
@@ -614,13 +614,13 @@ fn reinstall(
     if new.is_null() {
         // SAFETY: a plain query, read before anything else can overwrite the thread's error.
         let err = unsafe { GetLastError() };
-        if !clock.with(|c| c.failing.replace(true)) {
-            overdesk_proto::log::warn(format_args!(
+        clock.with(|c| {
+            c.failing.warn_once(format_args!(
                 "a low-level hook (id {id}) could not be installed: error {err}"
             ));
-        }
+        });
     } else {
-        clock.with(|c| c.failing.set(false));
+        clock.with(|c| c.failing.clear());
         *hook = Some(HookGuard(new));
     }
 }

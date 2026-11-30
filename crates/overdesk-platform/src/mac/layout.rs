@@ -5,7 +5,7 @@
 //! Threading: the Text Input Sources API (TIS/TSM) may assert that it runs on the main
 //! queue, but key lookups happen on a tokio worker. So the current layout's `uchr` bytes are
 //! copied into a process-wide cache (`CURRENT`) by code that runs *on the main queue*
-//! ([`refresh_current_layout`] at start and whenever translation turns on, and the
+//! (`refresh_current_layout` at start and whenever translation turns on, and the
 //! "selected keyboard input source changed" notification), and `UCKeyTranslate`, a pure
 //! function over those bytes, runs on any thread. A process that never services the main
 //! queue (a headless daemon blocked in `block_on` on the main thread) keeps `None` in the
@@ -174,7 +174,7 @@ unsafe extern "C-unwind" fn layout_changed(
 /// Asks the main queue to (re)read the active layout into the cache and to watch for layout
 /// changes. Returns at once; if the main queue is never serviced nothing happens (see the
 /// module docs). Safe from any thread.
-pub fn refresh_current_layout() {
+pub(crate) fn refresh_current_layout() {
     // SAFETY: the main queue lives for the whole process; `on_main` takes no context.
     unsafe { dispatch_async_f(&raw const _dispatch_main_q, null_mut(), on_main) };
 }
@@ -286,7 +286,7 @@ const F_CMD: u64 = 0x10_0000;
 const F_RIGHT_OPTION: u64 = 0x40;
 
 /// [`OsMods`] from `CGEventFlags`.
-pub fn mods_from_flags(flags: u64) -> OsMods {
+pub(crate) fn mods_from_flags(flags: u64) -> OsMods {
     let option = flags & F_OPTION != 0;
     OsMods {
         shift: flags & F_SHIFT != 0,
@@ -300,7 +300,7 @@ pub fn mods_from_flags(flags: u64) -> OsMods {
 
 /// The modifier keys and Caps Lock as the OS sees them right now (physical keys that were
 /// not swallowed). Safe from any thread.
-pub fn os_mods() -> OsMods {
+pub(crate) fn os_mods() -> OsMods {
     // SAFETY: a plain query of the session's event-source state; no pointers involved.
     mods_from_flags(unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) })
 }

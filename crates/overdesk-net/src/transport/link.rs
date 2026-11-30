@@ -189,7 +189,7 @@ impl Link {
     ///
     /// Returns [`NetError::Frame`] for an oversized or undecodable frame (an oversized
     /// one also closes the connection) and [`NetError::Closed`] if the stream ends.
-    pub async fn recv_pairing(&mut self) -> Result<Pairing, NetError> {
+    pub(crate) async fn recv_pairing(&mut self) -> Result<Pairing, NetError> {
         read_frame(&mut self.recv, &self.conn, MAX_PAIRING_FRAME).await
     }
 

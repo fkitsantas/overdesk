@@ -62,7 +62,7 @@ pub enum SessionError {
 
 /// Covers the whole exchange including the user's answer, so a silent or stalled peer
 /// cannot hold a connection (and a prompt) open; keep-alives defeat the idle timeout.
-pub const PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 32 bytes from the operating system's CSPRNG, for one pairing attempt.
 ///
@@ -90,7 +90,7 @@ fn fresh_nonce() -> Result<Nonce, SessionError> {
 ///
 /// Returns [`SessionError::Declined`] if either user rejects the code,
 /// [`SessionError::Pairing`] if the peer breaks the protocol,
-/// [`SessionError::TimedOut`] after [`PAIRING_TIMEOUT`], and [`SessionError::Net`] if
+/// `SessionError::TimedOut` after `PAIRING_TIMEOUT`, and `SessionError::Net` if
 /// the link fails.
 pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Fingerprint, SessionError> {
     pair_with_timeout(link, confirm, PAIRING_TIMEOUT).await
@@ -192,10 +192,10 @@ fn side_ok(side: u32) -> bool {
 
 /// Limit on the whole `Hello` exchange, so a peer that completes pairing but never answers
 /// cannot hold the link open.
-pub const HELLO_TIMEOUT: std::time::Duration = crate::transport::SETUP_TIMEOUT;
+pub(crate) const HELLO_TIMEOUT: std::time::Duration = crate::transport::SETUP_TIMEOUT;
 
 /// Exchanges `Hello` with a trusted peer. Returns the peer's [`PeerHello`], whose `name` has been
-/// made safe to show with [`sanitize_name`]. Bounded by [`HELLO_TIMEOUT`]; on timeout the
+/// made safe to show with `sanitize_name`. Bounded by `HELLO_TIMEOUT`; on timeout the
 /// link is closed.
 ///
 /// The peer id we announce is derived from our certificate, and the peer's is checked

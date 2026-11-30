@@ -11,7 +11,7 @@ use crate::input::{Captured, EscapeChord, Notches, Rect, Subpixel, bounding_box}
 /// How long an activation may stay unclaimed. The engine answers an edge crossing with
 /// `set_swallow(true)` at once; no answer means it ignored the crossing (no neighbour on that
 /// edge, or a local button is held), so capture is handed back.
-pub const ARBITRATION_MS: u64 = 400;
+pub(crate) const ARBITRATION_MS: u64 = 400;
 /// Most discrete scroll steps one event may inject.
 pub const MAX_STEPS: i32 = 64;
 /// Relative motion that surely reaches the homing corner (see [`home_corner`]), used to find the pointer when its
@@ -108,7 +108,7 @@ impl Zone {
 
 /// The engine's screen: the bounding box of every zone, as a [`Zone`]. `None` without zones.
 /// The zones need not fill it; see [`crate::input::box_relative`] and the engine's monitors.
-pub fn desk_bounds(zones: &[Zone]) -> Option<Zone> {
+pub(crate) fn desk_bounds(zones: &[Zone]) -> Option<Zone> {
     let Rect { x, y, w, h } = bounding_box(zones.iter().map(Rect::from))?;
     Some(Zone { x, y, w, h })
 }
@@ -130,7 +130,7 @@ pub fn home_corner(zones: &[Zone]) -> (f64, f64) {
 }
 
 /// Nearest point of any zone to `p`: `p` itself when inside one.
-pub fn clamp_to_zones(zones: &[Zone], p: (f64, f64)) -> (f64, f64) {
+pub(crate) fn clamp_to_zones(zones: &[Zone], p: (f64, f64)) -> (f64, f64) {
     if zones.iter().any(|z| z.contains(p)) {
         return p;
     }
@@ -257,7 +257,7 @@ fn nearest_edge(z: Zone, p: (f64, f64)) -> Edge {
 }
 
 /// Evdev code of a pointer button to the Overdesk button, `None` for others.
-pub fn button_from_evdev(code: u32) -> Option<Button> {
+pub(crate) fn button_from_evdev(code: u32) -> Option<Button> {
     Some(match code {
         0x110 => Button::Left,
         0x111 => Button::Right,

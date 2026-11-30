@@ -16,6 +16,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::{PeerId, hex};
@@ -54,6 +55,35 @@ pub fn info(what: impl std::fmt::Display) {
     line("INFO", &what.to_string());
 }
 
+/// Logs a recurring problem once, not on every occurrence: a `static` or a field per problem.
+/// [`clear`](Self::clear) re-arms it, for when the problem is over.
+pub struct Latch(AtomicBool);
+
+impl Latch {
+    /// A latch that has not fired.
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Logs `what` as a warning, unless it already did since the last [`clear`](Self::clear).
+    pub fn warn_once(&self, what: impl std::fmt::Display) {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            warn(what);
+        }
+    }
+
+    /// Lets the next [`warn_once`](Self::warn_once) log again.
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Default for Latch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The first four bytes of `id` in hex: enough to tell peers apart in a log, not to name one.
 pub fn short_id(id: &PeerId) -> String {
     hex::hex(&id.0[..4])
@@ -85,7 +115,12 @@ impl Collapse {
     /// The pending repeat count as a line, and the count reset.
     fn take(&mut self) -> Option<(String, String)> {
         let n = std::mem::take(&mut self.repeats);
-        (n > 0).then(|| ("INFO".to_owned(), format!("last line repeated {n} times")))
+        let times = if n == 1 {
+            "once".to_owned()
+        } else {
+            format!("{n} times")
+        };
+        (n > 0).then(|| ("INFO".to_owned(), format!("last line repeated {times}")))
     }
 }
 
@@ -175,11 +210,6 @@ pub fn stamp(secs: u64) -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
-/// The current time as [`stamp`].
-pub fn stamp_now() -> String {
-    stamp(now())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,8 +268,19 @@ mod tests {
         assert_eq!(c.push("INFO", "up"), [line("INFO", "up")], "no repeats, nothing owed");
         assert_eq!(c.take(), None);
         assert!(c.push("INFO", "up").is_empty());
-        assert_eq!(c.take(), Some(line("INFO", "last line repeated 1 times")));
+        assert_eq!(c.take(), Some(line("INFO", "last line repeated once")));
         assert_eq!(c.take(), None, "reported once");
+    }
+
+    #[test]
+    fn a_latch_fires_once_until_cleared() {
+        let latch = Latch::new();
+        assert!(!latch.0.load(Ordering::SeqCst));
+        latch.warn_once("x");
+        assert!(latch.0.load(Ordering::SeqCst));
+        latch.warn_once("x");
+        latch.clear();
+        assert!(!latch.0.load(Ordering::SeqCst));
     }
 
     #[test]

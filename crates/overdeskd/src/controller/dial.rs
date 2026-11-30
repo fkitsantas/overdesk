@@ -264,7 +264,8 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             Err(e @ DaemonError::NeedsPro) => {
                 if self.auto.is_some() {
                     // An automatic dial is silent, but this one will never work: say why.
-                    shared.notify(format!("{e}. It stays disconnected."));
+                    log::warn(format_args!("automatic dial will not work: {e}"));
+                    shared.notify("Couldn't connect to the other computer. It stays disconnected.".into());
                 }
                 return self.fail_none(e.to_string(), RETRY_AFTER_UNEXPECTED);
             }
@@ -283,7 +284,10 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                         log::info(format_args!("attempt failed: {e}"));
                         "The other computer runs a different version of Overdesk. Update both.".to_owned()
                     }
-                    e => format!("Couldn't set up the Desk: {e}"),
+                    e => {
+                        log::warn(format_args!("could not set up the link: {e}"));
+                        "Couldn't connect to the other computer. Try again.".to_owned()
+                    }
                 };
                 return self.fail_none(msg, RETRY_AFTER);
             }
