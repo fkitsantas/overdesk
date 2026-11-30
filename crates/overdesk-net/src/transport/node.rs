@@ -417,7 +417,7 @@ impl Node {
     /// Waits for the next incoming connection and returns its setup as a separate
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
     /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 4 s.
-    /// At most 16 setups are in flight per node, 6 per /24 and 4 per source IP; the excess is refused
+    /// At most 16 setups are in flight per node and 4 per source IP (no per-subnet limit: the user's own devices share the attacker's LAN subnet); the excess is refused
     /// outright, and the slot is released as soon as setup ends. A link whose peer `pinned`
     /// does not accept then holds one of 8 unpaired slots (2 per source IP) until
     /// [`Link::trust`] succeeds or it drops, and is closed with `Err` if none is free; a pinned
