@@ -266,4 +266,16 @@ mod tests {
         assert_ne!(fp, fingerprint(b"other certificate"));
         assert_eq!(peer_id(&fp).0, fp[..16]);
     }
+
+    #[test]
+    fn a_reveal_replayed_into_a_new_attempt_is_rejected() {
+        let (_d, commit) = Dialer::new([1; 32], DFP, LFP);
+        let (l, _) = Listener::new([2; 32], DFP, LFP).on_commit(&commit).unwrap();
+        let reveal = Pairing::Reveal { nonce: [1; 32] };
+        assert!(l.on_reveal(&reveal).is_ok());
+        // `on_reveal` consumed the first attempt; the same reveal opens no other commitment.
+        let (_d2, commit2) = Dialer::new([5; 32], DFP, LFP);
+        let (l2, _) = Listener::new([6; 32], DFP, LFP).on_commit(&commit2).unwrap();
+        assert_eq!(l2.on_reveal(&reveal), Err(PairError::BadReveal));
+    }
 }

@@ -123,6 +123,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         self.shared.set(self.generation, phase, desk);
     }
 
+    /// Publishes `phase` and a notice in one update.
+    fn set_noticing(&self, phase: Phase, notice: String) {
+        self.shared.set_noticing(self.generation, phase, None, Some(notice));
+    }
+
     /// Publishes an error screen.
     fn error(&self, msg: String) {
         self.set(Phase::Error(msg), None);
@@ -256,8 +261,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             Err(DaemonError::Session(SessionError::Net(e))) => return self.unreachable_none(dial_failed(&e)),
             // The embedder's hook turned the peer away: say why, whoever dialed.
             Err(DaemonError::Refused(why)) => {
-                shared.notify(turned_away(why).to_owned());
-                self.set(Phase::Idle, None);
+                self.set_noticing(Phase::Idle, turned_away(why).to_owned());
                 return None;
             }
             // Not transient: leave the TV alone for a while instead of redialing every few seconds.
@@ -387,8 +391,10 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             // Only a pinned peer may unpair us (the link was authenticated against the pins when it was set up).
             Ended::Forgotten if shared.pins().contains(peer_fp) => {
                 shared.unpair(peer_id);
-                self.set(Phase::Idle, None);
-                return shared.notify(format!("{peer} forgot this computer. Pair again to reconnect."));
+                return self.set_noticing(
+                    Phase::Idle,
+                    format!("{peer} forgot this computer. Pair again to reconnect."),
+                );
             }
             Ended::Forgotten | Ended::Lost => {}
         }

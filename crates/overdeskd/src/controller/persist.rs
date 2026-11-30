@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use overdesk_proto::{Os, PeerId, log};
 
+use overdesk_net::store::write_private;
 use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::NetError;
 
@@ -64,7 +65,7 @@ pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Res
         .map(|l| format!("{l}\n"))
         .collect();
     text += &format!("{key} {}\n", side.as_str());
-    write_atomic(&path, &text)
+    write_private(&path, text.as_bytes())
 }
 
 /// Forgets `peer`'s side, leaving the other peers' sides as they are.
@@ -84,12 +85,7 @@ pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), Ne
     if text.len() == old.len() {
         return Ok(());
     }
-    write_atomic(&path, &text)
-}
-
-/// Replaces `path`'s contents the way the pins are saved (private, synced, atomic).
-fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), NetError> {
-    overdesk_net::store::write_private(path, text.as_bytes())
+    write_private(&path, text.as_bytes())
 }
 
 /// `name` as a peer's name is made safe to show (no control or invisible characters, bounded),
@@ -128,7 +124,7 @@ pub fn load_names(dir: &std::path::Path) -> BTreeMap<PeerId, String> {
 ///
 /// [`NetError::Io`] if it cannot be written; losing it only costs the names until they are heard again.
 pub(super) fn save_names(dir: &std::path::Path, names: &BTreeMap<PeerId, String>) -> Result<(), NetError> {
-    write_atomic(&dir.join(NAMES_FILE), &render_names(names))
+    write_private(&dir.join(NAMES_FILE), render_names(names).as_bytes())
 }
 
 /// Remembers `name` for `id` in `names` and in `names.txt` as heard from the peer itself over
@@ -195,7 +191,7 @@ pub fn load_oses(dir: &std::path::Path) -> BTreeMap<PeerId, Os> {
 pub fn learn_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: PeerId, os: Os) -> Result<bool, NetError> {
     let changed = oses.insert(id, os) != Some(os);
     if changed {
-        write_atomic(&dir.join(OSES_FILE), &render_oses(oses))?;
+        write_private(&dir.join(OSES_FILE), render_oses(oses).as_bytes())?;
     }
     Ok(changed)
 }
@@ -207,7 +203,7 @@ pub fn learn_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: Peer
 /// [`NetError::Io`] if the change could not be saved; `oses` has forgotten it all the same.
 pub fn forget_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: PeerId) -> Result<(), NetError> {
     if oses.remove(&id).is_some() {
-        write_atomic(&dir.join(OSES_FILE), &render_oses(oses))?;
+        write_private(&dir.join(OSES_FILE), render_oses(oses).as_bytes())?;
     }
     Ok(())
 }
@@ -293,6 +289,44 @@ mod tests {
         assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Left));
         forget_side(&dir, &a).unwrap();
         assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Right, Side::Left));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_lines_keep_the_valid_ones_and_load_without_error() {
+        let dir = std::env::temp_dir().join(format!("overdesk-junk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
+        let sides = format!("garbage\n{} left\n{} sideways\n\n", a.to_hex(), b.to_hex());
+        std::fs::write(dir.join(SIDES_FILE), sides).unwrap();
+        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Right));
+        // A later save still works on top of the junk.
+        save_side(&dir, &b, Side::Left).unwrap();
+        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Left));
+        let names = format!("junk\n{}\tOffice\nzz\tx\n", a.to_hex());
+        std::fs::write(dir.join(NAMES_FILE), names).unwrap();
+        assert_eq!(load_names(&dir), BTreeMap::from([(a, "Office".to_owned())]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_fails_the_save_and_keeps_the_old_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("overdesk-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
+        save_side(&dir, &a, Side::Left).unwrap();
+        save_names(&dir, &BTreeMap::from([(a, "Old".to_owned())])).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root ignores directory permissions, so only assert where the folder really is read-only.
+        if std::fs::File::create(dir.join("probe")).is_err() {
+            assert!(matches!(save_side(&dir, &b, Side::Left), Err(NetError::Io(_))));
+            assert!(save_names(&dir, &BTreeMap::from([(a, "New".to_owned())])).is_err());
+            assert_eq!(load_side(&dir, &a), Side::Left);
+            assert_eq!(load_names(&dir), BTreeMap::from([(a, "Old".to_owned())]));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

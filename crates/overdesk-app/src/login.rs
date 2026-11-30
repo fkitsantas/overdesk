@@ -77,27 +77,6 @@ fn desktop_entry(path: &Path) -> Result<String, String> {
     ))
 }
 
-/// Writes `text` to `file` through a private temporary file and a rename, so a crash or a
-/// full disk never leaves half an autostart entry for the desktop to read.
-#[cfg(free_unix)]
-fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let temp = file.with_extension("desktop.tmp");
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temp)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .and_then(|()| std::fs::rename(&temp, file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
-}
-
 /// The XDG autostart file, `$XDG_CONFIG_HOME/autostart/<NAME>.desktop` (else under `~/.config`).
 #[cfg(free_unix)]
 fn autostart_file() -> Result<PathBuf, String> {
@@ -170,7 +149,7 @@ pub fn set(on: bool) -> Result<(), String> {
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     let entry = desktop_entry(launch_path(&exe, appimage.as_deref()))?;
-    write_atomic(&file, &entry).map_err(|e| e.to_string())
+    overdesk_net::store::write_private(&file, entry.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Registers or removes the login item.

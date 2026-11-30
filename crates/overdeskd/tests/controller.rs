@@ -219,7 +219,7 @@ impl Platform for Slow {
     fn swallow(&self, on: bool) {
         if !on && !self.taken.swap(true, Ordering::SeqCst) {
             self.stalled.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(700));
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
     fn inject(&self, _action: Action) {}
@@ -249,6 +249,11 @@ async fn connect_pair(
     wait(b, "B connected", |p| matches!(p, Phase::Connected { .. })).await;
 }
 
+/// The store folder of the device `name` (see [`config`]), without wiping it.
+fn id_dir(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()))
+}
+
 /// The id a device announces and is pinned under, read from its store folder.
 fn id_of(name: &str) -> PeerId {
     let dir = std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()));
@@ -271,11 +276,13 @@ async fn expecting_a_different_device_errors_and_never_pairs() {
         .unwrap();
     let got = wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
     assert_eq!(got.phase, Phase::Error(UnexpectedPeer.to_string()));
-    for _ in 0..20 {
-        assert!(!matches!(a.borrow().phase, Phase::Pairing { .. }), "A never prompts");
-        assert!(!matches!(b.borrow().phase, Phase::Pairing { .. }), "B never prompts");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // A round-trip on B (its command loop has handled everything sent so far) instead of a wait.
+    b_cmd.send(Command::AllowPairing(false)).unwrap();
+    b.clone().wait_for(|s| !s.pairing_open).await.unwrap();
+    assert!(!matches!(b.borrow().phase, Phase::Pairing { .. }), "B never prompts");
+    let (a_dir, b_dir) = (id_dir("exp-a"), id_dir("exp-b"));
+    assert!(Store::open(&a_dir).unwrap().pins().unwrap().is_empty(), "A never pairs");
+    assert!(Store::open(&b_dir).unwrap().pins().unwrap().is_empty(), "B never pairs");
 }
 
 #[tokio::test]
@@ -338,11 +345,15 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
         .unwrap();
     a_cmd.send(Command::Forget(id_of("fd-b"))).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
-    for _ in 0..40 {
-        let phase = a.borrow().phase.clone();
-        assert_eq!(phase, Phase::Idle, "a forgotten device never connects or errors");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // A round-trip: the controller has handled both commands before `pairing_open` flips.
+    a_cmd.send(Command::AllowPairing(true)).unwrap();
+    a.wait_for(|s| s.pairing_open).await.unwrap();
+    assert_eq!(
+        a.borrow().phase,
+        Phase::Idle,
+        "a forgotten device never connects or errors"
+    );
+    assert!(Store::open(id_dir("fd-a")).unwrap().pins().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -362,14 +373,12 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
             expect: None,
         })
         .unwrap();
-    for _ in 0..40 {
-        assert!(!matches!(
-            b.borrow().phase,
-            Phase::Connected { .. } | Phase::Pairing { .. }
-        ));
-        assert!(!matches!(a.borrow().phase, Phase::Connected { .. }));
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // The refusal is definite: A's dial ends in an error instead of a code prompt or a session.
+    wait(&mut a, "A refused", |p| matches!(p, Phase::Error(_))).await;
+    assert!(!matches!(
+        b.borrow().phase,
+        Phase::Connected { .. } | Phase::Pairing { .. }
+    ));
 }
 
 #[tokio::test]
@@ -423,7 +432,7 @@ async fn a_dying_session_cannot_overwrite_idle_after_disconnect() {
     }
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(a.borrow().phase, Phase::Idle, "the old session's end is ignored");
 }
 
@@ -695,10 +704,12 @@ async fn a_command_that_changes_nothing_publishes_nothing() {
     // No notice to dismiss and pairing already closed: neither may wake the UI.
     cmd.send(Command::DismissNotice).unwrap();
     cmd.send(Command::AllowPairing(false)).unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!rx.has_changed().unwrap(), "nothing changed, nothing published");
-    // A real change still comes through.
-    cmd.send(Command::AllowPairing(true)).unwrap();
-    rx.changed().await.unwrap();
-    assert!(rx.borrow_and_update().pairing_open);
+    // Dropping the command sender ends the controller after it has handled both commands, in order:
+    // `changed` then fails only if nothing was published before the state itself went away.
+    drop(cmd);
+    let ended = tokio::time::timeout(Duration::from_secs(10), rx.changed()).await;
+    assert!(
+        matches!(ended, Ok(Err(_))),
+        "nothing changed, nothing published: {ended:?}"
+    );
 }

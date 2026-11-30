@@ -16,6 +16,19 @@ impl std::fmt::Debug for Shown {
     }
 }
 
+/// The variant name at the start of `debug` output: what is safe to print about a hidden value.
+fn variant_of(debug: &str) -> &str {
+    debug
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default()
+}
+
+/// `value` hidden, except the name of its variant.
+fn hidden(value: &impl std::fmt::Debug) -> String {
+    format!("{}({REDACTED})", variant_of(&format!("{value:?}")))
+}
+
 /// `msg` for printing. An allow-list: only pointer and focus messages show; keys show only their
 /// name, and everything else (clipboard, text, names, leases, future variants) is hidden.
 fn show_control(msg: &Control) -> String {
@@ -27,7 +40,7 @@ fn show_control(msg: &Control) -> String {
         | Control::ClipGet { .. }
         | Control::ClipCancel { .. } => format!("{msg:?}"),
         Control::Key { .. } => "Key".into(),
-        _ => REDACTED.into(),
+        _ => hidden(msg),
     }
 }
 
@@ -59,44 +72,118 @@ pub fn redact_action(action: &Action) -> Shown {
         | Action::InjectGesture { .. }
         | Action::ReleaseAll => format!("{action:?}"),
         Action::InjectKey { .. } => "InjectKey".into(),
-        _ => REDACTED.into(),
+        _ => hidden(action),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overdesk_proto::{ClipItem, ClipKind, Desk, DeskScreen, Os, PeerId};
+
+    /// Text no real output contains.
+    const SECRET: &str = "SENTINEL-s3cr3t";
+    /// A key code whose digits (decimal and hex) no real output contains.
+    const CODE: u32 = 7_654_321;
+
+    /// Every message that can carry what the user typed, copied or named, as a (variant, message) pair.
+    fn controls() -> Vec<(&'static str, Control)> {
+        let peer = PeerId([0x5e; 16]);
+        vec![
+            (
+                "Hello",
+                Control::Hello {
+                    version: 1,
+                    peer,
+                    name: SECRET.into(),
+                    os: Os::Linux,
+                    width: 1,
+                    height: 1,
+                    features: 0,
+                },
+            ),
+            (
+                "Key",
+                Control::Key {
+                    code: CODE,
+                    pressed: true,
+                },
+            ),
+            (
+                "Desk",
+                Control::Desk(Desk {
+                    version: 1,
+                    author: peer,
+                    screens: vec![DeskScreen {
+                        peer,
+                        name: SECRET.into(),
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    }],
+                }),
+            ),
+            ("Clipboard", Control::Clipboard { text: SECRET.into() }),
+            (
+                "ClipOffer",
+                Control::ClipOffer {
+                    id: [1; 16],
+                    kind: ClipKind::Files,
+                    items: vec![ClipItem {
+                        name: SECRET.into(),
+                        size: 1,
+                    }],
+                },
+            ),
+            (
+                "KeyText",
+                Control::KeyText {
+                    code: CODE,
+                    text: SECRET.into(),
+                },
+            ),
+            ("Lease", Control::Lease(SECRET.into())),
+        ]
+    }
+
+    /// Asserts `shown` has `variant` but neither the secret text nor the key code.
+    fn assert_safe(shown: &Shown, variant: &str) {
+        let out = format!("{shown:?}");
+        assert!(out.contains(variant), "{variant} is named: {out}");
+        let code = [CODE.to_string(), format!("{CODE:x}"), format!("{CODE:X}")];
+        assert!(
+            !out.contains(SECRET) && code.iter().all(|c| !out.contains(c.as_str())) && !out.contains("pressed"),
+            "{variant} leaks: {out}"
+        );
+    }
 
     #[test]
-    fn debug_output_shows_only_what_is_known_safe() {
-        let secret = "hunter2";
-        let key = || Control::Key {
-            code: 4242,
-            pressed: true,
-        };
-        let shown = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
-            redact_event(&Event::Peer(Control::Clipboard { text: secret.into() })),
-            redact_event(&Event::Peer(Control::KeyText {
-                code: 4242,
-                text: secret.into()
-            })),
-            redact_event(&Event::Peer(Control::Lease(secret.into()))),
-            redact_event(&Event::LocalKey {
-                code: 4242,
-                pressed: true
-            }),
-            redact_action(&Action::InjectText { text: secret.into() }),
-            redact_action(&Action::InjectKey {
-                code: 4242,
-                pressed: true
-            }),
-            redact_action(&Action::Send(key())),
+    fn no_event_or_action_shows_what_the_user_typed_copied_or_named() {
+        for (name, msg) in controls() {
+            assert_safe(&redact_event(&Event::Peer(msg.clone())), "Peer");
+            assert_safe(&redact_event(&Event::Peer(msg.clone())), name);
+            assert_safe(&redact_action(&Action::Send(msg)), "Send");
+        }
+        for pressed in [true, false] {
+            assert_safe(&redact_event(&Event::LocalKey { code: CODE, pressed }), "LocalKey");
+            assert_safe(&redact_action(&Action::InjectKey { code: CODE, pressed }), "InjectKey");
+        }
+        assert_safe(
+            &redact_action(&Action::InjectText { text: SECRET.into() }),
+            "InjectText",
         );
-        assert!(
-            !shown.contains(secret) && !shown.contains("4242") && !shown.contains("pressed"),
-            "{shown}"
-        );
+    }
+
+    #[test]
+    fn pointer_and_focus_messages_stay_readable() {
         assert!(format!("{:?}", redact_event(&Event::Escape)).contains("Escape"));
+        let focus = Control::Focus {
+            peer: PeerId([1; 16]),
+            x: 12,
+            y: 34,
+            seq: 5,
+        };
+        assert!(format!("{:?}", redact_action(&Action::Send(focus))).contains("Focus"));
     }
 }

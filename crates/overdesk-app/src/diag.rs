@@ -557,6 +557,20 @@ mod tests {
     }
 
     #[test]
+    fn scrub_handles_overlapping_special_empty_and_cased_names() {
+        let both = ["Mac".to_owned(), "Mac mini".to_owned()];
+        assert_eq!(scrub("Mac mini and Mac", &[], &both), "<device> and <device>");
+        let odd = ["a.*b(c)".to_owned(), "[x]+$".to_owned()];
+        assert_eq!(
+            scrub("saw a.*b(c) and axxb(c) and [x]+$", &[], &odd),
+            "saw <device> and axxb(c) and <device>"
+        );
+        let empty = [String::new(), "   ".to_owned()];
+        assert_eq!(scrub("nothing changes here", &[], &empty), "nothing changes here");
+        assert_eq!(replace_all(r"c:\users\ADA\x", r"C:\Users\Ada", "~", true), r"~\x");
+    }
+
+    #[test]
     fn downloads_honours_xdg_when_absolute_else_the_home_folder() {
         let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let env = |pairs: &'static [(&'static str, &'static str)]| {

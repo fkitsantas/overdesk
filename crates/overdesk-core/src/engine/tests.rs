@@ -497,3 +497,248 @@ fn normal_edge_handover_still_works_without_local_presses() {
     e.handle(focus(PC, 0, 450, 1), 10);
     assert_eq!(e.mode(), Mode::Driven(MAC));
 }
+
+/// A held input on the peer: a key code or a button.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    Key(u32),
+    Btn(Button),
+}
+
+/// Every way a Driving engine can stop driving, as the event that does it.
+const EXITS: [&str; 5] = ["escape", "peer lost", "refused", "takeover", "crossing back"];
+
+/// The key and button releases among `actions`, as sorted debug strings, for set comparison.
+fn releases(actions: &[Action]) -> Vec<String> {
+    let mut v: Vec<String> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send(Control::Key { code, pressed: false }) => Some(format!("key {code}")),
+            Action::Send(Control::Button {
+                button, pressed: false, ..
+            }) => Some(format!("btn {button:?}")),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The sorted release strings that exactly undo `held`.
+fn expected_releases(held: &[Held]) -> Vec<String> {
+    let mut v: Vec<String> = held
+        .iter()
+        .map(|h| match h {
+            Held::Key(c) => format!("key {c}"),
+            Held::Btn(b) => format!("btn {b:?}"),
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn held_keys_and_buttons_are_released_on_every_way_out_of_driving() {
+    let key = |c| Held::Key(c);
+    let sets: [Vec<Held>; 5] = [
+        vec![],
+        vec![key(4)],
+        vec![key(4), key(0xE1)],
+        vec![Held::Btn(Button::Left)],
+        vec![key(0xE3), Held::Btn(Button::Left), Held::Btn(Button::Right)],
+    ];
+    for held in &sets {
+        for exit in EXITS {
+            let mut e = driving();
+            for h in held {
+                match *h {
+                    Held::Key(code) => e.handle(Event::LocalKey { code, pressed: true }, 1),
+                    Held::Btn(button) => e.handle(btn(button, true), 1),
+                };
+            }
+            let buttons = held.iter().any(|h| matches!(h, Held::Btn(_)));
+            let out = match exit {
+                "escape" => e.handle(Event::Escape, 2),
+                "peer lost" => e.handle(Event::PeerLost, 2),
+                "refused" => e.handle(focus(PC, 0, 0, 1), 2),
+                "takeover" => e.handle(focus(MAC, 5, 5, 1), 2),
+                _ if buttons => {
+                    // No screen changes mid-drag: crossing back is held off until the buttons go.
+                    let out = e.handle(mv(-20, 0, 1439, 450), 2);
+                    assert_eq!(e.mode(), Mode::Driving(PC), "{held:?} crossing back");
+                    assert!(releases(&out).is_empty(), "{held:?} crossing back");
+                    continue;
+                }
+                _ => e.handle(mv(-20, 0, 1439, 450), 2),
+            };
+            let want = if exit == "peer lost" {
+                vec![] // nobody left to tell; the held set is just forgotten
+            } else {
+                expected_releases(held)
+            };
+            assert_eq!(releases(&out), want, "{held:?} via {exit}");
+            assert!(!out.contains(&Action::Swallow(true)), "{held:?} via {exit}");
+            assert!(out.contains(&Action::Swallow(false)), "{held:?} via {exit}");
+            assert!(
+                e.sent_keys.is_empty() && e.sent_buttons.is_empty(),
+                "{held:?} via {exit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nothing_stale_is_released_on_the_next_drive_after_peer_loss() {
+    let mut e = driving();
+    e.handle(Event::LocalKey { code: 4, pressed: true }, 1);
+    e.handle(Event::PeerLost, 2);
+    e.handle(mv(5, 0, 1439, 450), 3);
+    assert_eq!(e.mode(), Mode::Driving(PC));
+    assert!(
+        releases(&e.handle(Event::Escape, 4)).is_empty(),
+        "the lost session's key is forgotten"
+    );
+}
+
+#[test]
+fn escape_chord_keys_held_before_a_crossing_are_never_released_on_the_peer() {
+    let mut e = engine(MAC);
+    // The chord is partly down locally (Ctrl, Alt) when the cursor crosses.
+    for code in [0xE0, 0xE2] {
+        e.handle(Event::LocalKey { code, pressed: true }, 0);
+    }
+    e.handle(mv(5, 0, 1439, 450), 1);
+    assert_eq!(e.mode(), Mode::Driving(PC));
+    assert!(
+        e.sent_keys.is_empty(),
+        "keys pressed before the crossing were never sent"
+    );
+    // The user finishes the chord on the peer's side: that last key was sent, and gets released.
+    e.handle(
+        Event::LocalKey {
+            code: 0x29,
+            pressed: true,
+        },
+        2,
+    );
+    let out = e.handle(Event::Escape, 3);
+    assert_eq!(releases(&out), ["key 41"]);
+    assert_eq!(e.mode(), Mode::Local);
+}
+
+#[test]
+fn escape_when_not_driving_does_nothing_and_inside_the_hold_still_takes_over() {
+    let mut e = engine(MAC);
+    assert_eq!(e.handle(Event::Escape, 5), vec![], "Local: nothing to undo");
+    assert_eq!(e.mode(), Mode::Local);
+    let mut e = driven(0);
+    let out = e.handle(Event::Escape, 1);
+    assert!(out.contains(&Action::ReleaseAll), "{out:?}");
+    assert_eq!(e.mode(), Mode::Local, "even inside the 300 ms hold");
+    assert_eq!(e.handle(Event::Escape, 2), vec![], "a second chord is a no-op");
+}
+
+#[test]
+fn escape_chord_with_key_repeat_releases_each_key_once() {
+    let mut e = driving();
+    for t in 1..=5 {
+        e.handle(
+            Event::LocalKey {
+                code: 0x29,
+                pressed: true,
+            },
+            t,
+        ); // auto-repeat: down, down, down
+    }
+    let out = e.handle(Event::Escape, 6);
+    assert_eq!(releases(&out), ["key 41"], "one release however many repeats");
+    assert_eq!(
+        e.handle(Event::Escape, 7),
+        vec![],
+        "the repeated chord finds nothing to do"
+    );
+    assert_eq!(
+        e.handle(
+            Event::LocalKey {
+                code: 0x29,
+                pressed: false
+            },
+            8
+        ),
+        vec![],
+        "late key-up stays local"
+    );
+}
+
+/// The alphabet of the exhaustive run: edge push, key down, key up, focus to them, focus to me,
+/// the escape chord, peer lost, and a takeover-sized local move.
+fn alphabet() -> [Event; 8] {
+    [
+        mv(5, 0, 1439, 450),
+        Event::LocalKey { code: 4, pressed: true },
+        Event::LocalKey {
+            code: 4,
+            pressed: false,
+        },
+        focus(PC, 3, 3, 1),
+        focus(MAC, 0, 450, 2),
+        Event::Escape,
+        Event::PeerLost,
+        mv(10, 0, 5, 5),
+    ]
+}
+
+/// Runs `events` from `start`, checking the engine invariants after every step.
+fn check_run(start: Mode, events: &[Event]) {
+    let mut e = if start == Mode::Local { engine(MAC) } else { driving() };
+    let mut swallowing = start != Mode::Local;
+    let mut peer_keys = std::collections::BTreeSet::new();
+    for (step, ev) in events.iter().enumerate() {
+        let ctx = format!("{start:?} then {:?} at step {step}", &events[..=step]);
+        let out = e.handle(ev.clone(), (step as u64 + 1) * 400);
+        for a in &out {
+            match a {
+                Action::Swallow(on) => swallowing = *on,
+                Action::Send(Control::Key { code, pressed: true }) => {
+                    peer_keys.insert(*code);
+                }
+                Action::Send(Control::Key { code, pressed: false }) => {
+                    peer_keys.remove(code);
+                }
+                _ => {}
+            }
+        }
+        if *ev == Event::PeerLost {
+            peer_keys.clear(); // the link is gone: nothing can be sent, nothing is held
+        }
+        let driving = matches!(e.mode(), Mode::Driving(_));
+        assert_eq!(swallowing, driving, "swallow follows driving: {ctx}");
+        assert!(!out.contains(&Action::Swallow(true)) || driving, "{ctx}");
+        assert_eq!(e.sent_keys, peer_keys, "held on the peer = presses - releases: {ctx}");
+        if !driving {
+            assert!(peer_keys.is_empty() && e.sent_buttons.is_empty(), "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn every_event_sequence_up_to_four_keeps_the_engine_consistent() {
+    let alpha = alphabet();
+    let mut seqs: Vec<Vec<usize>> = vec![vec![]];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for s in &seqs {
+            for i in 0..alpha.len() {
+                let mut t = s.clone();
+                t.push(i);
+                next.push(t);
+            }
+        }
+        for s in &next {
+            let events: Vec<Event> = s.iter().map(|&i| alpha[i].clone()).collect();
+            check_run(Mode::Local, &events);
+            check_run(Mode::Driving(PC), &events);
+        }
+        seqs = next;
+    }
+}

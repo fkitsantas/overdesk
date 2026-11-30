@@ -187,13 +187,23 @@ impl<P> Shared<P> {
 
     /// Publishes a new phase and Desk, unless `generation` is stale.
     pub(super) fn set(&self, generation: u64, phase: Phase, desk: Option<DeskPair>) {
+        self.set_noticing(generation, phase, desk, None);
+    }
+
+    /// [`Shared::set`] and, in the same update, a notice (shown even if `generation` is stale, like
+    /// [`Shared::notify`]), so the UI never sees the phase without its reason.
+    pub(super) fn set_noticing(&self, generation: u64, phase: Phase, desk: Option<DeskPair>, notice: Option<String>) {
         self.state.send_if_modified(|s| {
-            // Checked under the state lock, so it is atomic with `begin`.
-            if self.generation.load(Ordering::SeqCst) != generation {
-                return false;
+            let mut changed = false;
+            if let Some(text) = notice {
+                changed = s.notice.as_ref() != Some(&text);
+                s.notice = Some(text);
             }
-            let changed = s.phase != phase || s.desk != desk;
-            (s.phase, s.desk) = (phase, desk);
+            // Checked under the state lock, so it is atomic with `begin`.
+            if self.generation.load(Ordering::SeqCst) == generation {
+                changed |= s.phase != phase || s.desk != desk;
+                (s.phase, s.desk) = (phase, desk);
+            }
             changed
         });
     }

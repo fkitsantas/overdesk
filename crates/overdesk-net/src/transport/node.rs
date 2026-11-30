@@ -109,6 +109,8 @@ pub struct Node {
     unpaired: Arc<Admission>,
     /// Whether links may carry transfers; sets the window a trusted peer gets.
     transfers: bool,
+    /// Bound on one connection's setup; [`SETUP_TIMEOUT`] except in tests.
+    setup_timeout: Duration,
 }
 
 /// Counts handshakes in flight so [`Node::accept`] can refuse the excess.
@@ -244,6 +246,7 @@ impl Node {
             admission: Arc::default(),
             unpaired: Arc::default(),
             transfers,
+            setup_timeout: SETUP_TIMEOUT,
         })
     }
 
@@ -287,7 +290,7 @@ impl Node {
             Link::from_connection(conn, self.local, Role::Dialer, self.transfers).await
         };
         // A peer that stalls at any step must not hang the caller; dropping closes the connection.
-        tokio::time::timeout(SETUP_TIMEOUT, setup)
+        tokio::time::timeout(self.setup_timeout, setup)
             .await
             .map_err(|_| closed("setup timed out"))?
     }
@@ -330,9 +333,10 @@ impl Node {
             break (incoming, slot, *from.ip());
         };
         let (local, transfers, unpaired) = (self.local, self.transfers, self.unpaired.clone());
+        let setup_timeout = self.setup_timeout;
         Some(async move {
             // Dropping the timed-out setup drops the connection, which closes it.
-            let link = tokio::time::timeout(SETUP_TIMEOUT, async {
+            let link = tokio::time::timeout(setup_timeout, async {
                 let conn = incoming.await.map_err(closed)?;
                 Link::from_connection(conn, local, Role::Listener, transfers).await
             })
@@ -457,26 +461,75 @@ mod tests {
         stalled_setup.abort();
     }
 
+    /// A setup timeout short enough for tests.
+    const SHORT: Duration = Duration::from_millis(100);
+
     #[tokio::test]
     async fn stalled_setup_times_out() {
-        let (_, server) = node();
+        let (_, mut server) = node();
+        server.setup_timeout = SHORT;
         let addr = server.local_addr().unwrap();
         let started = std::time::Instant::now();
         let (setup, (_n, _c)) = tokio::join!(spawn_next_setup(&server), stalled_peer(addr));
         let result = setup.await.unwrap();
         assert!(matches!(result, Err(NetError::Closed(_))));
-        assert!(started.elapsed() < SETUP_TIMEOUT + Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
     async fn connect_to_a_silent_listener_times_out() {
         let (_, server) = node();
         let addr = server.local_addr().unwrap();
-        let (_, client) = node();
+        let (_, mut client) = node();
+        client.setup_timeout = SHORT;
         // The server never calls accept, so the handshake never completes.
         let started = std::time::Instant::now();
         let result = client.connect(addr).await;
         assert!(matches!(result, Err(NetError::Closed(_))));
-        assert!(started.elapsed() < SETUP_TIMEOUT + Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_stranger_who_becomes_paired_leaves_the_unpaired_pool() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_UNPAIRED_PER_IP {
+            let (_, c) = node();
+            let (d, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
+            held.push((c, d.unwrap(), l.unwrap()));
+        }
+        let count = |s: &Node| s.unpaired.in_flight.relock().values().sum::<usize>();
+        assert_eq!(count(&server), MAX_UNPAIRED_PER_IP);
+        held[0].2.trust(|_| true).unwrap();
+        assert_eq!(count(&server), MAX_UNPAIRED_PER_IP - 1, "trust releases the slot");
+        // The freed slot admits a new stranger.
+        let (_, c) = node();
+        let (d, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
+        d.unwrap();
+        l.expect("freed slot admits a stranger");
+    }
+
+    #[test]
+    fn handshake_and_unpaired_caps_are_independent() {
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        let (handshakes, unpaired) = (Arc::new(Admission::default()), Arc::new(Admission::default()));
+        let _h: Vec<_> = (0..MAX_HANDSHAKES_PER_IP)
+            .map(|_| handshakes.enter(ip, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).unwrap())
+            .collect();
+        assert!(handshakes.enter(ip, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).is_none());
+        let _u: Vec<_> = (0..MAX_UNPAIRED_PER_IP)
+            .map(|_| unpaired.enter(ip, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP).unwrap())
+            .collect();
+        assert!(unpaired.enter(ip, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP).is_none());
+        // Each pool full for this source; a fresh unpaired slot is still free elsewhere and vice versa.
+        let other = Ipv4Addr::new(10, 0, 0, 2);
+        assert!(handshakes.enter(other, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).is_some());
+        assert!(unpaired.enter(other, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP).is_some());
+        drop(_h);
+        assert!(
+            unpaired.enter(ip, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP).is_none(),
+            "handshake release frees no unpaired slot"
+        );
     }
 }

@@ -1167,4 +1167,115 @@ mod tests {
         assert!(!g.accept(u32::MAX));
         assert!(g.accept(0));
     }
+
+    /// One frame of every `Control` variant (the shared list plus a `Desk`), each variant at least once.
+    fn one_of_every_control() -> Vec<Control> {
+        let mut all = all_controls();
+        all.push(Control::Desk(Desk {
+            version: 3,
+            author: PEER,
+            screens: vec![DeskScreen {
+                peer: PEER,
+                name: "main".into(),
+                x: -5,
+                y: 0,
+                w: 10,
+                h: 20,
+            }],
+        }));
+        // No wildcard: adding a variant stops this compiling until the list above covers it.
+        let index = |c: &Control| match c {
+            Control::Hello { .. } => 0,
+            Control::Focus { .. } => 1,
+            Control::Button { .. } => 2,
+            Control::Scroll { .. } => 3,
+            Control::Gesture { .. } => 4,
+            Control::Key { .. } => 5,
+            Control::Desk(_) => 6,
+            Control::Clipboard { .. } => 7,
+            Control::ClipOffer { .. } => 8,
+            Control::ClipGet { .. } => 9,
+            Control::ClipCancel { .. } => 10,
+            Control::KeyText { .. } => 11,
+            Control::Lease(_) => 12,
+        };
+        let seen: std::collections::BTreeSet<_> = all.iter().map(index).collect();
+        assert_eq!(seen.len(), 13, "a Control variant has no sample frame");
+        all
+    }
+
+    #[test]
+    fn every_prefix_of_every_frame_needs_more_bytes_and_the_whole_round_trips() {
+        for msg in one_of_every_control() {
+            let frame = encode_frame(&msg).unwrap();
+            for n in 0..frame.len() {
+                assert_eq!(decode_frame::<Control>(&frame[..n]), Ok(None), "{msg:?} cut at {n}");
+            }
+            assert_eq!(decode_frame::<Control>(&frame), Ok(Some((msg, frame.len()))));
+        }
+    }
+
+    #[test]
+    fn a_corrupted_prefix_of_every_frame_never_panics() {
+        // Same frames with every payload byte flipped in turn: any outcome but a panic is fine.
+        for msg in one_of_every_control()
+            .iter()
+            .filter(|m| !matches!(m, Control::Lease(_)))
+        {
+            let frame = encode_frame(msg).unwrap();
+            for i in LEN_PREFIX..frame.len() {
+                let mut bad = frame.clone();
+                bad[i] ^= 0xFF;
+                for n in 0..=bad.len() {
+                    let _ = decode_frame::<Control>(&bad[..n]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_above_the_cap_is_refused_even_with_a_short_buffer() {
+        for len in [MAX_FRAME_LEN as u32 + 1, u32::MAX] {
+            let mut buf = len.to_be_bytes().to_vec();
+            buf.extend([0xAA; 7]);
+            assert_eq!(
+                decode_frame::<Control>(&buf),
+                Err(FrameError::TooLarge(len as usize)),
+                "len {len}"
+            );
+        }
+        let at_cap = (MAX_FRAME_LEN as u32).to_be_bytes();
+        assert_eq!(
+            decode_frame::<Control>(&at_cap),
+            Ok(None),
+            "exactly the cap waits for its payload"
+        );
+    }
+
+    #[test]
+    fn seq_gate_accepts_forward_and_refuses_back_around_the_wrap() {
+        let bases = (u32::MAX - 3..=u32::MAX).chain(0..=3);
+        for a in bases {
+            for d in 1..=3u32 {
+                let mut g = SeqGate::default();
+                assert!(g.accept(a));
+                assert!(g.accept(a.wrapping_add(d)), "{a} then +{d}");
+                let mut g = SeqGate::default();
+                assert!(g.accept(a));
+                assert!(!g.accept(a.wrapping_sub(d)), "{a} then -{d}");
+            }
+            let mut g = SeqGate::default();
+            assert!(g.accept(a));
+            assert!(
+                g.accept(a.wrapping_add(i32::MAX as u32)),
+                "just under half the space is ahead"
+            );
+            let mut g = SeqGate::default();
+            assert!(g.accept(a));
+            assert!(
+                !g.accept(a.wrapping_add(1 << 31)),
+                "exactly half the space is ambiguous: refused"
+            );
+        }
+    }
 }
