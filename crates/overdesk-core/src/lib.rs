@@ -52,8 +52,8 @@ pub fn desk_pair(desk: &Desk, me: PeerId, peer: PeerId) -> Result<(Rect, Rect), 
     }
 }
 
-/// Whether `n` lies directly across `cur`'s edge in direction (`sx`, `sy`), sharing part of it.
-fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
+/// Whether the screen `n` lies directly across `cur`'s edge in direction (`sx`, `sy`), sharing part of it.
+pub fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
     let overlap = |a0: i64, a1: i64, b0: i64, b1: i64| a0 < b1 && b0 < a1;
     match (sx, sy) {
         (1, 0) => n.x as i64 == cur.right() && overlap(cur.y as i64, cur.bottom(), n.y as i64, n.bottom()),
@@ -73,6 +73,9 @@ fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
 /// OS would clamp somewhere arbitrary. `(x, y)` is returned unchanged without monitors.
 pub fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
     let p = (i64::from(x), i64::from(y));
+    if monitors.iter().any(|m| m.contains(p)) {
+        return (x, y);
+    }
     monitors
         .iter()
         .filter(|m| m.w > 0 && m.h > 0)
@@ -201,7 +204,8 @@ impl Switcher {
     /// The cursor position, local to the screen that holds it.
     pub fn local(&self) -> (i32, i32) {
         let r = if self.on_peer { self.theirs } else { self.mine };
-        (self.pos.0 - r.x, self.pos.1 - r.y)
+        // Saturating: a position in the other screen's coordinates must not overflow.
+        (self.pos.0.saturating_sub(r.x), self.pos.1.saturating_sub(r.y))
     }
 
     /// Moves the cursor by a relative delta in logical pixels. Crossing an edge that

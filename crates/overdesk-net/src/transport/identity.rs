@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use zeroize::Zeroizing;
 
@@ -65,10 +66,19 @@ impl Identity {
         }
     }
 
-    /// A fresh owned copy of the private key, in the form rustls configuration takes (it
-    /// consumes the copy, so that one cannot be wiped from here).
-    pub(super) fn key(&self) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.to_vec()))
+    /// The certificate and signing key as one resolver for both the server and the client side of
+    /// a configuration. The key is parsed from a borrow of the wiped buffer, so no plain copy of
+    /// the private key is made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Tls`] if the key is unusable or is not the certificate's.
+    pub(super) fn resolver(&self) -> Result<Arc<SingleCertAndKey>, NetError> {
+        let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.as_slice()));
+        let signing = rustls::crypto::ring::sign::any_supported_type(&der).map_err(tls)?;
+        let certified = CertifiedKey::new(vec![self.cert.clone()], signing);
+        certified.keys_match().map_err(tls)?;
+        Ok(Arc::new(certified.into()))
     }
 }
 
@@ -79,6 +89,16 @@ impl Identity {
 pub(super) struct PinLater(pub(super) Arc<CryptoProvider>);
 
 impl PinLater {
+    /// Verifies a TLS 1.3 handshake signature, for both the server and the client side.
+    fn verify_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
     /// The one signature scheme our certificates use (`rcgen` makes ECDSA P-256 keys, and
     /// every build has), advertised to the peer. Offering less keeps the parsing of a
     /// peer's still unauthenticated certificate and signature to the one algorithm.
@@ -101,11 +121,11 @@ impl ServerCertVerifier for PinLater {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        Err(rustls::Error::General("TLS 1.2 is not offered".into())) // only TLS 1.3 is configured
     }
 
     fn verify_tls13_signature(
@@ -114,7 +134,7 @@ impl ServerCertVerifier for PinLater {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        self.verify_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -142,11 +162,11 @@ impl ClientCertVerifier for PinLater {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        Err(rustls::Error::General("TLS 1.2 is not offered".into())) // only TLS 1.3 is configured
     }
 
     fn verify_tls13_signature(
@@ -155,7 +175,7 @@ impl ClientCertVerifier for PinLater {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        self.verify_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -174,7 +194,10 @@ mod tests {
         let schemes = PinLater(Arc::new(rustls::crypto::ring::default_provider())).schemes();
         assert_eq!(schemes, [SignatureScheme::ECDSA_NISTP256_SHA256]);
         let id = Identity::generate().unwrap();
-        let signer = rustls::crypto::ring::sign::any_supported_type(&id.key()).unwrap();
+        let signer = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            id.key.as_slice(),
+        )))
+        .unwrap();
         assert!(signer.choose_scheme(&schemes).is_some());
     }
 

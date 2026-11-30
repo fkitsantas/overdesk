@@ -138,7 +138,8 @@ fn clipboard_dword(format: u32) -> Option<u32> {
 /// clipboard tools skip them. Per Microsoft's clipboard-history docs,
 /// `ExcludeClipboardContentFromMonitorProcessing` excludes by presence alone, while
 /// `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` hold a DWORD where 0
-/// forbids and 1 allows. A value that cannot be read counts as private.
+/// forbids and 1 allows. A value that cannot be read, or a marker that cannot be registered, counts
+/// as private.
 pub fn clipboard_is_private() -> bool {
     use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
     /// Marker format name, and whether its DWORD (rather than presence) decides.
@@ -154,8 +155,9 @@ pub fn clipboard_is_private() -> bool {
         // SAFETY: `wide` is NUL-terminated and outlives the call; neither function needs
         // the clipboard to be open.
         let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        // Registration failed, so this marker cannot be checked: fail closed.
         if format == 0 {
-            return false;
+            return true;
         }
         // SAFETY: `format` is a registered format id and the call only reads clipboard state.
         if unsafe { IsClipboardFormatAvailable(format) } == 0 {

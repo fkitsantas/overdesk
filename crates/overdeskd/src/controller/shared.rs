@@ -22,6 +22,21 @@ use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os, 
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
 
+/// The longest the notice may grow by joining before a newer one replaces it.
+const NOTICE_LIMIT: usize = 400;
+
+/// Adds `text` to `slot`: after what is there unseen (a new notice must not erase one the user
+/// has not read yet), unless it is already there or the slot is full. Whether `slot` changed.
+fn add_notice(slot: &mut Option<String>, text: String) -> bool {
+    let new = match slot.as_deref() {
+        Some(old) if old.contains(&text) => return false,
+        Some(old) if old.len() < NOTICE_LIMIT => format!("{old} {text}"),
+        _ => text,
+    };
+    *slot = Some(new);
+    true
+}
+
 /// Everything a session task needs from the controller.
 pub(super) struct Shared<P> {
     /// The store folder, which also holds [`SIDES_FILE`](super::persist::SIDES_FILE).
@@ -93,20 +108,21 @@ impl<P> Shared<P> {
     /// Remembers `name` for `id` as heard from the peer itself over its authenticated link,
     /// replacing whatever was known, and keeps it across restarts.
     pub(super) fn learn_name(&self, id: PeerId, name: &str) {
+        // Not inline: the guard must be gone before `learned` refreshes the lists.
         let learned = learn_name(&self.dir, &mut self.names.relock(), id, name);
-        // A name that could not be saved is still known for this run.
-        let changed = learned.as_ref().map_or(true, |changed| *changed);
-        self.saved(learned.map(drop));
-        if changed {
-            self.refresh_nearby();
-        }
+        self.learned(learned);
     }
 
     /// Remembers `os` for `id` as heard from the peer itself over its authenticated link, and
     /// keeps it across restarts.
     pub(super) fn learn_os(&self, id: PeerId, os: Os) {
         let learned = learn_os(&self.dir, &mut self.oses.relock(), id, os);
-        // An OS that could not be saved is still known for this run.
+        self.learned(learned);
+    }
+
+    /// Reports the result of learning a name or OS and republishes the lists if it changed
+    /// anything. A value that could not be saved is still known for this run.
+    fn learned(&self, learned: Result<bool, NetError>) {
         let changed = learned.as_ref().map_or(true, |changed| *changed);
         self.saved(learned.map(drop));
         if changed {
@@ -160,11 +176,7 @@ impl<P> Shared<P> {
 
     /// Shows `text` to the user until dismissed.
     pub(super) fn notify(&self, text: String) {
-        self.state.send_if_modified(|s| {
-            let changed = s.notice.as_ref() != Some(&text);
-            s.notice = Some(text);
-            changed
-        });
+        self.state.send_if_modified(|s| add_notice(&mut s.notice, text));
     }
 
     /// Recomputes the published `nearby` list from what was heard and what is pinned.
@@ -194,11 +206,7 @@ impl<P> Shared<P> {
     /// [`Shared::notify`]), so the UI never sees the phase without its reason.
     pub(super) fn set_noticing(&self, generation: u64, phase: Phase, desk: Option<DeskPair>, notice: Option<String>) {
         self.state.send_if_modified(|s| {
-            let mut changed = false;
-            if let Some(text) = notice {
-                changed = s.notice.as_ref() != Some(&text);
-                s.notice = Some(text);
-            }
+            let mut changed = notice.is_some_and(|text| add_notice(&mut s.notice, text));
             // Checked under the state lock, so it is atomic with `begin`.
             if self.generation.load(Ordering::SeqCst) == generation {
                 changed |= s.phase != phase || s.desk != desk;
@@ -219,5 +227,23 @@ impl<P> Shared<P> {
             changed
         });
         generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_notice;
+
+    #[test]
+    fn a_new_notice_joins_one_not_yet_read_instead_of_replacing_it() {
+        let mut slot = None;
+        assert!(add_notice(&mut slot, "One.".into()));
+        assert!(add_notice(&mut slot, "Two.".into()));
+        assert_eq!(slot.as_deref(), Some("One. Two."));
+        assert!(!add_notice(&mut slot, "Two.".into()), "already shown");
+        let long = "x".repeat(super::NOTICE_LIMIT);
+        slot = Some(long);
+        assert!(add_notice(&mut slot, "Late.".into()));
+        assert_eq!(slot.as_deref(), Some("Late."), "a full slot is replaced, not grown");
     }
 }

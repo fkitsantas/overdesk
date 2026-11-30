@@ -511,6 +511,7 @@ mod imp {
             remove_stale_key_file(dir, w);
             return Ok(());
         }
+        w.push(StoreWarning::KeptInFile);
         file::save(dir, name, secret, w)
     }
 

@@ -416,6 +416,15 @@ enum Message {
     DismissNotice,
     /// The user flipped "Open at login", in the window or the tray menu.
     ToggleLogin,
+    /// "Open at login" was changed, on the blocking pool: whether it is on now, or why not.
+    LoginDone {
+        /// Whether the tray menu asked, so a failure can bring the window forward.
+        from_tray: bool,
+        /// The login item's state after the change, or why it failed.
+        result: Result<bool, String>,
+    },
+    /// The gesture choices were saved on the blocking pool: whether that worked.
+    GesturesSaved(bool),
     /// The user picked an item from the tray menu.
     Tray(tray::Action),
     /// The user closed the window: hide it instead of quitting.
@@ -573,7 +582,7 @@ impl App {
                 return Task::perform(start(), Message::Started);
             }
             Message::Quit => return iced::exit(),
-            Message::State(new) => self.on_state(new),
+            Message::State(new) => return self.on_state(new),
             Message::PollPermissions => return self.poll_permissions(),
             Message::Theme(mode) => self.theme = mode,
             Message::Frame(at) => {
@@ -591,9 +600,6 @@ impl App {
             }
             Message::Focus(f) => {
                 self.focused = f;
-                if f {
-                    self.login = login::is_enabled(); // it may have been removed in the OS settings
-                }
                 // A focused window is on screen, whatever hid it (the tray cannot always say).
                 self.visible |= f;
                 // Minimising sends no event of its own but takes the focus: ask whether that is why.
@@ -607,7 +613,10 @@ impl App {
             Message::DismissNotice => self.notice = None,
             Message::Gesture(trigger, action) => {
                 self.gestures.map.set(trigger, action);
-                if !self.save_gestures() {
+                return self.save_gestures();
+            }
+            Message::GesturesSaved(saved) => {
+                if !saved {
                     self.notice = Some("Couldn't save that choice. It applies until you quit.".into());
                 }
             }
@@ -680,6 +689,7 @@ impl App {
             | Message::Host(_)
             | Message::ExtensionButton
             | Message::Diagnosed(_)
+            | Message::LoginDone { .. }
             | Message::ToggleLogin) => return self.apply_host(m),
         }
         Task::none()
@@ -696,40 +706,52 @@ impl App {
     }
 
     /// Takes a state the controller published.
-    fn on_state(&mut self, new: AppState) {
+    fn on_state(&mut self, new: AppState) -> Task<Message> {
         self.refresh_pro();
         self.drop_stale(&new.phase, &new.paired);
         if let Some(ext) = &self.ext {
             ext.on_state(&new);
         }
-        self.remember_gesture_mac(&new.phase);
+        let saving = self.remember_gesture_mac(&new.phase);
         if let Screen::Running { state, .. } = &mut self.screen {
             *state = new;
             if let Some(tray) = &self.tray {
                 tray.sync(state);
             }
         }
+        saving
     }
 
     /// Remembers a connected Mac that reports a pointing device, so its gesture choices stay
     /// listed after it leaves.
-    fn remember_gesture_mac(&mut self, phase: &Phase) {
-        let Phase::Connected { peer, .. } = phase else { return };
+    fn remember_gesture_mac(&mut self, phase: &Phase) -> Task<Message> {
+        let Phase::Connected { peer, .. } = phase else {
+            return Task::none();
+        };
         let mac = Some(peer).filter(|p| overdeskd::gestures::reports_pointing(p.os, p.features));
         if let Some(mac) = mac.filter(|m| self.gestures.seen.as_deref() != Some(m.name.as_str())) {
             self.gestures.seen = Some(mac.name.clone());
-            self.save_gestures();
+            return self.save_gestures();
         }
+        Task::none()
     }
 
-    /// Saves the gesture choices (they already apply); a failure only costs them at the next start.
-    /// Whether it worked.
-    fn save_gestures(&self) -> bool {
-        let saved = self.gestures.save(&store_dir());
-        if let Err(e) = &saved {
-            overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
-        }
-        saved.is_ok()
+    /// Saves the gesture choices on the blocking pool (the write is synced to disk); they already
+    /// apply, and a failure only costs them at the next start. [`Message::GesturesSaved`] says how it went.
+    fn save_gestures(&self) -> Task<Message> {
+        let settings = self.gestures.clone();
+        Task::perform(
+            async move {
+                let saved = tokio::task::spawn_blocking(move || settings.save(&store_dir()))
+                    .await
+                    .unwrap_or_else(|e| Err(overdesk_net::transport::NetError::Io(e.to_string())));
+                if let Err(e) = &saved {
+                    overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
+                }
+                saved.is_ok()
+            },
+            Message::GesturesSaved,
+        )
     }
 
     /// Drops what a new `phase` and list of `paired` devices made stale.

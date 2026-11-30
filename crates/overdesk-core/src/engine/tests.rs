@@ -744,3 +744,39 @@ fn every_event_sequence_up_to_four_keeps_the_engine_consistent() {
         seqs = next;
     }
 }
+
+#[test]
+fn a_refusal_after_leaving_driving_names_a_point_on_this_screen() {
+    let mut e = driving();
+    e.handle(Event::LocalKey { code: 4, pressed: true }, 10);
+    // The peer took focus itself; we are Local with the cursor back on our own 1440 x 900 screen.
+    e.handle(focus(OTHER, 0, 0, 1), 20);
+    assert_eq!(e.mode(), Mode::Local);
+    let (_, x, y) = focus_of(&e.handle(focus(MAC, 0, 0, 2), 30)).expect("a refusal");
+    assert!(
+        (0..1440).contains(&x) && (0..900).contains(&y),
+        "({x}, {y}) is on the Mac"
+    );
+}
+
+#[test]
+fn simultaneous_crossings_end_with_both_sides_local() {
+    let mut a = driving();
+    a.handle(Event::LocalKey { code: 4, pressed: true }, 10);
+    let out = a.handle(focus(MAC, 0, 450, 1), 20);
+    assert_eq!(a.mode(), Mode::Local, "refused inside the cooldown, like Local");
+    assert_eq!(focus_of(&out).map(|f| f.0), Some(MAC));
+    assert!(out.contains(&Action::Swallow(false)));
+}
+
+#[test]
+fn slow_movement_adds_up_to_a_takeover() {
+    let mut e = driven(0);
+    assert_eq!(e.handle(mv(1, 0, 5, 5), 400), vec![]);
+    assert_eq!(e.handle(mv(0, 1, 5, 6), 410), vec![]);
+    assert!(e.handle(mv(1, 0, 6, 6), 420).contains(&Action::ReleaseAll));
+    assert_eq!(e.mode(), Mode::Local);
+    // The tally restarts with the next period of being driven.
+    e.handle(focus(PC, 0, 450, 20), 5000);
+    assert_eq!(e.handle(mv(2, 0, 5, 5), 6000), vec![]);
+}

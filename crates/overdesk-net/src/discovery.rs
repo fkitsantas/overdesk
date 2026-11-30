@@ -283,32 +283,32 @@ fn ipv4_only(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<Ipv4Addr> {
 
 /// Whether a VPN tunnel is up on this computer now; `false` when the interfaces cannot be read.
 pub fn vpn_active() -> bool {
-    if_addrs::get_if_addrs().unwrap_or_default().iter().any(|i| {
-        ipv4_only([i.ip()])
-            .first()
-            .is_some_and(|a| is_vpn(is_tunnel(i), i.is_oper_up(), &[*a]))
-    })
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .iter()
+        .any(|i| match i.ip() {
+            IpAddr::V4(a) => is_vpn(is_tunnel(i), i.is_oper_up(), &[a]),
+            IpAddr::V6(_) => false,
+        })
 }
 
-/// Whether `a` is an address a LAN host may legitimately have: private, link-local or shared
-/// (CGNAT 100.64/10, where overlay networks live).
+/// Private, link-local or carrier-grade NAT (100.64/10): addresses a LAN peer can have.
 fn local_range(a: Ipv4Addr) -> bool {
     a.is_private() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64)
 }
 
 /// The announced addresses worth dialing: only those on a subnet of `own` if any is (a tunnel
-/// address never is), else those in a [`local_range`]. Never a public address off our subnets:
-/// anyone on the LAN can announce a known id with one and would be sent our client certificate.
+/// address never is), else local-range ones (private, link-local, carrier NAT), which keeps
+/// networks that relay announcements between subnets working. Never one of our own addresses: a
+/// forged announcement could aim a dial at this device. Never a public address.
 fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
-    let near: Vec<Ipv4Addr> = addrs
-        .iter()
-        .copied()
-        .filter(|a| own.iter().any(|s| same_subnet(*a, *s)))
-        .collect();
-    if !near.is_empty() {
-        return near;
+    let others = || addrs.iter().copied().filter(|a| own.iter().all(|(ip, _)| ip != a));
+    let near: Vec<Ipv4Addr> = others().filter(|a| own.iter().any(|s| same_subnet(*a, *s))).collect();
+    if near.is_empty() {
+        others().filter(|a| local_range(*a)).collect()
+    } else {
+        near
     }
-    addrs.iter().copied().filter(|a| local_range(*a)).collect()
 }
 
 /// The address to dial: routable IPv4, then link-local. `None` for an empty list.
@@ -468,9 +468,11 @@ impl Browser {
                         let txt: Vec<(&str, &str)> =
                             svc.txt_properties.iter().map(|p| (p.key(), p.val_str())).collect();
                         let addrs = ipv4_only(svc.addresses.iter().map(|a| a.to_ip_addr()));
-                        // Invalid announcements are dropped before the interface scan.
-                        parse(&txt, &addrs, svc.port)
-                            .filter(|n| n.id != own_id)
+                        // Our own and unidentifiable announcements are dropped before the interface scan.
+                        txt.iter()
+                            .find(|(k, _)| *k == "id")
+                            .and_then(|(_, v)| PeerId::from_hex(v))
+                            .filter(|id| *id != own_id)
                             .and_then(|_| {
                                 if subnets.0.is_none_or(|t| t.elapsed() > SUBNET_TTL) {
                                     subnets = (Some(Instant::now()), own_subnets());
@@ -719,6 +721,26 @@ mod tests {
         let (a, b) = (Ipv4Addr::new(10, 8, 0, 3), Ipv4Addr::new(100, 64, 0, 9));
         assert_eq!(on_our_lan(&[a, b], &lan()), vec![a, b]);
         assert_eq!(on_our_lan(&[a, b], &[]), vec![a, b], "interfaces unreadable");
+        for (ip, ok) in [
+            ([100, 127, 0, 1], true),
+            ([100, 128, 0, 1], false),
+            ([172, 32, 0, 1], false),
+            ([8, 8, 8, 8], false),
+        ] {
+            assert_eq!(!on_our_lan(&[Ipv4Addr::from(ip)], &[]).is_empty(), ok, "{ip:?}");
+        }
+    }
+
+    #[test]
+    fn our_own_addresses_are_never_dialed() {
+        let own = lan();
+        assert!(on_our_lan(&[own[0].0], &own).is_empty(), "same subnet, but it is us");
+        assert_eq!(
+            on_our_lan(&[own[0].0, Ipv4Addr::new(192, 168, 1, 21)], &own),
+            vec![Ipv4Addr::new(192, 168, 1, 21)]
+        );
+        let ll = Ipv4Addr::new(169, 254, 3, 3);
+        assert!(on_our_lan(&[ll], &[(ll, 16)]).is_empty(), "our own link-local address");
     }
 
     #[test]
@@ -726,15 +748,6 @@ mod tests {
         let public = Ipv4Addr::new(8, 8, 8, 8);
         assert!(on_our_lan(&[public], &lan()).is_empty());
         assert!(on_our_lan(&[public], &[]).is_empty());
-        assert_eq!(on_our_lan(&[public, V4], &[]), vec![V4]);
-        // 100.128/10 and 172.32/12 are public, 100.64/10 and 172.16/12 are not.
-        for (ip, ok) in [
-            ([100, 127, 0, 1], true),
-            ([100, 128, 0, 1], false),
-            ([172, 32, 0, 1], false),
-        ] {
-            assert_eq!(!on_our_lan(&[Ipv4Addr::from(ip)], &[]).is_empty(), ok, "{ip:?}");
-        }
         // A public subnet we are actually on is fine.
         assert_eq!(on_our_lan(&[public], &[(Ipv4Addr::new(8, 8, 8, 1), 24)]), vec![public]);
     }
@@ -742,10 +755,11 @@ mod tests {
     #[test]
     fn a_subnet_matches_by_prefix_and_link_local_never_does() {
         let ll = Ipv4Addr::new(169, 254, 1, 1);
+        let other = Ipv4Addr::new(169, 254, 9, 9);
         assert_eq!(
-            on_our_lan(&[ll, V4], &[(ll, 16)]),
-            vec![ll, V4],
-            "169.254 is on every link"
+            on_our_lan(&[other, V4], &[(ll, 16)]),
+            vec![other, V4],
+            "169.254 is on every link; V4 is a local range"
         );
         assert!(same_subnet(V4, (V4, 32)) && same_subnet(V4, (V4, 0)));
         assert!(!same_subnet(V4, (Ipv4Addr::new(192, 168, 2, 7), 24)));

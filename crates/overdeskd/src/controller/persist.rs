@@ -48,13 +48,9 @@ pub(super) fn load_side(dir: &std::path::Path, peer: &PeerId) -> Side {
     found.and_then(|word| word.parse().ok()).unwrap_or(Side::Right)
 }
 
-/// Remembers `side` for `peer`: rewrites the file via a temp file and rename, so a crash
-/// never leaves it half-written.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if it cannot be written; losing it only costs the default side.
-pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Result<(), NetError> {
+/// Rewrites the sides file without `peer`'s line, and with `side` for it if given, via a temp file
+/// and rename, so a crash never leaves it half-written. A file that would not change is not written.
+fn rewrite_side(dir: &std::path::Path, peer: &PeerId, side: Option<Side>) -> Result<(), NetError> {
     let key = peer.to_hex();
     let path = dir.join(SIDES_FILE);
     // Only a missing file is empty: rewriting after any other read error would erase the other peers' sides.
@@ -64,8 +60,22 @@ pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Res
         .filter(|l| !l.starts_with(key.as_str()))
         .map(|l| format!("{l}\n"))
         .collect();
-    text += &format!("{key} {}\n", side.as_str());
+    if let Some(side) = side {
+        text += &format!("{key} {}\n", side.as_str());
+    }
+    if text == old {
+        return Ok(());
+    }
     write_private(&path, text.as_bytes())
+}
+
+/// Remembers `side` for `peer`, leaving the other peers' sides as they are.
+///
+/// # Errors
+///
+/// [`NetError::Io`] if it cannot be written; losing it only costs the default side.
+pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Result<(), NetError> {
+    rewrite_side(dir, peer, Some(side))
 }
 
 /// Forgets `peer`'s side, leaving the other peers' sides as they are.
@@ -74,18 +84,7 @@ pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Res
 ///
 /// [`NetError::Io`] if the file cannot be read or rewritten.
 pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), NetError> {
-    let key = peer.to_hex();
-    let path = dir.join(SIDES_FILE);
-    let old = read_existing(&path).map_err(|e| NetError::Io(e.to_string()))?;
-    let text: String = old
-        .lines()
-        .filter(|l| !l.starts_with(key.as_str()))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    if text.len() == old.len() {
-        return Ok(());
-    }
-    write_private(&path, text.as_bytes())
+    rewrite_side(dir, peer, None)
 }
 
 /// `name` as a peer's name is made safe to show (no control or invisible characters, bounded),

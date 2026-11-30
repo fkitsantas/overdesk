@@ -3,7 +3,7 @@
 //! to, cached briefly.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::input::{Rect, Stamped, bounding_box, box_relative};
 
@@ -18,15 +18,7 @@ static BOUNDS: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
 /// origins may be negative). Falls back to the main display if the list is unavailable.
 /// Cached for [`BOUNDS_TTL`], so the motion path does not query CoreGraphics per event.
 pub(super) fn desktop_bounds() -> Rect {
-    let now = Instant::now();
-    if let Some(r) = BOUNDS.lock().ok().and_then(|c| c.get(now, BOUNDS_TTL)) {
-        return r;
-    }
-    let r = read_desktop_bounds();
-    if let Ok(mut c) = BOUNDS.lock() {
-        c.set(r, now);
-    }
-    r
+    Stamped::cached(&BOUNDS, BOUNDS_TTL, read_desktop_bounds)
 }
 
 /// Queries CoreGraphics for [`desktop_bounds`].

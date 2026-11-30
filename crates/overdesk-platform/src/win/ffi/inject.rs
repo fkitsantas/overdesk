@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::display::{cursor_local, virtual_screen};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
-use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, release_held, to_units, type_chord, with_ctrl};
+use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, to_units, tracked_injector, with_ctrl};
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -176,28 +176,6 @@ impl Injector {
             s.scroll(0, wheel, ScrollUnit::Notch120, phase)
         });
     }
-
-    /// Types `chord` (a shortcut such as Win+Tab) through the tracked key path, so
-    /// [`Injector::release_all`] covers it: presses in order, releases in reverse, and a key the
-    /// remote user already holds is left alone.
-    pub fn chord(&mut self, chord: &[u32]) {
-        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
-    }
-
-    /// Releases every key and button this injector holds down.
-    pub fn release_all(&mut self) {
-        release_held(
-            self,
-            |s| (s.keys.snapshot(), s.buttons.snapshot()),
-            Self::key,
-            Self::button,
-        );
-    }
 }
 
-impl Drop for Injector {
-    /// Nothing stays held down once the injector goes away.
-    fn drop(&mut self) {
-        self.release_all();
-    }
-}
+tracked_injector!(Injector, drop);

@@ -40,8 +40,8 @@ use super::wayland_core::{
     plan_barriers, portal_unavailable, scroll_out,
 };
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, pinch_wheel, release_held,
-    type_chord, with_ctrl,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, pinch_wheel, tracked_injector,
+    with_ctrl,
 };
 
 /// The id Overdesk registers with the portal as an unsandboxed app (basename of its
@@ -433,11 +433,15 @@ async fn capture_session(
                 }
                 Out::Release { id, at, local } => {
                     with_pointer(|p| p.set(local));
-                    let opts = ReleaseOptions::default().set_activation_id(id).set_cursor_position(at);
-                    // A refused release is not the end of sharing: the compositor ends the
-                    // activation itself on the next one.
-                    if ic.release(session, opts).await.is_err() {
-                        overdesk_proto::log::warn("Wayland: the capture release was refused");
+                    let release = || {
+                        let opts = ReleaseOptions::default().set_activation_id(id).set_cursor_position(at);
+                        ic.release(session, opts)
+                    };
+                    // The state machine is idle now, so a release that stays refused would leave the
+                    // compositor redirecting input with the escape chord dead: retry once, then end
+                    // the session (the guard tells the engine to take input back).
+                    if release().await.is_err() && release().await.is_err() {
+                        return Err("the compositor refused to release the capture".into());
                     }
                 }
                 Out::Rearm => {
@@ -644,23 +648,9 @@ impl Injector {
             Self::post(&s.tx, Msg::Steps(false, (-steps).clamp(-MAX_STEPS, MAX_STEPS)));
         });
     }
-
-    /// Types `chord` (a desktop shortcut such as Super+Page Down) through the tracked key path,
-    /// so [`Self::release_all`] covers it; a key the remote user already holds is left alone.
-    pub fn chord(&mut self, chord: &[u32]) {
-        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
-    }
-
-    /// Releases every key and button this injector holds down.
-    pub fn release_all(&mut self) {
-        release_held(
-            self,
-            |s| (s.keys.snapshot(), s.buttons.snapshot()),
-            Self::key,
-            Self::button,
-        );
-    }
 }
+
+tracked_injector!(Injector);
 
 /// Stuck keys would outlive the session otherwise: release them and let the task flush.
 impl Drop for Injector {

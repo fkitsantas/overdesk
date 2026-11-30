@@ -150,16 +150,14 @@ impl Link {
     pub fn trust(&mut self, pinned: impl Fn(&Fingerprint) -> bool) -> Result<(), NetError> {
         self.trusted = pinned(&self.peer);
         // Memory is committed to a peer only once it is pinned, and taken back if it is not.
-        let window = if self.trusted {
-            self.trusted_window
-        } else {
-            PRE_TRUST_WINDOW
-        };
-        self.conn.set_receive_window(window.into());
         if self.trusted {
+            self.conn.set_receive_window(self.trusted_window.into());
             self.held = None;
+            Ok(())
+        } else {
+            self.conn.set_receive_window(PRE_TRUST_WINDOW.into());
+            Err(NetError::Untrusted)
         }
-        if self.trusted { Ok(()) } else { Err(NetError::Untrusted) }
     }
 
     /// Guard called at the top of every control and split operation.

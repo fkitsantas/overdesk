@@ -11,7 +11,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
+use objc2_app_kit::{NSEvent, NSEventPhase, NSEventSubtype, NSEventType};
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFString, CFType, kCFBooleanTrue, kCFRunLoopDefaultMode,
 };
@@ -26,6 +26,13 @@ use super::{Captured, INJECTED_TAG, MacError, permissions};
 use crate::input::{EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, to_local};
 use crate::mac::events::{DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, modifier_change, phase_from_cg};
 use crate::mac::keymap::vk_to_code;
+
+/// The callback's real signature: the event is a raw pointer, since it may be null for tap-disabled types.
+type TapCallback = unsafe extern "C-unwind" fn(CGEventTapProxy, CGEventType, *mut CGEvent, *mut c_void) -> *mut CGEvent;
+
+/// The same, as [`CGEventTapCallBack`] declares it.
+type TapCallbackC =
+    unsafe extern "C-unwind" fn(CGEventTapProxy, CGEventType, NonNull<CGEvent>, *mut c_void) -> *mut CGEvent;
 
 /// State for the event tap callback, passed to Quartz as the tap's `userInfo` pointer.
 /// Owned by the tap thread and only touched from its run loop, hence `Cell`/`RefCell`
@@ -66,6 +73,9 @@ unsafe extern "C" {
 
 /// How often the tap re-checks Secure Event Input while swallowing.
 const SECURE_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] wakes it sooner.
+const IDLE_TICK: Duration = Duration::from_secs(2);
 
 /// Whether the swallow flag has to be cleared: input is (or is about to be) swallowed while
 /// Secure Event Input hides the keys from the tap, so they would land in the local field.
@@ -246,14 +256,13 @@ impl Capture {
     /// (focus is on another peer). Refused, with a warning and [`Captured::Escape`], while
     /// Secure Event Input is on, since the peer's keys would then land in a local field.
     pub fn set_swallow(&self, on: bool) {
-        if on {
-            self.swallow.store(true, Ordering::Relaxed);
-            if end_swallow_if_secure(&self.tx, &self.swallow, secure_input_enabled()) {
-                return;
-            }
-        }
-        // The tap hides or shows the cursor on its next event, keeping the counts balanced.
         self.swallow.store(on, Ordering::Relaxed);
+        if on {
+            end_swallow_if_secure(&self.tx, &self.swallow, secure_input_enabled());
+        }
+        // Wakes the tap thread, which hides or shows the cursor (keeping the counts balanced) and
+        // picks the poll rate for the new state.
+        self.run_loop.0.stop();
     }
 }
 
@@ -304,6 +313,9 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         // the probe and consumed with the rest while input is swallowed.
         CGEventType(31),
         CGEventType(32),
+        // NSEventTypeSystemDefined (14): media, volume and brightness keys, consumed while
+        // swallowing so this Mac does not react to them (not forwarded: no Overdesk code).
+        CGEventType(14),
     ]
     .iter()
     // CGEventMask: bit n set means "deliver events of type n" (CGEventMaskBit).
@@ -324,8 +336,10 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
     });
     let ctx_ptr = &*ctx as *const TapCtx as *mut c_void;
-    let callback: CGEventTapCallBack = Some(tap_callback);
-    // SAFETY: `tap_callback` matches the C signature, and `ctx_ptr` outlives the tap
+    // SAFETY: `NonNull<CGEvent>` and `*mut CGEvent` are ABI-compatible, so `tap_callback` matches
+    // the C signature; it takes the raw pointer because Quartz may pass null for tap-disabled events.
+    let callback: CGEventTapCallBack = Some(unsafe { std::mem::transmute::<TapCallback, TapCallbackC>(tap_callback) });
+    // SAFETY: `ctx_ptr` outlives the tap
     // because the tap and run-loop source are dropped before `ctx` at function exit.
     let port = unsafe {
         CGEvent::tap_create(
@@ -369,12 +383,20 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // A dead port leaves the loop with no sources, so `run` would return at once forever: end
     // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
     while !stop.load(Ordering::Relaxed) {
-        // Wakes on a timer too: Secure Event Input hides keys from the tap, so a swallow it
-        // makes unsafe has to be noticed without an event arriving.
-        CFRunLoop::run_in_mode(mode, SECURE_CHECK_EVERY.as_secs_f64(), false);
+        // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
+        // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
+        // long, and `set_swallow` stops the loop to change that.
+        let wait = if ctx.swallow.load(Ordering::Relaxed) {
+            SECURE_CHECK_EVERY
+        } else {
+            IDLE_TICK
+        };
+        CFRunLoop::run_in_mode(mode, wait.as_secs_f64(), false);
         if ctx.swallow.load(Ordering::Relaxed) {
             end_swallow_if_secure(&ctx.tx, &ctx.swallow, secure_input_enabled());
         }
+        // The cursor follows the swallow flag even when no event arrives to do it.
+        ctx.cursor.set(ctx.swallow.load(Ordering::Relaxed));
         if !tap.port.is_valid() {
             break;
         }
@@ -390,24 +412,21 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
 /// # Safety
 ///
 /// Called only by Quartz on the tap thread, with `info` being the `TapCtx` pointer
-/// passed to `CGEvent::tap_create` and `event` valid for the duration of the call.
+/// passed to `CGEvent::tap_create` and `raw` valid for the duration of the call, except for the
+/// tap-disabled types, which may carry no event at all: it is a raw pointer, not the `NonNull` of
+/// [`CGEventTapCallBack`] (see the cast in `run_tap`), and only turned into a reference by `handle`
+/// after those types are ruled out.
 unsafe extern "C-unwind" fn tap_callback(
     _proxy: CGEventTapProxy,
     ty: CGEventType,
-    event: NonNull<CGEvent>,
+    raw: *mut CGEvent,
     info: *mut c_void,
 ) -> *mut CGEvent {
-    let raw = event.as_ptr();
     // SAFETY: `info` is the `TapCtx` pointer given to `tap_create`, alive for the tap's life.
     let ctx = unsafe { &*(info as *const TapCtx) };
     // A panic must never unwind into WindowServer code. The event then passes locally, so give
     // input back to this Mac and tell the engine, or swallowed keys would also land here.
-    catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Quartz hands us a valid event for the duration of the callback.
-        let ev = unsafe { event.as_ref() };
-        handle(ctx, ty, ev, raw)
-    }))
-    .unwrap_or_else(|_| {
+    catch_unwind(AssertUnwindSafe(|| handle(ctx, ty, raw))).unwrap_or_else(|_| {
         ctx.swallow.store(false, Ordering::Relaxed);
         let _ = ctx.tx.send(Captured::Escape);
         overdesk_proto::log::warn("macOS capture: the event tap callback panicked; input handed back");
@@ -426,6 +445,17 @@ fn recover_after_disable(ctx: &TapCtx) {
     if ctx.swallow.swap(false, Ordering::Relaxed) {
         let _ = ctx.tx.send(Captured::Escape);
     }
+    // No event may arrive to do it, and a hidden cursor would stay hidden.
+    ctx.cursor.set(false);
+}
+
+/// Whether the system-defined event `ev` is a media key (`NX_SUBTYPE_AUX_CONTROL_BUTTONS`, 8);
+/// the other subtypes (power key, sleep) are left to the local system.
+fn is_media_key(ev: &CGEvent) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        NSEvent::eventWithCGEvent(ev)
+            .is_some_and(|ns| ns.r#type() == NSEventType::SystemDefined && ns.subtype() == NSEventSubtype(8))
+    })
 }
 
 /// Whether an event with no Overdesk key or button (an unmapped key, a fifth mouse button)
@@ -435,10 +465,10 @@ fn passes_unmapped(ty: CGEventType, swallowing: bool) -> bool {
     !swallowing || matches!(ty, CGEventType::KeyUp | CGEventType::OtherMouseUp)
 }
 
-/// Safe body of [`tap_callback`]: re-enables a disabled tap, skips our own injected
+/// Body of [`tap_callback`]: re-enables a disabled tap, skips our own injected
 /// events, forwards the rest, checks the escape chord and decides whether `raw` reaches
 /// local apps (returned as is) or is consumed (null).
-fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mut CGEvent {
+fn handle(ctx: &TapCtx, ty: CGEventType, raw: *mut CGEvent) -> *mut CGEvent {
     if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
         // macOS disables slow taps; turn ourselves back on immediately.
         if ctx
@@ -457,6 +487,10 @@ fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mu
         recover_after_disable(ctx);
         return raw;
     }
+    // SAFETY: for every other type Quartz hands us a valid event for the duration of the callback.
+    let Some(ev) = (unsafe { raw.as_ref() }) else {
+        return raw;
+    };
     if CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUserData) == INJECTED_TAG {
         return raw;
     }
@@ -464,13 +498,6 @@ fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mu
         probe_log(ty, ev);
     }
     let edge = translate(ty, ev, ctx);
-    if let Some((Held::Key(code), down)) = edge
-        && ctx.chord.borrow_mut().key(code, down)
-    {
-        // Failsafe: give input back to this Mac before anything else can go wrong.
-        ctx.swallow.store(false, Ordering::Relaxed);
-        let _ = ctx.tx.send(Captured::Escape);
-    }
     if ctx.swallow.load(Ordering::Relaxed) && ctx.secure_checked.get().elapsed() >= SECURE_CHECK_EVERY {
         ctx.secure_checked.set(Instant::now());
         end_swallow_if_secure(&ctx.tx, &ctx.swallow, secure_input_enabled());
@@ -481,7 +508,7 @@ fn handle(ctx: &TapCtx, ty: CGEventType, ev: &CGEvent, raw: *mut CGEvent) -> *mu
     ctx.cursor.set(swallowing);
     let deliver = match edge {
         Some((held, down)) => ctx.local.borrow_mut().deliver_locally(held, down, swallowing),
-        None => passes_unmapped(ty, swallowing),
+        None => passes_unmapped(ty, swallowing) || (ty.0 == 14 && !is_media_key(ev)),
     };
     if !deliver && swallowing && is_dock_swipe(ty, ev) && field(ev, DOCK_PHASE) == 4 {
         // shortcut: on macOS 27 the Dock needs a swipe's end to close its gesture state (as the
@@ -554,17 +581,21 @@ fn other_button(n: i64) -> Option<Button> {
 /// under its timeout.
 fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)> {
     let send = |c| {
-        // Nobody is listening any more (engine gone): never keep swallowing input.
-        if ctx.tx.send(c).is_err() {
-            ctx.swallow.store(false, Ordering::Relaxed);
-        }
+        ctx.tx.send_or_unswallow(&ctx.swallow, c);
     };
     let button = |button, pressed| {
         send(Captured::Button { button, pressed });
         Some((Held::Button(button), pressed))
     };
     let key = |code, pressed| {
-        send(Captured::Key { code, pressed });
+        if ctx.chord.borrow_mut().key(code, pressed) {
+            // Failsafe: give input back to this Mac before anything else can go wrong. The Esc
+            // that completes the chord is not forwarded: the peer never sees it.
+            ctx.swallow.store(false, Ordering::Relaxed);
+            let _ = ctx.tx.send(Captured::Escape);
+        } else {
+            send(Captured::Key { code, pressed });
+        }
         Some((Held::Key(code), pressed))
     };
     match ty {

@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
@@ -47,23 +47,17 @@ static VIRTUAL: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
 /// OS four questions per event while monitor hot-plug is still picked up.
 pub(super) fn virtual_screen() -> Rect {
     let _ = ensure_dpi_aware(); // a refusal is reported to every caller; startup surfaces it
-    let now = Instant::now();
-    if let Some(r) = VIRTUAL.lock().ok().and_then(|c| c.get(now, VIRTUAL_TTL)) {
-        return r;
-    }
-    // SAFETY: plain Win32 calls.
-    let r = unsafe {
-        Rect {
-            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-            w: GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32,
-            h: GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
+    Stamped::cached(&VIRTUAL, VIRTUAL_TTL, || {
+        // SAFETY: plain Win32 calls.
+        unsafe {
+            Rect {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                w: GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32,
+                h: GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
+            }
         }
-    };
-    if let Ok(mut c) = VIRTUAL.lock() {
-        c.set(r, now);
-    }
-    r
+    })
 }
 
 /// Desktop size in pixels: the virtual screen spanning all monitors, this PC's screen on

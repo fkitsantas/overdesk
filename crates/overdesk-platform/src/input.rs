@@ -361,6 +361,13 @@ impl Sink {
     pub fn send(&self, c: Captured) -> Result<(), Captured> {
         (self.deliver)(c)
     }
+
+    /// Sends `c`; if nobody listens any more (engine gone) clears `swallow`, so local input is
+    /// never kept from the user. Returns whether it cleared a flag that was set.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn send_or_unswallow(&self, swallow: &AtomicBool, c: Captured) -> bool {
+        self.send(c).is_err() && swallow.swap(false, Ordering::Relaxed)
+    }
 }
 
 /// A value read from the OS that is trusted for a short time, so a hot path does not query
@@ -386,6 +393,20 @@ impl<T: Copy> Stamped<T> {
     /// Remembers `v`, read at `now`.
     pub fn set(&mut self, v: T, now: std::time::Instant) {
         self.value = Some((v, now));
+    }
+
+    /// The value in `cache` if it is younger than `ttl`, else a fresh `read()`, remembered. A
+    /// poisoned lock only costs the caching.
+    pub fn cached(cache: &std::sync::Mutex<Self>, ttl: std::time::Duration, read: impl FnOnce() -> T) -> T {
+        let now = std::time::Instant::now();
+        if let Some(v) = cache.lock().ok().and_then(|c| c.get(now, ttl)) {
+            return v;
+        }
+        let v = read();
+        if let Ok(mut c) = cache.lock() {
+            c.set(v, now);
+        }
+        v
     }
 }
 
@@ -685,35 +706,47 @@ pub(crate) fn chord_events(chord: &[u32], held: impl Fn(u32) -> bool) -> Vec<(u3
         .collect()
 }
 
-/// Types `chord` on injector `s` through its tracked `key` sender; `held` tells which keys the
-/// remote user already holds (see [`chord_events`]).
-pub(crate) fn type_chord<S>(
-    s: &mut S,
-    chord: &[u32],
-    held: impl Fn(&S, u32) -> bool,
-    key: fn(&mut S, u32, bool) -> bool,
-) {
-    for (code, pressed) in chord_events(chord, |c| held(s, c)) {
-        key(s, code, pressed);
-    }
-}
+/// Gives an injector the two methods every backend shares, over its `keys` and `buttons`
+/// ([`Pressed`]) fields and its tracked `key` and `button` senders: `chord` and `release_all`.
+/// `drop` also makes dropping it release everything; `pre = name` names a method of the injector
+/// that `release_all` calls first (the Mac ends an open gesture there).
+macro_rules! tracked_injector {
+    ($ty:ty, drop $(, $($rest:tt)*)?) => {
+        $crate::input::tracked_injector!($ty $(, $($rest)*)?);
 
-/// Releases everything injector `s` holds: keys newest first, then buttons. `held` snapshots
-/// them (see [`Pressed::snapshot`]), `key` and `button` are its tracked senders.
-pub(crate) fn release_held<S>(
-    s: &mut S,
-    held: impl Fn(&S) -> (Vec<u32>, Vec<Button>),
-    key: fn(&mut S, u32, bool) -> bool,
-    button: fn(&mut S, Button, bool),
-) {
-    let (keys, buttons) = held(s);
-    for code in keys.into_iter().rev() {
-        key(s, code, false);
-    }
-    for b in buttons {
-        button(s, b, false);
-    }
+        impl Drop for $ty {
+            /// Nothing stays held down once the injector goes away.
+            fn drop(&mut self) {
+                self.release_all();
+            }
+        }
+    };
+    ($ty:ty $(, pre = $pre:ident)?) => {
+        impl $ty {
+            /// Types `chord` (a shortcut such as Ctrl+Up) through the tracked key path, so
+            /// `release_all` covers it: presses in order, releases in reverse, and a key the remote
+            /// user already holds is left alone.
+            pub fn chord(&mut self, chord: &[u32]) {
+                for (code, pressed) in $crate::input::chord_events(chord, |c| self.keys.contains(&c)) {
+                    self.key(code, pressed);
+                }
+            }
+
+            /// Releases every key (newest first) and button this injector holds down: call when
+            /// focus leaves this computer or the peer driving it disconnects.
+            pub fn release_all(&mut self) {
+                $(self.$pre();)?
+                for code in self.keys.snapshot().into_iter().rev() {
+                    self.key(code, false);
+                }
+                for button in self.buttons.snapshot() {
+                    self.button(button, false);
+                }
+            }
+        }
+    };
 }
+pub(crate) use tracked_injector;
 
 /// Runs `body` on injector `s` with Ctrl held, as pinch zoom needs; Ctrl is pressed and released
 /// around it only when `ctrl_held` (the remote user already holds it) is false.
@@ -887,19 +920,16 @@ mod tests {
         }
     }
 
+    tracked_injector!(Fake);
+
     #[test]
-    fn release_held_frees_keys_newest_first_then_buttons() {
+    fn release_all_frees_keys_newest_first_then_buttons() {
         let mut f = Fake::default();
         f.key(1, true);
         f.key(2, true);
         f.button(Button::Left, true);
         f.log.clear();
-        release_held(
-            &mut f,
-            |s| (s.keys.snapshot(), s.buttons.snapshot()),
-            Fake::key,
-            Fake::button,
-        );
+        f.release_all();
         assert_eq!(f.log, ["k2-", "k1-", "Left-"]);
         assert!(f.keys.as_slice().is_empty() && f.buttons.as_slice().is_empty());
     }
@@ -919,7 +949,7 @@ mod tests {
         let mut f = Fake::default();
         f.key(7, true);
         f.log.clear();
-        type_chord(&mut f, &[7, 8], |s, c| s.keys.contains(&c), Fake::key);
+        f.chord(&[7, 8]);
         assert_eq!(f.log, ["k8+", "k8-"]);
     }
 

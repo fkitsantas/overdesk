@@ -264,20 +264,25 @@ struct Sources {
     queue: Receiver<Event>,
 }
 
+/// The next local event from `local`, or never once it is closed (`open` goes false). Cancel-safe.
+async fn local_event(local: &mut UnboundedReceiver<Captured>, carry: &mut Option<Captured>, open: &mut bool) -> Event {
+    loop {
+        if !*open {
+            return std::future::pending().await;
+        }
+        match next_local(local, carry).await {
+            // Trackpad gestures are Pro-only: Free never forwards them.
+            Some(Captured::Gesture { .. }) => {}
+            Some(c) => return to_event(c),
+            None => *open = false,
+        }
+    }
+}
+
 impl Sources {
     /// The next local event, for a caller waiting on something else too. Cancel-safe.
     async fn local_event(&mut self) -> Event {
-        loop {
-            if !self.local_open {
-                return std::future::pending().await;
-            }
-            match next_local(&mut self.local, &mut self.carry).await {
-                // Trackpad gestures are Pro-only: Free never forwards them.
-                Some(Captured::Gesture { .. }) => {}
-                Some(c) => return to_event(c),
-                None => self.local_open = false,
-            }
-        }
+        local_event(&mut self.local, &mut self.carry, &mut self.local_open).await
     }
 
     /// Waits for the next thing to act on. Local input comes first: it is the latency-critical
@@ -285,15 +290,7 @@ impl Sources {
     async fn next(&mut self, clip: &mut ClipboardPump) -> Step {
         tokio::select! {
             biased;
-            c = next_local(&mut self.local, &mut self.carry), if self.local_open => match c {
-                // Trackpad gestures are Pro-only: Free never forwards them.
-                Some(Captured::Gesture { .. }) => Step::Skip,
-                Some(c) => Step::Event(to_event(c)),
-                None => {
-                    self.local_open = false;
-                    Step::Skip
-                }
-            },
+            e = local_event(&mut self.local, &mut self.carry, &mut self.local_open) => Step::Event(e),
             m = self.motion.recv(), if self.motion_open => match m {
                 Ok(motion) => Step::Event(Event::PeerMotion(motion)),
                 Err(NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten) => {
@@ -358,7 +355,7 @@ pub async fn run_with(
         queue,
     };
     let _reader = AbortOnDrop(tokio::spawn(read_control(rx, events, why)));
-    let mut clip = ClipboardPump::start(platform.clone()).await;
+    let mut clip = ClipboardPump::start(platform.clone());
     let epoch = Instant::now();
     let debug = std::env::var_os("OVERDESK_DEBUG").is_some();
     let mut actions: VecDeque<Action> = VecDeque::new();
@@ -479,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_peers_gesture_is_dropped_but_other_input_is_kept() {
-        let mut pump = ClipboardPump::start(Arc::new(Spy::default())).await;
+        let mut pump = ClipboardPump::start(Arc::new(Spy::default()));
         let gesture = Event::Peer(Control::Gesture {
             gesture: overdesk_proto::Gesture::Magnify { milli: 1 },
             phase: overdesk_proto::Phase::Began,

@@ -561,12 +561,8 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     let mut prefix = Vec::with_capacity(LEN_PREFIX + size);
     prefix.extend_from_slice(&[0; LEN_PREFIX]);
     let mut frame = postcard::to_extend(msg, prefix).map_err(malformed)?;
-    let len = frame.len() - LEN_PREFIX;
-    if len > MAX_FRAME_LEN {
-        return Err(FrameError::TooLarge(len));
-    }
-    // The cast cannot truncate: the length was just bounded by MAX_FRAME_LEN.
-    frame[..LEN_PREFIX].copy_from_slice(&(len as u32).to_be_bytes());
+    // The cast cannot truncate: `size` was bounded by MAX_FRAME_LEN, and is the payload's length.
+    frame[..LEN_PREFIX].copy_from_slice(&(size as u32).to_be_bytes());
     Ok(frame)
 }
 

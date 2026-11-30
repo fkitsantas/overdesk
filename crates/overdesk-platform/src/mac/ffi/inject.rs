@@ -13,7 +13,7 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 use super::display::desktop_bounds;
 use super::{INJECTED_TAG, MacError, permissions};
-use crate::input::{Notches, Pressed, Rect, release_held, type_chord};
+use crate::input::{Notches, Pressed, Rect, tracked_injector};
 use crate::mac::events::{ClickCounter, MoveKind, flags_for, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
 
@@ -184,18 +184,11 @@ impl Injector {
         (p.x - f64::from(ox), p.y - f64::from(oy))
     }
 
-    /// Releases every key and button this injector holds down and ends any gesture left
-    /// open. Call when focus leaves this Mac or the peer driving it disconnects.
-    pub fn release_all(&mut self) {
+    /// Ends the gesture left open, if any.
+    fn end_gesture(&mut self) {
         if let Some(g) = self.open_gesture {
             self.gesture(g, Phase::Ended);
         }
-        release_held(
-            self,
-            |s| (s.keys.snapshot(), s.buttons.snapshot()),
-            Self::key,
-            Self::button,
-        );
     }
 
     /// Presses or releases `button` at the injector's pointer position, with the
@@ -246,12 +239,6 @@ impl Injector {
         }
     }
 
-    /// Types `chord` (a system shortcut such as Ctrl+Up), tracked like every key so
-    /// [`Self::release_all`] covers it; a key the remote user already holds is left alone.
-    pub fn chord(&mut self, chord: &[u32]) {
-        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
-    }
-
     /// Posts a trackpad magnify, rotate or smart-zoom gesture event (see `private_gesture_event`),
     /// remembering an unfinished gesture so [`Self::release_all`] can end it.
     pub fn gesture(&mut self, gesture: Gesture, phase: Phase) {
@@ -291,12 +278,7 @@ impl Injector {
     }
 }
 
-impl Drop for Injector {
-    /// Nothing stays held down once the injector goes away.
-    fn drop(&mut self) {
-        self.release_all();
-    }
-}
+tracked_injector!(Injector, drop, pre = end_gesture);
 
 #[cfg(test)]
 mod tests {

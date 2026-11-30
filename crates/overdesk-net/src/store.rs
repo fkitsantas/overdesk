@@ -55,12 +55,15 @@ pub enum StoreWarning {
     /// The OS store refused the key; `key.der` is kept.
     #[error("key import failed, keeping key.der: {0}")]
     ImportFailed(String),
+    /// The system keyring could not be used, so a secret is kept in a private file instead.
+    #[error("The system keyring could not be reached, so a secret is kept in a private file instead.")]
+    KeptInFile,
 }
 
 /// Writes via a uniquely named temp file and rename, so a crash mid-write never leaves a
 /// half file and concurrent writers never share a temp file. On Unix the file is created
 /// with mode 0600, so the key is never briefly readable by others, and the directory is
-/// synced after the rename so the new name survives a power cut. The temp file is removed
+/// synced (best effort) after the rename so the new name survives a power cut. The temp file is removed
 /// on failure.
 ///
 /// # Errors
@@ -88,7 +91,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
     }
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        std::fs::File::open(parent).and_then(|d| d.sync_all()).map_err(io)?;
+        // The rename already happened: a failed sync only risks the new name after a power cut,
+        // so it is logged, not reported as a failed write.
+        if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+            overdesk_proto::log::warn(format!("could not sync the folder of {}: {e}", path.display()));
+        }
     }
     Ok(())
 }

@@ -9,7 +9,7 @@ use overdesk_core::engine::Mode;
 use overdesk_net::pairing::Fingerprint;
 use overdesk_net::session::{Me, SessionError};
 use overdesk_net::sync::Relock;
-use overdesk_net::transport::{CloseReason, Link, NetError};
+use overdesk_net::transport::{CloseReason, Closer, Link, NetError};
 use overdesk_proto::PeerId;
 use overdesk_proto::log::{self, short_id};
 use tokio::time::Instant;
@@ -69,17 +69,18 @@ fn dial_failed(e: &NetError) -> String {
     friendly(e).to_owned()
 }
 
-/// Closes the session's connection when dropped (the session ended, panicked or was aborted),
-/// unless a newer session owns the closer by then.
-struct CloseOnDrop<'a, P>(&'a Shared<P>, u64);
+/// Closes the session's connection when dropped (the session ended, panicked or was aborted), and
+/// clears the shared closer unless a newer session owns it by then. It holds its own closer, so a
+/// Disconnect that raced the session's start and found none cannot leave the link open.
+struct CloseOnDrop<'a, P>(&'a Shared<P>, u64, Closer);
 
 impl<P> Drop for CloseOnDrop<'_, P> {
     fn drop(&mut self) {
-        if self.0.generation.load(Ordering::SeqCst) == self.1
-            && let Some(closer) = self.0.closer.relock().take()
-        {
-            closer.close(CloseReason::Other);
+        if self.0.generation.load(Ordering::SeqCst) == self.1 {
+            *self.0.closer.relock() = None;
         }
+        // Closing a link that is already closed changes nothing, so this is always safe.
+        self.2.close(CloseReason::Other);
     }
 }
 
@@ -265,9 +266,13 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         {
             Ok(s) => s,
             Err(DaemonError::Session(SessionError::TimedOut)) => {
-                return self.unreachable_none("The other computer didn't answer in time.".into());
+                self.unreachable("The other computer didn't answer in time.".into(), RETRY_AFTER);
+                return None;
             }
-            Err(DaemonError::Session(SessionError::Net(e))) => return self.unreachable_none(dial_failed(&e)),
+            Err(DaemonError::Session(SessionError::Net(e))) => {
+                self.unreachable(dial_failed(&e), RETRY_AFTER);
+                return None;
+            }
             // The embedder's hook turned the peer away: say why, whoever dialed.
             Err(DaemonError::Refused(why)) => {
                 self.set_noticing(Phase::Idle, turned_away(why).to_owned());
@@ -280,7 +285,8 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                     log::warn(format_args!("automatic dial will not work: {e}"));
                     shared.notify("Couldn't connect to the other computer. It stays disconnected.".into());
                 }
-                return self.fail_none(e.to_string(), RETRY_AFTER_UNEXPECTED);
+                self.fail(e.to_string(), RETRY_AFTER_UNEXPECTED);
+                return None;
             }
             Err(e) => {
                 if self.auto.is_some() {
@@ -302,7 +308,8 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                         "Couldn't connect to the other computer. Try again.".to_owned()
                     }
                 };
-                return self.fail_none(msg, RETRY_AFTER);
+                self.fail(msg, RETRY_AFTER);
+                return None;
             }
         };
         // Forgotten while setting up: drop the link instead of connecting with the old trust.
@@ -313,39 +320,45 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         Some(s)
     }
 
-    /// [`Dial::fail`], for a caller that returns `None`.
-    fn fail_none<T>(&self, msg: String, wait: Duration) -> Option<T> {
-        self.fail(msg, wait);
-        None
-    }
-
-    /// [`Dial::unreachable`] after [`RETRY_AFTER`], for a caller that returns `None`.
-    fn unreachable_none<T>(&self, msg: String) -> Option<T> {
-        self.unreachable(msg, RETRY_AFTER);
-        None
-    }
-
     /// Publishes the connected session, runs it until the peer is lost, then publishes how it ended.
-    async fn serve(&self, s: Session, peer_fp: &Fingerprint) {
+    async fn serve(&self, mut s: Session, peer_fp: &Fingerprint) {
         let (shared, generation) = (&self.shared, self.generation);
         // Forgotten or disconnected meanwhile: write nothing back and leave no stale closer.
         if shared.generation.load(Ordering::SeqCst) != generation {
             return;
         }
-        // The name the peer gave over the authenticated link is the one to keep.
-        shared.learn_name(s.peer, &s.peer_name);
-        shared.learn_os(s.peer, s.peer_os);
-        // Connected again: a later failure under a VPN is news again.
-        shared.vpn_warned.store(false, Ordering::SeqCst);
-        *shared.closer.relock() = Some(s.tx.closer());
-        // A panic or abort must not leave the connection up for a peer that sees no loss.
-        let _closing = CloseOnDrop(shared, generation);
         // Remember which side the peer's screen is on, for automatic reconnects.
         let x = |p: PeerId| s.desk.screens.iter().find(|d| d.peer == p).map(|d| d.x);
-        if let (Some(mine), Some(theirs)) = (x(s.me), x(s.peer)) {
-            let side = if theirs > mine { Side::Right } else { Side::Left };
-            shared.saved(save_side(&shared.dir, &s.peer, side));
+        let side = match (x(s.me), x(s.peer)) {
+            (Some(mine), Some(theirs)) => Some(if theirs > mine { Side::Right } else { Side::Left }),
+            _ => None,
+        };
+        // The name and OS the peer gave over the authenticated link are the ones to keep. The files
+        // are written on the blocking pool, in one hop: fsync must not stall the async workers.
+        let saver = shared.clone();
+        let (id, name, os) = (s.peer, s.peer_name.clone(), s.peer_os);
+        let _ = tokio::task::spawn_blocking(move || {
+            if saver.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            saver.learn_name(id, &name);
+            saver.learn_os(id, os);
+            if let Some(side) = side {
+                saver.saved(save_side(&saver.dir, &id, side));
+            }
+        })
+        .await;
+        // A peer that sent no usable name is shown as "the other computer".
+        let named = !s.peer_name.trim().is_empty();
+        if !named {
+            s.peer_name = "the other computer".to_owned();
         }
+        // Connected again: a later failure under a VPN is news again.
+        shared.vpn_warned.store(false, Ordering::SeqCst);
+        let closer = s.tx.closer();
+        *shared.closer.relock() = Some(closer.clone());
+        // A panic or abort must not leave the connection up for a peer that sees no loss.
+        let _closing = CloseOnDrop(shared, generation, closer);
         let peer_id = s.peer;
         let peer = s.peer_name.clone();
         log::info(format_args!(
@@ -404,9 +417,10 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             // Only a pinned peer may unpair us (the link was authenticated against the pins when it was set up).
             Ended::Forgotten if shared.pins().contains(peer_fp) => {
                 shared.unpair(peer_id);
+                let who = if named { peer } else { "The other computer".to_owned() };
                 return self.set_noticing(
                     Phase::Idle,
-                    format!("{peer} forgot this computer. Pair again to reconnect."),
+                    format!("{who} forgot this computer. Pair again to reconnect."),
                 );
             }
             Ended::Forgotten | Ended::Lost => {}

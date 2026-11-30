@@ -20,5 +20,5 @@ pub use halves::{Closer, LinkRx, LinkTx, MotionRx, MotionSender, TransferOpener,
 pub use identity::Identity;
 pub use link::{Link, Role};
 #[doc(hidden)]
-pub use node::endpoint_configs;
+pub use node::{Admission, Slot, endpoint_configs};
 pub use node::{Node, SETUP_TIMEOUT};

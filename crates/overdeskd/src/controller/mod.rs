@@ -162,6 +162,8 @@ struct Supervisor<P> {
     suppressed: bool,
     /// The peer the running attempt is aimed at; `None` when unknown (an inbound claim, a first pairing).
     aimed: Option<PeerId>,
+    /// Closes the pairing window when it runs out; replaced by each [`Command::AllowPairing`].
+    pairing_timer: Option<AbortOnDrop>,
 }
 
 impl<P: Platform + Clone + Sync> Supervisor<P> {
@@ -236,19 +238,20 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 // Only the code the user saw: a click on an old prompt is ignored.
                 shared.window.answer(Some(code), matches);
             }
+            // An inbound device is pairing now, and its confirmation checks that the window is open:
+            // closing it here would refuse a pairing the user can already see.
+            Command::AllowPairing(false) if self.busy() && self.aimed.is_none() => {}
             Command::AllowPairing(open) => {
                 let until = open.then(|| tokio::time::Instant::now() + PAIRING_WINDOW);
                 shared.set_pairing(until);
-                if let Some(deadline) = until {
+                // One timer at a time: a new one replaces (and aborts) the last.
+                self.pairing_timer = until.map(|deadline| {
                     let shared = shared.clone();
-                    tokio::spawn(async move {
+                    AbortOnDrop(tokio::spawn(async move {
                         tokio::time::sleep_until(deadline).await;
-                        // Close only if nobody re-armed it meanwhile.
-                        if shared.window.closes_at(deadline) {
-                            shared.set_pairing(None);
-                        }
-                    });
-                }
+                        shared.set_pairing(None);
+                    }))
+                });
             }
             Command::DismissNotice => {
                 shared.state.send_if_modified(|s| s.notice.take().is_some());
@@ -308,6 +311,7 @@ async fn control<P: Platform + Clone + Sync>(
         active: None,
         suppressed: false,
         aimed: None,
+        pairing_timer: None,
     };
     // Inbound links that passed setup and the pin or pairing-window check, awaiting a claim.
     let (claims_tx, mut claims) = mpsc::unbounded_channel::<Link>();
@@ -615,8 +619,36 @@ mod tests {
             active: None,
             suppressed: false,
             aimed: None,
+            pairing_timer: None,
         };
         (sup, rx)
+    }
+
+    #[tokio::test]
+    async fn closing_pairing_is_ignored_while_an_inbound_device_is_pairing_and_a_timer_is_kept_once() {
+        let (mut sup, _rx) = backing_off("pairing", Phase::Idle);
+        sup.command(Command::AllowPairing(true));
+        assert!(sup.shared.window.allowed());
+        // An inbound claim: busy, aimed at nobody known.
+        sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+        sup.aimed = None;
+        sup.command(Command::AllowPairing(false));
+        assert!(
+            sup.shared.window.allowed(),
+            "the pairing on screen may still be confirmed"
+        );
+        assert!(sup.shared.state.borrow().pairing_open);
+        // Once nothing is pairing, closing works and drops the timer.
+        sup.active = None;
+        sup.command(Command::AllowPairing(false));
+        assert!(!sup.shared.window.allowed());
+        assert!(sup.pairing_timer.is_none());
+        // Opening twice leaves one timer, and the first is aborted.
+        sup.command(Command::AllowPairing(true));
+        let first = sup.pairing_timer.as_ref().map(|t| t.0.abort_handle()).unwrap();
+        sup.command(Command::AllowPairing(true));
+        tokio::task::yield_now().await;
+        assert!(first.is_finished(), "the replaced timer is gone");
     }
 
     #[tokio::test]

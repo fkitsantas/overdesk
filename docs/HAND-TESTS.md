@@ -206,3 +206,16 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 
 - [ ] **18.1 Password manager copy (Linux, X11).** Steps: copy a password from a password manager (KeePassXC), then copy plain text. Expected: the password is not sent to the other computer; the plain text is.
 - [ ] **18.2 Fast mouse (Windows).** Setup: Enhance pointer precision on. Steps: drive the other computer with a 1000 Hz mouse, then with a faster one (2000 Hz or more). Expected: the pointer moves at the same speed with both. Note it if the faster one feels slower.
+
+## 19. Review round 11 (added 2026-11-30)
+
+- [ ] **19.1 CPU while driving (Mac).** Steps: drive the PC for a minute with the window open and visible, then check Overdesk in Activity Monitor. Expected: CPU stays low (a few percent) and the window's animation is smooth. The window now draws without the GPU.
+- [ ] **19.2 Hidden cursor comes back (Mac).** Steps: drive the PC, then stop touching the Mac's mouse; also try revoking Accessibility while driving. Expected: the Mac's cursor is hidden while driving and shows again as soon as control comes back, even with no mouse movement.
+- [ ] **19.3 Escape chord stays local (Mac, Windows, X11).** Steps: while driving, press the escape chord. Expected: control comes back; the other computer receives no Esc.
+- [ ] **19.4 Media keys while driving (Mac).** Steps: while driving, press play, volume and brightness keys. Expected: nothing changes on the Mac; power and sleep keys still work.
+- [ ] **19.5 Held modifier across the edge (Mac).** Steps: hold Shift or Cmd, cross to the other computer, release it there, come back. Expected: no key stays held on the Mac.
+- [ ] **19.6 Windows hook recovery.** Steps: stall the PC briefly (heavy load) while driving it from itself, so Windows removes the hook. Expected: after recovery the escape chord works and no key is stuck.
+- [ ] **19.7 X11 connection lost (Linux VM, X11).** Steps: while driving, restart the X session or kill the capture. Expected: the other computer gets its keyboard and mouse back.
+- [ ] **19.8 Wayland release refused (Linux VM, Wayland).** Steps: while driving, stop the desktop portal. Expected: the session ends and local input works.
+- [ ] **19.9 Both cross at once.** Steps: on both computers push the cursor across the shared edge within the same moment. Expected: neither gets stuck; both end up in control of their own computer, and the next crossing works.
+- [ ] **19.10 Slow hand back.** Steps: while the other computer is in control, move this computer's mouse very slowly. Expected: control comes back to this computer.

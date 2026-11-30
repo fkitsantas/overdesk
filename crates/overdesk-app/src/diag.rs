@@ -321,22 +321,15 @@ fn write_first(dirs: &[(PathBuf, bool)], name: &str, text: &str) -> Result<(Path
     let mut last = String::from("no folder to save to");
     for (dir, downloads) in dirs {
         let path = dir.join(name);
-        match std::fs::create_dir_all(dir).and_then(|()| write_private(&path, text)) {
+        match std::fs::create_dir_all(dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| overdesk_net::store::write_private(&path, text.as_bytes()).map_err(|e| e.to_string()))
+        {
             Ok(()) => return Ok((path, *downloads)),
-            Err(e) => last = e.to_string(),
+            Err(e) => last = e,
         }
     }
     Err(last)
-}
-
-/// Writes `text` to `path`, readable by this user alone on Unix (it is a support attachment).
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// The file's name: fixed, so each save replaces the last instead of piling up.
@@ -623,6 +616,29 @@ mod tests {
         assert!(!downloads);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "hi");
         assert!(write_first(&[(blocked.join("dl"), true)], "d.txt", "hi").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_replaces_a_planted_link_and_an_old_loose_mode_without_following_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("overdesk-diag-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (target, file) = (base.join("target"), base.join("d.txt"));
+        std::fs::write(&target, "mine").unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        write_first(&[(base.clone(), false)], "d.txt", "hi").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "mine",
+            "the link was not followed"
+        );
+        std::fs::write(&file, "old").unwrap(); // a plain file now, in an old loose mode
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_first(&[(base.clone(), false)], "d.txt", "new").unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

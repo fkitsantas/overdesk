@@ -68,8 +68,10 @@ impl App {
                 }
             }
             Message::ToggleLogin | Message::Tray(tray::Action::ToggleLogin) => {
-                let from_tray = matches!(message, Message::Tray(_));
-                self.toggle_login();
+                self.toggle_login(matches!(message, Message::Tray(_)))
+            }
+            Message::LoginDone { from_tray, result } => {
+                self.finish_login(result);
                 // The error is in the window, which may be hidden in the tray.
                 if from_tray && self.login_error.is_some() && !self.visible {
                     Task::done(Message::Tray(tray::Action::Show))
@@ -184,11 +186,24 @@ impl App {
         Task::none()
     }
 
-    /// Flips "Open at login" and shows what really happened.
-    fn toggle_login(&mut self) {
-        let on = !login::is_enabled(); // the OS settings may have changed it since `self.login` was read
-        match login::set(on) {
-            Ok(()) => {
+    /// Starts flipping "Open at login" on the blocking pool (it reads and writes the OS's login
+    /// items); [`Message::LoginDone`] says what really happened.
+    fn toggle_login(&self, from_tray: bool) -> Task<Message> {
+        let on = !self.login;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || login::set(on).map(|()| login::is_enabled()))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            move |result| Message::LoginDone { from_tray, result },
+        )
+    }
+
+    /// Shows what the change to "Open at login" really did.
+    fn finish_login(&mut self, result: Result<bool, String>) {
+        match result {
+            Ok(on) => {
                 self.login = on;
                 self.login_error = None;
             }

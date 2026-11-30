@@ -33,6 +33,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const STREAM_PREAMBLE: u8 = 1;
 /// A peer that connects but never opens its control stream is dropped after this.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer that has not completed the QUIC and TLS handshake after this is dropped, well before
+/// [`SETUP_TIMEOUT`]: stalled handshakes hold shared slots ([`MAX_HANDSHAKES`]) and a host with a
+/// few addresses could otherwise keep paired peers out for the whole setup time.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// quinn's bound on incoming connections it has received but we have not yet accepted
 /// or refused. It does not bound handshakes in flight once accepted; see
 /// [`MAX_HANDSHAKES`].
@@ -104,53 +108,82 @@ pub struct Node {
     /// This device's certificate fingerprint, copied into every [`Link`].
     local: Fingerprint,
     /// Counts handshakes in flight, overall and per source address.
-    admission: Arc<Admission>,
+    admission: Arc<Admission<Ipv4Addr>>,
     /// Counts links of unpinned peers waiting to be trusted, overall and per source address.
-    unpaired: Arc<Admission>,
+    unpaired: Arc<Admission<Ipv4Addr>>,
     /// Whether links may carry transfers; sets the window a trusted peer gets.
     transfers: bool,
     /// Bound on one connection's setup; [`SETUP_TIMEOUT`] except in tests.
     setup_timeout: Duration,
+    /// Bound on the QUIC and TLS handshake alone; [`HANDSHAKE_TIMEOUT`] except in tests.
+    handshake_timeout: Duration,
 }
 
-/// Counts handshakes in flight so [`Node::accept`] can refuse the excess.
-#[derive(Default)]
-struct Admission {
-    /// Handshakes in flight by source address (the total is their sum).
-    in_flight: Mutex<HashMap<Ipv4Addr, usize>>,
+/// Counts slots in flight by source key, so [`Node::accept`] can refuse the excess. The open
+/// core keys by IPv4 address; Overdesk Pro's endpoint keys by a wider address and adds its own
+/// limits through [`Admission::enter_unless`].
+///
+/// Not part of the stable API.
+#[doc(hidden)]
+pub struct Admission<K> {
+    /// Slots held by source key (the total is their sum).
+    in_flight: Mutex<HashMap<K, usize>>,
 }
 
-/// One admitted handshake; releases its slot on drop, whether setup finished, failed or
-/// was never polled.
-struct Slot {
+impl<K> Default for Admission<K> {
+    fn default() -> Self {
+        Self {
+            in_flight: Mutex::default(),
+        }
+    }
+}
+
+/// One admitted slot; released on drop, whether setup finished, failed or was never polled.
+#[doc(hidden)]
+pub struct Slot<K: Copy + Eq + std::hash::Hash> {
     /// Where the slots are counted.
-    admission: Arc<Admission>,
-    /// Source address this slot is charged to.
-    ip: Ipv4Addr,
+    admission: Arc<Admission<K>>,
+    /// Source key this slot is charged to.
+    key: K,
 }
 
-impl Admission {
-    /// Takes a slot for `ip`, or `None` if the endpoint or that source is at its limit.
-    fn enter(self: &Arc<Self>, ip: Ipv4Addr, total_max: usize, per_ip_max: usize) -> Option<Slot> {
+impl<K: Copy + Eq + std::hash::Hash> Admission<K> {
+    /// Takes a slot for `key`, or `None` if the total or that key is at its limit.
+    pub fn enter(self: &Arc<Self>, key: K, total_max: usize, per_key_max: usize) -> Option<Slot<K>> {
+        self.enter_unless(key, total_max, per_key_max, |_| false)
+    }
+
+    /// Like [`Admission::enter`], and `None` too if `refuse` (given the counts by key before this
+    /// slot) says so: the hook for limits on a class of keys, such as one subnet.
+    pub fn enter_unless(
+        self: &Arc<Self>,
+        key: K,
+        total_max: usize,
+        per_key_max: usize,
+        refuse: impl FnOnce(&HashMap<K, usize>) -> bool,
+    ) -> Option<Slot<K>> {
         let mut by_source = self.in_flight.relock();
-        if by_source.values().sum::<usize>() >= total_max || by_source.get(&ip).copied().unwrap_or(0) >= per_ip_max {
+        if by_source.values().sum::<usize>() >= total_max
+            || by_source.get(&key).copied().unwrap_or(0) >= per_key_max
+            || refuse(&by_source)
+        {
             return None;
         }
-        *by_source.entry(ip).or_insert(0) += 1;
+        *by_source.entry(key).or_insert(0) += 1;
         Some(Slot {
             admission: self.clone(),
-            ip,
+            key,
         })
     }
 }
 
-impl Drop for Slot {
+impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
     fn drop(&mut self) {
         let mut by_source = self.admission.in_flight.relock();
-        if let Some(n) = by_source.get_mut(&self.ip) {
+        if let Some(n) = by_source.get_mut(&self.key) {
             *n -= 1;
             if *n == 0 {
-                by_source.remove(&self.ip);
+                by_source.remove(&self.key);
             }
         }
     }
@@ -175,13 +208,13 @@ pub fn endpoint_configs(
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinLater(provider.clone()));
+    let resolver = identity.resolver()?; // one signing key for both sides
 
     let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls)?
         .with_client_cert_verifier(verifier.clone())
-        .with_single_cert(vec![identity.cert.clone()], identity.key())
-        .map_err(tls)?;
+        .with_cert_resolver(resolver.clone());
     server.alpn_protocols = vec![ALPN.to_vec()];
     // Every dial uses one server name for different peers, so tickets could never resume
     // the right one: keep no session state.
@@ -199,8 +232,7 @@ pub fn endpoint_configs(
         // Chain validation is replaced by fingerprint pinning; see `PinLater`.
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(vec![identity.cert.clone()], identity.key())
-        .map_err(tls)?;
+        .with_client_cert_resolver(resolver);
     client.alpn_protocols = vec![ALPN.to_vec()];
     client.resumption = rustls::client::Resumption::disabled();
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
@@ -247,6 +279,7 @@ impl Node {
             unpaired: Arc::default(),
             transfers,
             setup_timeout: SETUP_TIMEOUT,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
         })
     }
 
@@ -302,7 +335,7 @@ impl Node {
 
     /// Waits for the next incoming connection and returns its setup as a separate
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
-    /// Setup (handshake, control stream, preamble) is bounded by [`SETUP_TIMEOUT`].
+    /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 1.5 s.
     /// At most 16 setups are in flight per node and 4 per source IP; the excess is refused
     /// outright, and the slot is released as soon as setup ends. A link whose peer `pinned`
     /// does not accept then holds one of 8 unpaired slots (2 per source IP) until
@@ -333,11 +366,14 @@ impl Node {
             break (incoming, slot, *from.ip());
         };
         let (local, transfers, unpaired) = (self.local, self.transfers, self.unpaired.clone());
-        let setup_timeout = self.setup_timeout;
+        let (setup_timeout, handshake_timeout) = (self.setup_timeout, self.handshake_timeout);
         Some(async move {
             // Dropping the timed-out setup drops the connection, which closes it.
             let link = tokio::time::timeout(setup_timeout, async {
-                let conn = incoming.await.map_err(closed)?;
+                let conn = tokio::time::timeout(handshake_timeout, incoming)
+                    .await
+                    .map_err(|_| closed("handshake timed out"))?
+                    .map_err(closed)?;
                 Link::from_connection(conn, local, Role::Listener, transfers).await
             })
             .await
@@ -381,7 +417,7 @@ mod tests {
 
     #[test]
     fn admission_caps_total_and_per_source() {
-        let adm = Arc::new(Admission::default());
+        let adm = Arc::new(Admission::<Ipv4Addr>::default());
         let (a, b) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
         let held: Vec<_> = (0..2).map(|_| adm.enter(a, 3, 2).unwrap()).collect();
         assert!(adm.enter(a, 3, 2).is_none(), "per-IP cap");
@@ -476,6 +512,87 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    #[test]
+    fn a_veto_hook_refuses_a_class_of_keys() {
+        let adm = Arc::new(Admission::<u8>::default());
+        let _a = adm.enter(1, 9, 9).unwrap();
+        let _b = adm.enter(2, 9, 9).unwrap();
+        let at_most_one_other = |m: &HashMap<u8, usize>| m.keys().filter(|k| **k != 3).count() >= 1;
+        assert!(adm.enter_unless(3, 9, 9, at_most_one_other).is_none());
+        assert!(adm.enter_unless(3, 9, 9, |_| false).is_some());
+    }
+
+    /// A client that answers the Retry and then hangs in certificate checking until released: the
+    /// server's handshake starts and never finishes.
+    #[derive(Debug)]
+    struct Hang(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl rustls::client::danger::ServerCertVerifier for Hang {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            let _ = self.0.relock().recv();
+            Err(rustls::Error::General("released".into()))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("unused".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("unused".into()))
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_handshake_has_its_own_shorter_limit() {
+        let (_, mut server) = node();
+        // Setup may take long, but the handshake may not: it fails with the handshake's own message.
+        server.handshake_timeout = Duration::from_millis(200);
+        server.setup_timeout = Duration::from_secs(30);
+        let addr = server.local_addr().unwrap();
+        let (release, hang) = std::sync::mpsc::channel();
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Hang(Mutex::new(hang))))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(tls).unwrap(),
+        )));
+        let _dial = client.connect(addr.into(), SERVER_NAME).unwrap();
+        let started = std::time::Instant::now();
+        let link = server.accept().await.unwrap().await;
+        assert!(matches!(link, Err(NetError::Closed(m)) if m.contains("handshake timed out")));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the setup limit was not the one that fired"
+        );
+        assert!(server.admission.in_flight.relock().is_empty(), "the slot is released");
+        drop(release);
+    }
+
     #[tokio::test]
     async fn connect_to_a_silent_listener_times_out() {
         let (_, server) = node();
@@ -513,7 +630,10 @@ mod tests {
     #[test]
     fn handshake_and_unpaired_caps_are_independent() {
         let ip = Ipv4Addr::new(10, 0, 0, 1);
-        let (handshakes, unpaired) = (Arc::new(Admission::default()), Arc::new(Admission::default()));
+        let (handshakes, unpaired) = (
+            Arc::new(Admission::<Ipv4Addr>::default()),
+            Arc::new(Admission::<Ipv4Addr>::default()),
+        );
         let _h: Vec<_> = (0..MAX_HANDSHAKES_PER_IP)
             .map(|_| handshakes.enter(ip, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP).unwrap())
             .collect();

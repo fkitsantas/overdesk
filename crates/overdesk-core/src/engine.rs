@@ -24,7 +24,7 @@ pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
 /// Local motion smaller than this (|dx| + |dy|) while driven is jitter, not a takeover.
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
 
-/// Input the daemon feeds into [`Engine::handle`].
+/// Input the daemon feeds into [`Engine::handle_into`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// Local motion; `x`, `y` are where the OS cursor is, local to this device's screen.
@@ -80,7 +80,7 @@ pub enum Event {
     PeerLost,
 }
 
-/// Side effect the daemon must perform, in order, after [`Engine::handle`] returns.
+/// Side effect the daemon must perform, in order, after [`Engine::handle_into`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Send a message to the peer on the control lane.
@@ -183,6 +183,8 @@ pub struct Engine {
     mode_since_ms: u64,
     /// When the user last pressed a key or button, or took focus back; `None` before any.
     last_local_ms: Option<u64>,
+    /// Local motion (|dx| + |dy|, summed) since this device was last driven; slow drifts count.
+    moved: u64,
 }
 
 impl Engine {
@@ -215,6 +217,7 @@ impl Engine {
             gate: SeqGate::default(),
             mode_since_ms: 0,
             last_local_ms: None,
+            moved: 0,
         })
     }
 
@@ -231,15 +234,16 @@ impl Engine {
 
     /// Applies one event at monotonic time `now_ms` (milliseconds, any epoch) and
     /// returns the actions to perform, in order. Events that do not apply in the
-    /// current mode are ignored and yield no actions. Allocates per call; hot paths use
+    /// current mode are ignored and yield no actions. Allocates per call; the hub uses
     /// [`Engine::handle_into`].
+    #[cfg(test)]
     pub fn handle(&mut self, event: Event, now_ms: u64) -> Vec<Action> {
         let mut out = Vec::new();
         self.handle_into(event, now_ms, &mut out);
         out
     }
 
-    /// Like [`Engine::handle`], but appends the actions to `out` (not cleared first), so a
+    /// Like [`Engine::handle_into`], but appends the actions to `out` (not cleared first), so a
     /// caller can reuse one buffer for every event.
     pub fn handle_into(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         // Held local buttons are tracked in every mode (toggle is idempotent), so a button pressed
@@ -300,7 +304,7 @@ impl Engine {
     fn enter_driven(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
         self.mode = Mode::Driven;
         self.mode_since_ms = now_ms;
-        self.gate = SeqGate::default();
+        self.moved = 0;
         self.gate.start_at(seq);
         out.push(self.place(x, y));
     }
@@ -350,29 +354,42 @@ impl Engine {
                 }
             }
             Event::Peer(Control::Focus { peer, x, y, seq }) if peer == self.me => {
-                // Saturating: a clock that steps backwards must not underflow.
-                let cooling = self
-                    .last_local_ms
-                    .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_COOLDOWN_MS);
-                if cooling {
-                    // Say so, or the sender stays Driving and swallows its user's input.
-                    let (x, y) = self.switcher.local();
-                    self.send_focus(self.me, x, y, out);
-                } else {
-                    self.enter_driven(x, y, seq, now_ms, out);
-                }
+                self.accept_focus(x, y, seq, now_ms, out);
             }
             _ => {}
         }
     }
 
+    /// The peer hands focus to this device: taken, unless the user pressed something just now.
+    fn accept_focus(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
+        // Saturating: a clock that steps backwards must not underflow.
+        let cooling = self
+            .last_local_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < REFOCUS_COOLDOWN_MS);
+        if cooling {
+            // Say so, or the sender stays Driving and swallows its user's input.
+            let (x, y) = self.switcher.local();
+            self.send_focus(self.me, x, y, out);
+        } else {
+            self.enter_driven(x, y, seq, now_ms, out);
+        }
+    }
+
+    /// Becomes [`Mode::Local`] and has the platform release everything it injected.
+    fn go_local(&mut self, out: &mut Vec<Action>) {
+        self.mode = Mode::Local;
+        out.push(Action::ReleaseAll);
+    }
+
     /// Ends driving the peer: releases what we hold there and returns local input to local apps.
-    fn leave_driving(&mut self, out: &mut Vec<Action>) {
+    /// The cursor is on this screen again (the peer may have taken focus without a local
+    /// switch, leaving the dead-reckoned position in its coordinates): put at mid-screen,
+    /// returned.
+    fn leave_driving(&mut self, out: &mut Vec<Action>) -> (i32, i32) {
         self.release_sent(out);
         out.push(Action::Swallow(false));
         self.mode = Mode::Local;
-        // The peer may have taken focus without a local switch: the cursor is on this screen again.
-        self.switcher.on_peer = false;
+        self.center_snap()
     }
 
     /// Handles `event` in [`Mode::Driving`]: forwards local input to the peer and takes focus
@@ -391,7 +408,7 @@ impl Engine {
             Event::Peer(Control::Focus { peer: focus, x, y, seq }) => {
                 self.leave_driving(out);
                 if focus == self.me {
-                    self.enter_driven(x, y, seq, now_ms, out);
+                    self.accept_focus(x, y, seq, now_ms, out);
                 }
             }
             _ => {}
@@ -443,10 +460,9 @@ impl Engine {
 
     /// The escape chord while driving the peer: input comes home.
     fn driving_escape(&mut self, out: &mut Vec<Action>) {
-        self.leave_driving(out);
         // Mid-screen, not wherever the hidden cursor drifted: next to the edge a
         // small push would cross straight back.
-        let (x, y) = self.center_snap();
+        let (x, y) = self.leave_driving(out);
         out.push(Action::InjectMove { x, y });
         self.send_focus(self.me, x, y, out);
     }
@@ -466,10 +482,9 @@ impl Engine {
         let held = now_ms.saturating_sub(self.mode_since_ms) < TAKEOVER_HOLD_MS;
         // Local input wins: release everything injected and tell the peer focus is here.
         let takeover = |me: &mut Self, x: i32, y: i32, out: &mut Vec<Action>| {
-            me.mode = Mode::Local;
             me.last_local_ms = Some(now_ms);
             me.switcher.set_mine(x, y);
-            out.push(Action::ReleaseAll);
+            me.go_local(out);
             me.send_focus(me.me, x, y, out);
         };
         match event {
@@ -479,10 +494,7 @@ impl Engine {
                     out.push(self.place(x, y));
                 }
                 // The peer moved focus elsewhere; this device is no longer the target.
-                Control::Focus { .. } => {
-                    self.mode = Mode::Local;
-                    out.push(Action::ReleaseAll);
-                }
+                Control::Focus { .. } => self.go_local(out),
                 Control::Key { code, pressed } => {
                     // Only the receiver remaps, so a key is translated exactly once.
                     out.push(Action::InjectKey {
@@ -504,14 +516,14 @@ impl Engine {
             Event::PeerMotion(motion) if self.gate.accept(motion.seq) => {
                 out.push(self.place(motion.x, motion.y));
             }
-            Event::PeerLost => {
-                self.mode = Mode::Local;
-                out.push(Action::ReleaseAll);
-            }
-            Event::LocalMove { dx, dy, x, y }
-                if !held && u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs()) >= TAKEOVER_MIN_MOVE =>
-            {
-                takeover(self, x, y, out);
+            Event::PeerLost => self.go_local(out),
+            Event::LocalMove { dx, dy, x, y } => {
+                self.moved = self
+                    .moved
+                    .saturating_add(u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs()));
+                if !held && self.moved >= TAKEOVER_MIN_MOVE {
+                    takeover(self, x, y, out);
+                }
             }
             // Escape is the failsafe, so it takes over even inside the hold.
             Event::LocalKey { pressed: true, .. } | Event::LocalButton { pressed: true, .. } | Event::Escape

@@ -31,8 +31,7 @@ use super::ffi::LinuxError;
 use super::keymap::{code_to_keycode, keycode_to_code};
 use crate::input::EscapeChord;
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, pinch_wheel, release_held, type_chord,
-    with_ctrl,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, pinch_wheel, tracked_injector, with_ctrl,
 };
 
 /// Most wheel clicks one scroll event may inject, so a runaway remote delta cannot flood
@@ -186,6 +185,7 @@ impl Capture {
             motion: Subpixel::default(),
             frozen: None,
             warned: false,
+            quitting: false,
         };
         let thread = std::thread::Builder::new()
             .name("overdesk-x11-capture".into())
@@ -337,6 +337,8 @@ struct Thread {
     frozen: Option<(i16, i16)>,
     /// Whether a refused grab was already reported on stderr.
     warned: bool,
+    /// Set once [`Capture`] asked the thread to quit, so its end sends no [`Captured::Escape`].
+    quitting: bool,
 }
 
 impl Thread {
@@ -431,7 +433,10 @@ impl Thread {
                 self.release();
                 true
             }
-            CMD_QUIT => false,
+            CMD_QUIT => {
+                self.quitting = true;
+                false
+            }
             _ => true,
         }
     }
@@ -570,9 +575,8 @@ impl Thread {
         };
         if self.chord.key(code, pressed) {
             self.release();
-            if !self.send(Captured::Escape) {
-                return false;
-            }
+            // The Esc that completes the chord is not forwarded: the peer never sees it.
+            return self.send(Captured::Escape);
         }
         !forward || self.send(Captured::Key { code, pressed })
     }
@@ -580,10 +584,14 @@ impl Thread {
 
 /// A panic on the capture thread unwinds through here: without it the grabs and the hidden
 /// cursor would outlive the thread (the connection stays open via `Capture`), leaving local
-/// input dead and the escape chord gone. `release` is idempotent and only ignores errors.
+/// input dead and the escape chord gone. `release` is idempotent and only ignores errors. A thread
+/// that ends on its own (connection error, panic) also tells the engine, like the other backends.
 impl Drop for Thread {
     fn drop(&mut self) {
         self.release();
+        if !self.quitting {
+            let _ = self.send(Captured::Escape);
+        }
     }
 }
 
@@ -603,14 +611,6 @@ pub struct Injector {
     pinch: Notches,
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
-}
-
-/// If the injector ends mid-session, keys and buttons it pressed through XTest would stay
-/// held on the X server (stuck modifiers); release them on every exit path, panics included.
-impl Drop for Injector {
-    fn drop(&mut self) {
-        self.release_all();
-    }
 }
 
 impl Injector {
@@ -744,23 +744,9 @@ impl Injector {
             s.wheel_clicks(if clicks > 0 { 4 } else { 5 }, clicks)
         });
     }
-
-    /// Types `chord` (a desktop shortcut such as Super+Page Down) through the tracked key path,
-    /// so [`Self::release_all`] covers it; a key the remote user already holds is left alone.
-    pub fn chord(&mut self, chord: &[u32]) {
-        type_chord(self, chord, |s, c| s.keys.contains(&c), Self::key);
-    }
-
-    /// Releases every key and button this injector holds down.
-    pub fn release_all(&mut self) {
-        release_held(
-            self,
-            |s| (s.keys.snapshot(), s.buttons.snapshot()),
-            Self::key,
-            Self::button,
-        );
-    }
 }
+
+tracked_injector!(Injector, drop);
 
 /// How long to wait for the selection owner to answer `TARGETS`. This runs on each copy
 /// event, so it stays short.
@@ -835,8 +821,10 @@ impl Probe {
         conn.flush()?;
         let deadline = std::time::Instant::now() + TARGETS_TIMEOUT;
         while std::time::Instant::now() < deadline {
-            if let Some(Event::SelectionNotify(n)) = conn.poll_for_event()? {
-                if n.requestor != win || n.property == NONE {
+            if let Some(Event::SelectionNotify(n)) = conn.poll_for_event()?
+                && is_answer(&n, win, clipboard, targets)
+            {
+                if n.property == NONE {
                     return Ok(None); // refused: cannot tell
                 }
                 let reply = conn
@@ -850,6 +838,12 @@ impl Probe {
         }
         Ok(None)
     }
+}
+
+/// Whether `n` answers our `TARGETS` request; a late reply to an earlier, timed-out one (or to
+/// another selection) must not be read as this one.
+fn is_answer(n: &xproto::SelectionNotifyEvent, win: xproto::Window, selection: u32, target: u32) -> bool {
+    n.requestor == win && n.selection == selection && n.target == target
 }
 
 /// True when the clipboard is marked private by the app that set it (it offers the
@@ -983,7 +977,7 @@ impl Drop for ClipboardGuard {
 
 #[cfg(test)]
 mod private_tests {
-    use super::{capture_xtest, connection_dead, offers_hint, scaled, targets_private};
+    use super::{capture_xtest, connection_dead, is_answer, offers_hint, scaled, targets_private};
     use std::ffi::OsStr;
     use x11rb::errors::{ConnectionError, ReplyError};
     use x11rb::protocol::xproto::{AtomEnum, GetPropertyReply};
@@ -994,6 +988,23 @@ mod private_tests {
         assert_eq!(scaled(32767.0, (0.0, 32767.0), 1920.0), 1920.0);
         assert_eq!(scaled(50.0, (0.0, 100.0), 200.0), 100.0);
         assert_eq!(scaled(5.0, (7.0, 7.0), 200.0), 0.0);
+    }
+
+    #[test]
+    fn only_a_reply_to_our_own_request_is_an_answer() {
+        let n = x11rb::protocol::xproto::SelectionNotifyEvent {
+            response_type: 31,
+            sequence: 0,
+            time: 0,
+            requestor: 5,
+            selection: 6,
+            target: 7,
+            property: 8,
+        };
+        assert!(is_answer(&n, 5, 6, 7));
+        assert!(!is_answer(&n, 4, 6, 7));
+        assert!(!is_answer(&n, 5, 9, 7));
+        assert!(!is_answer(&n, 5, 6, 9));
     }
 
     #[test]

@@ -302,13 +302,14 @@ impl App {
                 .into();
         }
         let desktop = gestures::desktop();
-        // Shared by every row's list, not copied for each.
-        let choices: Arc<[Choice]> = desktop.actions().into_iter().map(|a| Choice(a, desktop)).collect();
+        // Built once for the run (the desktop never changes), shared by every row's list on every frame.
+        static CHOICES: std::sync::OnceLock<Arc<[Choice]>> = std::sync::OnceLock::new();
+        let choices = CHOICES.get_or_init(|| desktop.actions().into_iter().map(|a| Choice(a, desktop)).collect());
         let rows = Trigger::ALL.into_iter().map(|t| {
             row![
                 text(t.label()).size(13).style(muted).width(170),
                 pick_list(
-                    Arc::clone(&choices),
+                    Arc::clone(choices),
                     Some(Choice(self.gestures.map.get(t, desktop), desktop)),
                     move |c: Choice| Message::Gesture(t, c.0)
                 )

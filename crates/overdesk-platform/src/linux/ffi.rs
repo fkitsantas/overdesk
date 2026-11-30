@@ -105,6 +105,16 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<x11::Clipboard
     }
 }
 
+/// Calls `method` on whichever backend a `Capture` or `Injector` holds.
+macro_rules! dispatch {
+    ($self:ident, $method:ident($($arg:expr),*)) => {
+        match $self {
+            Self::X11(b) => b.$method($($arg),*),
+            Self::Wayland(b) => b.$method($($arg),*),
+        }
+    };
+}
+
 /// A running capture on whichever backend this session uses. Dropping it stops capturing.
 pub enum Capture {
     /// Xorg.
@@ -128,19 +138,13 @@ impl Capture {
 
     /// While on, local apps stop receiving input; see the backend for how.
     pub fn set_swallow(&self, on: bool) {
-        match self {
-            Self::X11(c) => c.set_swallow(on),
-            Self::Wayland(c) => c.set_swallow(on),
-        }
+        dispatch!(self, set_swallow(on))
     }
 
     /// False once the backend has ended on its own (Wayland portal or EIS failure); build a new
     /// capture then.
     pub fn is_alive(&self) -> bool {
-        match self {
-            Self::X11(c) => c.is_alive(),
-            Self::Wayland(c) => c.is_alive(),
-        }
+        dispatch!(self, is_alive())
     }
 }
 
@@ -169,10 +173,7 @@ impl Injector {
     /// False once the backend has ended on its own (Wayland portal failure, lost X connection); build a
     /// new injector then.
     pub fn is_alive(&self) -> bool {
-        match self {
-            Self::X11(i) => i.is_alive(),
-            Self::Wayland(i) => i.is_alive(),
-        }
+        dispatch!(self, is_alive())
     }
 
     /// Where the system cursor is now (pixels); `(0, 0)` if unknown.
@@ -185,57 +186,36 @@ impl Injector {
 
     /// Moves the pointer to primary-screen pixel coordinates.
     pub fn pointer(&mut self, x: f64, y: f64) {
-        match self {
-            Self::X11(i) => i.pointer(x, y),
-            Self::Wayland(i) => i.pointer(x, y),
-        }
+        dispatch!(self, pointer(x, y))
     }
 
     /// Presses or releases `button`.
     pub fn button(&mut self, button: Button, pressed: bool) {
-        match self {
-            Self::X11(i) => i.button(button, pressed),
-            Self::Wayland(i) => i.button(button, pressed),
-        }
+        dispatch!(self, button(button, pressed))
     }
 
     /// Presses or releases a key; `false` for codes Linux has no key for.
     pub fn key(&mut self, code: u32, pressed: bool) -> bool {
-        match self {
-            Self::X11(i) => i.key(code, pressed),
-            Self::Wayland(i) => i.key(code, pressed),
-        }
+        dispatch!(self, key(code, pressed))
     }
 
     /// Scrolls by `dx`, `dy` in `unit`s.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, phase: Phase) {
-        match self {
-            Self::X11(i) => i.scroll(dx, dy, unit, phase),
-            Self::Wayland(i) => i.scroll(dx, dy, unit, phase),
-        }
+        dispatch!(self, scroll(dx, dy, unit, phase))
     }
 
     /// Replays a trackpad gesture where Linux has a public equivalent (pinch as Ctrl+wheel).
     pub fn gesture(&mut self, gesture: Gesture, phase: Phase) {
-        match self {
-            Self::X11(i) => i.gesture(gesture, phase),
-            Self::Wayland(i) => i.gesture(gesture, phase),
-        }
+        dispatch!(self, gesture(gesture, phase))
     }
 
     /// Types a desktop shortcut: see the adapters' `chord`.
     pub fn chord(&mut self, chord: &[u32]) {
-        match self {
-            Self::X11(i) => i.chord(chord),
-            Self::Wayland(i) => i.chord(chord),
-        }
+        dispatch!(self, chord(chord))
     }
 
     /// Releases every key and button this injector holds down.
     pub fn release_all(&mut self) {
-        match self {
-            Self::X11(i) => i.release_all(),
-            Self::Wayland(i) => i.release_all(),
-        }
+        dispatch!(self, release_all())
     }
 }

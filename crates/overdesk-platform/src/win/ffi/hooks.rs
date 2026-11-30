@@ -130,6 +130,12 @@ fn wake(thread: u32) {
     unsafe { PostThreadMessageW(thread, WM_SWALLOW_CHANGED, 0, 0) };
 }
 
+/// [`wake`] for the calling (capture) thread.
+fn wake_self() {
+    // SAFETY: a plain query.
+    wake(unsafe { GetCurrentThreadId() });
+}
+
 thread_local! {
     /// The keyboard hook's clock.
     static KB_CLOCK: HookClock = HookClock::new();
@@ -140,11 +146,9 @@ thread_local! {
 /// Sends one captured event to the engine, turning swallowing off if the engine has
 /// gone so local input can never be lost.
 fn send(ctx: &HookCtx, c: Captured) {
-    // Nobody listening any more (engine gone): never keep swallowing input. Wake the thread
-    // only on the true-to-false transition, not once per later event.
-    if ctx.tx.send(c).is_err() && ctx.swallow.swap(false, Ordering::Relaxed) {
-        // SAFETY: a plain query.
-        wake(unsafe { GetCurrentThreadId() });
+    // Wake the thread only on the true-to-false transition, not once per later event.
+    if ctx.tx.send_or_unswallow(&ctx.swallow, c) {
+        wake_self();
     }
 }
 
@@ -156,8 +160,7 @@ fn escape_locally() {
             && let Some(ctx) = c.as_ref()
             && ctx.swallow.swap(false, Ordering::Relaxed)
         {
-            // SAFETY: a plain query.
-            wake(unsafe { GetCurrentThreadId() });
+            wake_self();
             send(ctx, Captured::Escape);
         }
     });
@@ -169,15 +172,17 @@ fn hook_panicked(which: &str) {
     escape_locally();
 }
 
-/// Decides delivery for a press/release edge, with the escape chord checked first.
-fn edge(ctx: &mut HookCtx, held: Held, down: bool) -> bool {
+/// Sends `captured` (the edge of `held`) and decides its delivery, with the escape chord checked
+/// first: the key that completes the chord goes to the engine as [`Captured::Escape`] instead.
+fn edge(ctx: &mut HookCtx, held: Held, down: bool, captured: Captured) -> bool {
     if let Held::Key(code) = held
         && ctx.chord.key(code, down)
     {
         ctx.swallow.store(false, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        wake(unsafe { GetCurrentThreadId() });
+        wake_self();
         send(ctx, Captured::Escape);
+    } else {
+        send(ctx, captured);
     }
     let swallowing = ctx.swallow.load(Ordering::Relaxed);
     ctx.local.deliver_locally(held, down, swallowing)
@@ -253,14 +258,11 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // No context means capture is shutting down: always let the key through.
     let deliver = CTX.with_borrow_mut(|c| {
         c.as_mut().is_none_or(|ctx| {
-            send(
-                ctx,
-                Captured::Key {
-                    code: code_,
-                    pressed: down,
-                },
-            );
-            let deliver = edge(ctx, Held::Key(code_), down);
+            let key = Captured::Key {
+                code: code_,
+                pressed: down,
+            };
+            let deliver = edge(ctx, Held::Key(code_), down, key);
             if code_ == CAPS_CODE {
                 CAPS.store(i8::from(ctx.caps.feed(down, deliver)), Ordering::Relaxed);
             }
@@ -345,10 +347,7 @@ unsafe fn mouse_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let deliver = CTX.with_borrow_mut(|c| {
         let Some(ctx) = c.as_mut() else { return true };
         match (wparam as u32, ev) {
-            (_, Some((held, down, captured))) => {
-                send(ctx, captured);
-                edge(ctx, held, down)
-            }
+            (_, Some((held, down, captured))) => edge(ctx, held, down, captured),
             (WM_MOUSEWHEEL | WM_MOUSEHWHEEL, None) => {
                 let delta = hi as i16 as i32;
                 let (dx, dy) = if wparam as u32 == WM_MOUSEWHEEL {
@@ -633,9 +632,24 @@ fn recheck(
     procedure: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
     clock: &'static std::thread::LocalKey<HookClock>,
 ) {
-    if hook.is_none() || clock.with(|c| hook_is_dead(c.hook.get(), c.raw.get())) {
+    let dead = hook.is_some() && clock.with(|c| hook_is_dead(c.hook.get(), c.raw.get()));
+    if dead {
+        forget_held();
+    }
+    if hook.is_none() || dead {
         reinstall(hook, id, procedure, clock);
     }
+}
+
+/// Forgets what the hooks could not have seen while one was gone: key edges missed in that gap
+/// would leave the escape chord and the local press/release pairing wrong (a stuck "held" key).
+fn forget_held() {
+    CTX.with_borrow_mut(|c| {
+        if let Some(ctx) = c {
+            ctx.chord = EscapeChord::default();
+            ctx.local = LocalDowns::default();
+        }
+    });
 }
 
 /// Brings the mouse hook in line with `swallowing`: installed (or checked, and reinstalled if
@@ -720,6 +734,9 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
     pump(|msg| {
         let check = msg.message == WM_TIMER && msg.wParam == CHECK_TIMER;
         if check {
+            if kb.is_none() {
+                forget_held(); // the last install failed: keys went unseen meanwhile
+            }
             recheck(&mut kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
             // Without the keyboard hook, keys meant for the peer would reach this PC's apps.
             if kb.is_none() {
