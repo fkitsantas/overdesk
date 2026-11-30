@@ -183,3 +183,9 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **14.1 Idle Wayland clipboard (Linux VM, Wayland).** Steps: connect, copy a long text, leave both computers idle for a minute while watching `top`. Expected: Overdesk stays near 0% CPU; copying a new text still reaches the other computer within about a second.
 - [ ] **14.2 Monitor plugged in mid-session (Mac).** Steps: while connected, plug in or unplug a display, or change the resolution, then push the cursor to the shared edge. Expected: the edge follows the new layout within a second.
 - [ ] **14.3 Busy Wayland injector (Linux VM, Wayland).** Steps: drive the VM from the Mac, move the mouse fast in circles for several seconds, then stop and point at a small target. Expected: the cursor lands where it should, with no lasting offset.
+
+## 15. Two computers at once (added 2026-11-30, round 7)
+
+- [ ] **15.1 Crossing right after typing on the other computer.** Steps: type a key on the PC, then within a second push the Mac's cursor onto the PC. Expected: the cursor stays on (or comes back to) the Mac and the Mac's keyboard and mouse keep working; a second later the crossing works normally.
+- [ ] **15.2 Restart from the tray when started at login (Windows, Linux).** Steps: with Open at login on, log out and in so Overdesk starts in the tray, then trigger a restart (Restart after a permission change or an update). Expected: it comes back in the tray without opening its window.
+- [ ] **15.3 Diagnostics twice.** Steps: choose Save diagnostics file twice. Expected: one `overdesk-diagnostics.txt` in Downloads, holding the newer report.
