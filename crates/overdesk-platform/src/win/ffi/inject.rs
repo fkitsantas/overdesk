@@ -98,7 +98,7 @@ impl Injector {
     /// Moves the pointer to virtual-screen pixel coordinates. `MOUSEEVENTF_VIRTUALDESK`
     /// maps 0..=65535 across the whole virtual screen, so box-relative input needs no origin.
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let Rect { w, h, .. } = virtual_screen(); // live: survives monitor hot-plug
+        let Rect { w, h, .. } = virtual_screen(); // cached for about a second, so a hot-plugged monitor is picked up within that
         let (ax, ay) = absolute(x as i32, y as i32, w, h);
         LAST_WARP.store((u64::from(ax as u16) << 16) | u64::from(ay as u16), Ordering::Relaxed);
         let _ = send_inputs(&[mouse_input(

@@ -108,6 +108,7 @@ pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Re
 /// # Errors
 ///
 /// As for [`pair`], with [`SessionError::TimedOut`] after either limit.
+#[doc(hidden)]
 pub async fn pair_with_limits(
     link: &mut Link,
     confirm: impl AsyncFnOnce(u32) -> bool,
@@ -243,6 +244,7 @@ pub async fn hello(link: &mut Link, me: &Me) -> Result<PeerHello, SessionError> 
 /// # Errors
 ///
 /// As for [`hello`], with [`SessionError::TimedOut`] after `limit`.
+#[doc(hidden)]
 pub async fn hello_with_timeout(
     link: &mut Link,
     me: &Me,

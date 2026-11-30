@@ -64,7 +64,7 @@ pub enum StoreWarning {
     /// The store folder or `pins.txt` can be written by other users, so nobody there can be trusted
     /// to have left the pins alone: none are loaded. Remove their write permission to pair again.
     #[error(
-        "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod 700 {}",
+        "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod -R go-w '{}'",
         .0.display()
     )]
     PinsOpenToOthers(PathBuf),
@@ -434,17 +434,19 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Io`] if the file cannot be read. A malformed line is logged and
+    /// Returns [`NetError::Io`] if the file cannot be read, or if the folder or `pins.txt` can be
+    /// written by other users (no pins are trusted then, and the caller can say why). A malformed line is logged and
     /// skipped (an unreadable pin is simply not trusted), so one bad line never blocks
     /// [`Store::pin`] and [`Store::unpin`].
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
         if self.open_to_others() {
             let mut w = self.warnings.relock();
             let warning = StoreWarning::PinsOpenToOthers(self.dir.clone());
+            let text = warning.to_string();
             if !w.contains(&warning) {
                 w.push(warning);
             }
-            return Ok(BTreeSet::new());
+            return Err(io(text));
         }
         self.read_pins()
     }
@@ -837,14 +839,17 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         s.pin([7; 32]).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(s.pins().unwrap().is_empty());
+        assert!(
+            s.pins().is_err(),
+            "an error, so the caller reports it and never caches an empty set"
+        );
         let w = s.take_warnings();
-        assert!(matches!(&w[..], [StoreWarning::PinsOpenToOthers(_)]) && w[0].to_string().contains("chmod 700"));
+        assert!(matches!(&w[..], [StoreWarning::PinsOpenToOthers(_)]) && w[0].to_string().contains("chmod -R go-w '"));
         assert!(s.pin([9; 32]).is_err() && s.unpin([7; 32]).is_err());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
         std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(s.pins().unwrap().is_empty());
+        assert!(s.pins().is_err());
         cleanup(dir);
     }
 
@@ -902,7 +907,7 @@ mod tests {
             std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(pins_mode)).unwrap();
             let again = Store::open(&dir).unwrap();
             assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (dir_mode, pins_mode));
-            assert!(again.pins().unwrap().is_empty());
+            assert!(again.pins().is_err());
             assert!(matches!(
                 &again.take_warnings()[..],
                 [StoreWarning::PinsOpenToOthers(_)]
@@ -941,7 +946,7 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o755);
         assert_eq!(mode(&elsewhere.join("pins.txt")), 0o666);
-        assert!(again.pins().unwrap().is_empty());
+        assert!(again.pins().is_err());
         cleanup(dir);
         cleanup(elsewhere);
     }

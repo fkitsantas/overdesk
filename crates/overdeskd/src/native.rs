@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use overdesk_core::Rect;
 use overdesk_core::engine::Inject;
 use overdesk_net::sync::Relock;
-use overdesk_platform::input::{Captured, MoveFilter, Sink, Warnings};
+use overdesk_platform::input::{Captured, MoveFilter, PX_PER_NOTCH, Sink, Warnings};
 #[cfg(free_unix)]
 pub use overdesk_platform::linux::ffi::{Capture, Injector, main_display_size, monitors};
 #[cfg(target_os = "macos")]
@@ -20,6 +20,7 @@ pub use overdesk_platform::mac::ffi::{
 use overdesk_platform::text::{KeyChar, Typist};
 #[cfg(windows)]
 pub use overdesk_platform::win::ffi::{Capture, Injector, main_display_size, monitors};
+use overdesk_proto::ScrollUnit;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{Clipboard, Platform};
@@ -271,7 +272,10 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
                 Inject::Key { code, pressed } => {
                     injector.key(code, pressed);
                 }
-                Inject::Scroll { dx, dy, unit, phase } => injector.scroll(dx, dy, unit, phase),
+                Inject::Scroll { dx, dy, unit, phase } => {
+                    let (dx, dy) = clamp_scroll(dx, dy, unit);
+                    injector.scroll(dx, dy, unit, phase);
+                }
                 Inject::Gesture { gesture, phase } => {
                     // Types the shortcut chosen for the gesture (a Mac's own); a pinch is replayed natively.
                     if let Some(chord) = crate::gestures::chord_for(gesture) {
@@ -286,6 +290,16 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
             }
         }
     }
+}
+
+/// A peer's scroll delta limited to 64 notches either way, in the terms of `unit`: it is untrusted,
+/// and an unbounded one would scroll a whole document at once.
+fn clamp_scroll(dx: i32, dy: i32, unit: ScrollUnit) -> (i32, i32) {
+    let max = match unit {
+        ScrollUnit::Pixel => 64 * PX_PER_NOTCH,
+        ScrollUnit::Notch120 => 64 * 120,
+    };
+    (dx.clamp(-max, max), dy.clamp(-max, max))
 }
 
 impl NativePlatform {
@@ -520,6 +534,14 @@ mod tests {
                 .is_some_and(|t| t.contains("Secure Keyboard Entry"))
         );
         assert!(user_text(&Warning::RestoreTokenNotSaved("x".into())).is_none());
+    }
+
+    #[test]
+    fn a_peers_scroll_is_limited_to_64_notches_in_its_own_unit() {
+        assert_eq!(clamp_scroll(i32::MAX, i32::MIN, ScrollUnit::Notch120), (7680, -7680));
+        assert_eq!(clamp_scroll(i32::MAX, i32::MIN, ScrollUnit::Pixel), (3840, -3840));
+        assert_eq!(clamp_scroll(-120, 17, ScrollUnit::Notch120), (-120, 17));
+        assert_eq!(clamp_scroll(-3, 3840, ScrollUnit::Pixel), (-3, 3840));
     }
 
     #[test]

@@ -314,7 +314,14 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             && self.aimed == Some(peer)
             && matches!(self.shared.state.borrow().phase, Phase::Connecting { .. })
             && self.shared.pins().contains(&link.peer_fingerprint());
-        if self.busy() && !crossed && !(self.displaceable() && self.shared.pins().contains(&link.peer_fingerprint())) {
+        // A pinned peer redialing while still shown as connected lost its old link without a close.
+        let redial = matches!(&self.shared.state.borrow().phase, Phase::Connected { peer: p, .. } if p.id == peer)
+            && self.shared.pins().contains(&link.peer_fingerprint());
+        if self.busy()
+            && !crossed
+            && !redial
+            && !(self.displaceable() && self.shared.pins().contains(&link.peer_fingerprint()))
+        {
             link.close(CloseReason::Busy);
             return;
         }
@@ -797,6 +804,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pinned_peer_redialing_while_shown_connected_replaces_its_dead_link() {
+        use overdesk_net::transport::Identity;
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (mut sup, _rx) = backing_off("redial-live", Phase::Idle);
+        let a_node = Node::bind(&a, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = a_node.local_addr().unwrap();
+        sup.node = Arc::new(a_node);
+        sup.shared.book.pin_blocking(b.fingerprint()).await.unwrap();
+        let their_id = peer_id(&b.fingerprint());
+        let b_node = Node::bind(&b, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let (dialed, inbound) = tokio::join!(b_node.connect(addr), async { sup.node.accept().await.unwrap().await });
+        let (_dialed, inbound) = (dialed.unwrap(), inbound.unwrap());
+        sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+        let old = sup.active.as_ref().map(|t| t.0.abort_handle()).unwrap();
+        sup.shared.state.send_modify(|s| s.phase = connected_to(their_id));
+        sup.claim(inbound, PeerId([255; 16]));
+        tokio::task::yield_now().await;
+        assert!(
+            old.is_finished(),
+            "the dead session is replaced, not the new link refused"
+        );
+        assert!(matches!(sup.shared.state.borrow().phase, Phase::Connecting { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_strangers_new_address_leaves_no_forgiven_entry() {
+        use overdesk_net::discovery::{Change, Nearby};
+        let (sup, _rx) = backing_off("stranger-moves", Phase::Idle);
+        let at = |port| Nearby {
+            id: OTHER,
+            name: "x".into(),
+            os: Os::Linux,
+            address: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            pro: false,
+            seen: 0,
+        };
+        sup.shared.hear(Change::Found(at(1)));
+        sup.shared.hear(Change::Found(at(2)));
+        assert!(sup.shared.forgiven.relock().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_automatic_dial_that_meets_busy_leaves_no_notice_and_no_error() {
         let (sup, rx) = backing_off("busy-silent", Phase::Idle);
         let generation = sup.shared.begin(connecting());
@@ -845,6 +894,7 @@ mod tests {
         let (sup, _rx) = backing_off("moved", Phase::Idle);
         let shared = &sup.shared;
         let other = PeerId([8; 16]);
+        shared.book.pin_blocking([2; 32]).await.unwrap(); // OTHER is paired: only a paired device is forgiven
         shared
             .retry_after
             .relock()

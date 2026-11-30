@@ -301,3 +301,11 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **27.3 Mac input permission lost and back.** Steps: while Overdesk runs, turn its Input Monitoring permission off, wait 10 s, turn it on. Expected: one recovery only (Overdesk's log shows it once, not repeatedly); crossing works again; idle CPU near 0%.
 - [ ] **27.4 Store folder open to others (Linux/Mac).** Steps: `chmod 777` the Overdesk settings folder, restart Overdesk. Expected: paired computers aren't trusted and the window says "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod 700 <folder>". After running it and restarting, they connect.
 - [ ] **27.5 Unpair, then reconnect.** Steps: forget the other computer while connected. Expected: the session ends and it can't reconnect without pairing again.
+
+## 28. Review round 20 (added 2026-11-30)
+
+- [ ] **28.1 Settings folder open to others (Linux/Mac).** Steps: `chmod 777` the Overdesk settings folder while Overdesk runs, then try to connect from the paired computer. Expected: the window says "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod -R go-w '<folder>'". Run that command (paste it as shown, on a Mac too): the paired computer connects again without restarting Overdesk.
+- [ ] **28.2 First run is private.** Steps: with no Overdesk settings folder, start Overdesk, then `ls -ld` the folder. Expected: `drwx------`.
+- [ ] **28.3 Quick reconnect after a crash.** Steps: while connected, force-quit Overdesk on the other computer and start it again at once. Expected: it reconnects within about a second, without a "busy" pause.
+- [ ] **28.4 Huge scroll from the other computer.** Steps: drive a Mac or a Wayland computer and flick a trackpad hard in a long document. Expected: it scrolls fast but not from top to bottom in one jump.
+- [ ] **28.5 Pinch or rotate cut off (Mac, Pro).** Steps: drive a Mac, start a pinch, and disconnect mid-pinch. Expected: no extra zoom step when it ends.

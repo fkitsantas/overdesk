@@ -274,8 +274,8 @@ async fn perform<P: Platform + Sync>(
                 // Motion travels as datagrams and is best-effort: the next sample supersedes a lost one.
                 let _ = tx.send_motion(&motion);
             }
-            Action::Swallow(on) => platform.swallow(on),
-            Action::Inject(input) => platform.inject(input),
+            // Not a send, so `route` runs it now rather than queueing it again.
+            other => route(std::iter::once(other), actions, platform),
         }
     }
     link_down

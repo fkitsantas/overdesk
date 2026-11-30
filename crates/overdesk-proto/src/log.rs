@@ -35,9 +35,19 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// folder that cannot be created change nothing (lines then go to stderr).
 pub fn init(store: &Path) {
     let dir = store.join("logs");
-    if std::fs::create_dir_all(&dir).is_ok() {
+    if private_dirs(&dir).is_ok() {
         let _ = DIR.set(dir);
     }
+}
+
+/// Creates `dir` and its missing parents private to the user on Unix: on a first run this is the
+/// store folder's first creation, and it must not be left readable by others.
+fn private_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
 }
 
 /// The folder [`init`] chose, if it did.
@@ -234,6 +244,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_made_for_the_log_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("private");
+        let dir = root.join("store").join("logs");
+        private_dirs(&dir).unwrap();
+        for d in [&dir, dir.parent().unwrap()] {
+            assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

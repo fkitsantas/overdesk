@@ -282,9 +282,11 @@ static HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// On macOS the Security framework keeps the whole login keychain in memory after the first
 /// call, so the app runs its Keychain calls in a short-lived child of its own executable. The
 /// child is started with `OVERDESK_KEYCHAIN_HELPER` set and a Unix socket (from the parent's
-/// `socketpair`) as stdin and stdout. Here it checks that the socket's creator is a process
-/// running this very code (by its audit token and the code signature), does the one operation
-/// requested, replies on the socket and exits. Any other creator gets no reply and exit code 1. In any other process this only
+/// `socketpair`) as stdin and stdout. Here it checks that the process at the socket's other end
+/// (on Darwin the last one to write on it, not necessarily its creator) runs this very code (by its
+/// audit token and the code signature), before reading the request and again after it, right before
+/// acting on it. It does the one operation requested, replies on the socket and exits.
+/// Any other peer gets no reply and exit code 1. In any other process this only
 /// marks the executable as able to be the helper. On other platforms it does nothing.
 #[doc(hidden)]
 pub fn keychain_helper_main() {
@@ -409,9 +411,11 @@ mod imp {
             (f(&raw mut out) == 0 && !out.is_null()).then(|| Owned(out))
         }
 
-        /// Whether the process that created `sock` (its other end) is running this process's code.
+        /// Whether the process at `sock`'s other end is running this process's code.
         ///
-        /// The socket's peer is identified by its audit token, which holds the pid version, so a
+        /// The peer is identified by its audit token (`LOCAL_PEERTOKEN`, which on Darwin is that of
+        /// the last process to write on the peer end, not necessarily the creator), which holds the
+        /// pid version, so a
         /// process that has exec'd since it created the socket no longer resolves to any code.
         /// That code is then checked against this process's own designated requirement (the
         /// signature identity, or the code hash for an ad-hoc build). Any failure is "no".
@@ -471,7 +475,7 @@ mod imp {
     }
 
     /// The helper process: the socket is its stdin and stdout. The peer is checked before the
-    /// request is read and again before the Keychain is touched or anything is sent; a failed
+    /// request is read and again after it, with nothing between that check and the Keychain call; a failed
     /// check ends it silently. Returns whether it answered. Nothing is logged.
     #[allow(unsafe_code)] // adopting descriptor 0
     pub(super) fn serve() -> bool {
@@ -506,7 +510,7 @@ mod imp {
     fn via_child(req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
         let unavailable = |e: &dyn std::fmt::Display| ChildError::Unavailable(e.to_string());
         let exe = std::env::current_exe().map_err(|e| unavailable(&e))?;
-        // The socket's creator is this process: that is what the helper authenticates.
+        // This process holds the other end and writes the request: that is what the helper authenticates.
         let (mut mine, theirs) = UnixStream::pair().map_err(|e| unavailable(&e))?;
         let theirs_out = theirs.try_clone().map_err(|e| unavailable(&e))?;
         let mut child = Command::new(exe)

@@ -192,9 +192,13 @@ impl Injector {
 
     /// Ends the gesture left open, if any.
     fn end_gesture(&mut self) {
-        if let Some(g) = self.open_gesture {
-            self.gesture(g, Phase::Ended);
-        }
+        // Ended carries no movement: the last Changed value would apply a second time.
+        let ended = match self.open_gesture {
+            Some(Gesture::Magnify { .. }) => Gesture::Magnify { milli: 0 },
+            Some(Gesture::Rotate { .. }) => Gesture::Rotate { millideg: 0 },
+            _ => return,
+        };
+        self.gesture(ended, Phase::Ended);
     }
 
     /// Presses or releases `button` at the injector's pointer position, with the

@@ -195,7 +195,7 @@ impl Link {
     ///
     /// Not cancel-safe: dropping the future mid-frame leaves a partial frame on the stream
     /// and desynchronises it, so close the link after abandoning it. A peer that stops
-    /// reading stalls it for good; use [`Link::send_control_timeout`] where that matters.
+    /// reading stalls it for good; use [`LinkTx::send_control_timeout`] on a split link where that matters.
     ///
     /// # Errors
     ///
@@ -205,17 +205,6 @@ impl Link {
     pub async fn send_control(&mut self, msg: &Control) -> Result<(), NetError> {
         self.require_trust()?;
         write_frame(&mut self.send, msg).await
-    }
-
-    /// Like [`Link::send_control`], but if the frame is not fully accepted within `limit`
-    /// (the peer is stalled) the connection is closed and [`NetError::Closed`] returned.
-    ///
-    /// # Errors
-    ///
-    /// As for [`Link::send_control`], plus the timeout.
-    pub async fn send_control_timeout(&mut self, msg: &Control, limit: Duration) -> Result<(), NetError> {
-        self.require_trust()?;
-        write_frame_timeout(&mut self.send, &self.conn, msg, limit).await
     }
 
     /// Receives one control message, up to [`MAX_FRAME_LEN`] bytes.

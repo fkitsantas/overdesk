@@ -58,12 +58,8 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
             // A re-announcement of the same device at the same place is not news.
             let (id, address) = (n.id, n.address);
             if found.get(&id).is_none_or(|old| old.address != address) {
-                log::info(format_args!(
-                    "nearby found: {} {} at {}",
-                    short_id(&id),
-                    n.os.id(),
-                    address
-                ));
+                // Anyone can announce a random id: rate-limited, like the other lines a stranger can cause.
+                super::log_sparse(|| format!("nearby found: {} {} at {}", short_id(&id), n.os.id(), address));
             }
             let old = found.insert(id, n);
             old.is_some_and(|old| old.address != address).then_some(id)

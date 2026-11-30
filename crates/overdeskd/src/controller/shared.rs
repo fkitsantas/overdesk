@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use overdesk_net::discovery::{Change, Nearby};
-use overdesk_net::pairing::Fingerprint;
+use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::Me;
 use overdesk_net::sync::Relock;
 use overdesk_net::transport::{Closer, NetError};
@@ -203,7 +203,8 @@ impl<P> Shared<P> {
             let moved = apply_capped(&mut found, change, &pins, connected);
             (moved, found.get(&id) != before.as_ref())
         };
-        if let Some(id) = moved {
+        // Only a paired device earns a forgiven entry; a stranger's changing address must not.
+        if let Some(id) = moved.filter(|id| pins.iter().any(|fp| peer_id(fp) == *id)) {
             super::trust::forgive_move(
                 &mut self.retry_after.relock(),
                 &mut self.forgiven.relock(),

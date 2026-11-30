@@ -10,7 +10,7 @@ use overdesk_core::engine::Mode;
 use overdesk_net::pairing::Fingerprint;
 use overdesk_net::session::{Me, SessionError};
 use overdesk_net::sync::Relock;
-use overdesk_net::transport::{CloseReason, Closer, Link, NetError};
+use overdesk_net::transport::{CloseReason, Closer, Link, NetError, SETUP_TIMEOUT};
 use overdesk_proto::PeerId;
 use overdesk_proto::log::{self, short_id};
 use tokio::time::Instant;
@@ -289,12 +289,28 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         let pins = shared.pins();
         // The display may have changed since the last session (a monitor, a resolution): announce it as it is now.
         // The device walk behind the features is blocking IOKit work on a Mac: keep it off the async worker.
-        let layout = Layout::read(&shared.platform).await;
-        let (base, size) = (shared.me.clone(), layout.size);
-        let platform = shared.platform.clone();
-        let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
-            .await
-            .unwrap_or_else(|_| shared.me.clone());
+        // A platform call that hangs must not stall dialing for good: fall back to the start-up values
+        // (an empty layout is never a baseline, so the session adopts the first real reading).
+        let (layout, me) = within(
+            SETUP_TIMEOUT,
+            async {
+                let layout = Layout::read(&shared.platform).await;
+                let (base, size) = (shared.me.clone(), layout.size);
+                let platform = shared.platform.clone();
+                let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
+                    .await
+                    .unwrap_or_else(|_| shared.me.clone());
+                (layout, me)
+            },
+            (
+                Layout {
+                    size: None,
+                    monitors: Vec::new(),
+                },
+                shared.me.clone(),
+            ),
+        )
+        .await;
         let s = match establish(
             link,
             |fp| pins.contains(fp),
@@ -453,6 +469,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     }
 }
 
+/// What `work` gives, or `fallback` if it takes longer than `limit`.
+async fn within<T>(limit: Duration, work: impl std::future::Future<Output = T>, fallback: T) -> T {
+    tokio::time::timeout(limit, work).await.unwrap_or(fallback)
+}
+
 /// `base` with the display size and device name read for this session, if the platform reports them.
 pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> Me {
     let mut me = base.clone();
@@ -493,6 +514,13 @@ fn desk_view(s: &Session, my_name: &str) -> Option<DeskPair> {
 mod tests {
     use super::*;
     use overdesk_proto::Os;
+
+    #[tokio::test]
+    async fn a_platform_read_that_hangs_gives_the_fallback_after_the_limit() {
+        let limit = Duration::from_millis(20);
+        assert_eq!(within(limit, std::future::pending::<u8>(), 7).await, 7);
+        assert_eq!(within(limit, async { 1 }, 7).await, 1);
+    }
 
     #[test]
     fn this_sessions_display_size_replaces_the_starting_one() {
