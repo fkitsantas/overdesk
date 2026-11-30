@@ -937,7 +937,11 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard
         .spawn(move || {
             while let Ok(event) = reader.wait_for_event() {
                 match event {
-                    Event::XfixesSelectionNotify(_) => on_change(),
+                    Event::XfixesSelectionNotify(_) => {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_change)).is_err() {
+                            overdesk_proto::log::warn("X11: the clipboard change callback panicked");
+                        }
+                    }
                     // Only our own flag stops us; any X client can send a client message.
                     Event::ClientMessage(_) if stopped.load(Ordering::Acquire) => return,
                     _ => {}

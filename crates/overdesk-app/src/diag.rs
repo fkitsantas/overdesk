@@ -181,7 +181,19 @@ fn replace_word(text: &str, name: &str) -> String {
 /// each of `names` (device names, which the header leaves out) as `<device>` and every IP address,
 /// with or without a port, as `<ip>`: the log names peers and paths a support file should not.
 fn scrub(text: &str, prefixes: &[&Path], names: &[String]) -> String {
-    let mut text = text.to_owned();
+    // A peer's own introduction names it even when the current state forgot it (old, unpaired devices).
+    let mut text: String = text
+        .split_inclusive('\n')
+        .map(|line| {
+            let open = line
+                .find("peer introduced: ")
+                .and_then(|at| Some(at + line[at..].find('"')?));
+            match (open, line.rfind("\", ")) {
+                (Some(open), Some(close)) if open < close => format!("{}<device>{}", &line[..=open], &line[close..]),
+                _ => line.to_owned(),
+            }
+        })
+        .collect();
     for p in prefixes.iter().map(|p| p.to_string_lossy()).filter(|p| p.len() > 1) {
         text = replace_all(&text, &p, "~", cfg!(windows));
     }
@@ -553,6 +565,15 @@ mod tests {
         assert_eq!(
             replace_all("/Users/ada /users/ada", "/Users/ada", "~", false),
             "~ /users/ada"
+        );
+    }
+
+    #[test]
+    fn an_introduced_peer_loses_its_name_even_when_no_state_knows_it() {
+        let line = "12:00 peer introduced: ab12 \"Old Laptop\", Windows, screen 1x1\nnext \"Old Laptop\"\n";
+        assert_eq!(
+            scrub(line, &[], &[]),
+            "12:00 peer introduced: ab12 \"<device>\", Windows, screen 1x1\nnext \"Old Laptop\"\n"
         );
     }
 

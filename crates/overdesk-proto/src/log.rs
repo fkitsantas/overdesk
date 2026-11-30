@@ -161,10 +161,19 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `<UTC time> <LEVEL> <what>\n`, with every control character of `what` made a space: a device
+/// `<UTC time> <LEVEL> <what>\n`, with every control or invisible (bidi, zero-width) character of `what` made a space: a device
 /// name chosen by someone else on the network must not forge a second line.
 fn format_line(secs: u64, level: &str, what: &str) -> String {
-    let what: String = what.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let what: String = what
+        .chars()
+        .map(|c| {
+            if c.is_control() || crate::is_invisible(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     format!("{} {level} {what}\n", utc(secs))
 }
 
@@ -233,7 +242,8 @@ mod tests {
 
     #[test]
     fn a_line_cannot_be_split_by_what_it_carries() {
-        let line = format_line(0, "INFO", "peer \"A\r\nFAKE\" \u{1b}[31mred");
+        let line = format_line(0, "INFO", "peer \"A\r\nFAKE\" \u{1b}[31mred \u{202E}rtl\u{200B}");
+        assert!(!line.contains('\u{202E}') && !line.contains('\u{200B}'));
         assert_eq!(line.matches('\n').count(), 1);
         assert!(line.ends_with('\n') && !line.contains('\r') && !line.contains('\u{1b}'));
         assert!(line.starts_with("1970-01-01T00:00:00Z INFO peer"));

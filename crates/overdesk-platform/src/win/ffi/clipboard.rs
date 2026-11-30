@@ -113,8 +113,12 @@ fn clipboard_dword(format: u32) -> Option<u32> {
     // the HGLOBAL from GetClipboardData valid; it is locked only while the DWORD is copied
     // out, and only after GlobalSize confirms at least four bytes.
     unsafe {
+        // Another app may hold the clipboard for a moment: retry once before failing closed.
         if OpenClipboard(null_mut()) == 0 {
-            return None;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if OpenClipboard(null_mut()) == 0 {
+                return None;
+            }
         }
         let mut value = None;
         let handle = GetClipboardData(format);

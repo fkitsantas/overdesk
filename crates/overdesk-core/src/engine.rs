@@ -373,6 +373,8 @@ impl Engine {
         self.release_sent(out);
         out.push(Action::Swallow(false));
         self.mode = Mode::Local;
+        // The peer may have taken focus without a local switch: the cursor is on this screen again.
+        self.switcher.on_peer = false;
     }
 
     /// Handles `event` in [`Mode::Driving`]: forwards local input to the peer and takes focus

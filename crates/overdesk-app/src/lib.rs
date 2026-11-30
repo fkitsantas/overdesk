@@ -136,6 +136,14 @@ static REQUESTS: Mutex<Option<mpsc::UnboundedReceiver<Request>>> = Mutex::new(No
 /// The extension's way back to the app, kept for the messages of its own screens.
 static HOST: OnceLock<Host> = OnceLock::new();
 
+/// Takes this user's single-instance lock, `false` when another copy of Overdesk holds it. Taken
+/// once per process, so calling it again (as [`run_with`] does) returns the first answer. An
+/// edition that does work before `run_with` (renewing a lease) calls it first and exits on `false`.
+pub fn claim_single_instance() -> bool {
+    static CLAIM: OnceLock<bool> = OnceLock::new();
+    *CLAIM.get_or_init(sys::single_instance)
+}
+
 /// Opens the window as [`run`] does, with a licence row for `edition` and, when given, the
 /// `extension`, if any. The controller is chosen at start-up, so a newly activated key
 /// applies after a restart.
@@ -231,7 +239,7 @@ pub fn run(spawn: Spawn) -> iced::Result {
     ));
     // One copy per user: a second would install its own capture hook and tray icon before failing on the port.
     #[cfg(not(feature = "preview"))]
-    if !sys::single_instance() {
+    if !claim_single_instance() {
         overdesk_proto::log::warn("another copy of Overdesk is already running; exiting");
         return Ok(());
     }

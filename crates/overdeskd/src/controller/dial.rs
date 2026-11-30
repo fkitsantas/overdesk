@@ -319,6 +319,10 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     /// Publishes the connected session, runs it until the peer is lost, then publishes how it ended.
     async fn serve(&self, s: Session, peer_fp: &Fingerprint) {
         let (shared, generation) = (&self.shared, self.generation);
+        // Forgotten or disconnected meanwhile: write nothing back and leave no stale closer.
+        if shared.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
         // The name the peer gave over the authenticated link is the one to keep.
         shared.learn_name(s.peer, &s.peer_name);
         shared.learn_os(s.peer, s.peer_os);

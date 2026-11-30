@@ -371,7 +371,8 @@ pub struct Machine {
     zones: Vec<Zone>,
     /// Bounding box of all zones: the engine's screen.
     primary: Option<Zone>,
-    /// Escape chord detector, reset per activation.
+    /// Escape chord detector; tracks keys even while idle, so a chord held across the crossing
+    /// counts. Cleared when the capture is disarmed or fails.
     chord: EscapeChord,
     /// Rounds motion to whole pixels.
     motion: Subpixel,
@@ -457,6 +458,7 @@ impl Machine {
                     out.push(Out::Emit(Captured::Escape));
                 }
                 self.state = State::Disarmed;
+                self.chord = EscapeChord::default();
                 out.push(Out::Rearm);
             }
             Input::Swallow(true) => match &mut self.state {
@@ -475,6 +477,7 @@ impl Machine {
             }
             Input::Failed => {
                 self.state = State::Disarmed;
+                self.chord = EscapeChord::default();
                 out.push(Out::Emit(Captured::Escape));
             }
             captured => self.captured(captured, out),
@@ -503,7 +506,6 @@ impl Machine {
         let entry = clamp_to_zones(&self.zones, pinned);
         // Release one pixel inside the edge so the cursor does not re-trigger the barrier.
         let release_at = (entry.0 - f64::from(ox), entry.1 - f64::from(oy));
-        self.chord = EscapeChord::default();
         self.motion = Subpixel::default();
         self.scroll = Subpixel::default();
         let (x, y) = self.local(entry);
@@ -520,6 +522,12 @@ impl Machine {
     /// Handles EIS input events; only meaningful while active.
     fn captured(&mut self, input: Input, out: &mut Vec<Out>) {
         let State::Active(a) = &mut self.state else {
+            // Keep the held set current so keys already down at the crossing count.
+            if let Input::Key(evdev, pressed) = input
+                && let Some(code) = keycode_to_code(evdev + 8)
+            {
+                self.chord.key(code, pressed);
+            }
             return;
         };
         let forward = a.swallowing;
@@ -1004,6 +1012,20 @@ mod tests {
             [Out::Release { .. }, Out::Emit(Captured::Escape)]
         ));
         assert!(!m.is_active());
+    }
+
+    #[test]
+    fn chord_held_across_the_crossing_counts() {
+        let mut m = armed(&[Z]);
+        for k in [29, 56, 125] {
+            m.step(0, Input::Key(k, true));
+        }
+        cross(&mut m, 1, Edge::Right, (1920.0, 5.0));
+        let out = m.step(3, Input::Key(1, true));
+        assert!(matches!(
+            out.as_slice(),
+            [Out::Release { .. }, Out::Emit(Captured::Escape)]
+        ));
     }
 
     #[test]

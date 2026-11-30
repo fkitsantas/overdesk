@@ -131,7 +131,7 @@ impl App {
         match &state.phase {
             Phase::Idle => self.idle_view(state),
             Phase::Connecting { host } => column![
-                title(format!("Connecting to {host}…")),
+                title(format!("Connecting to {}…", who(state, host))),
                 subtitle("Waiting for the other computer to answer."),
                 Space::new().height(18),
                 cancel(big("Cancel")),
@@ -139,7 +139,7 @@ impl App {
             .spacing(8)
             .align_x(Alignment::Center)
             .into(),
-            Phase::Pairing { peer, code } => self.pairing_view(peer, *code),
+            Phase::Pairing { peer, code } => self.pairing_view(&who(state, peer), *code),
             Phase::Connected { peer, mode } => self.connected_view(state, peer, *mode),
             Phase::Lost { peer } => column![
                 title(format!("Lost connection to {peer}")),
@@ -154,7 +154,7 @@ impl App {
                 title("That didn't work"),
                 subtitle(message.as_str()),
                 Space::new().height(18),
-                big("Try again")
+                big("OK")
                     .style(style::primary)
                     .on_press(Message::Send(Command::Disconnect)),
             ]
@@ -749,9 +749,34 @@ mod tests {
     }
 
     #[test]
+    fn a_device_is_called_by_name_when_nearby_and_never_by_address() {
+        let mut state = AppState::new("Mac".into(), overdesk_proto::Os::MacOs);
+        assert_eq!(who(&state, "192.168.1.5"), "the other computer");
+        state.nearby.push(NearbyDevice {
+            name: "Ada's PC".into(),
+            os: overdesk_proto::Os::Windows,
+            address: "192.168.1.5:24801".parse().unwrap(),
+            id: overdesk_proto::PeerId([1; 16]),
+            paired: true,
+        });
+        assert_eq!(who(&state, "192.168.1.5"), "Ada's PC");
+        assert_eq!(who(&state, "192.168.1.6"), "the other computer");
+    }
+
+    #[test]
     fn forgetting_asks_by_name() {
         assert_eq!(forget_prompt("MacBook"), "Forget MacBook? You'll need to pair again.");
     }
+}
+
+/// How to call the device at `ip`: its name if it is in the nearby list, else "the other computer".
+/// Never the address itself, which means nothing to most people.
+fn who(state: &AppState, ip: &str) -> String {
+    state
+        .nearby
+        .iter()
+        .find(|d| d.address.ip().to_string() == ip)
+        .map_or_else(|| "the other computer".to_owned(), |d| d.name.clone())
 }
 
 /// An action as the gesture picker lists it: its name depends on the desktop it runs on.

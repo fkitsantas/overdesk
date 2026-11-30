@@ -369,7 +369,12 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // A dead port leaves the loop with no sources, so `run` would return at once forever: end
     // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
     while !stop.load(Ordering::Relaxed) {
-        CFRunLoop::run();
+        // Wakes on a timer too: Secure Event Input hides keys from the tap, so a swallow it
+        // makes unsafe has to be noticed without an event arriving.
+        CFRunLoop::run_in_mode(mode, SECURE_CHECK_EVERY.as_secs_f64(), false);
+        if ctx.swallow.load(Ordering::Relaxed) {
+            end_swallow_if_secure(&ctx.tx, &ctx.swallow, secure_input_enabled());
+        }
         if !tap.port.is_valid() {
             break;
         }

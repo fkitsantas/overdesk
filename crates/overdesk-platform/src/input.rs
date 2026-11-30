@@ -367,7 +367,7 @@ impl Sink {
 /// the OS for every event but a change it was never told about is still picked up.
 #[derive(Debug, Clone, Copy)]
 pub struct Stamped<T: Copy> {
-    /// The value and when it was read; `None` before the first read or after [`Stamped::clear`].
+    /// The value and when it was read; `None` before the first read.
     value: Option<(T, std::time::Instant)>,
 }
 
@@ -386,11 +386,6 @@ impl<T: Copy> Stamped<T> {
     /// Remembers `v`, read at `now`.
     pub fn set(&mut self, v: T, now: std::time::Instant) {
         self.value = Some((v, now));
-    }
-
-    /// Forgets the value (the OS said it changed).
-    pub fn clear(&mut self) {
-        self.value = None;
     }
 }
 
@@ -1064,8 +1059,6 @@ mod tests {
         s.set(5, t0);
         assert_eq!(s.get(t0 + ttl / 2, ttl), Some(5));
         assert_eq!(s.get(t0 + ttl, ttl), None);
-        s.clear();
-        assert_eq!(s.get(t0, ttl), None);
     }
 
     #[test]
