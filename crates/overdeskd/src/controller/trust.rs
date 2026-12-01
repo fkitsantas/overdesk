@@ -80,11 +80,14 @@ impl Backoff {
     }
 }
 
-/// The pinned fingerprints read from `pins.txt`, valid while the file's stamp is unchanged.
+/// What [`PinBook::stamp`] sees of `pins.txt`: modified time, length, mode and owner.
+type FileStamp = (SystemTime, u64, u32, u32);
+
+/// The pinned fingerprints read from `pins.txt`, valid while the stamp is unchanged.
 #[derive(Default)]
 struct PinCache {
-    /// Modified time and length of `pins.txt` when read; `None` when it did not exist.
-    stamp: Option<(SystemTime, u64)>,
+    /// The file's stamp (`None` when it did not exist) and the folder's mode and owner, when read.
+    stamp: (Option<FileStamp>, u32, u32),
     /// Whether `pins` holds a real reading.
     valid: bool,
     /// The fingerprints read.
@@ -122,9 +125,7 @@ impl PinBook {
     /// text the first time the file is found unreadable (until it reads again). An unreadable
     /// file counts as no pins: nobody is trusted until it is readable again.
     pub fn load(&self) -> (BTreeSet<Fingerprint>, Option<String>) {
-        let stamp = std::fs::metadata(self.dir.join("pins.txt"))
-            .and_then(|m| Ok((m.modified()?, m.len())))
-            .ok();
+        let stamp = self.stamp();
         let mut cache = self.cache.relock();
         if cache.valid && cache.stamp == stamp {
             return (cache.pins.clone(), None);
@@ -147,6 +148,28 @@ impl PinBook {
         }
     }
 
+    /// What the cache is valid for: `pins.txt`'s time, length, mode and owner, and the folder's mode
+    /// and owner, since a later group-write or a change of owner makes the store refuse its pins.
+    fn stamp(&self) -> (Option<FileStamp>, u32, u32) {
+        #[cfg(unix)]
+        fn who(m: &std::fs::Metadata) -> (u32, u32) {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (m.permissions().mode(), m.uid())
+        }
+        #[cfg(not(unix))]
+        fn who(_: &std::fs::Metadata) -> (u32, u32) {
+            (0, 0)
+        }
+        let file = std::fs::metadata(self.dir.join("pins.txt"))
+            .and_then(|m| {
+                let (mode, uid) = who(&m);
+                Ok((m.modified()?, m.len(), mode, uid))
+            })
+            .ok();
+        let (mode, uid) = std::fs::metadata(&self.dir).map_or((0, 0), |m| who(&m));
+        (file, mode, uid)
+    }
+
     /// Pins `fp` on a blocking thread, since it rewrites the file and syncs it.
     ///
     /// # Errors
@@ -161,27 +184,29 @@ impl PinBook {
         pinned
     }
 
-    /// Unpins every fingerprint of `peer`, reporting each failure to `on_error`. Returns whether
-    /// the peer was pinned at all. Reads the file itself, not the cache, so a Forget never acts on
-    /// a stale view.
-    pub fn unpin_peer(&self, peer: PeerId, mut on_error: impl FnMut(String)) -> bool {
-        let pins = match self.store.pins() {
-            Ok(p) => p,
-            Err(e) => {
-                on_error(e.to_string());
-                return false;
-            }
-        };
-        let mut found = false;
-        for fp in pins.into_iter().filter(|fp| peer_id(fp) == peer) {
-            found = true;
-            if let Err(e) = self.store.unpin(fp) {
-                on_error(e.to_string());
-            }
+    /// Unpins `peer`, reporting a failure to `on_error`. Returns whether the peer was pinned at
+    /// all. Reads the file itself, not the cache, so a Forget never acts on a stale view. Takes the
+    /// store lock, which a Keychain prompt can hold for minutes: from async code use
+    /// [`unpin_blocking`](Self::unpin_blocking).
+    pub fn unpin_peer(&self, peer: PeerId, on_error: impl FnOnce(String)) -> bool {
+        let (found, error) = unpin_in(&self.store, peer);
+        if let Some(e) = error {
+            on_error(e);
         }
         // The file's stamp can repeat after an unpin and a pin in one clock tick: never trust it here.
         self.cache.relock().valid = false;
         found
+    }
+
+    /// [`unpin_peer`](Self::unpin_peer) on a blocking thread: whether the peer was pinned, and the
+    /// error text if the file could not be read or rewritten.
+    pub async fn unpin_blocking(&self, peer: PeerId) -> (bool, Option<String>) {
+        let store = self.store.clone();
+        let done = tokio::task::spawn_blocking(move || unpin_in(&store, peer))
+            .await
+            .unwrap_or_else(|e| (false, Some(e.to_string())));
+        self.cache.relock().valid = false;
+        done
     }
 
     /// Makes every session that started before now stale: it may not finish connecting with the
@@ -199,6 +224,18 @@ impl PinBook {
     /// was forgotten since, and `fp` is still pinned.
     pub fn still_trusted(&self, generation: u64, fp: &Fingerprint) -> bool {
         self.generation() == generation && self.load().0.contains(fp)
+    }
+}
+
+/// Unpins `peer` from `store`: whether it was pinned, and the error text if that failed. A pin id is
+/// the first 16 bytes of the fingerprint, so at most one pin matches.
+fn unpin_in(store: &Store, peer: PeerId) -> (bool, Option<String>) {
+    match store.pins() {
+        Err(e) => (false, Some(e.to_string())),
+        Ok(pins) => pins
+            .into_iter()
+            .find(|fp| peer_id(fp) == peer)
+            .map_or((false, None), |fp| (true, store.unpin(fp).err().map(|e| e.to_string()))),
     }
 }
 
@@ -256,7 +293,7 @@ pub struct PairingWindow {
     /// younger than [`ADMIT_TTL`]; at most [`ADMIT_MAX`].
     admitted: Mutex<Vec<(std::net::SocketAddr, Instant)>>,
     /// Per address: exchanges that saw a code and never revealed, and when the last one ended.
-    /// At most [`DANGLE_MAX_IPS`] addresses; the oldest goes first.
+    /// At most [`DANGLE_MAX_IPS`] addresses; the one charged longest ago goes first.
     dangling: Mutex<Vec<(std::net::IpAddr, u32, Instant)>>,
 }
 
@@ -319,13 +356,17 @@ impl PairingWindow {
 
     /// [`PairingWindow::allowed`], and the address `ip` has not used up its dangling exchanges.
     pub fn allowed_from(&self, ip: std::net::IpAddr) -> bool {
+        self.dangle_left(ip).is_none() && self.allowed()
+    }
+
+    /// How long `ip` stays refused for exchanges that saw a code and never revealed it, if it is.
+    fn dangle_left(&self, ip: std::net::IpAddr) -> Option<Duration> {
         let now = Instant::now();
-        let spent = self
-            .dangling
-            .relock()
-            .iter()
-            .any(|(a, n, t)| *a == ip && *n >= FREE_DANGLES && now.duration_since(*t) < DANGLE_MEMORY);
-        !spent && self.allowed()
+        let seen = self.dangling.relock();
+        let (_, _, t) = seen.iter().find(|(a, n, _)| *a == ip && *n >= FREE_DANGLES)?;
+        DANGLE_MEMORY
+            .checked_sub(now.duration_since(*t))
+            .filter(|d| !d.is_zero())
     }
 
     /// Whether an unknown device dialing in may start pairing right now.
@@ -335,18 +376,21 @@ impl PairingWindow {
         open && !self.backoff.relock().blocked(now)
     }
 
-    /// Why a stranger is turned away now: [`CloseReason::PairingPaused`] when the window is open but
-    /// declined codes have earned a delay, else [`CloseReason::NotPaired`].
-    pub fn refusal(&self) -> CloseReason {
-        self.delay_left()
+    /// Why a stranger at `ip` is turned away now: [`CloseReason::PairingPaused`] when the window is
+    /// open but declined codes, or that address's own abandoned exchanges, have earned a delay, else
+    /// [`CloseReason::NotPaired`].
+    pub fn refusal(&self, ip: std::net::IpAddr) -> CloseReason {
+        self.delay_left(ip)
             .map_or(CloseReason::NotPaired, |_| CloseReason::PairingPaused)
     }
 
-    /// How long until pairing opens again, while the window is open but delayed by declined codes.
-    pub fn delay_left(&self) -> Option<Duration> {
+    /// How long until pairing opens again for `ip`, while the window is open but delayed by declined
+    /// codes or by that address's abandoned exchanges.
+    pub fn delay_left(&self, ip: std::net::IpAddr) -> Option<Duration> {
         let now = Instant::now();
         let open = self.until.relock().is_some_and(|t| now < t);
-        open.then(|| self.backoff.relock().left(now)).flatten()
+        let backoff = self.backoff.relock().left(now);
+        open.then(|| backoff.max(self.dangle_left(ip))).flatten()
     }
 
     /// Opens the window until `until`, or closes it with `None`.
@@ -400,8 +444,10 @@ impl PairingWindow {
             if let Some(e) = seen.iter_mut().find(|e| e.0 == from) {
                 (e.1, e.2) = (e.1.saturating_add(1), now);
             } else {
-                if seen.len() >= DANGLE_MAX_IPS {
-                    seen.remove(0); // kept in the order first seen: the oldest
+                if seen.len() >= DANGLE_MAX_IPS
+                    && let Some(i) = (0..seen.len()).min_by_key(|&i| seen[i].2)
+                {
+                    seen.swap_remove(i); // charged longest ago
                 }
                 seen.push((from, 1, now));
             }
@@ -458,7 +504,7 @@ pub async fn pair_with_user(
     let inbound = direction == Direction::Inbound;
     if inbound && !window.admitted(link.remote_address()) && !window.allowed_from(link.remote_address().ip()) {
         // Deny by default: no prompt, nothing for a stranger to probe.
-        link.close(window.refusal());
+        link.close(window.refusal(link.remote_address().ip()));
         return Err(Unpaired::Refused);
     }
     let Some(_slot) = window.claim() else {
@@ -667,6 +713,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_address_is_told_to_wait_and_the_oldest_charge_is_evicted_first() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        let dangle = Err(SessionError::Pairing(PairError::Dangling));
+        for _ in 0..FREE_DANGLES {
+            w.record(LAN, &dangle, false);
+        }
+        assert_eq!(w.refusal(LAN), CloseReason::PairingPaused);
+        assert!(w.delay_left(LAN).is_some_and(|d| d > Duration::from_secs(590)));
+        assert_eq!(w.refusal("10.0.0.9".parse().unwrap()), CloseReason::NotPaired);
+        // Filling the list with fresh addresses must not push out the one charged most recently.
+        for n in 1..DANGLE_MAX_IPS as u32 + 8 {
+            w.record(std::net::Ipv4Addr::from(n).into(), &dangle, false);
+            w.record(LAN, &dangle, false);
+        }
+        assert!(!w.allowed_from(LAN));
+    }
+
+    #[test]
     fn the_window_is_closed_until_opened_and_backs_off() {
         let w = PairingWindow::default();
         assert!(!w.allowed());
@@ -741,24 +806,24 @@ mod tests {
     #[test]
     fn a_stranger_turned_away_by_the_delay_is_told_apart_from_a_closed_window() {
         let w = PairingWindow::default();
-        assert_eq!(w.refusal(), CloseReason::NotPaired, "closed");
+        assert_eq!(w.refusal(LAN), CloseReason::NotPaired, "closed");
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         assert_eq!(
-            (w.refusal(), w.delay_left()),
+            (w.refusal(LAN), w.delay_left(LAN)),
             (CloseReason::NotPaired, None),
             "open and free"
         );
         for _ in 0..=FREE_DECLINES {
             w.record(LAN, &Err(SessionError::Declined), true);
         }
-        let left = w.delay_left().expect("the sixth decline earns a delay");
+        let left = w.delay_left(LAN).expect("the sixth decline earns a delay");
         assert!(
             left > Duration::from_secs(8) && left <= Duration::from_secs(10),
             "{left:?}"
         );
-        assert_eq!(w.refusal(), CloseReason::PairingPaused);
+        assert_eq!(w.refusal(LAN), CloseReason::PairingPaused);
         w.set(None);
-        assert_eq!(w.refusal(), CloseReason::NotPaired, "a closed window shows no delay");
+        assert_eq!(w.refusal(LAN), CloseReason::NotPaired, "a closed window shows no delay");
     }
 
     #[test]
@@ -830,7 +895,7 @@ mod tests {
         let (book, dir) = book("stamp");
         book.store.pin(fp(1)).unwrap();
         assert_eq!(book.load().0, BTreeSet::from([fp(1)]));
-        let stamp = book.cache.relock().stamp.unwrap();
+        let stamp = book.cache.relock().stamp.0.unwrap();
         book.unpin_peer(peer_id(&fp(1)), drop);
         book.store.pin(fp(2)).unwrap();
         // The same modified time and length as when it was cached: a coarse clock can do this.
@@ -841,6 +906,19 @@ mod tests {
             .set_modified(stamp.0)
             .unwrap();
         assert_eq!(book.load().0, BTreeSet::from([fp(2)]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_group_write_on_the_folder_is_seen_through_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let (book, dir) = book("mode");
+        book.store.pin(fp(1)).unwrap();
+        assert_eq!(book.load().0, BTreeSet::from([fp(1)]));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(book.load().0.is_empty(), "refused again, not served from the cache");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -79,9 +79,9 @@ unsafe extern "C" {
 const SECURE_CHECK_EVERY: Duration = Duration::from_millis(250);
 
 /// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] wakes it sooner.
-/// One wake a second costs nothing measurable, and bounds how long a lost stop or a silently
+/// Rare wakes keep an idle app off the CPU; this bounds how long a lost stop or a silently
 /// disabled tap goes unnoticed.
-const IDLE_TICK: Duration = Duration::from_secs(1);
+const IDLE_TICK: Duration = Duration::from_secs(5);
 
 /// Ends a swallow that Secure Event Input makes unsafe: clears `swallow`, warns, and sends
 /// [`Captured::Escape`] so the engine takes input back. Returns whether it did.
@@ -401,6 +401,8 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
         // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
         // long, and `set_swallow` stops the loop to change that.
+        // A `set_swallow` that stops the loop in the instant before it runs wakes nothing; the next
+        // tick (at most `IDLE_TICK`) then applies it. A re-read cannot close that gap, only a signalled source could.
         let wait = if ctx.swallow.load(Ordering::Relaxed) {
             SECURE_CHECK_EVERY
         } else {

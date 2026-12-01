@@ -84,15 +84,17 @@ impl Link {
     ) -> Result<Self, NetError> {
         let (send, recv) = match role {
             Role::Dialer => {
-                let (mut send, recv) = conn.open_bi().await.map_err(closed)?;
+                let (mut send, recv) = conn.open_bi().await.map_err(|e| closed_on(&conn, e))?;
                 // Without this write the listener would never see the stream and would time out.
-                send.write_all(&[STREAM_PREAMBLE]).await.map_err(closed)?;
+                send.write_all(&[STREAM_PREAMBLE])
+                    .await
+                    .map_err(|e| closed_on(&conn, e))?;
                 (send, recv)
             }
             Role::Listener => {
-                let (send, mut recv) = conn.accept_bi().await.map_err(closed)?;
+                let (send, mut recv) = conn.accept_bi().await.map_err(|e| closed_on(&conn, e))?;
                 let mut preamble = [0u8];
-                recv.read_exact(&mut preamble).await.map_err(closed)?;
+                recv.read_exact(&mut preamble).await.map_err(|e| closed_on(&conn, e))?;
                 if preamble[0] != STREAM_PREAMBLE {
                     conn.close(1u32.into(), b"unknown stream format");
                     return Err(closed("unknown stream format"));
@@ -185,7 +187,7 @@ impl Link {
     /// Returns [`NetError::Frame`] if encoding fails and [`NetError::Closed`] if the
     /// stream is gone.
     pub async fn send_pairing(&mut self, msg: &Pairing) -> Result<(), NetError> {
-        write_frame(&mut self.send, msg).await
+        write_frame(&mut self.send, &self.conn, msg).await
     }
 
     /// Receives one pairing message. Allowed before trust, but frames are capped at
@@ -212,7 +214,7 @@ impl Link {
     /// [`NetError::Closed`] if the stream is gone.
     pub async fn send_control(&mut self, msg: &Control) -> Result<(), NetError> {
         self.require_trust()?;
-        write_frame(&mut self.send, msg).await
+        write_frame(&mut self.send, &self.conn, msg).await
     }
 
     /// Receives one control message, up to [`MAX_FRAME_LEN`] bytes.
@@ -251,7 +253,7 @@ impl Link {
     /// Closes the connection immediately, sending `reason` to the peer. Data still
     /// queued on the control stream may be discarded.
     pub fn close(&self, reason: CloseReason) {
-        self.conn.close(0u32.into(), reason.code());
+        reason.close(&self.conn);
     }
 }
 
@@ -261,9 +263,13 @@ impl Link {
 ///
 /// Returns [`NetError::Frame`] if the message cannot be encoded or exceeds
 /// [`MAX_FRAME_LEN`], and [`NetError::Closed`] if the stream is gone.
-pub(super) async fn write_frame<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<(), NetError> {
+pub(super) async fn write_frame<T: Serialize>(
+    send: &mut SendStream,
+    conn: &Connection,
+    msg: &T,
+) -> Result<(), NetError> {
     let frame = encode_frame(msg)?;
-    send.write_all(&frame).await.map_err(closed)
+    send.write_all(&frame).await.map_err(|e| closed_on(conn, e))
 }
 
 /// [`write_frame`] bounded by `limit`; on expiry closes `conn`, because the frame may be
@@ -278,7 +284,7 @@ pub(super) async fn write_frame_timeout<T: Serialize>(
     msg: &T,
     limit: Duration,
 ) -> Result<(), NetError> {
-    if let Ok(r) = tokio::time::timeout(limit, write_frame(send, msg)).await {
+    if let Ok(r) = tokio::time::timeout(limit, write_frame(send, conn, msg)).await {
         r
     } else {
         conn.close(0u32.into(), b"send stalled");
@@ -308,14 +314,21 @@ pub(super) async fn read_frame<T: DeserializeOwned>(
         conn.close(0u32.into(), b"frame too large");
         return Err(FrameError::TooLarge(n).into());
     }
-    // Small frames (the common case) get one allocation; large ones grow as bytes arrive.
-    let mut payload = Vec::with_capacity(n.min(4096));
+    // A frame that arrives whole (the common case) is decoded in place; a split one is
+    // gathered as its bytes arrive, so only what has really arrived is ever held.
+    let mut payload = Vec::new();
     while payload.len() < n {
         let chunk = recv
             .read_chunk(n - payload.len(), true)
             .await
             .map_err(|e| closed_on(conn, e))?;
         let chunk = chunk.ok_or_else(|| closed("stream ended mid-frame"))?;
+        if chunk.bytes.len() == n {
+            return Ok(overdesk_proto::decode_payload(&chunk.bytes)?);
+        }
+        if payload.capacity() == 0 {
+            payload.reserve_exact(n.min(4096));
+        }
         payload.extend_from_slice(&chunk.bytes);
     }
     Ok(overdesk_proto::decode_payload(&payload)?)
@@ -378,6 +391,44 @@ mod tests {
             rx.recv_control().await,
             Err(NetError::Frame(FrameError::TooLarge(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_bad_transfer_stream_is_skipped_and_the_next_one_arrives() {
+        use super::super::error::LEAVE_REASON;
+        let id = crate::transport::Identity::generate().unwrap();
+        let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (_, client) = node();
+        let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+        let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
+        listener.trust(|_| true).unwrap();
+        dialer.trust(|_| true).unwrap();
+        let (dtx, _drx) = dialer.split().unwrap();
+        let (_ltx, lrx) = listener.split().unwrap();
+        let incoming = lrx.transfers();
+        // A stream that finishes before its 16-byte id.
+        let mut bad = dtx.conn.open_uni().await.unwrap();
+        bad.write_all(&[1, 2, 3]).await.unwrap();
+        bad.finish().unwrap();
+        // Only one transfer stream may be open at a time, so the accepting side must run first.
+        let (good, accepted) = tokio::join!(
+            async {
+                let mut w = dtx.transfer_opener().open_transfer([5; 16]).await.unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut w).await.unwrap();
+            },
+            tokio::time::timeout(Duration::from_secs(2), incoming.accept()),
+        );
+        let () = good;
+        assert_eq!(accepted.unwrap().unwrap().0, [5; 16]);
+        // A peer that leaves is seen as leaving, not as a lost link.
+        dtx.conn.close(0u32.into(), LEAVE_REASON);
+        let err = tokio::time::timeout(Duration::from_secs(2), incoming.accept())
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(matches!(err, NetError::PeerLeft), "{err}");
     }
 
     #[tokio::test]

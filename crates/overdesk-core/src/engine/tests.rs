@@ -871,6 +871,21 @@ fn slow_movement_adds_up_to_a_takeover() {
 }
 
 #[test]
+fn motion_inside_the_hold_is_not_counted_towards_a_takeover() {
+    let mut e = driven(0);
+    assert_eq!(e.handle(mv(2, 0, 5, 5), 100), vec![], "noise inside the hold");
+    assert_eq!(
+        e.handle(mv(2, 0, 5, 5), 310),
+        vec![],
+        "does not add to the noise before it"
+    );
+    assert!(
+        e.handle(mv(3, 0, 5, 5), 320)
+            .contains(&Action::Inject(Inject::ReleaseAll))
+    );
+}
+
+#[test]
 fn a_refused_crossing_puts_the_cursor_back_so_further_motion_stays_local() {
     let mut e = driving();
     e.handle(Event::Local(Local::Key { code: 4, pressed: true }), 10);

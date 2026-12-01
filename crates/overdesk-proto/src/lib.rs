@@ -422,6 +422,12 @@ pub fn is_invisible(c: char) -> bool {
     is_hidden(c) || matches!(c, '\u{200C}' | '\u{200D}')
 }
 
+/// A control or invisible character: what text from the network must not show or smuggle in
+/// (a forged log line, a hidden direction change).
+pub fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || is_invisible(c)
+}
+
 /// Longest [`ClipItem::name`] [`clip_name_is_valid`] accepts, in bytes (a common file
 /// system limit).
 pub const MAX_CLIP_NAME_BYTES: usize = 255;
@@ -458,7 +464,7 @@ pub fn clip_name_is_valid(name: &str) -> bool {
         && name.len() <= MAX_CLIP_NAME_BYTES
         && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        && !name.chars().any(|c| c.is_control() || is_invisible(c))
+        && !name.chars().any(is_unsafe_char)
 }
 
 /// What a [`Control::ClipOffer`] holds.

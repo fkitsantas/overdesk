@@ -52,6 +52,16 @@ const TOKEN_FILE: &str = "wayland-restore-token";
 /// How long dropping an adapter waits for its portal task to finish releasing. Short: the drop
 /// may run on an async worker, and the compositor frees held input when the session closes anyway.
 const DROP_WAIT: Duration = Duration::from_millis(250);
+/// How long one portal call of the capture task may take. A stalled portal would stop the loop while
+/// the compositor keeps redirecting local input, so a call past this ends the session instead.
+const PORTAL_CALL: Duration = Duration::from_secs(2);
+
+/// Runs one portal call within [`PORTAL_CALL`]; `Err` says it timed out, otherwise the call's own result.
+async fn within<T>(call: impl Future<Output = T>) -> Result<T, String> {
+    tokio::time::timeout(PORTAL_CALL, call)
+        .await
+        .map_err(|_| "the portal did not answer in time".to_string())
+}
 
 /// Desk box (all zones) size as read from the portal zones; `None` before capture armed.
 static PRIMARY: Mutex<Option<(u32, u32)>> = Mutex::new(None);
@@ -226,13 +236,20 @@ fn save_token(dir: &Path, token: &str) -> std::io::Result<()> {
     saved
 }
 
-/// Tells the engine to return to local input when the capture task ends for any reason
-/// (error, disconnect, panic, shutdown), so the user is never left without local input.
-struct EscapeOnDrop(Sink);
+/// Tells the engine to return to local input when the capture task ends for any reason but a
+/// wanted one (error, disconnect, panic), so the user is never left without local input.
+struct EscapeOnDrop {
+    /// Where the escape goes.
+    tx: Sink,
+    /// Set when the adapter was dropped (or the engine is gone): the end is wanted.
+    quitting: bool,
+}
 
 impl Drop for EscapeOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.send(Captured::Escape);
+        if !self.quitting {
+            let _ = self.tx.send(Captured::Escape);
+        }
     }
 }
 
@@ -254,8 +271,13 @@ impl Capture {
         let warnings = tx.warnings().clone();
         let done = start_portal_task("capture", warnings, move |ready| {
             Box::pin(async move {
-                let _guard = EscapeOnDrop(tx.clone());
-                capture(&tx, cmd_rx, ready).await
+                let mut guard = EscapeOnDrop {
+                    tx: tx.clone(),
+                    quitting: false,
+                };
+                let result = capture(&tx, cmd_rx, ready).await;
+                guard.quitting = result.is_ok(); // `Ok` is only the adapter dropped or the engine gone
+                result
             })
         })?;
         Ok(Self {
@@ -306,9 +328,8 @@ async fn arm(
     session: &ashpd::desktop::Session<InputCapture>,
     neighbours: Neighbours,
 ) -> Result<Vec<Zone>, String> {
-    let zones = ic
-        .zones(session, Default::default())
-        .await
+    let zones = within(ic.zones(session, Default::default()))
+        .await?
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
@@ -330,17 +351,16 @@ async fn arm(
             Some(Barrier::new(id, (b.x1, b.y1, b.x2, b.y2)))
         })
         .collect();
-    let done = ic
-        .set_pointer_barriers(session, &barriers, zones.zone_set(), Default::default())
-        .await
+    let done = within(ic.set_pointer_barriers(session, &barriers, zones.zone_set(), Default::default()))
+        .await?
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
     if !barriers.is_empty() && done.failed_barriers().len() >= barriers.len() {
         return Err("the compositor denied every pointer barrier".into());
     }
-    ic.enable(session, Default::default())
-        .await
+    within(ic.enable(session, Default::default()))
+        .await?
         .map_err(|e| e.to_string())?;
     *PRIMARY.lock().unwrap_or_else(PoisonError::into_inner) = Some((primary.w, primary.h));
     let rects: Vec<Rect> = list.iter().map(Rect::from).collect();
@@ -385,7 +405,7 @@ async fn capture(tx: &Sink, mut cmds: watch::Receiver<Cmds>, ready: &mut Ready) 
         .await
         .map_err(|e| e.to_string())?;
     let result = capture_session(tx, &mut cmds, ready, &ic, &session).await;
-    let _ = session.close().await;
+    let _ = within(session.close()).await;
     result
 }
 
@@ -397,18 +417,7 @@ async fn capture_session(
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
 ) -> Result<(), String> {
-    let fd = ic
-        .connect_to_eis(session, Default::default())
-        .await
-        .map_err(|e| e.to_string())?;
-    let stream = UnixStream::from(fd);
-    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let context = ei::Context::new(stream).map_err(|e| e.to_string())?;
-    let _ = context.flush();
-    let (_connection, events) = context
-        .handshake_tokio("overdesk", ei::handshake::ContextType::Receiver)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (context, events) = open_eis(ic, session).await?;
     let mut events = pin!(events);
     // Subscribe before enabling so no activation is missed.
     let mut activated = pin!(ic.receive_activated().await.map_err(|e| e.to_string())?);
@@ -427,6 +436,8 @@ async fn capture_session(
     loop {
         // Only an unclaimed activation times out; otherwise the loop sleeps until an event.
         let deadline = machine.next_deadline().map(|ms| start + Duration::from_millis(ms));
+        // A swallow asked in the same breath as new barriers, applied after them.
+        let mut then = None;
         let input = tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(ev)) => convert(ev, &context),
@@ -444,7 +455,7 @@ async fn capture_session(
             Some(_) = disabled.next() => Some(Input::Disabled),
             Some(_) = zones_changed.next() => {
                 // GNOME needs the session disabled before barriers can change.
-                let _ = ic.disable(session, Default::default()).await;
+                let _ = within(ic.disable(session, Default::default())).await?;
                 Some(Input::ZonesChanged)
             }
             changed = cmds.changed() => match changed {
@@ -453,10 +464,10 @@ async fn capture_session(
                     if edges == neighbours {
                         Some(Input::Swallow(on))
                     } else {
-                        // New barriers: set again like a zone change (a swallow asked in the same breath is
-                        // dropped; the engine sets neighbours before any crossing).
+                        // New barriers: set again like a zone change, then the swallow that came with them.
                         neighbours = edges;
-                        let _ = ic.disable(session, Default::default()).await;
+                        let _ = within(ic.disable(session, Default::default())).await?;
+                        then = Some(Input::Swallow(on));
                         Some(Input::ZonesChanged)
                     }
                 }
@@ -469,40 +480,82 @@ async fn capture_session(
                 }
             } => Some(Input::Tick),
         };
-        let Some(input) = input else { continue };
-        let failed = input == Input::Failed;
-        let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        machine.step_into(now, input, &mut pending);
-        for out in pending.drain(..) {
-            match out {
-                Out::Emit(c) => {
-                    if tx.send(c).is_err() {
-                        return Ok(());
-                    }
-                }
-                Out::Release { id, at, local } => {
-                    with_pointer(|p| p.set(local));
-                    let release = || {
-                        let opts = ReleaseOptions::default().set_activation_id(id).set_cursor_position(at);
-                        ic.release(session, opts)
-                    };
-                    // The state machine is idle now, so a release that stays refused would leave the
-                    // compositor redirecting input with the escape chord dead: retry once, then end
-                    // the session (the guard tells the engine to take input back).
-                    if release().await.is_err() && release().await.is_err() {
-                        return Err("the compositor refused to release the capture".into());
-                    }
-                }
-                Out::Rearm => {
-                    // Arming again produces no output, only the new zones.
-                    machine.step_into(now, Input::Armed(arm(ic, session, neighbours).await?), &mut Vec::new());
-                }
+        for input in [input, then].into_iter().flatten() {
+            let failed = input == Input::Failed;
+            let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            machine.step_into(now, input, &mut pending);
+            if !carry_out(&mut machine, &mut pending, tx, ic, session, neighbours, now).await? {
+                return Ok(());
+            }
+            if failed {
+                return Err("the portal session or EIS connection closed".into());
             }
         }
-        if failed {
-            return Err("the portal session or EIS connection closed".into());
+    }
+}
+
+/// Connects to the session's EIS socket and does the handshake; returns the context and its events.
+async fn open_eis(
+    ic: &InputCapture,
+    session: &ashpd::desktop::Session<InputCapture>,
+) -> Result<(ei::Context, reis::tokio::EiConvertEventStream), String> {
+    let fd = ic
+        .connect_to_eis(session, Default::default())
+        .await
+        .map_err(|e| e.to_string())?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let context = ei::Context::new(stream).map_err(|e| e.to_string())?;
+    let _ = context.flush();
+    let (_connection, events) = context
+        .handshake_tokio("overdesk", ei::handshake::ContextType::Receiver)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((context, events))
+}
+
+/// Does what the machine asked for after one input (`pending`, drained here). `Ok(false)` when the
+/// engine is gone and the task should end quietly. A release that stays refused or a portal call
+/// that times out is an `Err`: the guard then tells the engine to take input back.
+async fn carry_out(
+    machine: &mut Machine,
+    pending: &mut Vec<Out>,
+    tx: &Sink,
+    ic: &InputCapture,
+    session: &ashpd::desktop::Session<InputCapture>,
+    neighbours: Neighbours,
+    now: u64,
+) -> Result<bool, String> {
+    for out in pending.drain(..) {
+        match out {
+            Out::Emit(c) => {
+                if tx.send(c).is_err() {
+                    return Ok(false);
+                }
+            }
+            Out::Release { id, at, local } => {
+                with_pointer(|p| p.set(local));
+                // The state machine is idle now, so a release that stays refused would leave the
+                // compositor redirecting input with the escape chord dead: retry once, then end the session.
+                let mut released = false;
+                for _ in 0..2 {
+                    let opts = ReleaseOptions::default().set_activation_id(id).set_cursor_position(at);
+                    if within(ic.release(session, opts)).await?.is_ok() {
+                        released = true;
+                        break;
+                    }
+                }
+                if !released {
+                    return Err("the compositor refused to release the capture".into());
+                }
+            }
+            Out::Rearm => {
+                // Arming again produces no output, only the new zones.
+                machine.step_into(now, Input::Armed(arm(ic, session, neighbours).await?), &mut Vec::new());
+            }
         }
     }
+    Ok(true)
 }
 
 /// One request to the injection task.
@@ -737,6 +790,40 @@ async fn inject_session(
     rd: &RemoteDesktop,
     session: &ashpd::desktop::Session<RemoteDesktop>,
 ) -> Result<(), String> {
+    consent(dir, warnings, rd, session).await?;
+    if let Some(r) = ready.take() {
+        let _ = r.send(Ok(()));
+    }
+    // A message taken from the queue while folding that turned out not to fold.
+    let mut carry = None;
+    loop {
+        let mut msg = match carry.take() {
+            Some(m) => m,
+            None => match rx.recv().await {
+                Some(m) => m,
+                None => return Ok(()),
+            },
+        };
+        // If the portal falls behind, a run of motion or smooth-scroll messages is one
+        // message with the summed delta: fewer round trips, the same distance.
+        while let Ok(next) = rx.try_recv() {
+            if let Some(other) = merge(&mut msg, next) {
+                carry = Some(other);
+                break;
+            }
+        }
+        notify(rd, session, msg).await.map_err(|e| e.to_string())?;
+    }
+}
+
+/// Selects keyboard and pointer, starts the session (the first run shows the consent dialog; a
+/// saved restore token makes later runs silent) and keeps the fresh token.
+async fn consent(
+    dir: &Path,
+    warnings: &Warnings,
+    rd: &RemoteDesktop,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+) -> Result<(), String> {
     let wanted = DeviceType::KEYBOARD | DeviceType::POINTER;
     let token = load_token(dir);
     rd.select_devices(
@@ -767,56 +854,38 @@ async fn inject_session(
     {
         warnings.raise(Warning::RestoreTokenNotSaved(e.to_string()));
     }
-    if let Some(r) = ready.take() {
-        let _ = r.send(Ok(()));
-    }
-    async {
-        // A message taken from the queue while folding that turned out not to fold.
-        let mut carry = None;
-        loop {
-            let mut msg = match carry.take() {
-                Some(m) => m,
-                None => match rx.recv().await {
-                    Some(m) => m,
-                    None => break,
-                },
-            };
-            // If the portal falls behind, a run of motion or smooth-scroll messages is one
-            // message with the summed delta: fewer round trips, the same distance.
-            while let Ok(next) = rx.try_recv() {
-                if let Some(other) = merge(&mut msg, next) {
-                    carry = Some(other);
-                    break;
-                }
-            }
-            let state = |p: bool| if p { KeyState::Pressed } else { KeyState::Released };
-            match msg {
-                Msg::Motion(dx, dy) => rd.notify_pointer_motion(session, dx, dy, Default::default()).await,
-                Msg::Button(b, p) => rd.notify_pointer_button(session, b, state(p), Default::default()).await,
-                Msg::Key(k, p) => {
-                    rd.notify_keyboard_keycode(session, k, state(p), Default::default())
-                        .await
-                }
-                Msg::Smooth(dx, dy) => {
-                    rd.notify_pointer_axis(
-                        session,
-                        dx,
-                        dy,
-                        ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default(),
-                    )
-                    .await
-                }
-                Msg::Steps(horizontal, steps) => {
-                    let axis = if horizontal { Axis::Horizontal } else { Axis::Vertical };
-                    rd.notify_pointer_axis_discrete(session, axis, steps, Default::default())
-                        .await
-                }
-            }
-            .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Sends one request to the RemoteDesktop portal.
+async fn notify(
+    rd: &RemoteDesktop,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+    msg: Msg,
+) -> Result<(), ashpd::Error> {
+    let state = |p: bool| if p { KeyState::Pressed } else { KeyState::Released };
+    match msg {
+        Msg::Motion(dx, dy) => rd.notify_pointer_motion(session, dx, dy, Default::default()).await,
+        Msg::Button(b, p) => rd.notify_pointer_button(session, b, state(p), Default::default()).await,
+        Msg::Key(k, p) => {
+            rd.notify_keyboard_keycode(session, k, state(p), Default::default())
+                .await
         }
-        Ok(())
+        Msg::Smooth(dx, dy) => {
+            rd.notify_pointer_axis(
+                session,
+                dx,
+                dy,
+                ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default(),
+            )
+            .await
+        }
+        Msg::Steps(horizontal, steps) => {
+            let axis = if horizontal { Axis::Horizontal } else { Axis::Vertical };
+            rd.notify_pointer_axis_discrete(session, axis, steps, Default::default())
+                .await
+        }
     }
-    .await
 }
 
 #[cfg(test)]

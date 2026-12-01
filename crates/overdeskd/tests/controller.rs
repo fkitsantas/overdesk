@@ -61,26 +61,9 @@ async fn wait(rx: &mut watch::Receiver<AppState>, what: &str, ok: impl Fn(&Phase
 async fn pair_connect_and_lose_a_peer() {
     let (a_cmd, mut a) = spawn(config("mac", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("pc", Os::Windows, 1920, 1080), Silent).await.unwrap();
-    let b_addr = b.borrow().address.expect("B is listening");
-    b_cmd.send(Command::AllowPairing(true)).unwrap();
-    wait(&mut b, "B pairing armed", |_| true).await;
-
-    a_cmd
-        .send(Command::Connect {
-            address: b_addr,
-            side: Side::Right,
-            expect: None,
-        })
-        .unwrap();
-    let pa = wait(&mut a, "A pairing code", |p| matches!(p, Phase::Pairing { .. })).await;
-    let pb = wait(&mut b, "B pairing code", |p| matches!(p, Phase::Pairing { .. })).await;
-    let (Phase::Pairing { code: ca, .. }, Phase::Pairing { code: cb, .. }) = (pa.phase, pb.phase) else {
-        unreachable!()
-    };
-    assert_eq!(ca, cb, "both screens show the same code");
-
-    a_cmd.send(Command::AnswerCode(true)).unwrap();
-    b_cmd.send(Command::AnswerCode(true)).unwrap();
+    let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
     let sa = wait(&mut a, "A connected", |p| matches!(p, Phase::Connected { .. })).await;
     let sb = wait(&mut b, "B connected", |p| matches!(p, Phase::Connected { .. })).await;
     assert_eq!(
@@ -114,26 +97,21 @@ async fn pair_connect_and_lose_a_peer() {
 
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
-    wait(&mut b, "B lost", |p| matches!(p, Phase::Lost { peer } if peer == "mac")).await;
+    let idle = wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
+    assert_eq!(
+        idle.notice.as_deref(),
+        Some("mac disconnected."),
+        "a deliberate goodbye is not a loss"
+    );
 }
 
 #[tokio::test]
 async fn android_tv_needs_pro() {
     let (a_cmd, mut a) = spawn(config("mac3", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("tv3", Os::Android, 1920, 1080), Silent).await.unwrap();
-    let b_addr = b.borrow().address.unwrap();
-    b_cmd.send(Command::AllowPairing(true)).unwrap();
-    a_cmd
-        .send(Command::Connect {
-            address: b_addr,
-            side: Side::Right,
-            expect: None,
-        })
-        .unwrap();
-    wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
-    wait(&mut b, "B pairing", |p| matches!(p, Phase::Pairing { .. })).await;
-    a_cmd.send(Command::AnswerCode(true)).unwrap();
-    b_cmd.send(Command::AnswerCode(true)).unwrap();
+    let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
     let s = wait(&mut a, "A refused", |p| matches!(p, Phase::Error(_))).await;
     assert_eq!(s.phase, Phase::Error(DaemonError::NeedsPro.to_string()));
 }
@@ -142,19 +120,9 @@ async fn android_tv_needs_pro() {
 async fn declined_pairing_returns_to_idle_with_a_reason() {
     let (a_cmd, mut a) = spawn(config("mac2", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("pc2", Os::Windows, 1920, 1080), Silent).await.unwrap();
-    let b_addr = b.borrow().address.unwrap();
-    b_cmd.send(Command::AllowPairing(true)).unwrap();
-    a_cmd
-        .send(Command::Connect {
-            address: b_addr,
-            side: Side::Right,
-            expect: None,
-        })
-        .unwrap();
-    wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
-    wait(&mut b, "B pairing", |p| matches!(p, Phase::Pairing { .. })).await;
-    a_cmd.send(Command::AnswerCode(true)).unwrap();
-    b_cmd.send(Command::AnswerCode(false)).unwrap();
+    let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: false }).unwrap();
     wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
     wait(&mut b, "B back to idle", |p| matches!(p, Phase::Idle | Phase::Error(_))).await;
 }
@@ -165,21 +133,7 @@ async fn cancelling_a_pairing_here_returns_to_idle_without_an_error() {
     let (b_cmd, mut b) = spawn(config("cancel-b", Os::Windows, 1920, 1080), Silent)
         .await
         .unwrap();
-    let b_addr = b.borrow().address.unwrap();
-    b_cmd.send(Command::AllowPairing(true)).unwrap();
-    a_cmd
-        .send(Command::Connect {
-            address: b_addr,
-            side: Side::Right,
-            expect: None,
-        })
-        .unwrap();
-    let Phase::Pairing { code, .. } = wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. }))
-        .await
-        .phase
-    else {
-        unreachable!()
-    };
+    let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
     a_cmd.send(Command::Answer { code, matches: false }).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
     wait(&mut b, "B idle or error", |p| {
@@ -210,20 +164,17 @@ async fn declined_pairings_never_lock_the_open_window() {
     let (a_cmd, mut a) = spawn(config("mac4", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("pc4", Os::Windows, 1920, 1080), Silent).await.unwrap();
     let b_addr = b.borrow().address.unwrap();
-    b_cmd.send(Command::AllowPairing(true)).unwrap();
     let dial = || Command::Connect {
         address: b_addr,
         side: Side::Right,
         expect: None,
     };
     for _ in 0..3 {
-        a_cmd.send(dial()).unwrap();
-        wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. })).await;
-        wait(&mut b, "B code", |p| matches!(p, Phase::Pairing { .. })).await;
-        a_cmd.send(Command::AnswerCode(true)).unwrap();
-        b_cmd.send(Command::AnswerCode(false)).unwrap();
+        let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
+        a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+        b_cmd.send(Command::Answer { code, matches: false }).unwrap();
         wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
-        wait(&mut b, "B error", |p| matches!(p, Phase::Error(_))).await;
+        wait(&mut b, "B declined", |p| matches!(p, Phase::Idle | Phase::Error(_))).await;
     }
     // Saying no is not an attack (the backoff for a broken protocol is a unit test): the real device may try again.
     assert!(b.borrow().pairing_open);
@@ -253,13 +204,14 @@ impl Platform for Slow {
     fn inject(&self, _action: Inject) {}
 }
 
-/// Pairs `a` (dialing) with `b` (listening) and waits until both are connected.
-async fn connect_pair(
+/// Opens pairing on `b`, has `a` dial it and waits until both show the pairing code; returns the code
+/// (the same on both screens).
+async fn start_pairing(
     a_cmd: &tokio::sync::mpsc::UnboundedSender<Command>,
     a: &mut watch::Receiver<AppState>,
     b_cmd: &tokio::sync::mpsc::UnboundedSender<Command>,
     b: &mut watch::Receiver<AppState>,
-) {
+) -> u32 {
     let b_addr = b.borrow().address.expect("B is listening");
     b_cmd.send(Command::AllowPairing(true)).unwrap();
     a_cmd
@@ -269,10 +221,27 @@ async fn connect_pair(
             expect: None,
         })
         .unwrap();
-    wait(a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await;
-    wait(b, "B pairing", |p| matches!(p, Phase::Pairing { .. })).await;
-    a_cmd.send(Command::AnswerCode(true)).unwrap();
-    b_cmd.send(Command::AnswerCode(true)).unwrap();
+    let (pa, pb) = (
+        wait(a, "A pairing", |p| matches!(p, Phase::Pairing { .. })).await.phase,
+        wait(b, "B pairing", |p| matches!(p, Phase::Pairing { .. })).await.phase,
+    );
+    let (Phase::Pairing { code: ca, .. }, Phase::Pairing { code: cb, .. }) = (pa, pb) else {
+        unreachable!()
+    };
+    assert_eq!(ca, cb, "both screens show the same code");
+    ca
+}
+
+/// Pairs `a` (dialing) with `b` (listening) and waits until both are connected.
+async fn connect_pair(
+    a_cmd: &tokio::sync::mpsc::UnboundedSender<Command>,
+    a: &mut watch::Receiver<AppState>,
+    b_cmd: &tokio::sync::mpsc::UnboundedSender<Command>,
+    b: &mut watch::Receiver<AppState>,
+) {
+    let code = start_pairing(a_cmd, a, b_cmd, b).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
     wait(a, "A connected", |p| matches!(p, Phase::Connected { .. })).await;
     wait(b, "B connected", |p| matches!(p, Phase::Connected { .. })).await;
 }
@@ -320,7 +289,7 @@ async fn expecting_the_pinned_device_reconnects() {
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
-    wait(&mut b, "B lost", |p| matches!(p, Phase::Lost { .. })).await;
+    wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
     a_cmd
         .send(Command::Connect {
             address: b.borrow().address.unwrap(),
@@ -562,19 +531,9 @@ async fn a_panicking_session_shows_an_error_and_hands_input_back() {
     let p = Panicky::default();
     let (a_cmd, mut a) = spawn(config("pan-a", Os::MacOs, 1440, 900), p.clone()).await.unwrap();
     let (b_cmd, mut b) = spawn(config("pan-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
-    let b_addr = b.borrow().address.unwrap();
-    b_cmd.send(Command::AllowPairing(true)).unwrap();
-    a_cmd
-        .send(Command::Connect {
-            address: b_addr,
-            side: Side::Right,
-            expect: None,
-        })
-        .unwrap();
-    wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. })).await;
-    wait(&mut b, "B code", |p| matches!(p, Phase::Pairing { .. })).await;
-    a_cmd.send(Command::AnswerCode(true)).unwrap();
-    b_cmd.send(Command::AnswerCode(true)).unwrap();
+    let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
     wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
     assert!(p.released.load(Ordering::SeqCst), "held input was released");
 }
@@ -613,7 +572,7 @@ async fn an_answer_to_an_old_code_is_ignored() {
         a.borrow().phase
     );
     a_cmd.send(Command::Answer { code, matches: true }).unwrap();
-    b_cmd.send(Command::AnswerCode(true)).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
     wait(&mut a, "A connected", |p| matches!(p, Phase::Connected { .. })).await;
 }
 
@@ -719,7 +678,7 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
     assert_eq!(mine(&a.borrow()), Some(1440), "not the 1 pixel it started with");
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
-    wait(&mut b, "B lost", |p| matches!(p, Phase::Lost { .. })).await;
+    wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
     width.store(1000, Ordering::SeqCst);
     a_cmd
         .send(Command::Connect {

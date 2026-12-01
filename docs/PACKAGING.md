@@ -39,6 +39,7 @@ Nothing to install first: no Rust, no Visual C++ Redistributable, no .NET, no ex
 ## Signing limits
 
 - macOS builds are ad-hoc signed (`signingIdentity: "-"`), not notarized. The identity changes on every build, so macOS permissions (Input Monitoring, Accessibility, Local Network) may need re-granting after each rebuild until a Developer ID certificate is used. Downloaded builds need right-click > Open.
+- The macOS bundle is signed with the hardened runtime (`codesign --options runtime`, which cargo-packager passes for the app and its binary; ad-hoc signing keeps the flag), so dyld ignores `DYLD_INSERT_LIBRARIES` and similar variables for it. The app needs no entitlements: it uses no JIT, and event taps and Accessibility are permissions the user grants, not entitlements. `scripts/package.sh` fails the release if `codesign -dv` shows no `runtime` flag.
 - Windows installers are unsigned; SmartScreen will warn until an Authenticode certificate is configured.
 
 The BSDs never self-update: pkg and the ports tree own the install. Self-update ships in the official app only (see the closed repo); builds from source update by rebuilding.
@@ -66,7 +67,7 @@ A full platform: X11, and Wayland where `xdg-desktop-portal` with InputCapture a
 
 The official app with Pro is packaged by the closed repo's `scripts/package-freebsd.sh` on a FreeBSD build host (`pkg create`, with the same dependencies and an `ldd` allow-list of base-system libraries).
 
-The BSD desktops share Linux's pieces: the Secret Service (with the 0600 `key.der` fallback), the StatusNotifierItem tray, and an XDG autostart file for "Open at login" (written by `crates/overdesk-app/src/login.rs`, since the `auto-launch` crate has no BSD backend). Cargo features and `cfg`s use `free_unix`, set by each crate's `build.rs` for Linux, FreeBSD and OpenBSD.
+The BSD desktops share Linux's pieces: the Secret Service (with the 0600 `key.der` fallback), the StatusNotifierItem tray, and an XDG autostart file for "Open at login" (written by `crates/overdesk-app/src/login.rs`, since the `auto-launch` crate has no BSD backend). Cargo features and `cfg`s use `free_unix`, set by `build/free_unix.rs` (each crate's `build =` points at it) for Linux, FreeBSD and OpenBSD.
 
 ## OpenBSD
 

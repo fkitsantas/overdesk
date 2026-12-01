@@ -325,8 +325,9 @@ pub fn vpn_active() -> bool {
         })
 }
 
-/// Private, link-local or carrier-grade NAT (100.64/10): addresses a LAN peer can have.
-fn local_range(a: Ipv4Addr) -> bool {
+/// Private, link-local or carrier-grade NAT (100.64/10): addresses a LAN peer can have. Shared with the Pro browsers.
+#[doc(hidden)]
+pub fn local_range(a: Ipv4Addr) -> bool {
     a.is_private() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64)
 }
 

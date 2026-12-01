@@ -512,6 +512,10 @@ impl App {
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
+            // Connect stays disabled for text that is not an address: say what is expected.
+            if !self.form.address.trim().is_empty() && self.form.target().is_none() {
+                fallback = fallback.push(text("Type an IPv4 address like 192.168.1.50").size(13).style(muted));
+            }
             fallback = fallback.extend(self.ext_view(Slot::Address, state, None));
         }
         fallback.into()

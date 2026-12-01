@@ -14,6 +14,7 @@
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use overdesk_core::engine::{Action, Inject};
 use overdesk_net::session::Me;
@@ -130,8 +131,18 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
     let mut reopen = tokio::time::interval(PAIRING_WINDOW / 2);
     let (mut stdin, mut shown, mut code) = (Some(BufReader::new(tokio::io::stdin()).lines()), Phase::Idle, None);
     let mut started = false;
+    let deadline = args
+        .exit_after
+        .map(|s| (s, tokio::time::Instant::now() + Duration::from_secs(s)));
     loop {
         tokio::select! {
+            // Say goodbye first: the exit must release held injected keys, which a bare process exit skips.
+            () = async { tokio::time::sleep_until(deadline.map_or_else(tokio::time::Instant::now, |d| d.1)).await }, if deadline.is_some() => {
+                send(Command::Disconnect);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                println!("--exit-after {}s reached; exiting.", deadline.map_or(0, |d| d.0));
+                return Ok(());
+            }
             _ = reopen.tick(), if args.pair => send(Command::AllowPairing(true)),
             changed = state.changed() => {
                 if changed.is_err() {
@@ -182,7 +193,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
     }
 }
 
-/// Parses arguments, arms the optional exit timer, and serves on the chosen platform.
+/// Parses arguments and serves on the chosen platform.
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     overdesk_net::store::keychain_helper_main(); // first: a Keychain helper child does one call and exits
@@ -200,14 +211,6 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(secs) = args.exit_after {
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            println!("--exit-after {secs}s reached; exiting.");
-            log::flush(); // a pending "repeated N times" is not lost at exit
-            std::process::exit(0);
-        });
-    }
     let result = if args.headless {
         let me = Me {
             name: args.name.clone(),
@@ -249,7 +252,7 @@ async fn start_native(args: Args) -> Result<(), String> {
         features: 0,
     };
     let platform = overdeskd::native::NativePlatform::start()
-        .map_err(|e| format!("could not start keyboard and mouse sharing: {e}"))?;
+        .map_err(|e| format!("Couldn't start keyboard and mouse sharing: {e}"))?;
     serve(args, platform, me).await
 }
 

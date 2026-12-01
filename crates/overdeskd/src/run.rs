@@ -30,6 +30,8 @@ pub enum Ended {
     PeerLeft,
     /// The link was lost (network, sleep, crash); reconnecting is worthwhile.
     Lost,
+    /// This computer's screens changed, so the session ends to be agreed again on the new layout.
+    Display,
     /// The peer closed the link because it forgot this device. Act on it only if the peer is pinned.
     Forgotten,
 }
@@ -128,7 +130,8 @@ impl Layout {
 
     /// Whether the platform had nothing to say yet (no size or a zero one, no monitors): Wayland
     /// before the portal has given its zones. Such a reading is never a baseline.
-    fn is_empty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
         self.size.is_none_or(|(w, h)| w == 0 || h == 0) && self.monitors.is_empty()
     }
 }
@@ -137,7 +140,8 @@ impl Layout {
 /// server that answered badly once) never ends a session. `seen` is the differing reading so far.
 /// An empty `base` is replaced by the first reading that has something in it, and an empty
 /// reading never counts as a change.
-fn changed_twice(seen: &mut Option<Layout>, base: &mut Layout, now: Layout) -> bool {
+#[doc(hidden)]
+pub fn changed_twice(seen: &mut Option<Layout>, base: &mut Layout, now: Layout) -> bool {
     if now.is_empty() {
         return false;
     }
@@ -307,6 +311,8 @@ enum Step {
     Skip,
     /// Every source of events is gone.
     Stop,
+    /// The display layout changed since the session was agreed.
+    Display,
 }
 
 /// Compares the display layout with `layout` every [`DISPLAY_EVERY`] and fires `changed` on a
@@ -383,18 +389,16 @@ impl Sources {
             e = local_event(&mut self.local, &mut self.carry, &mut self.local_open) => Step::Event(e),
             m = self.motion.recv(), if self.motion_open => match m {
                 Ok(motion) => Step::Event(Event::PeerMotion(motion)),
-                Err(NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten) => {
+                Err(_) => {
                     self.motion_open = false;
                     Step::Skip
                 }
-                // A malformed datagram is dropped; the next one supersedes it anyway.
-                Err(_) => Step::Skip,
             },
             event = self.queue.recv() => event.map_or(Step::Stop, Step::Event),
             Some(now) = clip.next_reading() => Step::Reading(now),
             r = &mut self.display_changed, if self.display_open => {
                 self.display_open = false;
-                if r.is_ok() { Step::Stop } else { Step::Skip }
+                if r.is_ok() { Step::Display } else { Step::Skip }
             }
         }
     }
@@ -505,6 +509,10 @@ pub async fn run_with(
             }
             Step::Skip => continue,
             Step::Stop => break,
+            Step::Display => {
+                from_send = Some(Ended::Display);
+                break;
+            }
         };
         let Some(event) = intercept(event, &mut clip) else {
             continue;

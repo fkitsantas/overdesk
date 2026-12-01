@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK,
-    RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DefWindowProcW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSLLHOOKSTRUCT,
@@ -35,7 +35,7 @@ use super::display::{cursor_local, ensure_dpi_aware, primary_screen, virtual_scr
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{
-    CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta_unless_own, passes_unforwarded, scale_abs,
+    CAPS_CODE, EscapeChord, Held, LocalDowns, MoveFilter, Sink, abs_delta_unless_own, passes_unforwarded, scale_abs,
 };
 use crate::win::events::{Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, raw_button_edges};
 use crate::win::keymap::scan_to_code;
@@ -65,6 +65,9 @@ struct HookCtx {
     last_abs: Option<(i32, i32)>,
     /// Caps Lock as the keys that reached the OS leave it; see [`caps_lock_on`].
     caps: CapsTracker,
+    /// While swallowing: where the cursor was when that began (it is held there, and the engine
+    /// ignores the position while driving), so a move does not ask Windows for it.
+    pinned: Option<(i32, i32)>,
 }
 
 /// Caps Lock as tracked by the capture thread: 1 on, 0 off, -1 not capturing (unknown).
@@ -118,6 +121,9 @@ impl HookClock {
 }
 
 thread_local! {
+    /// Whether the keyboard is registered for Raw Input now. Like the keyboard hook it is only
+    /// while someone listens or swallowing; see [`sync_keyboard`]. Capture thread only.
+    static KB_RAW: Cell<bool> = const { Cell::new(false) };
     /// Whether the mouse hook is installed now (it is only while swallowing). While it is not,
     /// the button edges come from Raw Input instead; see [`raw_input_message`]. Capture thread only.
     static MOUSE_HOOK_ON: Cell<bool> = const { Cell::new(false) };
@@ -302,6 +308,41 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if deliver { pass() } else { 1 }
 }
 
+/// The button edge a mouse message `msg` is, with `hi` the high word of its `mouseData`.
+fn mouse_button_edge(msg: u32, hi: u16) -> Option<(Held, bool, Captured)> {
+    let button = |b, down| {
+        Some((
+            Held::Button(b),
+            down,
+            Captured::Button {
+                button: b,
+                pressed: down,
+            },
+        ))
+    };
+    let x_button = |down| {
+        button(
+            if u32::from(hi) == XBUTTON2 {
+                Button::Forward
+            } else {
+                Button::Back
+            },
+            down,
+        )
+    };
+    match msg {
+        WM_LBUTTONDOWN => button(Button::Left, true),
+        WM_LBUTTONUP => button(Button::Left, false),
+        WM_RBUTTONDOWN => button(Button::Right, true),
+        WM_RBUTTONUP => button(Button::Right, false),
+        WM_MBUTTONDOWN => button(Button::Middle, true),
+        WM_MBUTTONUP => button(Button::Middle, false),
+        WM_XBUTTONDOWN => x_button(true),
+        WM_XBUTTONUP => x_button(false),
+        _ => None,
+    }
+}
+
 /// `WH_MOUSE_LL` hook procedure. Forwards buttons and wheel steps, and consumes them
 /// and cursor moves while swallowing. Motion deltas are not taken from here: they come
 /// from Raw Input in [`raw_input_window`].
@@ -342,37 +383,7 @@ unsafe fn mouse_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // The high word of `mouseData` is the X button number for X button messages and
     // the signed wheel delta (multiples of `WHEEL_DELTA`, 120) for wheel messages.
     let hi = (m.mouseData >> 16) as u16;
-    let button = |b, down| {
-        Some((
-            Held::Button(b),
-            down,
-            Captured::Button {
-                button: b,
-                pressed: down,
-            },
-        ))
-    };
-    let x_button = |down| {
-        button(
-            if hi as u32 == XBUTTON2 {
-                Button::Forward
-            } else {
-                Button::Back
-            },
-            down,
-        )
-    };
-    let ev = match wparam as u32 {
-        WM_LBUTTONDOWN => button(Button::Left, true),
-        WM_LBUTTONUP => button(Button::Left, false),
-        WM_RBUTTONDOWN => button(Button::Right, true),
-        WM_RBUTTONUP => button(Button::Right, false),
-        WM_MBUTTONDOWN => button(Button::Middle, true),
-        WM_MBUTTONUP => button(Button::Middle, false),
-        WM_XBUTTONDOWN => x_button(true),
-        WM_XBUTTONUP => x_button(false),
-        _ => None,
-    };
+    let ev = mouse_button_edge(wparam as u32, hi);
     let deliver = CTX.with_borrow_mut(|c| {
         let Some(ctx) = c.as_mut() else { return true };
         match (wparam as u32, ev) {
@@ -436,7 +447,6 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             if raw.header.dwType == RIM_TYPEKEYBOARD {
                 KB_CLOCK.with(|c| c.raw.set(Some(now)));
             } else if raw.header.dwType == RIM_TYPEMOUSE {
-                MOUSE_CLOCK.with(|c| c.raw.set(Some(now)));
                 // SAFETY: dwType is RIM_TYPEMOUSE, so the mouse arm of the union is active.
                 mouse_report(unsafe { raw.data.mouse }, now);
             }
@@ -474,6 +484,11 @@ fn mouse_report(mouse: RAWMOUSE, now: Instant) {
     let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
     // SAFETY: the button arm of the union is the one Raw Input fills in.
     let button_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    // Only buttons and wheel count towards a dead hook: the hook runs for those wherever the cursor
+    // is, but it may stay quiet for moves while the cursor is pinned at an edge (see `hook_is_dead`).
+    if button_flags != 0 {
+        MOUSE_CLOCK.with(|c| c.raw.set(Some(now)));
+    }
     // While swallowing the low-level hook reports the buttons; before it is installed (and after
     // it is removed) they come from here, or a drag could cross an edge.
     if button_flags & 0x3FF != 0 && !MOUSE_HOOK_ON.get() {
@@ -538,7 +553,10 @@ fn send_motion(ctx: &mut HookCtx, dx: i32, dy: i32, absolute: bool, now: Instant
     if ctx.tx.skips_move(dx, dy, swallowing) {
         return;
     }
-    let (x, y) = cursor_local();
+    let (x, y) = match ctx.pinned {
+        Some(at) if swallowing => at,
+        _ => cursor_local(),
+    };
     // Far from every edge the engine has no use for a move: skip the send.
     if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
         send(ctx, Captured::Moved { dx, dy, x, y });
@@ -555,6 +573,8 @@ pub struct Capture {
     thread: Option<JoinHandle<()>>,
     /// Set before the quit message on drop, so a thread that ends any other way hands control back.
     stop: Arc<AtomicBool>,
+    /// The consumer's filter, whose idle flag decides whether the keyboard is listened to.
+    moves: Arc<MoveFilter>,
 }
 
 impl Capture {
@@ -570,16 +590,21 @@ impl Capture {
         let swallow = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (swallow_t, stop_t) = (swallow.clone(), stop.clone());
+        let moves = tx.filter().clone();
         let thread = std::thread::Builder::new()
             .name("overdesk-win-capture".into())
             .spawn(move || run_capture(tx, swallow_t, stop_t, ready_tx))
             .map_err(|_| WinError::HookFailed)?;
         let thread_id = ready_rx.recv().map_err(|_| WinError::HookFailed)??;
+        // The keyboard is listened to only while a session exists (or swallowing): follow the flag.
+        moves.watch_idle(Some(Box::new(move || wake(thread_id))));
+        wake(thread_id); // a change between the thread's start and the watch
         Ok(Self {
             swallow,
             thread_id,
             thread: Some(thread),
             stop,
+            moves,
         })
     }
 
@@ -607,6 +632,7 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.moves.watch_idle(None);
         if let Some(t) = self.thread.take() {
             quit_thread(t, self.thread_id);
         }
@@ -682,6 +708,8 @@ struct CtxGuard {
 
 impl Drop for CtxGuard {
     fn drop(&mut self) {
+        // The thread id may be reused once it ends: nothing may post to it any more.
+        self.tx.filter().watch_idle(None);
         if !self.stop.load(Ordering::Relaxed) {
             self.tx.hand_back(&self.swallow);
         }
@@ -778,19 +806,75 @@ fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
     }
 }
 
-/// Body of the capture thread: installs [`CTX`], creates the Raw Input window,
-/// registers the mouse and keyboard for Raw Input and installs the keyboard hook (the mouse hook
-/// comes and goes with swallowing, see [`sync_mouse_hook`]), reports its thread id (or the first
-/// failure) on `ready`, then pumps messages until `WM_QUIT`.
-/// Low-level hooks only run while their installing thread pumps messages. Whatever way it
-/// returns, the hooks are removed, the window destroyed and the context cleared.
-fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<u32, WinError>>) {
-    let _ctx = CtxGuard {
-        tx: tx.clone(),
-        swallow: swallow.clone(),
-        stop,
-    };
-    let want_mouse_hook = swallow.clone();
+/// Registers (`add`) or unregisters the HID generic-desktop devices with `usages` (2 mouse, 6
+/// keyboard) for Raw Input on `window`. `RIDEV_INPUTSINK` delivers input although the window
+/// never has focus. False if Windows refused.
+fn raw_devices(window: HWND, usages: &[u16], add: bool) -> bool {
+    let devices: Vec<RAWINPUTDEVICE> = usages
+        .iter()
+        .map(|&usage| RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: usage,
+            dwFlags: if add { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: if add { window } else { null_mut() },
+        })
+        .collect();
+    // SAFETY: `devices` holds valid RAWINPUTDEVICEs and the count and size match.
+    unsafe {
+        RegisterRawInputDevices(
+            devices.as_ptr(),
+            devices.len() as u32,
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        ) != 0
+    }
+}
+
+/// Usage of the keyboard for [`raw_devices`].
+const KEYBOARD: u16 = 0x06;
+
+/// Brings the keyboard listeners (the low-level hook and its Raw Input registration) in line with
+/// `want`: while nobody listens and nothing is swallowed they are removed, so no keystroke of the
+/// system passes through this program. Installing starts from a forgotten chord, as keys went
+/// unseen. Capture thread only.
+fn sync_keyboard(kb: &mut Option<HookGuard>, window: HWND, want: bool) {
+    if want {
+        if kb.is_none() {
+            forget_held(); // the hook was off or its install failed: keys went unseen meanwhile
+        }
+        if !KB_RAW.get() {
+            KB_RAW.set(raw_devices(window, &[KEYBOARD], true));
+        }
+        recheck(kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
+    } else if kb.is_some() || KB_RAW.get() {
+        *kb = None;
+        raw_devices(window, &[KEYBOARD], false);
+        KB_RAW.set(false);
+    }
+}
+
+/// Updates the context for a swallow change (`changed`) or a periodic check: the next absolute
+/// report only says where the device is, and when swallowing starts the pointer settings are read
+/// again (the user may have changed them) and the cursor's spot is kept for [`send_motion`].
+fn refresh_ctx(want: bool, changed: bool) {
+    let starting = want && !MOUSE_HOOK_ON.get();
+    let at = starting.then(cursor_local);
+    CTX.with_borrow_mut(|c| {
+        let Some(ctx) = c else { return };
+        if changed {
+            ctx.last_abs = None;
+        }
+        if starting {
+            ctx.ballistics = read_ballistics();
+            ctx.pinned = at;
+        }
+        if !want {
+            ctx.pinned = None;
+        }
+    });
+}
+
+/// Installs [`CTX`] for the capture thread.
+fn install_ctx(tx: Sink, swallow: Arc<AtomicBool>) {
     CTX.with_borrow_mut(|c| {
         *c = Some(HookCtx {
             tx,
@@ -800,17 +884,16 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready:
             ballistics: read_ballistics(),
             last_move: Instant::now(),
             last_abs: None,
-            caps: CapsTracker::new(false), // seeded below, once the thread has a message queue
+            caps: CapsTracker::new(false), // seeded by `seed_caps`, once the thread has a message queue
+            pinned: None,
         })
     });
-    let window = message_window("OverdeskRawInput", raw_input_window);
-    if window.0.is_null() {
-        let _ = ready.send(Err(WinError::WindowFailed));
-        return;
-    }
-    // Only now does this thread have a message queue (creating the window made it); before,
-    // `GetKeyState` would answer from a stale snapshot. No hook is installed yet, so no key
-    // can change Caps Lock between this read and the tracker starting.
+}
+
+/// Seeds the Caps Lock tracker. Only once this thread has a message queue (its window exists)
+/// does `GetKeyState` stop answering from a stale snapshot; no hook is installed yet, so no key
+/// can change Caps Lock between this read and the tracker starting.
+fn seed_caps() {
     // SAFETY: a plain query on this thread.
     let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
     CAPS.store(i8::from(caps), Ordering::Relaxed);
@@ -819,24 +902,42 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready:
             ctx.caps = CapsTracker::new(caps);
         }
     });
-    // HID usage page 1 (Generic Desktop), usage 2 (Mouse) and 6 (Keyboard). `RIDEV_INPUTSINK`
-    // delivers input even though this window never has focus.
-    let device = |usage| RAWINPUTDEVICE {
-        usUsagePage: 0x01,
-        usUsage: usage,
-        dwFlags: RIDEV_INPUTSINK,
-        hwndTarget: window.0,
+}
+
+/// Body of the capture thread: installs [`CTX`], creates the Raw Input window, registers the
+/// mouse for Raw Input, installs the keyboard hook if anyone listens (the keyboard listeners and
+/// the mouse hook come and go, see [`sync_keyboard`] and [`sync_mouse_hook`]), reports its thread
+/// id (or the first failure) on `ready`, then pumps messages until `WM_QUIT`.
+/// Low-level hooks only run while their installing thread pumps messages. Whatever way it
+/// returns, the hooks are removed, the window destroyed and the context cleared.
+fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<u32, WinError>>) {
+    let _ctx = CtxGuard {
+        tx: tx.clone(),
+        swallow: swallow.clone(),
+        stop,
     };
-    let devices = [device(0x02), device(0x06)];
-    // SAFETY: `devices` holds two valid RAWINPUTDEVICEs and the size matches.
-    if unsafe { RegisterRawInputDevices(devices.as_ptr(), 2, std::mem::size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+    let want_mouse_hook = swallow.clone();
+    let moves = tx.filter().clone();
+    install_ctx(tx, swallow);
+    let window = message_window("OverdeskRawInput", raw_input_window);
+    if window.0.is_null() {
+        let _ = ready.send(Err(WinError::WindowFailed));
+        return;
+    }
+    seed_caps();
+    if !raw_devices(window.0, &[0x02], true) {
         let _ = ready.send(Err(WinError::RawInputFailed));
         return;
     }
     let (mut kb, mut mouse) = (None, None);
-    reinstall(&mut kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
     // The mouse hook waits for the first swallow; see `sync_mouse_hook`.
-    if kb.is_none() {
+    let want_kb = want_mouse_hook.load(Ordering::Relaxed) || !moves.is_idle();
+    sync_keyboard(&mut kb, window.0, want_kb);
+    if want_kb && !KB_RAW.get() {
+        let _ = ready.send(Err(WinError::RawInputFailed));
+        return;
+    }
+    if want_kb && kb.is_none() {
         let _ = ready.send(Err(WinError::HookFailed));
         return;
     }
@@ -851,29 +952,20 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready:
     // Low-level hooks are called through this thread's message loop.
     pump(|msg| {
         let check = msg.message == WM_TIMER && msg.wParam == CHECK_TIMER;
-        if check {
-            if kb.is_none() {
-                forget_held(); // the last install failed: keys went unseen meanwhile
-            }
-            recheck(&mut kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
-            // Without the keyboard hook, keys meant for the peer would reach this PC's apps.
-            if kb.is_none() {
-                escape_locally();
-            }
-            escape_if_secure_desktop();
-        }
         let changed = msg.message == WM_SWALLOW_CHANGED && msg.hwnd.is_null();
-        if changed {
-            // Cursor ownership changed: the next absolute report only says where the device is.
-            CTX.with_borrow_mut(|c| c.iter_mut().for_each(|ctx| ctx.last_abs = None));
-        }
         if check || changed {
             let want = want_mouse_hook.load(Ordering::Relaxed);
-            if want && !MOUSE_HOOK_ON.get() {
-                // Swallowing starts: the user may have changed the pointer settings since capture began.
-                CTX.with_borrow_mut(|c| c.iter_mut().for_each(|ctx| ctx.ballistics = read_ballistics()));
+            // Keys first: they must be back before the first swallow takes effect.
+            sync_keyboard(&mut kb, window.0, want || !moves.is_idle());
+            // Without the keyboard hook, keys meant for the peer would reach this PC's apps.
+            if want && kb.is_none() {
+                escape_locally();
             }
+            refresh_ctx(want, changed);
             sync_mouse_hook(&mut mouse, want);
+        }
+        if check {
+            escape_if_secure_desktop();
         }
         check || changed
     });

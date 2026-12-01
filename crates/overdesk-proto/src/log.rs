@@ -191,13 +191,7 @@ fn format_line(secs: u64, level: &str, what: &str) -> String {
     let what: String = what
         .chars()
         .take(MAX_LINE_CHARS)
-        .map(|c| {
-            if c.is_control() || crate::is_invisible(c) {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if crate::is_unsafe_char(c) { ' ' } else { c })
         .collect();
     format!("{} {level} {what}\n", utc(secs))
 }

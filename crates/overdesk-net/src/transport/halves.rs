@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use overdesk_proto::{Control, FrameError, MAX_FRAME_LEN, Motion, decode_motion, encode_motion};
 
-use super::error::{CloseReason, FORGET_REASON, LEAVE_REASON, NetError, closed, closed_on};
+use super::error::{CloseReason, FORGET_REASON, LEAVE_REASON, NetError, closed_on};
 use super::link::{read_frame, write_frame, write_frame_timeout};
 use super::node::SETUP_TIMEOUT;
 
@@ -32,7 +32,7 @@ impl Closer {
     /// Closes the connection with `reason`, which the peer sees as [`NetError::Refused`]. For a
     /// link that must not be used again, such as one whose control write was cancelled mid-frame.
     pub fn close(&self, reason: CloseReason) {
-        self.0.close(0u32.into(), reason.code());
+        reason.close(&self.0);
     }
 
     /// Closes the connection with the "forgotten" reason: this device has unpaired the peer,
@@ -40,17 +40,6 @@ impl Closer {
     pub fn forget(&self) {
         self.0.close(0u32.into(), FORGET_REASON);
     }
-}
-
-/// Waits for the next motion datagram on `conn`.
-///
-/// # Errors
-///
-/// Returns [`NetError::Closed`] once the connection is gone and [`NetError::Frame`] for a
-/// malformed datagram.
-async fn recv_dgram(conn: &Connection) -> Result<Motion, NetError> {
-    let d = conn.read_datagram().await.map_err(closed)?;
-    Ok(decode_motion(&d)?)
 }
 
 /// Writer of one transfer stream. Shutting it down finishes the stream, which the
@@ -102,34 +91,6 @@ impl Drop for TransferWriter {
 /// Reset code of a transfer stream dropped before it was shut down.
 const TRANSFER_ABORTED: u32 = 1;
 
-/// Waits for the peer's next transfer stream and reads its 16-byte id, which must arrive
-/// within [`TRANSFER_ID_TIMEOUT`]. Not cancel-safe once a stream has arrived: dropping it
-/// mid-way discards that transfer.
-///
-/// # Errors
-///
-/// Returns [`NetError::Closed`] (or [`NetError::PeerLeft`]) if the connection is gone, and
-/// [`NetError::Transfer`] if only that stream failed: reset, finished before its id, or
-/// silent for too long. The link stays usable after a `Transfer` error.
-async fn accept_transfer(conn: &Connection) -> Result<([u8; 16], impl AsyncRead + Unpin + use<>), NetError> {
-    let mut recv = conn.accept_uni().await.map_err(closed)?;
-    let mut id = [0u8; 16];
-    match tokio::time::timeout(TRANSFER_ID_TIMEOUT, recv.read_exact(&mut id)).await {
-        Ok(Ok(())) => Ok((id, recv)),
-        Ok(Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code)))) => {
-            Err(NetError::Transfer(format!("reset by peer before its id (code {code})")))
-        }
-        Ok(Err(quinn::ReadExactError::FinishedEarly(n))) => {
-            Err(NetError::Transfer(format!("finished after {n} of 16 id bytes")))
-        }
-        Ok(Err(e)) => Err(closed_on(conn, e)),
-        Err(_) => {
-            let _ = recv.stop(TRANSFER_ABORTED.into());
-            Err(NetError::Transfer("no id within the setup timeout".into()))
-        }
-    }
-}
-
 /// Opens transfer streams on a trusted link from any task; see [`LinkTx::transfer_opener`].
 /// Cheap to clone.
 #[derive(Clone)]
@@ -143,8 +104,8 @@ impl TransferOpener {
     ///
     /// Returns [`NetError::Closed`] once the connection is gone.
     pub async fn open_transfer(&self, id: [u8; 16]) -> Result<TransferWriter, NetError> {
-        let mut send = self.0.open_uni().await.map_err(closed)?;
-        send.write_all(&id).await.map_err(closed)?;
+        let mut send = self.0.open_uni().await.map_err(|e| closed_on(&self.0, e))?;
+        send.write_all(&id).await.map_err(|e| closed_on(&self.0, e))?;
         Ok(TransferWriter { send: Some(send) })
     }
 }
@@ -169,7 +130,7 @@ impl LinkTx {
     /// Returns [`NetError::Frame`] if the message is too large to encode and
     /// [`NetError::Closed`] if the stream is gone.
     pub async fn send_control(&mut self, msg: &Control) -> Result<(), NetError> {
-        write_frame(&mut self.send, msg).await
+        write_frame(&mut self.send, &self.conn, msg).await
     }
 
     /// Like [`LinkTx::send_control`], but closes the connection and returns
@@ -213,7 +174,9 @@ impl MotionSender {
     ///
     /// Returns [`NetError::Closed`] if the datagram cannot be sent.
     pub fn send(&self, m: &Motion) -> Result<(), NetError> {
-        self.0.send_datagram(encode_motion(m).into()).map_err(closed)
+        self.0
+            .send_datagram(encode_motion(m).into())
+            .map_err(|e| closed_on(&self.0, e))
     }
 }
 
@@ -250,7 +213,12 @@ impl LinkRx {
                     skipped += 1;
                     SKIPPED.warn_once(format_args!("skipping a message this version cannot read: {why}"));
                 }
-                other => return other,
+                other => {
+                    if other.is_ok() {
+                        SKIPPED.clear();
+                    }
+                    return other;
+                }
             }
         }
     }
@@ -279,13 +247,31 @@ pub struct TransferRx {
 }
 
 impl TransferRx {
-    /// Waits for the peer's next transfer stream; see [`LinkRx::transfers`].
+    /// Waits for the peer's next transfer stream and reads its 16-byte id, which must arrive
+    /// within `TRANSFER_ID_TIMEOUT`; see [`LinkRx::transfers`]. A stream that fails on its own
+    /// (reset, finished before its id, silent for too long) is stopped and skipped: one bad
+    /// transfer never ends the others. Not cancel-safe once a stream has arrived: dropping it
+    /// mid-way discards that transfer.
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Closed`] once the connection is gone.
+    /// Returns [`NetError::Closed`] (or [`NetError::PeerLeft`], [`NetError::Forgotten`]) once the
+    /// connection is gone.
     pub async fn accept(&self) -> Result<([u8; 16], impl AsyncRead + Unpin + use<>), NetError> {
-        accept_transfer(&self.conn).await
+        let conn = &self.conn;
+        loop {
+            let mut recv = conn.accept_uni().await.map_err(|e| closed_on(conn, e))?;
+            let mut id = [0u8; 16];
+            match tokio::time::timeout(TRANSFER_ID_TIMEOUT, recv.read_exact(&mut id)).await {
+                Ok(Ok(())) => return Ok((id, recv)),
+                Ok(Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(_))))
+                | Ok(Err(quinn::ReadExactError::FinishedEarly(_)))
+                | Err(_) => {
+                    let _ = recv.stop(TRANSFER_ABORTED.into());
+                }
+                Ok(Err(e)) => return Err(closed_on(conn, e)),
+            }
+        }
     }
 }
 
@@ -296,13 +282,19 @@ pub struct MotionRx {
 }
 
 impl MotionRx {
-    /// Waits for the next motion datagram. Cancel-safe, so it can sit in a `select!`.
+    /// Waits for the next motion datagram. Cancel-safe, so it can sit in a `select!`. A
+    /// malformed datagram is dropped (the next sample supersedes it).
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Closed`] once the connection is gone and
-    /// [`NetError::Frame`] for a malformed datagram.
+    /// Returns [`NetError::Closed`] (or [`NetError::PeerLeft`], [`NetError::Forgotten`]) once the
+    /// connection is gone.
     pub async fn recv(&self) -> Result<Motion, NetError> {
-        recv_dgram(&self.conn).await
+        loop {
+            let d = self.conn.read_datagram().await.map_err(|e| closed_on(&self.conn, e))?;
+            if let Ok(m) = decode_motion(&d) {
+                return Ok(m);
+            }
+        }
     }
 }

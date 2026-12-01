@@ -335,3 +335,18 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **30.10 Big copy on Wayland.** Steps: copy a very large text and leave it while connected. Expected: Overdesk stays near 0% CPU; a new small copy still reaches the other computer within about 5 s.
 - [ ] **30.11 First start of Pro (Linux/Mac).** Steps: with no Overdesk settings folder, open Overdesk Pro first, then `ls -ld` the folder and `ls -l` its `overdesk.lock`. Expected: `drwx------` and `-rw-------`.
 - [ ] **30.12 Saved names after the update.** Steps: with paired computers whose names were saved by an older build, update and open Overdesk. Expected: the names, systems and sides are all still there.
+
+## 31. Review round 23 (added 2026-12-01)
+
+- [ ] **31.1 Click Connect while a reconnect is retrying.** Steps: with a paired computer switched off (Overdesk keeps retrying it quietly), click Connect or Pair for another computer, or start pairing from another computer. Expected: it starts at once; nothing is ignored and nobody is told "busy".
+- [ ] **31.2 The other side presses Disconnect.** Steps: connect two computers, press Disconnect on one. Expected: the other shows "<name> disconnected." and doesn't reconnect by itself.
+- [ ] **31.3 Resolution change mid-session.** Steps: change a display's resolution while connected. Expected: both reconnect quietly within a few seconds, with no "Lost connection" screen; the new edges work.
+- [ ] **31.4 No keystroke hook while nobody is connected (Windows, X11).** Steps: open Overdesk with no other computer connected. Windows: check (Process Explorer or similar) that no low-level keyboard hook is installed; X11: `xinput test-xi2 --root` shows Overdesk isn't selecting raw key events. Connect a computer: within about a second keys work as before, including the escape chord. Disconnect: the hook goes away again.
+- [ ] **31.5 Pushing at a pinned edge (Windows).** Steps: drive the other computer and keep pushing the mouse against the edge for 10 s, then click and scroll. Expected: control stays on the other computer; no "control returned" and no reinstall in the log.
+- [ ] **31.6 Pinch from a Mac to Windows.** Steps: pinch slowly on a Mac trackpad while driving a Windows PC (Ctrl+wheel zoom in a browser). Expected: zoom steps smoothly, Ctrl isn't stuck afterwards.
+- [ ] **31.7 Wayland portal stall (Linux).** Steps: while connected, `kill -STOP` the xdg-desktop-portal process, move to the other computer and back, then `kill -CONT` it. Expected: within about 2 s your local keyboard and mouse work again; Overdesk recovers afterwards.
+- [ ] **31.8 GNOME Wayland clipboard.** Steps: on GNOME Wayland, leave Overdesk connected for a minute. Expected: one log line saying the clipboard can't be shared there; no repeated connections.
+- [ ] **31.9 Hardened runtime (Mac).** Steps: install the packaged app, update it, start it. Expected: `codesign -dv Overdesk.app` shows `runtime`; pairing still works with no repeated Keychain prompts.
+- [ ] **31.10 Settings folder chmod hint with a quote (Linux/Mac).** Steps: use a settings folder whose path contains `'`, make it group-writable. Expected: the shown command works when pasted.
+- [ ] **31.11 Typed address hint.** Steps: type `my-pc.local` in the address box. Expected: "Type an IPv4 address like 192.168.1.50".
+- [ ] **31.12 Gesture choice applies at once.** Steps: change a gesture choice and use the gesture straight away. Expected: the new choice applies.

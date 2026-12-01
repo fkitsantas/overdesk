@@ -468,7 +468,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         match ended {
             Ended::PeerLeft => {
                 shared.left.relock().insert(peer_id);
+                let who = if named { peer } else { "The other computer".to_owned() };
+                return self.set_noticing(Phase::Idle, format!("{who} disconnected."));
             }
+            // Deliberate and quiet: Idle lets the automatic dial agree the new layout.
+            Ended::Display => return self.set(Phase::Idle, None),
             // Only a pinned peer may unpair us (the link was authenticated against the pins when it was set up).
             Ended::Forgotten if shared.pins().contains(peer_fp) => {
                 shared.unpair(peer_id).await;

@@ -17,10 +17,6 @@ use super::Side;
 /// separated by tabs. A field that is not known yet is empty.
 pub const PEERS_FILE: &str = "peers.txt";
 
-/// The files of older versions (names, OSes, sides), read once when [`PEERS_FILE`] is absent and
-/// deleted after it has been written.
-const LEGACY: [&str; 3] = ["names.txt", "oses.txt", "sides.txt"];
-
 /// What is remembered of one paired computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
@@ -70,50 +66,18 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
         .collect()
 }
 
-/// What is remembered, empty if nothing is or the file is unreadable. A store from an older version
-/// is read from its three files.
+/// What is remembered, empty if nothing is or the file is unreadable.
 pub fn load_peers(dir: &Path) -> BTreeMap<PeerId, Known> {
-    let path = dir.join(PEERS_FILE);
-    if path.exists() {
-        return parse_peers(&read_or_empty(&path));
-    }
-    let mut peers = BTreeMap::<PeerId, Known>::new();
-    let [names, oses, sides] = LEGACY.map(|f| read_or_empty(&dir.join(f)));
-    for (id, name) in tab_pairs(&names) {
-        peers.entry(id).or_default().name = sanitize_name(name);
-    }
-    for (id, os) in tab_pairs(&oses) {
-        peers.entry(id).or_default().os = Os::from_id(os.trim());
-    }
-    for l in sides.lines() {
-        if let Some((id, side)) = l.split_once(' ')
-            && let (Some(id), Ok(side)) = (PeerId::from_hex(id), side.parse())
-        {
-            peers.entry(id).or_default().side = Some(side);
-        }
-    }
-    peers
+    parse_peers(&read_or_empty(&dir.join(PEERS_FILE)))
 }
 
-/// The `hex-id<TAB>value` lines of an older file; malformed ones are skipped.
-fn tab_pairs(text: &str) -> impl Iterator<Item = (PeerId, &str)> {
-    text.lines().filter_map(|l| {
-        let (id, v) = l.split_once('\t')?;
-        Some((PeerId::from_hex(id)?, v))
-    })
-}
-
-/// Saves `peers` in one atomic write, then deletes the files of older versions.
+/// Saves `peers` in one atomic write.
 ///
 /// # Errors
 ///
-/// [`NetError::Io`] if it cannot be written; the older files are then left as they were.
+/// [`NetError::Io`] if it cannot be written.
 pub fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result<(), NetError> {
-    write_private(&dir.join(PEERS_FILE), render_peers(peers).as_bytes())?;
-    for f in LEGACY {
-        let _ = std::fs::remove_file(dir.join(f));
-    }
-    Ok(())
+    write_private(&dir.join(PEERS_FILE), render_peers(peers).as_bytes())
 }
 
 /// The saved side of `peer`'s screen, `Right` if none was saved or the file is unreadable.
@@ -214,34 +178,24 @@ mod tests {
     }
 
     #[test]
-    fn one_write_replaces_the_files_of_older_versions() {
-        let dir = scratch("peers-migrate");
-        let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-        std::fs::write(dir.join("names.txt"), format!("junk\n{}\tOffice\nzz\tx\n", a.to_hex())).unwrap();
-        std::fs::write(dir.join("oses.txt"), format!("{}\tlinux\n", a.to_hex())).unwrap();
-        std::fs::write(
-            dir.join("sides.txt"),
-            format!("garbage\n{} left\n{} sideways\n", a.to_hex(), b.to_hex()),
-        )
-        .unwrap();
-        let mut peers = load_peers(&dir);
-        assert_eq!(
-            peers[&a],
+    fn one_write_round_trips() {
+        let dir = scratch("peers-roundtrip");
+        let a = PeerId([1; 16]);
+        let peers = BTreeMap::from([(
+            a,
             Known {
-                name: "Office".into(),
+                name: "Desk".into(),
                 os: Some(Os::Linux),
-                side: Some(Side::Left)
-            }
-        );
-        assert_eq!(load_side(&dir, &b), Side::Right, "an unknown side reads as the default");
-        assert!(dir.join("names.txt").exists(), "reading leaves the old files");
-        peers.get_mut(&a).unwrap().name = "Desk".into();
+                side: Some(Side::Left),
+            },
+        )]);
         write_peers(&dir, &peers).unwrap();
-        assert!(
-            LEGACY.iter().all(|f| !dir.join(f).exists()),
-            "deleted after a successful write"
-        );
         assert_eq!(load_peers(&dir), peers);
+        assert_eq!(
+            load_side(&dir, &PeerId([2; 16])),
+            Side::Right,
+            "unknown reads as the default"
+        );
         assert_eq!(
             (load_names(&dir)[&a].as_str(), load_oses(&dir)[&a]),
             ("Desk", Os::Linux)

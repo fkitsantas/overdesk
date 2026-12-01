@@ -16,20 +16,8 @@ use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform
 
 #[tokio::test]
 async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
-    let (mac_id, pc_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let (mac_fp, pc_fp) = (mac_id.fingerprint(), pc_id.fingerprint());
-    let mac_node = Node::bind(&mac_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let pc_node = Node::bind(&pc_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = pc_node.local_addr().unwrap();
-    let (mac_link, pc_link) = tokio::join!(mac_node.connect(addr), async { pc_node.accept().await.unwrap().await });
-
-    let mac_me = Me {
-        name: "mac".into(),
-        os: Os::MacOs,
-        width: 1440,
-        height: 900,
-        features: 0,
-    };
+    let (mac_link, pc_link, mac_fp, pc_fp) = linked().await;
+    let mac_me = me("mac", Os::MacOs);
     let pc_me = Me {
         name: "pc".into(),
         os: Os::Windows,
@@ -38,8 +26,8 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
         features: 0,
     };
     let (mac, pc) = tokio::join!(
-        establish(mac_link.unwrap(), |fp| *fp == pc_fp, &mac_me, Side::Right, None, vec![]),
-        establish(pc_link.unwrap(), |fp| *fp == mac_fp, &pc_me, Side::Right, None, vec![]),
+        establish(mac_link, |fp| *fp == pc_fp, &mac_me, Side::Right, None, vec![]),
+        establish(pc_link, |fp| *fp == mac_fp, &pc_me, Side::Right, None, vec![]),
     );
     let (mac, pc) = (mac.unwrap(), pc.unwrap());
     assert_eq!((mac.peer_name.as_str(), pc.peer_name.as_str()), ("pc", "mac"));
@@ -85,7 +73,6 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
 
     // The Mac disappears without a goodbye: the PC must let go of everything.
     mac_task.abort();
-    drop(mac_node);
     wait_for("PC to release all", || {
         pc_log.lock().unwrap().contains(&Inject::ReleaseAll)
     })
@@ -98,31 +85,14 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
 
 #[tokio::test]
 async fn clipboard_text_follows_copies_without_echo() {
-    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let (a_fp, b_fp) = (a_id.fingerprint(), b_id.fingerprint());
-    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = b_node.local_addr().unwrap();
-    let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
-    let me = |name: &str| Me {
-        name: name.into(),
-        os: Os::MacOs,
-        width: 1440,
-        height: 900,
-        features: 0,
-    };
-    let (a_me, b_me) = (me("a"), me("b"));
-    let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
-    );
+    let (a, b) = pair_sessions().await;
     let (a_fake, b_fake) = (Recording::default(), Recording::default());
     // Copied before the session: must stay private.
     *a_fake.clipboard.lock().unwrap() = Some("before".into());
     let (_a_local, a_capture) = tokio::sync::mpsc::unbounded_channel();
     let (_b_local, b_capture) = tokio::sync::mpsc::unbounded_channel();
-    let _a = tokio::spawn(run(a.unwrap(), a_capture, a_fake.clone(), |_| {}));
-    let _b = tokio::spawn(run(b.unwrap(), b_capture, b_fake.clone(), |_| {}));
+    let _a = tokio::spawn(run(a, a_capture, a_fake.clone(), |_| {}));
+    let _b = tokio::spawn(run(b, b_capture, b_fake.clone(), |_| {}));
 
     // Let both sessions take their baseline reading before the first in-session copy.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -145,29 +115,11 @@ async fn clipboard_text_follows_copies_without_echo() {
 
 #[tokio::test]
 async fn free_daemon_ignores_image_and_file_offers() {
-    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let (a_fp, b_fp) = (a_id.fingerprint(), b_id.fingerprint());
-    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = b_node.local_addr().unwrap();
-    let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
-    let me = |name: &str| Me {
-        name: name.into(),
-        os: Os::MacOs,
-        width: 1440,
-        height: 900,
-        features: 0,
-    };
-    let (a_me, b_me) = (me("a"), me("b"));
-    let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
-    );
+    let (mut a, b) = pair_sessions().await;
     // Only B runs the daemon; A is a bare peer that sends what a Pro peer would.
-    let mut a = a.unwrap();
     let b_fake = Recording::default();
     let (_b_local, b_capture) = tokio::sync::mpsc::unbounded_channel();
-    let b_task = tokio::spawn(run(b.unwrap(), b_capture, b_fake.clone(), |_| {}));
+    let b_task = tokio::spawn(run(b, b_capture, b_fake.clone(), |_| {}));
     for msg in [
         Control::ClipOffer {
             id: [1; 16],
@@ -196,25 +148,36 @@ async fn free_daemon_ignores_image_and_file_offers() {
     assert!(!b_task.is_finished(), "the offers ended the session");
 }
 
-/// Sets up an established pair over loopback: `(a, b)` sessions.
-async fn pair_sessions() -> (overdeskd::Session, overdeskd::Session) {
+/// Two ends linked over loopback QUIC, each pinning the other: `(dialer, listener, dialer fingerprint,
+/// listener fingerprint)`.
+async fn linked() -> (Link, Link, Fingerprint, Fingerprint) {
     let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let (a_fp, b_fp) = (a_id.fingerprint(), b_id.fingerprint());
     let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
     let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = b_node.local_addr().unwrap();
     let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
-    let me = |name: &str| Me {
+    (a_link.unwrap(), b_link.unwrap(), a_fp, b_fp)
+}
+
+/// A computer called `name` with a 1440x900 screen, on `os`.
+fn me(name: &str, os: Os) -> Me {
+    Me {
         name: name.into(),
-        os: Os::MacOs,
+        os,
         width: 1440,
         height: 900,
         features: 0,
-    };
-    let (a_me, b_me) = (me("a"), me("b"));
+    }
+}
+
+/// Sets up an established pair over loopback: `(a, b)` sessions.
+async fn pair_sessions() -> (overdeskd::Session, overdeskd::Session) {
+    let (a_link, b_link, a_fp, b_fp) = linked().await;
+    let (a_me, b_me) = (me("a", Os::MacOs), me("b", Os::MacOs));
     let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
+        establish(a_link, |fp| *fp == b_fp, &a_me, Side::Right, None, vec![]),
+        establish(b_link, |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
     );
     (a.unwrap(), b.unwrap())
 }
@@ -284,29 +247,17 @@ async fn aborting_a_session_still_hands_input_back() {
 async fn listener_gets(
     desk_for: impl FnOnce(overdesk_proto::PeerId, overdesk_proto::PeerId) -> Option<overdesk_proto::Desk>,
 ) -> Result<overdeskd::Session, overdeskd::DaemonError> {
-    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let (a_fp, b_fp) = (a_id.fingerprint(), b_id.fingerprint());
-    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = b_node.local_addr().unwrap();
-    let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
-    let me = |name: &str| Me {
-        name: name.into(),
-        os: Os::MacOs,
-        width: 1440,
-        height: 900,
-        features: 0,
-    };
-    let (a_me, b_me) = (me("a"), me("b"));
+    let (a_link, b_link, a_fp, b_fp) = linked().await;
+    let (a_me, b_me) = (me("a", Os::MacOs), me("b", Os::MacOs));
     let (ids, b) = (
         (
             overdesk_net::pairing::peer_id(&a_fp),
             overdesk_net::pairing::peer_id(&b_fp),
         ),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
+        establish(b_link, |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]),
     );
     let dialer = async {
-        let mut link = a_link.unwrap();
+        let mut link = a_link;
         overdeskd::introduce(&mut link, |fp| *fp == b_fp, &a_me).await.unwrap();
         if let Some(desk) = desk_for(ids.0, ids.1) {
             link.send_control(&Control::Desk(desk)).await.unwrap();
@@ -382,23 +333,12 @@ async fn admit_pair(
     Result<overdeskd::Session, DaemonError>,
     Fingerprint,
 ) {
-    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let (a_fp, b_fp) = (a_id.fingerprint(), b_id.fingerprint());
-    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = a_node.local_addr().unwrap();
-    let (b_link, a_link) = tokio::join!(b_node.connect(addr), async { a_node.accept().await.unwrap().await });
-    let me = |name: &str| Me {
-        name: name.into(),
-        os: Os::Windows,
-        width: 1920,
-        height: 1080,
-        features: 0,
-    };
-    let (me_a, me_b) = (me("a"), me("b"));
+    // The listener (first in the result) is the second end of `linked`.
+    let (b_link, a_link, b_fp, a_fp) = linked().await;
+    let (me_a, me_b) = (me("a", Os::Windows), me("b", Os::Windows));
     let (a, b) = tokio::join!(
-        establish(a_link.unwrap(), |fp| *fp == b_fp, &me_a, Side::Right, Some(vet), vec![]),
-        establish(b_link.unwrap(), |fp| *fp == a_fp, &me_b, Side::Right, None, vec![]),
+        establish(a_link, |fp| *fp == b_fp, &me_a, Side::Right, Some(vet), vec![]),
+        establish(b_link, |fp| *fp == a_fp, &me_b, Side::Right, None, vec![]),
     );
     (a, b, b_fp)
 }
@@ -487,4 +427,34 @@ async fn plain_moves_are_filtered_only_while_the_engine_is_local() {
     .await;
     local.send(Captured::Escape).unwrap();
     wait_for("the filter back in Local", || filter.lock().unwrap().is_some()).await;
+}
+
+/// A platform whose screen width can change under a running session.
+#[derive(Clone)]
+struct Resizing(Arc<std::sync::atomic::AtomicU32>);
+
+impl Clipboard for Resizing {}
+
+impl Platform for Resizing {
+    fn swallow(&self, _on: bool) {}
+    fn inject(&self, _action: Inject) {}
+    fn display_size(&self) -> Option<(u32, u32)> {
+        Some((self.0.load(std::sync::atomic::Ordering::SeqCst), 900))
+    }
+}
+
+#[tokio::test]
+async fn a_display_change_ends_the_session_as_its_own_ending_not_a_loss() {
+    let (a, _b) = pair_sessions().await;
+    let width = Arc::new(std::sync::atomic::AtomicU32::new(1440));
+    let (_local, capture) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(run(a, capture, Resizing(width.clone()), |_| {}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    width.store(1000, std::sync::atomic::Ordering::SeqCst);
+    // Two readings in a row, two seconds apart.
+    let ended = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the session ends")
+        .unwrap();
+    assert_eq!(ended, overdeskd::Ended::Display);
 }

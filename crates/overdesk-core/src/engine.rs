@@ -72,7 +72,7 @@ pub enum Local {
         /// Position of this event within a continuous scroll.
         phase: Phase,
     },
-    /// A trackpad gesture from this device's own hardware.
+    /// A trackpad gesture from this device's own hardware. This engine drops gestures; only Overdesk Pro uses them.
     Gesture {
         /// The gesture and its delta.
         gesture: Gesture,

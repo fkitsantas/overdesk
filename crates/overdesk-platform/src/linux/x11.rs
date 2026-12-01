@@ -33,8 +33,8 @@ use super::keymap::{
 };
 use crate::input::EscapeChord;
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches, tracked_injector,
-    with_ctrl,
+    CTRL_KEY, Captured, MoveFilter, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches,
+    tracked_injector, with_ctrl,
 };
 
 /// Command telling the capture thread to start grabbing local input.
@@ -98,17 +98,21 @@ type Layout = ((u32, u32), Vec<Rect>);
 
 /// Runs `f` on the one long-lived query connection (a polling caller does not reconnect each
 /// time), connecting first if needed. The connection is dropped when `f` returns `None`, so the
-/// next call reconnects. It is taken out of the slot while `f` runs: no lock is held across the
-/// server.
+/// next call reconnects. Callers take turns on that one connection (a query is one short round
+/// trip), so a second caller never opens another.
 fn with_query<R>(f: impl FnOnce(&RustConnection, xproto::Window) -> Option<R>) -> Option<R> {
     /// The kept connection and its root window.
     static QUERY: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
-    let lock = || QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let kept = lock().take();
-    let (conn, root) = kept.or_else(|| connect().ok())?;
-    let r = f(&conn, root)?;
-    *lock() = Some((conn, root));
-    Some(r)
+    let mut slot = QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = connect().ok();
+    }
+    let (conn, root) = slot.as_ref()?;
+    let r = f(conn, *root);
+    if r.is_none() {
+        *slot = None;
+    }
+    r
 }
 
 /// The desktop size and the RandR monitors, read on one connection and reused for [`LAYOUT_TTL`].
@@ -166,6 +170,8 @@ pub struct Capture {
     cmds: Sender<u32>,
     /// The capture thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
+    /// The consumer's filter, whose idle flag decides whether keys are listened to.
+    moves: Arc<MoveFilter>,
 }
 
 impl Capture {
@@ -182,38 +188,13 @@ impl Capture {
         conn.xinput_xi_query_version(2, 0).map_err(x11)?.reply().map_err(x11)?;
         let keep_xtest = capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref());
         let (ignore, absolute) = device_tables(&conn, keep_xtest)?;
-        let screen = conn
-            .setup()
-            .roots
-            .iter()
-            .find(|s| s.root == root)
-            .map_or((1.0, 1.0), |s| {
-                (f64::from(s.width_in_pixels), f64::from(s.height_in_pixels))
-            });
+        let screen = screen_size(&conn, root);
         let wake = conn.generate_id().map_err(x11)?;
         input_only_window(&conn, wake, root)?;
-        let mask = XIEventMask::RAW_MOTION
-            | XIEventMask::RAW_BUTTON_PRESS
-            | XIEventMask::RAW_BUTTON_RELEASE
-            | XIEventMask::RAW_KEY_PRESS
-            | XIEventMask::RAW_KEY_RELEASE;
-        // Raw events go to every client that selects them, grab or not, so the escape
-        // chord keeps working while input is swallowed.
-        // Hierarchy changes (a tablet plugged in later) refresh the device tables.
-        let select = [
-            xinput::EventMask {
-                deviceid: xinput::Device::ALL_MASTER.into(),
-                mask: vec![mask],
-            },
-            xinput::EventMask {
-                deviceid: xinput::Device::ALL.into(),
-                mask: vec![XIEventMask::HIERARCHY],
-            },
-        ];
-        conn.xinput_xi_select_events(root, &select)
-            .map_err(x11)?
-            .check()
-            .map_err(x11)?;
+        // The keys are listened to only while a session exists or input is swallowed; see `Thread::sync_keys`.
+        let moves = tx.filter().clone();
+        let keys = !moves.is_idle();
+        select_raw(&conn, root, keys)?;
         // Best effort: without RandR the cached screen size merely stays as it was.
         let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         // Best effort: without XFixes the cursor merely stays visible while swallowing.
@@ -235,16 +216,27 @@ impl Capture {
             frozen: None,
             warned: false,
             quitting: false,
+            keys,
         };
         let thread = std::thread::Builder::new()
             .name("overdesk-x11-capture".into())
             .spawn(move || state.run())
             .map_err(x11)?;
+        // An idle change wakes the thread (any client message does: it reads the flag itself). Weak, so
+        // the filter never keeps a dropped capture's connection open.
+        let (weak, window) = (Arc::downgrade(&conn), wake);
+        moves.watch_idle(Some(Box::new(move || {
+            if let Some(conn) = weak.upgrade() {
+                wake_thread(&conn, window, 0);
+            }
+        })));
+        wake_thread(&conn, wake, 0); // a change before the watch was set
         Ok(Self {
             conn,
             wake,
             cmds,
             thread: Some(thread),
+            moves,
         })
     }
 
@@ -266,14 +258,56 @@ impl Capture {
     fn command(&self, cmd: u32) {
         // A failed send means the thread is gone, and with it the grabs.
         let _ = self.cmds.send(cmd);
-        let msg = ClientMessageEvent::new(32, self.wake, AtomEnum::CARDINAL, [cmd, 0, 0, 0, 0]);
-        let _ = self.conn.send_event(false, self.wake, EventMask::NO_EVENT, msg);
-        let _ = self.conn.flush();
+        wake_thread(&self.conn, self.wake, cmd);
     }
+}
+
+/// Size of the screen whose root window is `root` in pixels, `(1, 1)` if the server lists none.
+fn screen_size(conn: &RustConnection, root: xproto::Window) -> (f64, f64) {
+    conn.setup()
+        .roots
+        .iter()
+        .find(|s| s.root == root)
+        .map_or((1.0, 1.0), |s| {
+            (f64::from(s.width_in_pixels), f64::from(s.height_in_pixels))
+        })
+}
+
+/// Wakes the capture thread out of its blocking wait with a client message to its window `wake`.
+/// The thread reads its commands from the queue, never from `cmd`, so a forged message does nothing.
+fn wake_thread(conn: &RustConnection, wake: xproto::Window, cmd: u32) {
+    let msg = ClientMessageEvent::new(32, wake, AtomEnum::CARDINAL, [cmd, 0, 0, 0, 0]);
+    let _ = conn.send_event(false, wake, EventMask::NO_EVENT, msg);
+    let _ = conn.flush();
+}
+
+/// Selects the raw events on `root`: motion and buttons always, keys only when `keys`. Raw events
+/// go to every client that selects them, grab or not, so the escape chord keeps working while
+/// input is swallowed. Hierarchy changes (a tablet plugged in later) refresh the device tables.
+fn select_raw(conn: &RustConnection, root: xproto::Window, keys: bool) -> Result<(), LinuxError> {
+    let mut mask = XIEventMask::RAW_MOTION | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE;
+    if keys {
+        mask |= XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
+    }
+    let select = [
+        xinput::EventMask {
+            deviceid: xinput::Device::ALL_MASTER.into(),
+            mask: vec![mask],
+        },
+        xinput::EventMask {
+            deviceid: xinput::Device::ALL.into(),
+            mask: vec![XIEventMask::HIERARCHY],
+        },
+    ];
+    conn.xinput_xi_select_events(root, &select)
+        .map_err(x11)?
+        .check()
+        .map_err(x11)
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.moves.watch_idle(None);
         self.command(CMD_QUIT);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -384,10 +418,12 @@ struct Thread {
     motion: Subpixel,
     /// While swallowing: where the cursor is held. `None` while input is local.
     frozen: Option<(i16, i16)>,
-    /// Whether a refused grab was already reported on stderr.
+    /// Whether a refused grab was already reported as a warning.
     warned: bool,
     /// Set once [`Capture`] asked the thread to quit, so its end sends no [`Captured::Escape`].
     quitting: bool,
+    /// Whether raw key events are selected now: only while a session listens or input is swallowed.
+    keys: bool,
 }
 
 impl Thread {
@@ -398,7 +434,7 @@ impl Thread {
         let mut carried = None;
         while let Some(event) = carried.take().or_else(|| self.conn.wait_for_event().ok()) {
             let proceed = match event {
-                Event::ClientMessage(_) => self.drain(),
+                Event::ClientMessage(_) => self.drain() && self.sync_keys(),
                 Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
                     // A burst of motions costs one pointer query, not one each.
                     let (mut dx, mut dy) = self.feed(&e);
@@ -474,6 +510,17 @@ impl Thread {
         true
     }
 
+    /// Selects or deselects raw key events to match who listens: a session (or a swallow) wants
+    /// them, otherwise no keystroke of the system reaches this program. `false` only when the keys are
+    /// wanted for a swallow and cannot be selected (the engine is told, like a refused grab).
+    fn sync_keys(&mut self) -> bool {
+        let want = self.frozen.is_some() || !self.tx.filter().is_idle();
+        if want != self.keys && select_raw(&self.conn, self.root, want).is_ok() {
+            self.keys = want;
+        }
+        want == self.keys || !want || self.send(Captured::Escape)
+    }
+
     /// Runs one command from [`Capture::set_swallow`] or drop; `false` ends the thread.
     fn command(&mut self, cmd: u32) -> bool {
         match cmd {
@@ -498,6 +545,11 @@ impl Thread {
         if self.frozen.is_some() {
             return true;
         }
+        // The escape chord needs the keys before the grab, whoever listens.
+        if !self.keys && select_raw(&self.conn, self.root, true).is_err() {
+            return self.send(Captured::Escape);
+        }
+        self.keys = true;
         let ok = |status: Result<GrabStatus, ()>| status == Ok(GrabStatus::SUCCESS);
         let pointer = ok(self
             .conn
@@ -951,7 +1003,7 @@ fn input_only_window(conn: &impl Connection, win: u32, root: u32) -> Result<(), 
     Ok(())
 }
 
-/// Calls `on_change` on a new thread each time the CLIPBOARD selection changes owner
+/// Calls `on_change` from a watcher thread each time the CLIPBOARD selection changes owner
 /// (XFixes), which accompanies every copy. `None` if XFixes or the connection is unavailable.
 /// Dropping the returned guard stops the thread.
 pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard> {

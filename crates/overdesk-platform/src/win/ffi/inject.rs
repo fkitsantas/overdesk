@@ -14,7 +14,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::display::{cursor_local, virtual_screen};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
-use crate::input::{CTRL_KEY, Pressed, Rect, cap_scroll, pinch_wheel, to_units, tracked_injector};
+use crate::input::{
+    CTRL_KEY, Notches, Pressed, Rect, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
+};
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -24,6 +26,8 @@ pub struct Injector {
     keys: Pressed<u32>,
     /// Buttons this injector has pressed and not yet released.
     buttons: Pressed<Button>,
+    /// Carries the fraction of a Ctrl+wheel step between pinch events.
+    pinch: Notches,
 }
 
 /// Builds one `SendInput` mouse record tagged with [`INJECTED_TAG`]. `dx`/`dy` are
@@ -125,6 +129,7 @@ impl Injector {
         Ok(Self {
             keys: Pressed::default(),
             buttons: Pressed::default(),
+            pinch: Notches::default(),
         })
     }
 
@@ -190,11 +195,13 @@ impl Injector {
     /// Replays a pinch as Ctrl+mouse wheel, the zoom shortcut of browsers, editors and
     /// Office. Rotate and smart zoom have no public Windows equivalent and are ignored.
     pub fn gesture(&mut self, gesture: Gesture, _phase: Phase) {
-        let Some(wheel) = pinch_wheel(gesture) else { return };
+        let Some(steps) = pinch_notches(&mut self.pinch, gesture) else {
+            return;
+        };
         let (Some(down), Some(up)) = (key_input(CTRL_KEY, true), key_input(CTRL_KEY, false)) else {
             return;
         };
-        let (wheel, n) = wheel_inputs(0, wheel, ScrollUnit::Notch120);
+        let (wheel, n) = wheel_inputs(0, steps * UNITS_PER_NOTCH, ScrollUnit::Notch120);
         if n == 0 {
             return;
         }

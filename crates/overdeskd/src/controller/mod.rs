@@ -46,10 +46,6 @@ pub use nearby::{apply, auto_target, nearby_list, paired_list};
 /// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
 const HIGHER_DIALS_AFTER: Duration = Duration::from_secs(30);
 
-/// How often a polling controller (Overdesk Pro's) looks for a paired device to reconnect to. The
-/// open controller does not poll: it looks when something changes and when a backoff ends.
-pub const AUTO_INTERVAL: Duration = Duration::from_secs(2);
-
 /// How long an automatic dial that has started holds off another to the same peer, until it fails
 /// (which sets the real backoff) or the session starts (which clears it).
 const DIAL_HOLD: Duration = Duration::from_secs(15);
@@ -133,12 +129,14 @@ pub async fn spawn<P: Platform + Clone + Sync>(
     };
     let (commands, rx) = mpsc::unbounded_channel();
     let weak = Arc::downgrade(&shared);
-    tokio::spawn(forward_notices(move |text| {
+    // Owned by the control task: it ends with the controller instead of waiting for the next notice.
+    let notices = AbortOnDrop(tokio::spawn(forward_notices(move |text| {
         weak.upgrade()
             .map(|shared| text.map(|t| shared.notify(t.into())))
             .is_some()
-    }));
+    })));
     tokio::spawn(async move {
+        let _notices = notices;
         control(Arc::new(node), shared, rx, peer_id(&identity.fingerprint())).await;
         drop(discovery); // announced and browsing for exactly as long as the controller runs
     });
@@ -184,15 +182,23 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         self.active.as_ref().is_some_and(|h| !h.0.is_finished())
     }
 
-    /// Whether the running task is only an inbound attempt from an unpaired device (still connecting
-    /// or pairing), which a paired peer or the user's own Connect may displace: a
-    /// stranger stalling at the code must not keep the one supervisor slot.
+    /// Whether the running task may be displaced by the user's Connect or an inbound link: an
+    /// unpaired device's attempt (still connecting or pairing), so a stranger stalling at the code
+    /// does not keep the one supervisor slot, or an automatic dial, which is invisible (the phase
+    /// stays Idle or Lost) and only this one can run then.
     fn displaceable(&self) -> bool {
-        self.stranger
-            && matches!(
-                self.shared.state.borrow().phase,
-                Phase::Connecting { .. } | Phase::Pairing { .. }
-            )
+        self.auto_dialing()
+            || self.busy()
+                && matches!(
+                    self.shared.state.borrow().phase,
+                    Phase::Connecting { .. } | Phase::Pairing { .. }
+                )
+                && self.stranger
+    }
+
+    /// Whether an automatic dial runs: it is invisible (the phase stays Idle or Lost), and only it can be busy then.
+    fn auto_dialing(&self) -> bool {
+        self.busy() && matches!(self.shared.state.borrow().phase, Phase::Idle | Phase::Lost { .. })
     }
 
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
@@ -268,9 +274,6 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
             Command::Connect { .. } => {}
-            Command::AnswerCode(matches) => {
-                shared.window.answer(None, matches);
-            }
             Command::Answer { code, matches } => {
                 // Only the code the user saw: a click on an old prompt is ignored.
                 shared.declined_here.store(!matches, Ordering::SeqCst);
@@ -338,7 +341,10 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         // A pinned peer redialing while still shown as connected lost its old link without a close.
         let redial =
             matches!(&self.shared.state.borrow().phase, Phase::Connected { peer: p, .. } if p.id == peer) && pinned;
-        if self.busy() && !crossed && !redial && !(self.displaceable() && pinned) {
+        // An automatic dial yields to anyone, a stranger's attempt only to a paired peer. Not when this
+        // dial is aimed at the very peer: the lower id gives way (`crossed`), the higher keeps its own.
+        let yields = (self.auto_dialing() || pinned && self.displaceable()) && self.aimed != Some(peer);
+        if self.busy() && !crossed && !redial && !yields {
             link.close(CloseReason::Busy);
             return;
         }
@@ -452,12 +458,12 @@ async fn control<P: Platform + Clone + Sync>(
                         // Deny by default: no prompt, no state change, nothing to probe.
                         log_sparse(|| format!("refused {}: not paired, pairing closed", link.remote_address().ip()));
                         // An open window that is delayed says so, at most every SPARSE (any host can cause it).
-                        if let Some(left) = shared.window.delay_left()
+                        if let Some(left) = shared.window.delay_left(link.remote_address().ip())
                             && sparse_due(&mut NOTICED.relock(), Instant::now())
                         {
                             shared.notify(trust::delay_notice(left));
                         }
-                        link.close(shared.window.refusal());
+                        link.close(shared.window.refusal(link.remote_address().ip()));
                         return;
                     }
                     if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
@@ -840,6 +846,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invisible_automatic_dial_yields_unless_aimed_at_the_caller_and_a_stranger_keeps_its_slot() {
+        use overdesk_net::transport::Identity;
+        let (me, them) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let their_id = peer_id(&them.fingerprint());
+        let (mut sup, _rx) = backing_off("auto-yields", Phase::Idle);
+        let my_node = Node::bind(&me, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = my_node.local_addr().unwrap();
+        sup.node = Arc::new(my_node);
+        let their_node = Node::bind(&them, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut keep = Vec::new();
+        let running = |sup: &mut Supervisor<Silent>| {
+            sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+            sup.active.as_ref().map(|t| t.0.abort_handle()).unwrap()
+        };
+        // The higher id (255..) dialing this very peer keeps its dial when the peer dials in at once.
+        let (d, inbound) = tokio::join!(their_node.connect(addr), async {
+            sup.node.accept().await.unwrap().await
+        });
+        keep.push(d.unwrap());
+        let old = running(&mut sup);
+        sup.aimed = Some(their_id);
+        sup.claim(inbound.unwrap(), PeerId([255; 16]));
+        tokio::task::yield_now().await;
+        assert!(!old.is_finished(), "an automatic dial aimed at the caller stays");
+        // Aimed at someone else, it gives way to a stranger's link.
+        let (d, inbound) = tokio::join!(their_node.connect(addr), async {
+            sup.node.accept().await.unwrap().await
+        });
+        keep.push(d.unwrap());
+        sup.aimed = Some(OTHER);
+        sup.claim(inbound.unwrap(), PeerId([255; 16]));
+        tokio::task::yield_now().await;
+        assert!(old.is_finished(), "an invisible dial does not turn a caller away");
+        assert!(sup.stranger, "the new link is a stranger's attempt");
+        // A stranger stalling at the code is not displaced by another stranger.
+        sup.shared.state.send_modify(|s| s.phase = connecting());
+        let hold = running(&mut sup);
+        let (d, inbound) = tokio::join!(their_node.connect(addr), async {
+            sup.node.accept().await.unwrap().await
+        });
+        keep.push(d.unwrap());
+        sup.claim(inbound.unwrap(), PeerId([255; 16]));
+        tokio::task::yield_now().await;
+        assert!(!hold.is_finished(), "one stranger does not kick another off the prompt");
+        // The user's own Connect takes an invisible dial's place too.
+        sup.shared.state.send_modify(|s| s.phase = Phase::Idle);
+        sup.stranger = false;
+        let old = running(&mut sup);
+        sup.command(Command::Connect {
+            address: "127.0.0.1:9".parse().unwrap(),
+            side: Side::Right,
+            expect: None,
+        })
+        .await;
+        tokio::task::yield_now().await;
+        assert!(old.is_finished(), "Connect replaces an invisible automatic dial");
+    }
+
+    #[tokio::test]
     async fn a_pinned_peer_redialing_while_shown_connected_replaces_its_dead_link() {
         use overdesk_net::transport::Identity;
         let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
@@ -923,6 +988,14 @@ mod tests {
         sup.stranger = true;
         set(&sup, connected_to(OTHER));
         assert!(!sup.displaceable(), "a live session stays");
+        // An automatic dial shows no phase: the user's Connect and any inbound link may take its place.
+        sup.stranger = false;
+        set(&sup, Phase::Idle);
+        assert!(sup.displaceable(), "an invisible automatic dial");
+        set(&sup, Phase::Lost { peer: "x".into() });
+        assert!(sup.displaceable(), "an automatic dial after a loss");
+        sup.active = None;
+        assert!(!sup.displaceable(), "nothing running, nothing to displace");
     }
 
     #[tokio::test]

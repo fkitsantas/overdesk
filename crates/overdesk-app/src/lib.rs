@@ -58,6 +58,9 @@ const PHASE_PER_SEC: f64 = 2.4;
 /// start, taken once by the stream that follows it.
 static STATE: Mutex<Option<watch::Receiver<AppState>>> = Mutex::new(None);
 
+/// The newest gesture save that has been written; older ones that arrive late are skipped.
+static LAST_SAVED: Mutex<u64> = Mutex::new(0);
+
 /// What starts the controller: the contract of [`controller::spawn`], with the future boxed so
 /// that any async function (or a non-capturing closure around one) fits a plain `fn` pointer.
 pub type Spawn = fn(controller::Config, NativePlatform) -> SpawnFuture;
@@ -384,6 +387,8 @@ struct App {
     notice: Option<String>,
     /// What each gesture a Mac reports does on this computer, and the Mac that made the choices appear.
     gestures: overdeskd::gestures::Settings,
+    /// Counts the gesture saves, so the newest one wins when they finish out of order.
+    save_seq: u64,
 }
 
 /// Everything that can change the app: controller events, system events and user input.
@@ -478,6 +483,7 @@ impl App {
             licence: Activation::default(),
             notice: None,
             gestures: overdeskd::gestures::Settings::load(&store_dir()),
+            save_seq: 0,
         }
     }
 
@@ -625,6 +631,7 @@ impl App {
             Message::DismissNotice => self.notice = None,
             Message::Gesture(trigger, action) => {
                 self.gestures.map.set(trigger, action);
+                overdeskd::gestures::set_live(self.gestures.map);
                 return self.save_gestures();
             }
             Message::GesturesSaved(saved) => {
@@ -744,13 +751,23 @@ impl App {
 
     /// Saves the gesture choices on the blocking pool (the write is synced to disk); they already
     /// apply, and a failure only costs them at the next start. [`Message::GesturesSaved`] says how it went.
-    fn save_gestures(&self) -> Task<Message> {
+    fn save_gestures(&mut self) -> Task<Message> {
         let settings = self.gestures.clone();
+        self.save_seq += 1;
+        let seq = self.save_seq;
         Task::perform(
             async move {
-                let saved = tokio::task::spawn_blocking(move || settings.save(&store_dir()))
-                    .await
-                    .unwrap_or_else(|e| Err(overdesk_net::transport::NetError::Io(e.to_string())));
+                let saved = tokio::task::spawn_blocking(move || {
+                    // One write at a time, and an older one that lost the race is skipped: the newest wins.
+                    let mut last = LAST_SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+                    if seq < *last {
+                        return Ok(());
+                    }
+                    *last = seq;
+                    settings.save(&store_dir())
+                })
+                .await
+                .unwrap_or_else(|e| Err(overdesk_net::transport::NetError::Io(e.to_string())));
                 if let Err(e) = &saved {
                     overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
                 }

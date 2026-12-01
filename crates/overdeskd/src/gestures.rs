@@ -144,13 +144,12 @@ impl Settings {
         Self::parse(&std::fs::read_to_string(dir.join(GESTURES_FILE)).unwrap_or_default())
     }
 
-    /// Saves them, atomically, and makes them the live choices at once.
+    /// Saves them, atomically. The caller makes them live with [`set_live`] first, so a slow disk never delays a choice.
     ///
     /// # Errors
     ///
     /// [`NetError::Io`] if the file cannot be written; the choices still apply until the app quits.
     pub fn save(&self, dir: &Path) -> Result<(), NetError> {
-        set_live(self.map);
         overdesk_net::store::write_private(&dir.join(GESTURES_FILE), self.render().as_bytes())
     }
 }
@@ -223,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_save_to_the_store_and_apply_live() {
+    fn settings_save_to_the_store() {
         let dir = std::env::temp_dir().join(format!("overdesk-gestures-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Settings::default();

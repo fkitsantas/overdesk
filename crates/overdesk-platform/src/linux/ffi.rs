@@ -80,9 +80,23 @@ pub fn monitors() -> Vec<crate::input::Rect> {
 /// on GNOME/Mutter, or the compositor can't be asked; an empty clipboard has nothing to leak.
 fn wayland_private() -> bool {
     use wl_clipboard_rs::paste::{ClipboardType, Error, Seat, get_mime_types_ordered};
+    /// Set once the compositor is known to have neither protocol: it never will, so later polls
+    /// answer at once instead of connecting to the compositor each time.
+    static UNSUPPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if UNSUPPORTED.get().is_some() {
+        return true;
+    }
     match get_mime_types_ordered(ClipboardType::Regular, Seat::Unspecified) {
         Ok(mimes) => offers_private_hint(&mimes),
         Err(Error::ClipboardEmpty | Error::NoMimeType) => false,
+        Err(Error::MissingProtocol { .. }) => {
+            if UNSUPPORTED.set(()).is_ok() {
+                overdesk_proto::log::warn(
+                    "Wayland: this desktop (GNOME) offers no clipboard protocol, so the clipboard is not shared",
+                );
+            }
+            true
+        }
         Err(_) => true,
     }
 }

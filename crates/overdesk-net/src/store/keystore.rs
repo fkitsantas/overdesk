@@ -26,7 +26,7 @@ const SECRETS: &str = "org.overdesk.Overdesk.secret";
 
 /// Deletes the `key.der` of `dir`, which only duplicates the key the OS store holds. A failed
 /// delete (a missing file is fine) is a warning; the next load retries.
-#[cfg(any(target_os = "macos", windows, free_unix))]
+#[cfg(free_unix)]
 pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) {
     if let Err(e) = std::fs::remove_file(dir.join("key.der"))
         && e.kind() != std::io::ErrorKind::NotFound
@@ -38,7 +38,7 @@ pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) {
 /// Ends the move of a legacy `key.der` into the OS store. `read_back` is what reading the
 /// store after saving `key` gave: only the identical key lets the file go, and in every other
 /// case the file stays and the reason is a warning, so the key is never lost.
-#[cfg(any(target_os = "macos", windows, free_unix))]
+#[cfg(free_unix)]
 pub(super) fn finish_import(
     dir: &Path,
     key: &[u8],
@@ -992,7 +992,7 @@ mod file {
 #[cfg(test)]
 mod tests {
     use super::{Plan, plan};
-    #[cfg(any(target_os = "macos", windows, free_unix))]
+    #[cfg(free_unix)]
     use super::{StoreWarning, Zeroizing, finish_import};
 
     /// The backend choice for every combination of Secret Service state and file presence.
@@ -1041,7 +1041,7 @@ mod tests {
 
     /// The legacy file goes only when the OS store gave back the identical key; every other
     /// outcome keeps it and says why.
-    #[cfg(any(target_os = "macos", windows, free_unix))]
+    #[cfg(free_unix)]
     #[test]
     fn an_import_deletes_key_der_only_after_an_identical_read_back() {
         let dir = std::env::temp_dir().join(format!("overdesk-import-{}", std::process::id()));

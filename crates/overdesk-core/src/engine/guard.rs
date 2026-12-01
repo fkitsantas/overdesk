@@ -181,14 +181,18 @@ impl LocalGuard {
     }
 
     /// Adds a local move while driven; whether it is a takeover: enough motion inside the window,
-    /// and not `held` (still inside the takeover hold).
+    /// and not `held` (still inside the takeover hold, where motion is not counted at all).
     pub fn takeover_move(&mut self, now_ms: u64, dx: i32, dy: i32, held: bool) -> bool {
+        if held {
+            self.start_driven(now_ms);
+            return false;
+        }
         if now_ms.saturating_sub(self.move_start_ms) >= TAKEOVER_WINDOW_MS {
             (self.moved, self.move_start_ms) = (0, now_ms);
         }
         self.moved = self
             .moved
             .saturating_add(u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs()));
-        !held && self.moved >= TAKEOVER_MIN_MOVE
+        self.moved >= TAKEOVER_MIN_MOVE
     }
 }

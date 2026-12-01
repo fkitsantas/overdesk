@@ -62,6 +62,13 @@ cd crates/overdesk-app
 # Version comes from Cargo (workspace-inherited). Config is passed as raw JSON: cargo-packager 0.11.8 fails to load config *files* (it chdirs into the file path).
 case "$(uname -s)" in Darwin) FORMATS=app,dmg;; Linux) FORMATS=appimage,deb,pacman;; *) FORMATS=nsis;; esac
 cargo packager --release -f "$FORMATS" -c "$(sed "s/^{/{\"version\":\"$VERSION\",/" packager.json)"
+# macOS: the bundle must carry the hardened runtime (cargo-packager adds it, ad-hoc signing keeps it); without it
+# dyld honours DYLD_INSERT_LIBRARIES and a library could be injected into the genuine binary.
+if [ "$(uname -s)" = Darwin ]; then
+  signed=$(/usr/bin/codesign -dv ../../target/packages/Overdesk.app 2>&1) # not piped to grep -q: SIGPIPE fails pipefail
+  grep -q 'flags=.*runtime' <<<"$signed" ||
+    { echo "Release refused: Overdesk.app is not signed with the hardened runtime." >&2; exit 1; }
+fi
 # .rpm (Fedora, openSUSE, RHEL family): cargo-packager has no rpm format. Metadata is in this crate's Cargo.toml.
 if [ "$(uname -s)" = Linux ]; then
   command -v cargo-generate-rpm >/dev/null || cargo install cargo-generate-rpm --locked

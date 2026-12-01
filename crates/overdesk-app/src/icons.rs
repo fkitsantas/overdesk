@@ -98,7 +98,6 @@ impl<Message> Program<Message> for Logo {
                     match *seg {
                         Seg::Move(p) => b.move_to(pt(p)),
                         Seg::Line(p) => b.line_to(pt(p)),
-                        Seg::Quad(c, p) => b.quadratic_curve_to(pt(c), pt(p)),
                         Seg::Cubic(c1, c2, p) => b.bezier_curve_to(pt(c1), pt(c2), pt(p)),
                         Seg::Close => b.close(),
                     }
@@ -125,8 +124,6 @@ enum Seg {
     Move(P),
     /// A straight line.
     Line(P),
-    /// A quadratic curve: control, end.
-    Quad(P, P),
     /// A cubic curve: two controls, end.
     Cubic(P, P, P),
     /// Close the subpath.
@@ -226,14 +223,12 @@ impl Scan<'_> {
     }
 }
 
-/// Parses SVG path data (`M L H V C S Q T A Z`, upper and lower case, implicit repeats) into
+/// Parses SVG path data (`M L H V C A Z`, upper and lower case, implicit repeats) into
 /// absolute commands, with arcs turned into cubic curves.
 fn parse_path(d: &str) -> Result<Vec<Seg>, PathError> {
     let mut s = Scan { b: d.as_bytes(), i: 0 };
     let mut out = Vec::new();
     let (mut cur, mut start): (P, P) = ((0.0, 0.0), (0.0, 0.0));
-    // The last curve's control point, to reflect for S and T.
-    let (mut last_c, mut last_q): (Option<P>, Option<P>) = (None, None);
     let mut cmd: Option<u8> = None;
     let mut closed = false;
     loop {
@@ -260,7 +255,6 @@ fn parse_path(d: &str) -> Result<Vec<Seg>, PathError> {
             return Err(PathError("path must start with a moveto"));
         }
         let rel = cm.is_ascii_lowercase();
-        let (mut nc, mut nq) = (None, None);
         // A drawing command after a close starts a new subpath at the old start.
         if closed && !matches!(cm, b'M' | b'm' | b'Z' | b'z') {
             out.push(Seg::Move(cur));
@@ -288,24 +282,7 @@ fn parse_path(d: &str) -> Result<Vec<Seg>, PathError> {
             b'C' => {
                 let (c1, c2, p) = (s.point(rel, cur)?, s.point(rel, cur)?, s.point(rel, cur)?);
                 out.push(Seg::Cubic(c1, c2, p));
-                (cur, nc) = (p, Some(c2));
-            }
-            b'S' => {
-                let c1 = last_c.map_or(cur, |l| (2.0 * cur.0 - l.0, 2.0 * cur.1 - l.1));
-                let (c2, p) = (s.point(rel, cur)?, s.point(rel, cur)?);
-                out.push(Seg::Cubic(c1, c2, p));
-                (cur, nc) = (p, Some(c2));
-            }
-            b'Q' => {
-                let (c1, p) = (s.point(rel, cur)?, s.point(rel, cur)?);
-                out.push(Seg::Quad(c1, p));
-                (cur, nq) = (p, Some(c1));
-            }
-            b'T' => {
-                let c1 = last_q.map_or(cur, |l| (2.0 * cur.0 - l.0, 2.0 * cur.1 - l.1));
-                let p = s.point(rel, cur)?;
-                out.push(Seg::Quad(c1, p));
-                (cur, nq) = (p, Some(c1));
+                cur = p;
             }
             b'A' => {
                 let (rx, ry, rot) = (s.number()?, s.number()?, s.number()?);
@@ -318,13 +295,11 @@ fn parse_path(d: &str) -> Result<Vec<Seg>, PathError> {
                 out.push(Seg::Close);
                 cur = start;
                 closed = true;
-                (last_c, last_q) = (None, None);
                 continue;
             }
             _ => return Err(PathError("unknown command")),
         }
         closed = false;
-        (last_c, last_q) = (nc, nq);
     }
     Ok(out)
 }
@@ -406,7 +381,7 @@ mod tests {
     /// The end point of the last drawing command.
     fn last(segs: &[Seg]) -> P {
         match segs.iter().rev().find(|s| !matches!(s, Seg::Close)) {
-            Some(Seg::Move(p) | Seg::Line(p) | Seg::Quad(_, p) | Seg::Cubic(_, _, p)) => *p,
+            Some(Seg::Move(p) | Seg::Line(p) | Seg::Cubic(_, _, p)) => *p,
             _ => panic!("no drawing command"),
         }
     }
@@ -457,16 +432,10 @@ mod tests {
     }
 
     #[test]
-    fn curve_commands_and_reflection() {
-        let s = parse_path("M0 0C1 0 2 1 2 2S3 4 4 4 q1 0 1 1t1 1").unwrap();
-        // S reflects (2,1) about (2,2) -> (2,3)
-        assert_eq!(s[2], Seg::Cubic((2.0, 3.0), (3.0, 4.0), (4.0, 4.0)));
-        assert_eq!(s[3], Seg::Quad((5.0, 4.0), (5.0, 5.0)));
-        // T reflects (5,4) about (5,5) -> (5,6)
-        assert_eq!(s[4], Seg::Quad((5.0, 6.0), (6.0, 6.0)));
-        // S with no previous cubic uses the current point as its first control
-        let s = parse_path("M1 1S2 2 3 3").unwrap();
-        assert_eq!(s[1], Seg::Cubic((1.0, 1.0), (2.0, 2.0), (3.0, 3.0)));
+    fn curve_commands() {
+        let s = parse_path("M0 0C1 0 2 1 2 2c1 0 2 1 2 2").unwrap();
+        assert_eq!(s[1], Seg::Cubic((1.0, 0.0), (2.0, 1.0), (2.0, 2.0)));
+        assert_eq!(s[2], Seg::Cubic((3.0, 2.0), (4.0, 3.0), (4.0, 4.0)));
     }
 
     #[test]
@@ -518,17 +487,6 @@ mod tests {
                 match *seg {
                     Seg::Move(p) | Seg::Line(p) => {
                         pts.push(p);
-                        cur = p;
-                    }
-                    Seg::Quad(c, p) => {
-                        for i in 1..=16 {
-                            let t = i as f32 / 16.0;
-                            let u = 1.0 - t;
-                            pts.push((
-                                u * u * cur.0 + 2.0 * u * t * c.0 + t * t * p.0,
-                                u * u * cur.1 + 2.0 * u * t * c.1 + t * t * p.1,
-                            ));
-                        }
                         cur = p;
                     }
                     Seg::Cubic(c1, c2, p) => {

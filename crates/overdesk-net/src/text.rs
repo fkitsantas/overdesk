@@ -15,7 +15,7 @@ pub fn sanitize_name(name: &str) -> String {
 pub(crate) fn sanitize(text: &str, max: usize) -> String {
     let kept: String = text
         .chars()
-        .filter(|c| !c.is_control() && !overdesk_proto::is_invisible(*c))
+        .filter(|c| !overdesk_proto::is_unsafe_char(*c))
         .take(max)
         .collect();
     kept.trim().to_owned()

@@ -40,11 +40,6 @@ pub enum NetError {
     /// Control or motion on a link whose peer is not pinned.
     #[error("peer is not trusted")]
     Untrusted,
-    /// One transfer stream failed (the peer reset it, finished it early, or never sent its
-    /// id) while the connection itself is fine; unlike [`NetError::Closed`] the link keeps
-    /// working and the caller should only abandon that transfer.
-    #[error("transfer stream failed: {0}")]
-    Transfer(String),
 }
 
 /// Wraps any displayable error as [`NetError::Tls`], for use with `map_err`.
@@ -100,25 +95,30 @@ impl CloseReason {
         CloseReason::Other,
     ];
 
-    /// The one place a reason becomes wire bytes.
-    pub(super) fn code(self) -> &'static [u8] {
+    /// The one place a reason becomes its wire text.
+    pub(super) fn code(self) -> &'static str {
         match self {
-            CloseReason::NotPaired => b"not paired",
-            CloseReason::Busy => b"busy",
-            CloseReason::UnexpectedPeer => b"unexpected peer",
-            CloseReason::PairingFailed => b"pairing failed",
-            CloseReason::HelloTimedOut => b"hello timed out",
-            CloseReason::NeedsPro => b"needs pro",
-            CloseReason::PairingPaused => b"pairing paused",
-            CloseReason::Other => b"other",
+            CloseReason::NotPaired => "not paired",
+            CloseReason::Busy => "busy",
+            CloseReason::UnexpectedPeer => "unexpected peer",
+            CloseReason::PairingFailed => "pairing failed",
+            CloseReason::HelloTimedOut => "hello timed out",
+            CloseReason::NeedsPro => "needs pro",
+            CloseReason::PairingPaused => "pairing paused",
+            CloseReason::Other => "other",
         }
+    }
+
+    /// Closes `conn` with this reason, the one way every link close is made.
+    pub(super) fn close(self, conn: &Connection) {
+        conn.close(0u32.into(), self.code().as_bytes());
     }
 
     /// The one place wire bytes become a reason; anything unknown is [`CloseReason::Other`].
     fn from_code(code: &[u8]) -> Self {
         Self::ALL
             .into_iter()
-            .find(|r| r.code() == code)
+            .find(|r| r.code().as_bytes() == code)
             .unwrap_or(CloseReason::Other)
     }
 }
@@ -126,7 +126,7 @@ impl CloseReason {
 impl std::fmt::Display for CloseReason {
     /// A short phrase for logs, not for the user.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(String::from_utf8_lossy(self.code()).as_ref())
+        f.write_str(self.code())
     }
 }
 
@@ -156,7 +156,7 @@ mod tests {
     fn every_close_reason_round_trips_and_a_peers_words_are_other() {
         use CloseReason::Other;
         for r in CloseReason::ALL {
-            assert_eq!(CloseReason::from_code(r.code()), r);
+            assert_eq!(CloseReason::from_code(r.code().as_bytes()), r);
         }
         for words in [&b"Your bank needs you to click here."[..], b"", b"bye", b"BUSY"] {
             assert_eq!(CloseReason::from_code(words), Other);

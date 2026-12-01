@@ -39,7 +39,7 @@ pub enum Phase {
         /// The host being dialed, as text for the screen.
         host: String,
     },
-    /// Show `code`; the user answers with [`Command::AnswerCode`].
+    /// Show `code`; the user answers with [`Command::Answer`].
     Pairing {
         /// The other device, by IP address (it has not introduced itself yet).
         peer: String,
@@ -225,9 +225,6 @@ pub enum Command {
         /// `None` means a first pairing or a typed address; the code check protects those.
         expect: Option<PeerId>,
     },
-    /// The user's answer to whatever pairing code is showing: `true` if both screens match.
-    /// Prefer [`Command::Answer`], which cannot land on a newer code than the one answered.
-    AnswerCode(bool),
     /// The user's answer to the pairing code `code`. Ignored if that code is no longer the
     /// one being asked about (a stale click must not confirm a newer pairing).
     Answer {
@@ -253,17 +250,17 @@ pub const PAIRING_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     /// The settings folder could not be opened, or the identity could not be loaded.
-    #[error("could not open the settings folder: {0}")]
+    #[error("Couldn't open the settings folder. {0}")]
     Store(String),
     /// The listening socket could not be bound.
-    #[error("could not listen for other devices: {0}")]
+    #[error("Couldn't listen for other devices. {0}")]
     Bind(String),
     /// The screen layout could not be set up (the monitors, or a saved arrangement that no longer fits).
-    #[error("could not set up the screen layout: {0}")]
+    #[error("Couldn't set up the screen layout. {0}")]
     Layout(String),
     /// Input capture or injection could not start (not allowed by the system, or the OS refused).
     #[cfg(any(target_os = "macos", windows, free_unix))]
-    #[error("could not start keyboard and mouse sharing: {0}")]
+    #[error("Couldn't start keyboard and mouse sharing. {0}")]
     Input(#[from] crate::native::StartError),
 }
 

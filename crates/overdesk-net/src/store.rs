@@ -4,8 +4,8 @@
 //! The directory is 0700 on Unix. The certificate (`cert.der`) and the pins
 //! (`pins.txt`) are plain files; the private key is held by the OS where it can be: the
 //! macOS Keychain, or a Windows DPAPI blob (`key.dpapi`). Other platforms keep `key.der`
-//! with mode 0600. A `key.der` left by an older version is imported into the OS store
-//! and deleted, and kept if the import fails.
+//! with mode 0600. On Linux a `key.der` kept while no Secret Service was reachable is moved into
+//! it later, and kept if that fails.
 
 mod keystore;
 
@@ -19,7 +19,6 @@ use crate::pairing::Fingerprint;
 use crate::sync::Relock;
 use crate::transport::{Identity, NetError, io};
 use overdesk_proto::hex::{hex, unhex};
-use zeroize::Zeroizing;
 
 /// A directory holding this device's certificate (`cert.der`), its private key (see the
 /// module docs for where) and its pinned peers (`pins.txt`, one hex fingerprint per line).
@@ -29,10 +28,6 @@ use zeroize::Zeroizing;
 pub struct Store {
     /// Canonical path of the store directory; it names the OS key store entry.
     dir: PathBuf,
-    /// The directory exactly as the caller named it. Builds before canonicalisation keyed
-    /// the OS key store entry on this, so a key saved through a symlinked path (`/tmp` on
-    /// macOS, a linked home) is still found and moved to the canonical name.
-    given: PathBuf,
     /// What the key store worked around since the last [`Store::take_warnings`].
     warnings: std::sync::Mutex<Vec<StoreWarning>>,
 }
@@ -49,9 +44,6 @@ pub enum StoreWarning {
     /// The key was moved into the OS store but the old `key.der` could not be deleted.
     #[error("key migrated but key.der not removed: {0}")]
     MigratedKeyFileKept(String),
-    /// `key.der` is not the key of `cert.der`, so it was not imported.
-    #[error("key.der does not match cert.der; not importing it")]
-    KeyFileMismatch,
     /// The OS store accepted the key but did not give it back; `key.der` is kept.
     #[error("key import did not read back; keeping key.der")]
     ImportNotReadBack,
@@ -65,7 +57,7 @@ pub enum StoreWarning {
     /// to have left the pins alone: none are loaded. Remove their write permission to pair again.
     #[error(
         "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod -R go-w '{}'",
-        .0.display()
+        .0.display().to_string().replace('\'', r"'\''")
     )]
     PinsOpenToOthers(PathBuf),
     /// The store folder or `pins.txt` belongs to another user, so permissions cannot fix it: none
@@ -73,7 +65,7 @@ pub enum StoreWarning {
     #[error(
         "Overdesk's settings folder belongs to another user, so paired devices aren't trusted. Use your own settings folder."
     )]
-    PinsOwnedByOther(PathBuf),
+    PinsOwnedByOther,
 }
 
 /// The effective user id of this process.
@@ -130,7 +122,14 @@ fn tighten_own_store(dir: &Path) {
     if !cert_ok || writable_by_others || !loose {
         return;
     }
-    let chmod_dir = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    // Through a handle of the folder just checked, not its path: a swap since then is refused.
+    let chmod_dir = std::fs::File::open(dir).and_then(|d| {
+        let m = d.metadata()?;
+        if (m.dev(), m.ino()) != (dm.dev(), dm.ino()) {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        d.set_permissions(std::fs::Permissions::from_mode(0o700))
+    });
     let chmod_pins = pins_file
         .as_ref()
         .map(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)));
@@ -260,7 +259,6 @@ impl Store {
         let _ = existed;
         Ok(Self {
             dir,
-            given,
             warnings: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -300,13 +298,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(io(e)),
         };
-        let key = match keystore::load(&self.dir, None, w)? {
-            Some(k) => {
-                self.drop_stale_key_file(&k, w);
-                Some(k)
-            }
-            None => self.migrate_given_name(w)?.or_else(|| self.migrate_legacy_key(w)),
-        };
+        let key = keystore::load(&self.dir, None, w)?;
         match (cert, key) {
             (Some(cert), Some(key)) => {
                 if !key_matches_cert(&cert, &key)? {
@@ -328,62 +320,6 @@ impl Store {
                 Ok(id)
             }
         }
-    }
-
-    /// Deletes a `key.der` that only duplicates the key the OS store holds (left by an
-    /// interrupted migration). A failed delete is reported and retried on the next load.
-    #[cfg(any(target_os = "macos", windows))]
-    fn drop_stale_key_file(&self, key: &[u8], w: &mut Vec<StoreWarning>) {
-        if std::fs::read(self.dir.join("key.der")).is_ok_and(|f| Zeroizing::new(f).as_slice() == key) {
-            keystore::remove_stale_key_file(&self.dir, w);
-        }
-    }
-
-    /// Elsewhere `key.der` is the live store (or, on Linux, handled by the keystore).
-    #[cfg(not(any(target_os = "macos", windows)))]
-    #[expect(clippy::unused_self, reason = "same signature as the cleaning variant")]
-    fn drop_stale_key_file(&self, _key: &[u8], _w: &mut Vec<StoreWarning>) {}
-
-    /// A key saved by an older build under the directory name as given (not canonical):
-    /// copied to the canonical entry and returned. The old entry is left in place, since a
-    /// downgrade would still look there. `None` when the names agree or nothing is there.
-    fn migrate_given_name(&self, w: &mut Vec<StoreWarning>) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        if self.given == self.dir {
-            return Ok(None);
-        }
-        let Some(key) = keystore::load(&self.given, None, w)? else {
-            return Ok(None);
-        };
-        keystore::save(&self.dir, None, &key, w)?;
-        Ok(Some(key))
-    }
-
-    /// Imports a `key.der` from an older version into the OS key store, checks it reads
-    /// back, then deletes the file. Returns the legacy key if there was one. On any
-    /// failure the file is kept (and the problem reported), so the key is never lost.
-    #[cfg(any(target_os = "macos", windows))]
-    fn migrate_legacy_key(&self, w: &mut Vec<StoreWarning>) -> Option<Zeroizing<Vec<u8>>> {
-        let path = self.dir.join("key.der");
-        let key = Zeroizing::new(std::fs::read(&path).ok()?);
-        if let Ok(cert) = std::fs::read(self.dir.join("cert.der"))
-            && !matches!(key_matches_cert(&cert, &key), Ok(true))
-        {
-            w.push(StoreWarning::KeyFileMismatch);
-            return Some(key);
-        }
-        let stored = keystore::save(&self.dir, None, &key, w)
-            .and_then(|()| keystore::load(&self.dir, None, w))
-            .map_err(|e| e.to_string());
-        keystore::finish_import(&self.dir, &key, stored, w);
-        Some(key)
-    }
-
-    /// Nothing to import here: on Linux the keystore migrates `key.der` itself, elsewhere
-    /// the file is the live store.
-    #[cfg(not(any(target_os = "macos", windows)))]
-    #[expect(clippy::unused_self, reason = "same signature as the migrating variant")]
-    fn migrate_legacy_key(&self, _w: &mut Vec<StoreWarning>) -> Option<Zeroizing<Vec<u8>>> {
-        None
     }
 
     /// Keeps `secret` under `name` in the same protected place as the device key: the macOS
@@ -466,7 +402,7 @@ impl Store {
         let paths = [self.dir.clone(), self.dir.join("pins.txt")];
         let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
         if metas.iter().any(|m| m.uid() != me) {
-            Some(StoreWarning::PinsOwnedByOther(self.dir.clone()))
+            Some(StoreWarning::PinsOwnedByOther)
         } else if metas.iter().any(|m| m.permissions().mode() & 0o022 != 0) {
             Some(StoreWarning::PinsOpenToOthers(self.dir.clone()))
         } else {
@@ -719,21 +655,6 @@ mod tests {
         cleanup(dir);
     }
 
-    #[cfg(any(target_os = "macos", windows))]
-    #[test]
-    fn legacy_key_file_migrates_and_is_removed() {
-        let dir = temp_dir("legacy");
-        let id = Identity::generate().unwrap();
-        let (cert, key) = id.to_der();
-        let s = Store::open(&dir).unwrap();
-        std::fs::write(dir.join("cert.der"), cert).unwrap();
-        std::fs::write(dir.join("key.der"), &key).unwrap();
-        assert_eq!(s.identity().unwrap().fingerprint(), id.fingerprint());
-        assert!(!dir.join("key.der").exists());
-        assert_eq!(keystore::load(&dir, None, &mut Vec::new()).unwrap(), Some(key));
-        cleanup(dir);
-    }
-
     #[test]
     fn cert_without_its_key_is_an_error_and_is_never_regenerated() {
         let dir = temp_dir("nokey");
@@ -744,28 +665,6 @@ mod tests {
         assert!(s.identity().is_err());
         assert_eq!(std::fs::read(s.dir.join("cert.der")).unwrap(), cert);
         cleanup(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_key_saved_under_a_symlinked_name_is_found_and_moved() {
-        // An older build named the key store entry by the path as given; open through a link.
-        let real = temp_dir("linked");
-        std::fs::create_dir_all(&real).unwrap();
-        let link = real.with_file_name(format!("overdesk-store-link-{}", std::process::id()));
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let id = Identity::generate().unwrap();
-        let (cert, key) = id.to_der();
-        keystore::save(&link, None, &key, &mut Vec::new()).unwrap();
-        write_private(&real.join("cert.der"), &cert).unwrap();
-        let s = Store::open(&link).unwrap();
-        assert_eq!(s.identity().unwrap().fingerprint(), id.fingerprint());
-        // Now stored under the canonical name too, so the next start needs no fallback.
-        assert_eq!(keystore::load(&s.dir, None, &mut Vec::new()).unwrap(), Some(key));
-        removed(keystore::delete(&link, None));
-        std::fs::remove_file(&link).unwrap();
-        cleanup(real);
     }
 
     #[test]
@@ -805,19 +704,6 @@ mod tests {
         let s = Store::open(&spelled).unwrap();
         assert_eq!(s.dir, std::fs::canonicalize(&dir).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(any(target_os = "macos", windows))]
-    #[test]
-    fn stale_key_file_matching_the_os_store_is_deleted() {
-        let dir = temp_dir("stale");
-        let s = Store::open(&dir).unwrap();
-        s.identity().unwrap();
-        let key = keystore::load(&s.dir, None, &mut Vec::new()).unwrap().unwrap();
-        std::fs::write(s.dir.join("key.der"), &key).unwrap();
-        s.identity().unwrap();
-        assert!(!s.dir.join("key.der").exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -979,6 +865,12 @@ mod tests {
         assert!(again.pins().is_err());
         cleanup(dir);
         cleanup(elsewhere);
+    }
+
+    #[test]
+    fn the_chmod_hint_survives_a_quote_in_the_path() {
+        let text = StoreWarning::PinsOpenToOthers(PathBuf::from("/a'b")).to_string();
+        assert!(text.ends_with(r"chmod -R go-w '/a'\''b'"), "{text}");
     }
 
     #[test]
