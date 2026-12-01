@@ -131,6 +131,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
     let mut reopen = tokio::time::interval(PAIRING_WINDOW / 2);
     let (mut stdin, mut shown, mut code) = (Some(BufReader::new(tokio::io::stdin()).lines()), Phase::Idle, None);
     let mut started = false;
+    let mut connected = false;
     let exit = async {
         match args.exit_after {
             Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
@@ -172,7 +173,10 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
                         );
                         code = Some(*c);
                     }
-                    Phase::Connected { peer, .. } => println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os())),
+                    Phase::Connected { peer, .. } => {
+                        connected = true;
+                        println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os()));
+                    }
                     Phase::Error(e) if args.connect.is_some() => return Err(e.clone()),
                     // A listener outlives a failed inbound attempt: say so and clear the screen.
                     Phase::Error(e) => {
@@ -180,6 +184,9 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
                         send(Command::Disconnect);
                     }
                     Phase::Lost { .. } | Phase::Idle if started && args.connect.is_some() => {
+                        if !connected {
+                            return Err("Couldn't connect.".into());
+                        }
                         println!("Disconnected.");
                         return Ok(());
                     }

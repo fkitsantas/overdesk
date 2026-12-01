@@ -504,18 +504,20 @@ impl Engine {
         self.leave_driving(out);
     }
 
+    /// Local input wins: releases everything injected and tells the peer focus is here, at
+    /// (`x`, `y`) local to this screen.
+    fn takeover(&mut self, x: i32, y: i32, now_ms: u64, out: &mut Vec<Action>) {
+        self.guard.retaken(now_ms);
+        self.switcher.set_mine(x, y);
+        self.go_local(out);
+        self.send_focus(self.me, x, y, out);
+    }
+
     /// Handles `event` in [`Mode::Driven`]: injects the peer's input, and lets local input
     /// take focus back once the takeover hold has passed.
     fn driven(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         // Saturating: a clock that steps backwards must not underflow.
         let held = now_ms.saturating_sub(self.mode_since_ms) < TAKEOVER_HOLD_MS;
-        // Local input wins: release everything injected and tell the peer focus is here.
-        let takeover = |me: &mut Self, x: i32, y: i32, out: &mut Vec<Action>| {
-            me.guard.retaken(now_ms);
-            me.switcher.set_mine(x, y);
-            me.go_local(out);
-            me.send_focus(me.me, x, y, out);
-        };
         match event {
             Event::Peer(msg) => match msg {
                 Control::Focus { peer, x, y, seq } if peer == self.me => {
@@ -541,17 +543,17 @@ impl Engine {
             Event::PeerLost => self.go_local(out),
             Event::Local(Local::Move { dx, dy, x, y }) => {
                 if self.guard.takeover_move(now_ms, dx, dy, held) {
-                    takeover(self, x, y, out);
+                    self.takeover(x, y, now_ms, out);
                 }
             }
             // Escape is the failsafe, so it takes over even inside the hold.
-            Event::Local(Local::Key { pressed: true, .. })
-            | Event::Local(Local::Button { pressed: true, .. })
-            | Event::Escape
-                if !held || event == Event::Escape =>
-            {
+            Event::Escape => {
                 let (x, y) = self.switcher.local();
-                takeover(self, x, y, out);
+                self.takeover(x, y, now_ms, out);
+            }
+            Event::Local(Local::Key { pressed: true, .. } | Local::Button { pressed: true, .. }) if !held => {
+                let (x, y) = self.switcher.local();
+                self.takeover(x, y, now_ms, out);
             }
             _ => {}
         }

@@ -105,60 +105,88 @@ pub fn short_id(id: &PeerId) -> String {
 #[derive(Default)]
 struct Collapse {
     /// The level and text of the last line seen.
-    last: Option<(String, String)>,
+    last: Option<(&'static str, String)>,
     /// How many identical lines followed it and were not written.
     repeats: u64,
 }
 
 impl Collapse {
-    /// The lines to write for a new `what` at `level`: nothing for a repeat, else the pending
-    /// repeat count (if any) and then the new line.
-    fn push(&mut self, level: &str, what: &str) -> Vec<(String, String)> {
-        if self.last.as_ref().is_some_and(|(l, w)| l == level && w == what) {
+    /// Hands `write` the lines for a new `what` at `level`: nothing for a repeat, else the pending
+    /// repeat count (if any) and then the new line. The last text's buffer is reused.
+    fn push(&mut self, level: &'static str, what: &str, mut write: impl FnMut(&str, &str)) {
+        if self.last.as_ref().is_some_and(|(l, w)| *l == level && w == what) {
             self.repeats += 1;
-            return Vec::new();
+            return;
         }
-        let mut out: Vec<(String, String)> = self.take().into_iter().collect();
-        let line = (level.to_owned(), what.to_owned());
-        self.last = Some(line.clone());
-        out.push(line);
-        out
+        if let Some(owed) = self.take() {
+            write("INFO", &owed);
+        }
+        write(level, what);
+        match &mut self.last {
+            Some((l, w)) => {
+                *l = level;
+                w.clear();
+                w.push_str(what);
+            }
+            None => self.last = Some((level, what.to_owned())),
+        }
     }
 
-    /// The pending repeat count as a line, and the count reset.
-    fn take(&mut self) -> Option<(String, String)> {
-        let n = std::mem::take(&mut self.repeats);
-        if n == 0 {
-            return None;
+    /// The pending repeat count as an INFO line's text, and the count reset.
+    fn take(&mut self) -> Option<String> {
+        match std::mem::take(&mut self.repeats) {
+            0 => None,
+            1 => Some("last line repeated once".to_owned()),
+            n => Some(format!("last line repeated {n} times")),
         }
-        let times = if n == 1 {
-            "once".to_owned()
-        } else {
-            format!("{n} times")
-        };
-        Some(("INFO".to_owned(), format!("last line repeated {times}")))
     }
 }
 
-/// What has been logged last, for [`Collapse`]; held while writing, so lines stay in order and file writes and rotation never overlap.
-static LAST: Mutex<Collapse> = Mutex::new(Collapse { last: None, repeats: 0 });
+/// The open log file and its size, so a line costs one write, not a stat, open and close.
+/// A second process on the same folder (the app and its daemon) counts its own bytes and may
+/// rotate a little early or late; its stale handle only ever appends to the old file.
+#[derive(Default)]
+struct Sink {
+    /// The current file, opened on the first line and again after a rotation.
+    file: Option<std::fs::File>,
+    /// Bytes in the current file.
+    size: u64,
+}
+
+/// Everything one log line touches, behind one lock: held while writing, so lines stay in order
+/// and file writes and rotation never overlap.
+struct State {
+    /// Repeat tracking.
+    collapse: Collapse,
+    /// The file.
+    sink: Sink,
+}
+
+/// What has been logged last and where it goes.
+static LAST: Mutex<State> = Mutex::new(State {
+    collapse: Collapse { last: None, repeats: 0 },
+    sink: Sink { file: None, size: 0 },
+});
 
 /// Writes the "repeated N times" line a run of identical lines still owes. Call before reading
 /// the log (the diagnostics file does), so the newest line says how often it happened.
 pub fn flush() {
     let late = {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        last.take().and_then(|(level, what)| emit(&level, &what))
+        let mut st = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let State { collapse, sink } = &mut *st;
+        collapse.take().and_then(|what| emit(sink, "INFO", &what))
     };
     to_stderr(late);
 }
 
 /// Writes one line, unless it repeats the one before (see [`Collapse`]).
-fn line(level: &str, what: &str) {
-    let late: String = {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        last.push(level, what).iter().filter_map(|(l, w)| emit(l, w)).collect()
-    };
+fn line(level: &'static str, what: &str) {
+    let mut late = String::new();
+    {
+        let mut st = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let State { collapse, sink } = &mut *st;
+        collapse.push(level, what, |l, w| late.extend(emit(sink, l, w)));
+    }
     to_stderr(Some(late));
 }
 
@@ -172,9 +200,9 @@ fn to_stderr(text: Option<String>) {
 
 /// Writes one line to the file. Returns the text for stderr when it is a warning (a terminal run, or a
 /// startup error before anything else is up, still shows it) or when there is no file to write.
-fn emit(level: &str, what: &str) -> Option<String> {
+fn emit(sink: &mut Sink, level: &str, what: &str) -> Option<String> {
     let text = format_line(now(), level, what);
-    let filed = DIR.get().is_some_and(|dir| append(dir, &text, LIMIT).is_ok());
+    let filed = DIR.get().is_some_and(|dir| append(sink, dir, &text, LIMIT).is_ok());
     (level == "WARN" || !filed).then_some(text)
 }
 
@@ -196,22 +224,33 @@ fn format_line(secs: u64, level: &str, what: &str) -> String {
     format!("{} {level} {what}\n", utc(secs))
 }
 
-/// Appends `text` to `dir`'s log, first moving the file to the old name if `text` would push it
-/// past `limit` bytes. The file is opened per line, so a rotation never leaves a handle on the old file.
-fn append(dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
+/// Appends `text` to `dir`'s log through `sink`, first moving the file to the old name if `text`
+/// would push it past `limit` bytes. The file stays open between lines and is closed before
+/// the rename, so a rotation never leaves a handle on the old file.
+fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
     let path = dir.join(FILE);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() + text.len() as u64 > limit) {
+    if sink.file.is_none() {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        // The log names devices and addresses: the owner only.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path)?;
+        sink.size = file.metadata()?.len();
+        sink.file = Some(file);
+    }
+    if sink.size > 0 && sink.size + text.len() as u64 > limit {
+        sink.file = None;
         // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.
         if std::fs::rename(&path, dir.join(OLD)).is_err() {
             std::fs::remove_file(&path)?;
         }
+        return append(sink, dir, text, u64::MAX);
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    // The log names devices and addresses: the owner only.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(text.as_bytes())
+    let file = sink.file.as_mut().expect("opened above");
+    file.write_all(text.as_bytes())?;
+    sink.size += text.len() as u64;
+    Ok(())
 }
 
 /// Year, month, day, hour, minute and second (UTC) of `secs` since the epoch.
@@ -273,7 +312,7 @@ mod tests {
     fn the_log_file_is_private_to_its_owner() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp("mode");
-        append(&dir, "x\n", LIMIT).unwrap();
+        append(&mut Sink::default(), &dir, "x\n", LIMIT).unwrap();
         let mode = std::fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
@@ -298,8 +337,9 @@ mod tests {
     #[test]
     fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
         let dir = temp("rotate");
+        let mut sink = Sink::default();
         for n in 0..10 {
-            append(&dir, &format!("line {n}\n"), 25).unwrap();
+            append(&mut sink, &dir, &format!("line {n}\n"), 25).unwrap();
         }
         let new = std::fs::read_to_string(dir.join(FILE)).unwrap();
         let old = std::fs::read_to_string(dir.join(OLD)).unwrap();
@@ -315,27 +355,32 @@ mod tests {
         let dir = temp("refused");
         // A non-empty folder in the old file's place makes the rename fail, as a scanner's lock does on Windows.
         std::fs::create_dir_all(dir.join(OLD).join("x")).unwrap();
-        append(&dir, "aaaa\n", 8).unwrap();
-        append(&dir, "bbbb\n", 8).unwrap();
+        let mut sink = Sink::default();
+        append(&mut sink, &dir, "aaaa\n", 8).unwrap();
+        append(&mut sink, &dir, "bbbb\n", 8).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "bbbb\n");
     }
 
     #[test]
     fn identical_lines_in_a_row_are_written_once_then_counted() {
         let mut c = Collapse::default();
-        let line = |l: &str, w: &str| (l.to_owned(), w.to_owned());
-        assert_eq!(c.push("WARN", "down"), [line("WARN", "down")]);
-        assert!(c.push("WARN", "down").is_empty());
-        assert!(c.push("WARN", "down").is_empty());
+        let push = |c: &mut Collapse, l, w| {
+            let mut out = Vec::new();
+            c.push(l, w, |l, w| out.push(format!("{l} {w}")));
+            out
+        };
+        assert_eq!(push(&mut c, "WARN", "down"), ["WARN down"]);
+        assert!(push(&mut c, "WARN", "down").is_empty());
+        assert!(push(&mut c, "WARN", "down").is_empty());
         // Same text at another level, or other text, ends the run and reports it.
         assert_eq!(
-            c.push("INFO", "down"),
-            [line("INFO", "last line repeated 2 times"), line("INFO", "down")]
+            push(&mut c, "INFO", "down"),
+            ["INFO last line repeated 2 times", "INFO down"]
         );
-        assert_eq!(c.push("INFO", "up"), [line("INFO", "up")], "no repeats, nothing owed");
+        assert_eq!(push(&mut c, "INFO", "up"), ["INFO up"], "no repeats, nothing owed");
         assert_eq!(c.take(), None);
-        assert!(c.push("INFO", "up").is_empty());
-        assert_eq!(c.take(), Some(line("INFO", "last line repeated once")));
+        assert!(push(&mut c, "INFO", "up").is_empty());
+        assert_eq!(c.take().as_deref(), Some("last line repeated once"));
         assert_eq!(c.take(), None, "reported once");
     }
 
@@ -352,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_missing_folder_is_an_error_not_a_panic() {
-        assert!(append(Path::new("/nonexistent/overdesk"), "x\n", LIMIT).is_err());
+        assert!(append(&mut Sink::default(), Path::new("/nonexistent/overdesk"), "x\n", LIMIT).is_err());
     }
 
     #[test]

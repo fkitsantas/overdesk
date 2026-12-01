@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use overdesk_net::discovery::{Advertiser, Browser, Change, Mdns};
+use overdesk_net::discovery::{Advertiser, Browser, Mdns};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
@@ -29,7 +29,6 @@ use tokio::time::Instant;
 use crate::Platform;
 use crate::task::AbortOnDrop;
 use dial::{Auto, Dial};
-use nearby::pick;
 use persist::{load_peers, load_side};
 use shared::Shared;
 pub use shared::pins_or_warn;
@@ -40,7 +39,7 @@ pub use model::{
     AppState, Command, Config, DeskPair, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, ScreenView, Side,
     StartError, UnknownSide, ends_attempt,
 };
-pub use nearby::{apply, auto_target, kind_name, nearby_list, paired_list};
+pub use nearby::{apply, auto_target, kind_name, nearby_list, paired_list, pick};
 
 /// How long without a session before the higher id dials too, for the case where the lower one
 /// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
@@ -95,9 +94,10 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         let mdns = Mdns::start().map_err(|e| e.to_string())?;
         let advertiser =
             Advertiser::start(&mdns, &fp, &shared.me.name, shared.me.os, port).map_err(|e| e.to_string())?;
-        let (browser, changes) = Browser::start(&mdns, fp).map_err(|e| e.to_string())?;
+        let (browser, changes) = Browser::start(&mdns).map_err(|e| e.to_string())?;
         // The name is announced only while pairing is open; the task ends when the state is dropped.
         let pairable = advertiser.pairable();
+        shared.book.announce_to(pairable.clone());
         let mut open = shared.state.subscribe();
         tokio::spawn(async move {
             let mut was = false;
@@ -112,20 +112,7 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         // Ends when the browser drops with the controller and closes the channel.
         std::thread::spawn(move || {
             while let Ok(change) = changes.recv() {
-                let Some(change) = shared.recognise(change) else {
-                    continue;
-                };
-                if change == Change::NetworkChanged {
-                    log::info(format_args!("network changed; VPN active: {}", (shared.vpn)()));
-                    shared.network.notify_one();
-                    continue;
-                }
-                if let Change::Lost(id) = &change {
-                    // Gone from the network: a later reappearance is a fresh start. Anyone on the LAN
-                    // can forge the goodbye, which at worst reconnects a paired device that left.
-                    shared.left.relock().remove(id);
-                }
-                shared.hear(change);
+                shared.on_change(change);
             }
         });
         Ok((advertiser, browser))
@@ -225,10 +212,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     fn auto_dial(&mut self, my_id: PeerId) {
         let picked = {
             let state = self.shared.state.borrow();
-            // Connected again, from either side: the user wants these two together, so a later
-            // network drop reconnects even if this device had disconnected earlier.
             if matches!(state.phase, Phase::Connected { .. }) {
-                self.suppressed = false;
                 return;
             }
             // An error screen waits for the user, but the computers already paired keep reconnecting behind it.
@@ -247,6 +231,10 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             .map(|t| (t, state.phase.clone()))
         };
         if let Some((t, restore)) = picked {
+            // Another computer's automatic dial is under way: let it finish instead of aborting it.
+            if self.auto_dialing() && self.aimed.is_some_and(|a| a != t.id) {
+                return;
+            }
             self.shared
                 .retry_after
                 .relock()
@@ -698,7 +686,7 @@ mod tests {
             dir.clone(),
             state,
             PinBook::new(dir, Arc::new(store)),
-            Default::default(),
+            Ok(Default::default()),
             crate::Me {
                 name: "me".into(),
                 os: Os::Linux,
@@ -838,7 +826,7 @@ mod tests {
         let low_node = Node::bind(&low, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = low_node.local_addr().unwrap();
         sup.node = Arc::new(low_node);
-        sup.shared.book.pin_blocking(high.fingerprint()).await.unwrap();
+        sup.shared.book.pin_blocking(high.fingerprint(), None).await.unwrap();
         let high_node = Node::bind(&high, "127.0.0.1:0".parse().unwrap()).unwrap();
         let (dialed, inbound) = tokio::join!(high_node.connect(addr), async {
             sup.node.accept().await.unwrap().await
@@ -934,7 +922,7 @@ mod tests {
         let a_node = Node::bind(&a, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = a_node.local_addr().unwrap();
         sup.node = Arc::new(a_node);
-        sup.shared.book.pin_blocking(b.fingerprint()).await.unwrap();
+        sup.shared.book.pin_blocking(b.fingerprint(), None).await.unwrap();
         let their_id = peer_id(&b.fingerprint());
         let b_node = Node::bind(&b, "127.0.0.1:0".parse().unwrap()).unwrap();
         let (dialed, inbound) = tokio::join!(b_node.connect(addr), async { sup.node.accept().await.unwrap().await });
@@ -960,7 +948,6 @@ mod tests {
             name: "x".into(),
             os: Os::Linux,
             address: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-            pro: false,
             seen: 0,
         };
         sup.shared.hear(Change::Found(at(1)));
@@ -1025,18 +1012,17 @@ mod tests {
         let (sup, _rx) = backing_off("moved", Phase::Idle);
         let shared = &sup.shared;
         let other = PeerId([8; 16]);
-        shared.book.pin_blocking([2; 32]).await.unwrap(); // OTHER is paired: only a paired device is forgiven
+        shared.book.pin_blocking([2; 32], None).await.unwrap(); // OTHER is paired: only a paired device is forgiven
         shared
             .retry_after
             .relock()
             .insert(other, Instant::now() + Duration::from_secs(3600));
         let announce = |id: PeerId, port: u16| {
-            Change::Found(overdesk_net::discovery::Nearby {
+            overdesk_net::discovery::Change::Found(overdesk_net::discovery::Nearby {
                 id,
                 name: "peer".into(),
                 os: Os::Linux,
                 address: SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port),
-                pro: false,
                 seen: 0,
             })
         };

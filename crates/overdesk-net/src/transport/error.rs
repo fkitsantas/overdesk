@@ -48,14 +48,20 @@ pub(super) fn tls(e: impl std::fmt::Display) -> NetError {
 }
 
 /// Wraps any displayable error as [`NetError::Io`], for use with `map_err`.
-pub(crate) fn io(e: impl std::fmt::Display) -> NetError {
+///
+/// Not part of the stable API; Overdesk Pro's endpoint shares it.
+#[doc(hidden)]
+pub fn io(e: impl std::fmt::Display) -> NetError {
     NetError::Io(e.to_string())
 }
 
 /// Wraps any displayable error as [`NetError::Closed`], for use with `map_err`. The text can
 /// carry a reason the peer chose, so it is made safe to show like a peer's device name, but
 /// keeps up to 200 characters so quinn's diagnostics survive.
-pub(super) fn closed(e: impl std::fmt::Display) -> NetError {
+///
+/// Not part of the stable API; Overdesk Pro's endpoint shares it.
+#[doc(hidden)]
+pub fn closed(e: impl std::fmt::Display) -> NetError {
     NetError::Closed(crate::text::sanitize(&e.to_string(), 200))
 }
 
@@ -87,34 +93,27 @@ pub enum CloseReason {
 }
 
 impl CloseReason {
-    /// Every reason; [`CloseReason::Other`] is last, the one `from_code` falls back to.
-    const ALL: [CloseReason; 10] = [
-        CloseReason::NotPaired,
-        CloseReason::Busy,
-        CloseReason::UnexpectedPeer,
-        CloseReason::PairingFailed,
-        CloseReason::HelloTimedOut,
-        CloseReason::NeedsPro,
-        CloseReason::PairingPaused,
-        CloseReason::Leave,
-        CloseReason::Forgotten,
-        CloseReason::Other,
+    /// Every reason with its wire text, the one table `code`, `from_code` and the tests read;
+    /// [`CloseReason::Other`] is last, the one `from_code` falls back to.
+    const TABLE: [(CloseReason, &'static str); 10] = [
+        (CloseReason::NotPaired, "not paired"),
+        (CloseReason::Busy, "busy"),
+        (CloseReason::UnexpectedPeer, "unexpected peer"),
+        (CloseReason::PairingFailed, "pairing failed"),
+        (CloseReason::HelloTimedOut, "hello timed out"),
+        (CloseReason::NeedsPro, "needs pro"),
+        (CloseReason::PairingPaused, "pairing paused"),
+        (CloseReason::Leave, "bye"),
+        (CloseReason::Forgotten, "forgotten"),
+        (CloseReason::Other, "other"),
     ];
 
     /// The one place a reason becomes its wire text.
     pub(super) fn code(self) -> &'static str {
-        match self {
-            CloseReason::NotPaired => "not paired",
-            CloseReason::Busy => "busy",
-            CloseReason::UnexpectedPeer => "unexpected peer",
-            CloseReason::PairingFailed => "pairing failed",
-            CloseReason::HelloTimedOut => "hello timed out",
-            CloseReason::NeedsPro => "needs pro",
-            CloseReason::PairingPaused => "pairing paused",
-            CloseReason::Leave => "bye",
-            CloseReason::Forgotten => "forgotten",
-            CloseReason::Other => "other",
-        }
+        Self::TABLE
+            .iter()
+            .find(|(r, _)| *r == self)
+            .map_or("other", |&(_, c)| c)
     }
 
     /// Closes `conn` with this reason, the one way every link close is made.
@@ -124,10 +123,10 @@ impl CloseReason {
 
     /// The one place wire bytes become a reason; anything unknown is [`CloseReason::Other`].
     fn from_code(code: &[u8]) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|r| r.code().as_bytes() == code)
-            .unwrap_or(CloseReason::Other)
+        Self::TABLE
+            .iter()
+            .find(|(_, c)| c.as_bytes() == code)
+            .map_or(CloseReason::Other, |&(r, _)| r)
     }
 }
 
@@ -159,7 +158,7 @@ mod tests {
     #[test]
     fn every_close_reason_round_trips_and_a_peers_words_are_other() {
         use CloseReason::Other;
-        for r in CloseReason::ALL {
+        for (r, _) in CloseReason::TABLE {
             assert_eq!(CloseReason::from_code(r.code().as_bytes()), r);
         }
         for words in [&b"Your bank needs you to click here."[..], b"", b"BYE", b"BUSY"] {

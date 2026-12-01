@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build release + package the Free Overdesk app for the host OS with cargo-packager.
-# Needs: cargo install cargo-packager --locked. Output: target/packages/
+# Needs: cargo install cargo-packager --locked (Linux also cargo-generate-rpm, likewise). Output: target/packages/
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Fails the release if the binary needs anything beyond the OS's own libraries, so an
@@ -56,7 +56,7 @@ check_packaged() { # <dir of packages>
 VERSION=$(cargo pkgid -p overdesk-app | sed 's/.*[#@]//')
 # Oldest macOS the code supports: 11.0, the first release for Apple silicon and the default Rust uses for aarch64 macOS. Nothing in the code needs newer; see docs/PACKAGING.md.
 export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
-cargo build --release -p overdesk-app
+cargo build --release --locked -p overdesk-app
 case "$(uname -s)" in Darwin|Linux) EXE="";; MINGW* | MSYS* | CYGWIN*) EXE=.exe;; *) echo "Unsupported host $(uname -s)" >&2; exit 1;; esac
 check_deps "$PWD/target/release/overdesk$EXE"
 cd crates/overdesk-app
@@ -72,7 +72,7 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 # .rpm (Fedora, openSUSE, RHEL family): cargo-packager has no rpm format. Metadata is in this crate's Cargo.toml.
 if [ "$(uname -s)" = Linux ]; then
-  command -v cargo-generate-rpm >/dev/null || cargo install cargo-generate-rpm --locked
+  command -v cargo-generate-rpm >/dev/null || { echo "Needs: cargo install cargo-generate-rpm --locked" >&2; exit 1; }
   (cd ../.. && cargo generate-rpm -p overdesk-app --payload-compress gzip -o target/packages/)
   check_packaged ../../target/packages
 fi

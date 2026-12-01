@@ -20,28 +20,31 @@ pub use crate::desk::fit;
 #[doc(hidden)]
 pub use crate::desk::{Ribbon, draw_labels, draw_light, draw_ribbon, fit_rects, ribbon_between, screen_chrome};
 pub use crate::icons::{Icon, Logo};
-pub use crate::motion::{self, Fade, Fx as Motion, Shift};
+pub use crate::motion::{Fade, Fx as Motion, Shift};
 pub use crate::style;
+use crate::style::{PANEL, PILL};
 
-/// A radius that rounds a button's ends fully, whatever its height (as the button styles do).
-const PILL: f32 = 999.0;
-/// The corner radius of a panel (as [`style::panel`]).
-const PANEL: f32 = 18.0;
+/// A button's look at rest, shared between the widget and the wash.
+type Look<'a> = std::rc::Rc<dyn Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a>;
 
 /// A button that warms to the cursor and presses with an eased wash ([`Motion`]) instead of the
 /// instant colour change of the plain widget. It has the plain button's builder, so screens use it the same way.
+/// Unlike the plain widget it is reachable from the keyboard: Tab focuses it (with a ring), Enter and Space press it.
 pub struct Button<'a, M> {
     /// The widget underneath.
     inner: widget::Button<'a, M>,
-    /// Whether pressing it does anything (it has a message).
-    live: bool,
+    /// What pressing it sends; `None` is a disabled button, which Tab skips.
+    press: Option<M>,
+    /// The look at rest, kept so the wash knows whether the label is light.
+    look: Option<Look<'a>>,
 }
 
 /// A button around `content`, not yet pressable.
 pub fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
     Button {
         inner: widget::button(content),
-        live: false,
+        press: None,
+        look: None,
     }
 }
 
@@ -54,28 +57,39 @@ impl<'a, M: 'a> Button<'a, M> {
 
     /// The look at rest; hover and press are the wash's.
     pub fn style(mut self, style: impl Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a) -> Self {
-        self.inner = self.inner.style(style);
+        let look: Look<'a> = std::rc::Rc::new(style);
+        let inner = look.clone();
+        self.inner = self.inner.style(move |t, s| inner(t, s));
+        self.look = Some(look);
         self
     }
+}
 
+impl<'a, M: Clone + 'a> Button<'a, M> {
     /// What pressing sends.
-    pub fn on_press(mut self, message: M) -> Self {
-        self.inner = self.inner.on_press(message);
-        self.live = true;
-        self
+    pub fn on_press(self, message: M) -> Self {
+        self.on_press_maybe(Some(message))
     }
 
     /// What pressing sends, or a disabled button for `None`.
     pub fn on_press_maybe(mut self, message: Option<M>) -> Self {
-        self.live = message.is_some();
-        self.inner = self.inner.on_press_maybe(message);
+        self.inner = self.inner.on_press_maybe(message.clone());
+        self.press = message;
         self
     }
 }
 
 impl<'a, M: Clone + 'a> From<Button<'a, M>> for Element<'a, M> {
     fn from(b: Button<'a, M>) -> Self {
-        Fx::new(b.inner).hover(PILL, b.live).into()
+        let mut fx = Fx::new(b.inner).hover(PILL, b.press.is_some());
+        if let Some(look) = b.look {
+            fx = fx.light_label(move |t| crate::style::is_light(look(t, widget::button::Status::Active).text_color));
+        }
+        match b.press {
+            Some(message) => fx.activate(move || message.clone()),
+            None => fx,
+        }
+        .into()
     }
 }
 
@@ -147,11 +161,11 @@ pub fn small<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
 
 /// The smallest button, for rows of options and banners.
 pub fn tiny<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
-    button(text(label).size(13)).padding([4, 10])
+    button(text(label).size(13)).padding([6, 12])
 }
 
 /// Makes `b` the secondary button that ends the current attempt or session.
-pub fn cancel<'a, M: From<Command> + 'a>(b: Button<'a, M>) -> Button<'a, M> {
+pub fn cancel<'a, M: From<Command> + Clone + 'a>(b: Button<'a, M>) -> Button<'a, M> {
     b.style(style::secondary).on_press(Command::Disconnect.into())
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The menu-bar (macOS), system-tray (Windows) and notification-area (Linux) icon: a status line, a way back to the
-//! window, Disconnect and Quit. Closing the window only hides it, so this icon is how
+//! window, Connect for each paired device nearby, Disconnect and Quit. It is a native menu, so screen readers
+//! read it and the keyboard drives it: the app's own window offers neither of them to a screen reader. Closing the window only hides it, so this icon is how
 //! the app is reopened and ended.
 //!
 //! On Linux the icon is a StatusNotifierItem served over D-Bus from tray-icon's own worker
@@ -13,6 +14,7 @@ use std::cell::RefCell;
 
 use crate::ext::MenuItemSpec;
 use iced::futures::SinkExt;
+use overdesk_proto::PeerId;
 use overdeskd::Mode;
 use overdeskd::controller::{AppState, Phase, ends_attempt};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -30,6 +32,14 @@ const ICON: &[u8] = include_bytes!("../../../assets/brand/tray-win-32.png");
 const EXT: &str = "ext:";
 /// Menu item id of "Show Overdesk".
 const SHOW: &str = "show";
+/// Menu item id of "Pair a device…": the window opens on its Pair a device screen when nothing else is going on.
+const PAIR: &str = "pair";
+/// Prefix of the id of a "Connect to {name}" item; the rest names the paired device (see [`peer_key`]).
+const CONNECT: &str = "connect:";
+/// Where the Connect items go in the menu: after the status line, its separator and "Pair a device…".
+const CONNECT_AT: usize = 3;
+/// The most Connect items shown; a longer list is for the window.
+const CONNECT_MAX: usize = 8;
 /// Menu item id of "Disconnect".
 const DISCONNECT: &str = "disconnect";
 /// Menu item id of "Report a bug…".
@@ -48,6 +58,8 @@ pub enum Action {
     Show,
     /// End the current session.
     Disconnect,
+    /// Connect to the paired device with this [`peer_key`].
+    Connect(String),
     /// An item the build's extension added, by its id.
     Menu(String),
     /// Save the diagnostics file and open the support page.
@@ -66,14 +78,26 @@ pub enum Action {
 pub struct Tray {
     /// The icon itself; dropping it removes it from the menu bar.
     icon: TrayIcon,
+    /// The menu, shared with the icon, to add and take away the Connect items.
+    menu: Menu,
+    /// The Connect items now in the menu.
+    connects: RefCell<Vec<MenuItem>>,
     /// The disabled first line describing the connection.
     status: MenuItem,
     /// "Disconnect", enabled while connected or an attempt is live.
     disconnect: MenuItem,
     /// The checkable "Open at login".
     login: CheckMenuItem,
-    /// The status line and Disconnect state last shown, so an unchanged state touches nothing.
-    shown: RefCell<Option<(String, bool)>>,
+    /// The status line, Disconnect state and Connect items (key, label) last shown, so an unchanged state touches nothing.
+    shown: RefCell<Option<Shown>>,
+}
+
+/// What the menu shows of the controller's state.
+type Shown = (String, bool, Vec<(String, String)>);
+
+/// A paired device's id as text, to carry in a menu item's id.
+pub fn peer_key(id: &PeerId) -> String {
+    id.0.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Tray {
@@ -94,18 +118,19 @@ impl Tray {
             MenuItem::with_id(REPORT, "Report a bug…", true, None),
             MenuItem::with_id(DIAGNOSTICS, "Save diagnostics file", true, None),
         ];
-        let (show, quit) = (
+        let (pair, show, quit) = (
+            MenuItem::with_id(PAIR, "Pair a device…", true, None),
             MenuItem::with_id(SHOW, "Show Overdesk", true, None),
             MenuItem::with_id(QUIT, "Quit Overdesk", true, None),
         );
         let separator = PredefinedMenuItem::separator();
-        let mut items: Vec<&dyn IsMenuItem> = vec![&status, &separator, &show, &disconnect, &separator];
+        let mut items: Vec<&dyn IsMenuItem> = vec![&status, &separator, &pair, &show, &disconnect, &separator];
         items.extend(extra.iter().map(|i| i as &dyn IsMenuItem));
         items.extend(help.iter().map(|i| i as &dyn IsMenuItem));
         items.extend([&login as &dyn IsMenuItem, &quit]);
         let menu = Menu::with_items(&items).map_err(|e| e.to_string())?;
         let builder = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_tooltip("Overdesk");
         let icon = decode(ICON)?;
         // The template flag lets macOS tint the glyph for light and dark menu bars.
@@ -116,6 +141,8 @@ impl Tray {
         let icon = builder.build().map_err(|e| e.to_string())?;
         let tray = Self {
             icon,
+            menu,
+            connects: RefCell::new(Vec::new()),
             status,
             disconnect,
             login,
@@ -135,10 +162,31 @@ impl Tray {
     /// Reflects the controller's state in the status line, tooltip and Disconnect item.
     pub fn sync(&self, state: &AppState) {
         // Also while an attempt is live, so a stuck Connecting can be ended.
-        let now = (status_text(state), ends_attempt(&state.phase));
+        let busy = ends_attempt(&state.phase);
+        // Paired devices heard now, while nothing else is going on.
+        let devices = state
+            .nearby
+            .iter()
+            .filter(|d| d.paired && !busy)
+            .take(CONNECT_MAX)
+            .map(|d| (peer_key(&d.id), format!("Connect to {}", d.name)))
+            .collect();
+        let now = (status_text(state), busy, devices);
         let mut shown = self.shown.borrow_mut();
         if shown.as_ref() == Some(&now) {
             return; // every menu call is an OS call: only make them when something changed
+        }
+        if shown.as_ref().is_none_or(|s| s.2 != now.2) {
+            let mut items = self.connects.borrow_mut();
+            for old in items.drain(..) {
+                let _ = self.menu.remove(&old);
+            }
+            for (at, (key, label)) in now.2.iter().enumerate() {
+                let item = MenuItem::with_id(format!("{CONNECT}{key}"), label, true, None);
+                if self.menu.insert(&item, CONNECT_AT + at).is_ok() {
+                    items.push(item);
+                }
+            }
         }
         self.status.set_text(&now.0);
         self.disconnect.set_enabled(now.1);
@@ -185,8 +233,8 @@ fn host_present() -> bool {
 }
 
 /// The status line for a state: "Not connected", "Connecting…", "Pairing…", "Couldn't connect" after an error, "Lost connection
-/// to {peer}", "Connected to {peer}", "Using {peer}" while driving, or "{peer} is using
-/// {this computer}" while driven.
+/// to {peer}", "Connected to {peer}, cursor on {this computer}" or "... cursor on {peer}", or "{peer} is using
+/// {this computer}" while driven. It says where the cursor is because a screen reader user cannot see the Desk map.
 fn status_text(state: &AppState) -> String {
     let Phase::Connected { peer, mode } = &state.phase else {
         return match &state.phase {
@@ -197,13 +245,11 @@ fn status_text(state: &AppState) -> String {
             _ => "Not connected".into(),
         };
     };
-    let peer = peer.name.as_str();
+    let (peer, me) = (peer.name.as_str(), crate::sys::mid(&state.name));
     match mode {
-        Mode::Local => format!("Connected to {peer}"),
-        Mode::Driving => format!("Using {peer}"),
-        Mode::Driven => {
-            format!("{peer} is using {}", crate::sys::mid(&state.name))
-        }
+        Mode::Local => format!("Connected to {peer}, cursor on {me}"),
+        Mode::Driving => format!("Connected to {peer}, cursor on {peer}"),
+        Mode::Driven => format!("{peer} is using {me}"),
     }
 }
 
@@ -230,7 +276,8 @@ pub fn actions() -> impl iced::futures::Stream<Item = Action> {
                 return;
             };
             let action = match event.id.as_ref() {
-                SHOW => Action::Show,
+                SHOW | PAIR => Action::Show,
+                other if other.starts_with(CONNECT) => Action::Connect(other[CONNECT.len()..].to_owned()),
                 DISCONNECT => Action::Disconnect,
                 REPORT => Action::Report,
                 DIAGNOSTICS => Action::SaveDiagnostics,
@@ -275,5 +322,21 @@ mod tests {
             "Pairing…"
         );
         assert_eq!(text(Phase::Lost { peer: "PC".into() }), "Lost connection to PC");
+        let peer = |mode| Phase::Connected {
+            peer: overdeskd::controller::PeerView {
+                id: overdesk_proto::PeerId([1; 16]),
+                name: "PC".into(),
+                os: overdesk_proto::Os::Windows,
+                features: 0,
+            },
+            mode,
+        };
+        assert_eq!(text(peer(Mode::Driving)), "Connected to PC, cursor on PC");
+        assert!(text(peer(Mode::Local)).starts_with("Connected to PC, cursor on "));
+    }
+
+    #[test]
+    fn a_peer_key_is_its_id_in_hex() {
+        assert_eq!(peer_key(&PeerId([0xab; 16])), "ab".repeat(16));
     }
 }

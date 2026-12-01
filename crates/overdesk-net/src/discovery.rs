@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! LAN discovery over multicast DNS (DNS-SD), so users never type IP addresses.
 //!
-//! Each device runs an [`Advertiser`] that publishes a [`SERVICE`] instance, and a [`Browser`]
-//! that reports the other devices it hears as [`Change`] events. The announcement carries a
-//! rotating id ([`rid`]) instead of the permanent one, and the device's name only while its pairing
-//! window is open, so a stranger on the network learns nothing lasting about it. Everything read
-//! from the network is untrusted: `parse` validates it and silently drops anything malformed.
+//! Each device runs an [`Advertiser`] that publishes one [`SERVICE`] instance per paired peer, under
+//! a daily id only that peer can recognise ([`rid`]), and a [`Browser`] that reports the other
+//! devices it hears as [`Change`] events. While its pairing window is open it also publishes a
+//! pairing instance with its name and a random id, so a stranger on the network learns nothing
+//! lasting about it and cannot follow it from network to network; with nobody paired and the window
+//! closed it publishes nothing. Everything read from the network is untrusted: `parse` validates it
+//! and silently drops anything malformed.
 
 pub mod rid;
 
-use crate::pairing::Fingerprint;
+use crate::pairing::{Fingerprint, PairKey};
+use crate::sync::Relock;
 use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceEvent, ServiceInfo};
 use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::SeqCst},
         mpsc,
     },
@@ -44,7 +48,7 @@ pub enum DiscoveryError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nearby {
     /// The id it announced: today's rotating id ([`rid::rid`]), which the listener maps to a paired
-    /// device's permanent id (see [`rid::Rids`]).
+    /// device's permanent id (see [`rid::Rids`]), or the random id of a pairing instance.
     pub id: PeerId,
     /// Human-readable device name, at most 64 characters, without control characters; empty
     /// when it did not announce one (its pairing window is closed).
@@ -54,9 +58,6 @@ pub struct Nearby {
     /// Where to dial it: an address on a subnet of one of our own non-tunnel interfaces if it
     /// has one, else a routable IPv4 address, then a link-local one. Only IPv4 is listened for.
     pub address: SocketAddrV4,
-    /// Whether it announces Overdesk Pro (TXT `pro=1`). Unauthenticated, like the rest of the
-    /// announcement: it only chooses how the Desk is shared, never whom to trust.
-    pub pro: bool,
     /// When the listener first heard this device, as a count the caller sets (discovery leaves 0),
     /// so the oldest can be dropped first when too many are remembered.
     pub seen: u64,
@@ -225,12 +226,15 @@ pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
 #[derive(Clone)]
 pub struct Mdns(Arc<Engine>);
 
-/// The daemon, shut down on drop, and whether a [`Browser`] is live on it.
+/// The daemon, shut down on drop, whether a [`Browser`] is live on it, and the ids this process
+/// announces.
 struct Engine {
     /// The daemon thread's handle.
     daemon: ServiceDaemon,
     /// Whether a browser is live.
     browsing: std::sync::atomic::AtomicBool,
+    /// The ids of our own announcements, so a browser skips what it hears of itself.
+    own: Arc<Mutex<BTreeSet<PeerId>>>,
 }
 
 impl Drop for Engine {
@@ -255,6 +259,7 @@ impl Mdns {
         let engine = Engine {
             daemon: ServiceDaemon::new()?,
             browsing: Default::default(),
+            own: Default::default(),
         };
         engine
             .daemon
@@ -269,6 +274,11 @@ impl Mdns {
     /// The daemon, for browsing or registering a service of its own.
     pub fn daemon(&self) -> &ServiceDaemon {
         &self.0.daemon
+    }
+
+    /// Whether `id` is one of this process's own announcements, which a browser must not list.
+    pub fn is_own(&self, id: &PeerId) -> bool {
+        self.0.own.relock().contains(id)
     }
 }
 
@@ -382,8 +392,6 @@ pub struct Announced {
     pub name: String,
     /// Operating system the device runs.
     pub os: Os,
-    /// Whether it announces Overdesk Pro (TXT `pro=1`); unauthenticated.
-    pub pro: bool,
 }
 
 /// Checks the TXT key/value pairs of one announcement: the id must be 32 hex digits, the OS known,
@@ -399,12 +407,7 @@ pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
         return None;
     }
     let name = get("name").map(crate::text::sanitize_name).unwrap_or_default();
-    Some(Announced {
-        id,
-        name,
-        os,
-        pro: get("pro") == Some("1"),
-    })
+    Some(Announced { id, name, os })
 }
 
 /// Validates one announcement. `txt` holds the TXT key/value pairs, `addrs` the resolved
@@ -413,7 +416,7 @@ pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
 /// Returns `None` when [`parse_txt`] does, or there is no usable address (loopback, unspecified
 /// and multicast ones are ignored) or the port is 0.
 fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> {
-    let Announced { id, name, os, pro } = parse_txt(txt)?;
+    let Announced { id, name, os } = parse_txt(txt)?;
     // The address is unauthenticated: never aim a dial at port 0 or at this host itself.
     if port == 0 {
         return None;
@@ -429,36 +432,31 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
         name,
         os,
         address: SocketAddrV4::new(ip, port),
-        pro,
         seen: 0,
     })
 }
 
 /// What an [`Advertiser`] says about this device.
 struct Announcement {
-    /// The certificate fingerprint the rotating id comes from.
+    /// The certificate fingerprint the paired ids are made for.
     fp: Fingerprint,
-    /// The device name, announced only while `named`.
+    /// The device name, announced only by the pairing instance.
     name: String,
     /// Operating system the device runs.
     os: Os,
     /// The listening port.
     port: u16,
-    /// More TXT records (Overdesk Pro adds `pro=1`).
-    extra: Vec<(String, String)>,
 }
 
 impl Announcement {
-    /// Registers (or re-registers, which refreshes the records in place) the instance for UTC `day`,
-    /// with the name when `named`, and returns its full DNS name.
-    fn register(&self, mdns: &Mdns, day: u32, named: bool) -> Result<String, DiscoveryError> {
-        let hex = rid::rid(&self.fp, day).to_hex();
+    /// Registers the instance `id`, with the name when `named`, and returns its full DNS name.
+    fn register(&self, mdns: &Mdns, id: PeerId, named: bool) -> Result<String, DiscoveryError> {
+        let hex = id.to_hex();
         let version = PROTOCOL_VERSION.to_string();
         let mut txt = vec![("id", hex.as_str()), ("os", self.os.id()), ("v", version.as_str())];
         if named {
             txt.push(("name", clamp_name(&self.name)));
         }
-        txt.extend(self.extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let info =
             ServiceInfo::new(SERVICE, &hex, &format!("{hex}.local."), "", self.port, &txt[..])?.enable_addr_auto();
         let fullname = info.get_fullname().to_owned();
@@ -467,28 +465,107 @@ impl Announcement {
     }
 }
 
-/// A message to the thread that keeps an [`Advertiser`]'s announcement current.
+/// Most paired peers announced to at once; a desk has a handful.
+const MAX_ANNOUNCED: usize = 64;
+
+/// The longest the announcement goes without a look at the clock, so a day that turned while the
+/// computer slept is noticed within this. Nothing is sent unless an id changed.
+const RECHECK: Duration = Duration::from_secs(600);
+
+/// A message to the thread that keeps an [`Advertiser`]'s announcements current.
 enum Msg {
-    /// The pairing window opened (`true`) or closed: the name is announced or withdrawn.
+    /// The pairing window opened (`true`) or closed: the pairing instance is announced or withdrawn.
     Named(bool),
-    /// The advertiser dropped: withdraw the announcement.
+    /// The keys of the paired peers now: one instance is announced for each.
+    Keys(BTreeSet<PairKey>),
+    /// The advertiser dropped: withdraw the announcements.
     Stop,
 }
 
-/// Tells an [`Advertiser`] whether this device's pairing window is open; clones are cheap and
-/// harmless after the advertiser is gone.
+/// Tells an [`Advertiser`] whether this device's pairing window is open and whom it is paired with;
+/// clones are cheap and harmless after the advertiser is gone.
 #[derive(Clone)]
 pub struct Pairable(mpsc::Sender<Msg>);
 
 impl Pairable {
-    /// The window is `open`: announce the device's name while it is, and not otherwise.
+    /// The window is `open`: announce a pairing instance, with the device's name and a fresh random
+    /// id, while it is, and not otherwise.
     pub fn set(&self, open: bool) {
         let _ = self.0.send(Msg::Named(open));
     }
+
+    /// The pairing keys of every paired peer now (see [`PairKey`]), replacing the last call's: each gets
+    /// its own announcement, and a peer left out (forgotten) no longer can recognise this device.
+    pub fn keys(&self, keys: impl IntoIterator<Item = PairKey>) {
+        let _ = self.0.send(Msg::Keys(keys.into_iter().collect()));
+    }
 }
 
-/// Publishes this device on the LAN until dropped, under a rotating id and, while its pairing window
-/// is open, its name (see [`Pairable`]). A thread re-announces it when the UTC day changes.
+/// A fresh random id for a pairing instance; `None` if the system RNG fails (nothing is announced
+/// then, never a weaker id).
+fn random_id() -> Option<PeerId> {
+    let mut id = [0; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id).ok()?;
+    Some(PeerId(id))
+}
+
+/// The announcements an [`Advertiser`]'s thread keeps registered.
+struct Live {
+    /// What is said.
+    ann: Announcement,
+    /// The engine they are registered on.
+    mdns: Mdns,
+    /// The paired peers' keys.
+    keys: BTreeSet<PairKey>,
+    /// The random id of the pairing instance while the window is open.
+    pairing: Option<PeerId>,
+    /// The id and full DNS name of each instance registered now.
+    up: BTreeMap<PeerId, String>,
+}
+
+impl Live {
+    /// Makes the registered instances the ones wanted now: new ones go out before the goodbye of the
+    /// ones they replace, so a listener that knows this device never sees it gone.
+    fn sync(&mut self) {
+        let day = rid::today();
+        let mut want: BTreeMap<PeerId, bool> = self
+            .keys
+            .iter()
+            .take(MAX_ANNOUNCED)
+            .map(|key| (rid::rid(key, &self.ann.fp, day), false))
+            .collect();
+        want.extend(self.pairing.map(|id| (id, true)));
+        for (id, named) in &want {
+            if self.up.contains_key(id) {
+                continue;
+            }
+            // Own before registered: the browser must never hear our own instance as a stranger's.
+            self.mdns.0.own.relock().insert(*id);
+            match self.ann.register(&self.mdns, *id, *named) {
+                Ok(full) => {
+                    self.up.insert(*id, full);
+                }
+                Err(e) => {
+                    self.mdns.0.own.relock().remove(id);
+                    overdesk_proto::log::warn(format_args!("could not update the announcement: {e}"));
+                }
+            }
+        }
+        self.up.retain(|id, full| {
+            let keep = want.contains_key(id);
+            if !keep {
+                let _ = self.mdns.daemon().unregister(full);
+                self.mdns.0.own.relock().remove(id);
+            }
+            keep
+        });
+    }
+}
+
+/// Publishes this device on the LAN until dropped: one instance per paired peer (see
+/// [`Pairable::keys`]), each under an id only that peer can recognise, and while the pairing window is
+/// open (see [`Pairable::set`]) one with its name under a random id. Nothing while there is neither.
+/// A thread re-announces when the UTC day changes.
 pub struct Advertiser {
     /// Sends the thread its messages.
     tx: mpsc::Sender<Msg>,
@@ -497,55 +574,42 @@ pub struct Advertiser {
 }
 
 impl Advertiser {
-    /// Registers this device as a [`SERVICE`] instance on `port`, with TXT records `id`, `os` and `v`
-    /// (and `name` once [`Pairable::set`] opens the window). Addresses are taken from the host's
-    /// interfaces automatically.
+    /// Starts advertising this device (certificate fingerprint `fp`) on `port`, with TXT records `id`,
+    /// `os` and `v` (and `name` on the pairing instance). Addresses are taken from the host's
+    /// interfaces automatically. Nothing is announced until the [`Pairable`] says to.
+    ///
+    /// # Errors
+    ///
+    /// Never today; kept so a failing start can be reported without changing callers.
     pub fn start(mdns: &Mdns, fp: &Fingerprint, name: &str, os: Os, port: u16) -> Result<Self, DiscoveryError> {
-        Self::start_with(mdns, fp, name, os, port, &[])
-    }
-
-    /// Like [`Advertiser::start`], with `extra` TXT records appended (Overdesk Pro adds `pro=1`).
-    pub fn start_with(
-        mdns: &Mdns,
-        fp: &Fingerprint,
-        name: &str,
-        os: Os,
-        port: u16,
-        extra: &[(&str, &str)],
-    ) -> Result<Self, DiscoveryError> {
-        let ann = Announcement {
-            fp: *fp,
-            name: name.to_owned(),
-            os,
-            port,
-            extra: extra.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        let mut live = Live {
+            ann: Announcement {
+                fp: *fp,
+                name: name.to_owned(),
+                os,
+                port,
+            },
+            mdns: mdns.clone(),
+            keys: BTreeSet::new(),
+            pairing: None,
+            up: BTreeMap::new(),
         };
-        let mut day = rid::today();
-        let mut full = ann.register(mdns, day, false)?;
         let (tx, rx) = mpsc::channel();
-        let mdns = mdns.clone();
         let thread = std::thread::spawn(move || {
-            let mut named = false;
             loop {
-                match rx.recv_timeout(rid::until_tomorrow()) {
-                    Ok(Msg::Named(open)) if open != named => named = open,
-                    Ok(Msg::Named(_)) => continue,
+                match rx.recv_timeout(RECHECK) {
+                    Ok(Msg::Named(open)) if open != live.pairing.is_some() => {
+                        live.pairing = if open { random_id() } else { None };
+                    }
+                    Ok(Msg::Keys(keys)) if keys != live.keys => live.keys = keys,
+                    Ok(Msg::Named(_) | Msg::Keys(_)) => continue,
                     Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                // The new announcement goes out before the old one's goodbye, so a listener that
-                // knows the device never sees it gone.
-                let today = rid::today();
-                match ann.register(&mdns, today, named) {
-                    Ok(new) if today != day => {
-                        let _ = mdns.daemon().unregister(&full);
-                        (day, full) = (today, new);
-                    }
-                    Ok(_) => {}
-                    Err(e) => overdesk_proto::log::warn(format_args!("could not update the announcement: {e}")),
-                }
+                live.sync();
             }
-            let _ = mdns.daemon().unregister(&full);
+            (live.keys, live.pairing) = (BTreeSet::new(), None);
+            live.sync();
         });
         Ok(Self {
             tx,
@@ -553,14 +617,14 @@ impl Advertiser {
         })
     }
 
-    /// A handle to say whether the pairing window is open.
+    /// A handle to say whether the pairing window is open and whom this device is paired with.
     pub fn pairable(&self) -> Pairable {
         Pairable(self.tx.clone())
     }
 }
 
 impl Drop for Advertiser {
-    /// Withdraws the announcement; errors are ignored as the daemon may already be gone.
+    /// Withdraws the announcements; errors are ignored as the daemon may already be gone.
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Stop);
         if let Some(thread) = self.thread.take() {
@@ -578,15 +642,16 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// Starts browsing for [`SERVICE`]. Devices other than the one with fingerprint `own` that pass
-    /// validation are reported on the returned channel under the id they announced (see
-    /// [`rid::Rids`] for mapping it to a paired device); the channel closes when the `Browser` drops.
+    /// Starts browsing for [`SERVICE`]. Devices other than this process's own announcements
+    /// ([`Mdns::is_own`]) that pass validation are reported on the returned channel under the id they
+    /// announced (see [`rid::Rids`] for mapping it to a paired device); the channel closes when the
+    /// `Browser` drops.
     ///
     /// # Errors
     ///
     /// [`DiscoveryError::BrowserRunning`] if another `Browser` is live on `mdns` (one at a time);
     /// [`DiscoveryError::Mdns`] if the daemon refuses.
-    pub fn start(mdns: &Mdns, own: Fingerprint) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
+    pub fn start(mdns: &Mdns) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
         if mdns.0.browsing.swap(true, SeqCst) {
             return Err(DiscoveryError::BrowserRunning);
         }
@@ -602,9 +667,9 @@ impl Browser {
             mdns.0.browsing.store(false, SeqCst);
             return Err(e.into());
         }
+        let own = mdns.0.own.clone();
         std::thread::spawn(move || {
             let mut subnets = (None::<Instant>, Vec::new());
-            let mut mine = rid::Rids::default();
             while let Ok(event) = events.recv() {
                 let change = match event {
                     ServiceEvent::ServiceResolved(svc) => {
@@ -615,7 +680,7 @@ impl Browser {
                         txt.iter()
                             .find(|(k, _)| *k == "id")
                             .and_then(|(_, v)| PeerId::from_hex(v))
-                            .filter(|id| !mine.is_own(rid::today(), &own, id))
+                            .filter(|id| !own.relock().contains(id))
                             .and_then(|_| {
                                 if subnets.0.is_none_or(|t| t.elapsed() > SUBNET_TTL) {
                                     subnets = (Some(Instant::now()), own_subnets());
@@ -629,7 +694,7 @@ impl Browser {
                         .split('.')
                         .next()
                         .and_then(PeerId::from_hex)
-                        .filter(|id| !mine.is_own(rid::today(), &own, id))
+                        .filter(|id| !own.relock().contains(id))
                         .map(Change::Lost),
                     _ => None,
                 };
@@ -819,7 +884,7 @@ mod tests {
     #[test]
     fn an_announcement_is_checked_without_any_address() {
         let a = parse_txt(&txt(HEX, "a\nb", "linux", "1")).unwrap();
-        assert_eq!((a.name.as_str(), a.os, a.pro), ("ab", Os::Linux, false));
+        assert_eq!((a.name.as_str(), a.os), ("ab", Os::Linux));
         assert!(parse_txt(&txt(HEX, "n", "beos", "1")).is_none());
         assert!(parse_txt(&txt(HEX, "n", "linux", "2")).is_none());
         assert!(parse_txt(&txt("zz", "n", "linux", "1")).is_none());
@@ -889,31 +954,38 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs multicast"]
-    fn advertiser_is_found_by_browser() {
-        let (a, b) = ([1; 32], [2; 32]);
+    #[ignore = "starts a real daemon"]
+    fn an_advertiser_announces_one_instance_per_paired_peer_and_a_random_one_while_pairable() {
+        let (a, key) = ([1; 32], PairKey::from_bytes([9; 32]));
         let mdns = Mdns::start().expect("engine");
         let adv = Advertiser::start(&mdns, &a, "Loopback Test", Os::Linux, 4433).expect("advertise");
-        let (_browser, rx) = Browser::start(&mdns, b).expect("browse");
-        let wait = |named: bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                match rx.recv_timeout(left).expect("Found within 10 s") {
-                    Change::Found(n) if n.name.is_empty() != named => {
-                        assert_eq!(
-                            (n.id, n.os, n.address.port()),
-                            (rid::rid(&a, rid::today()), Os::Linux, 4433)
-                        );
-                        return n.name;
-                    }
-                    _ => {}
+        let own = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let ids: Vec<PeerId> = mdns.0.own.relock().iter().copied().collect();
+                if ids.len() == n {
+                    return ids;
                 }
+                std::thread::sleep(Duration::from_millis(20));
             }
+            panic!("never reached {n} announcements");
         };
-        assert_eq!(wait(false), "", "no name while the pairing window is closed");
-        adv.pairable().set(true);
-        assert_eq!(wait(true), "Loopback Test");
+        own(0);
+        let pairable = adv.pairable();
+        pairable.keys([key]);
+        assert_eq!(own(1), [rid::rid(&key, &a, rid::today())]);
+        pairable.set(true);
+        let first = own(2)
+            .into_iter()
+            .find(|id| *id != rid::rid(&key, &a, rid::today()))
+            .unwrap();
+        pairable.set(false);
+        own(1);
+        pairable.set(true);
+        assert!(!own(2).contains(&first), "a new window, a new random id");
+        pairable.keys([]);
+        pairable.set(false);
+        own(0);
     }
 
     fn lan() -> Vec<Subnet> {
@@ -1047,16 +1119,5 @@ mod tests {
         ] {
             assert!(!tunnel_adapter(t, d), "{t} {d}");
         }
-    }
-
-    #[test]
-    fn pro_is_read_only_from_an_exact_flag() {
-        let mut t = txt(HEX, "n", "linux", "1");
-        assert!(!parse(&t, &[V4], 1).unwrap().pro, "absent means Free");
-        t.push(("pro", "yes"));
-        assert!(!parse(&t, &[V4], 1).unwrap().pro);
-        t.pop();
-        t.push(("pro", "1"));
-        assert!(parse(&t, &[V4], 1).unwrap().pro);
     }
 }

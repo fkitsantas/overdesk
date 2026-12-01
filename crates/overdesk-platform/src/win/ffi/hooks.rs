@@ -718,12 +718,14 @@ struct CtxGuard {
     stop: Arc<AtomicBool>,
     /// Dies with the thread, which tells the idle watch to stop posting to its id.
     _alive: Arc<()>,
+    /// Set once the capture reported ready: only a capture that was running can announce its loss.
+    armed: bool,
 }
 
 impl Drop for CtxGuard {
     fn drop(&mut self) {
         // Escape even when not swallowing: a driven PC's engine must learn its capture is gone.
-        if !self.stop.load(Ordering::Relaxed) {
+        if self.armed && !self.stop.load(Ordering::Relaxed) {
             self.tx.capture_lost(&self.swallow);
         }
         CAPS.store(-1, Ordering::Relaxed);
@@ -806,11 +808,16 @@ fn forget_held() {
 /// Windows removed it) while swallowing, removed otherwise, and [`MOUSE_HOOK_ON`] told which.
 /// Without the hook while swallowing, clicks would land on both machines: control goes back.
 /// Capture thread only. Moves and buttons that arrive before the install reach local apps: a
-/// short window when swallowing starts, which Raw Input still reports to the engine.
+/// short window when swallowing starts, which Raw Input still reports to the engine. On the way
+/// out a report that arrives between the drain and the unhook can still be seen as local: a rare
+/// edge the next press or release puts right.
 fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
     if swallowing {
         recheck(mouse, WH_MOUSE_LL, mouse_hook, &MOUSE_CLOCK);
-    } else {
+    } else if mouse.is_some() {
+        // Reports the hook already handled are still queued: skip them with the flag on, or they
+        // would be taken as local presses once it is off.
+        drain_raw_input();
         *mouse = None;
     }
     if mouse.is_some() && !MOUSE_HOOK_ON.get() {
@@ -884,6 +891,7 @@ fn sync_listeners(kb: &mut Option<HookGuard>, window: HWND, want: bool) {
         recheck(kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
     } else {
         *kb = None;
+        CAPS.store(-1, Ordering::Relaxed); // keys go unseen now, so the tracker no longer knows
         if TIMER_ON.replace(false) {
             // SAFETY: the timer was set on this window above.
             unsafe { KillTimer(window, CHECK_TIMER) };
@@ -969,11 +977,12 @@ fn run_capture(
     alive: Arc<()>,
     ready: Sender<Result<u32, WinError>>,
 ) {
-    let _ctx = CtxGuard {
+    let mut ctx_guard = CtxGuard {
         tx: tx.clone(),
         swallow: swallow.clone(),
         stop,
         _alive: alive,
+        armed: false,
     };
     let moves = tx.filter().clone();
     install_ctx(tx, swallow.clone());
@@ -990,6 +999,7 @@ fn run_capture(
     }
     // SAFETY: plain Win32 call.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    ctx_guard.armed = true;
     // Low-level hooks are called through this thread's message loop.
     pump(|msg| {
         let check = msg.message == WM_TIMER && msg.wParam == CHECK_TIMER;
@@ -1010,5 +1020,5 @@ fn run_capture(
         }
         check || changed
     });
-    // `mouse`, `kb`, `window` and `_ctx` drop here, in that order (reverse of declaration).
+    // `mouse`, `kb`, `window` and `ctx_guard` drop here, in that order (reverse of declaration).
 }

@@ -57,8 +57,8 @@ struct Glow {
     peak: f32,
 }
 
-/// The backdrop as RGBA8 pixels, `w` by `h` of them, for a window of `size`: the base colour with the glows over it.
-fn render(w: u32, h: u32, size: iced::Size, dark: bool) -> Vec<u8> {
+/// Rows `rows` of the backdrop's `w` by `h` RGBA8 pixels, for a window of `size`: the base colour with the glows over it.
+fn render(w: u32, h: u32, size: iced::Size, dark: bool, rows: std::ops::Range<u32>) -> Vec<u8> {
     let big = size.width.max(size.height);
     // Dark mode carries about 18-28% glows; light mode about 10-14%.
     let (violet, indigo, teal) = if dark { (0.26, 0.22, 0.1) } else { (0.13, 0.11, 0.06) };
@@ -84,8 +84,8 @@ fn render(w: u32, h: u32, size: iced::Size, dark: bool) -> Vec<u8> {
     ];
     let base = if dark { INK } else { PAPER };
     let (sx, sy) = (size.width / w as f32, size.height / h as f32);
-    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-    for y in 0..h {
+    let mut out = Vec::with_capacity(w as usize * rows.len() * 4);
+    for y in rows {
         for x in 0..w {
             let (px, py) = ((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
             let mut c = [base.r, base.g, base.b];
@@ -113,18 +113,21 @@ fn strips(size: iced::Size, dark: bool) -> Strips {
         (size.width / DOWNSCALE).ceil().max(1.0) as u32,
         (size.height / DOWNSCALE).ceil().max(1.0) as u32,
     );
-    let pixels = render(w, h, size, dark);
     // The CPU renderer stretches a whole image for every damage rectangle, however small: in
-    // strips, only those the rectangle touches are drawn.
+    // strips, only those the rectangle touches are drawn. Each strip is rendered on its own.
     let (rows, sy) = (h.div_ceil(STRIPS), size.height / h as f32);
-    pixels
-        .chunks(rows as usize * w as usize * 4)
-        .enumerate()
-        .map(|(i, part)| {
-            let n = (part.len() / (w as usize * 4)) as u32;
-            let top = i as f32 * rows as f32 * sy;
-            let bounds = Rectangle::new(Point::new(0.0, top), iced::Size::new(size.width, n as f32 * sy));
-            (bounds, Handle::from_rgba(w, n, part.to_vec()))
+    (0..h)
+        .step_by(rows as usize)
+        .map(|top| {
+            let end = (top + rows).min(h);
+            let bounds = Rectangle::new(
+                Point::new(0.0, top as f32 * sy),
+                iced::Size::new(size.width, (end - top) as f32 * sy),
+            );
+            (
+                bounds,
+                Handle::from_rgba(w, end - top, render(w, h, size, dark, top..end)),
+            )
         })
         .collect()
 }
@@ -162,7 +165,7 @@ mod tests {
     fn the_glow_is_strongest_at_its_centre_and_gone_at_its_edge() {
         let size = iced::Size::new(800.0, 600.0);
         let (w, h) = (100, 75);
-        let px = render(w, h, size, true);
+        let px = render(w, h, size, true, 0..h);
         let at = |x: u32, y: u32| &px[((y * w + x) * 4) as usize..][..4];
         assert_eq!(px.len(), (w * h * 4) as usize);
         // Near the violet centre the colour is far from Near-Black; mid-left, away from every glow, it is close.
@@ -180,7 +183,7 @@ mod tests {
         let size = iced::Size::new(1920.0, 1080.0);
         let t = std::time::Instant::now();
         for _ in 0..20 {
-            std::hint::black_box(render(240, 135, size, true));
+            std::hint::black_box(render(240, 135, size, true, 0..135));
         }
         eprintln!("render 240x135: {:?} each", t.elapsed() / 20);
     }

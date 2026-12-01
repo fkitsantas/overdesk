@@ -521,7 +521,9 @@ impl Sink {
     ///
     /// # Errors
     ///
-    /// Returns the event if the consumer is gone.
+    /// Returns the event if the consumer is gone. The daemon's sink never does (a session ending
+    /// must not stop capture), so there the guarantee that local input comes back is the callers'
+    /// `swallow(false)` on every way a session ends, not this error.
     pub fn send(&self, c: Captured) -> Result<(), Captured> {
         (self.deliver)(c)
     }

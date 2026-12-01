@@ -10,12 +10,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use overdesk_net::pairing::{Fingerprint, PairError, peer_id};
-use overdesk_net::session::{SessionError, pair};
-use overdesk_net::store::Store;
+use overdesk_net::discovery::Pairable;
+use overdesk_net::pairing::{Fingerprint, PairError, PairKey, peer_id};
+use overdesk_net::session::{Paired, SessionError, pair};
+use overdesk_net::store::{PinMap, Store};
 use overdesk_net::sync::Relock;
 use overdesk_net::transport::{CloseReason, Link, NetError};
 use overdesk_proto::{PeerId, log};
@@ -92,6 +93,8 @@ struct PinCache {
     valid: bool,
     /// The fingerprints read; handed out as a pointer, so a hit costs no copy.
     pins: Arc<BTreeSet<Fingerprint>>,
+    /// The same pins with their pairing keys.
+    keyed: Arc<PinMap>,
 }
 
 /// The pinned peers of one store folder: a cached view of `pins.txt`, pinning and unpinning, and
@@ -108,6 +111,8 @@ pub struct PinBook {
     /// What to tell the user about an unreadable file, until [`take_warning`](Self::take_warning)
     /// hands it over: any reader may find the file unreadable, but only one tells the user.
     warning: Mutex<Option<String>>,
+    /// Told the pairing keys whenever the pins are re-read, once [`announce_to`](Self::announce_to) is called.
+    announcer: OnceLock<Pairable>,
     /// Bumped by every [`revoke`](Self::revoke).
     trust: AtomicU64,
     /// Each forgotten peer and the generation its Forget made.
@@ -123,6 +128,7 @@ impl PinBook {
             cache: Mutex::default(),
             failed: AtomicBool::new(false),
             warning: Mutex::default(),
+            announcer: OnceLock::new(),
             trust: AtomicU64::new(0),
             revoked: Mutex::default(),
         }
@@ -132,30 +138,59 @@ impl PinBook {
     /// pins (nobody is trusted until it reads again) and leaves its error for
     /// [`take_warning`](Self::take_warning), once per outage.
     pub fn load(&self) -> Arc<BTreeSet<Fingerprint>> {
+        self.read().0
+    }
+
+    /// [`load`](Self::load) with the pairing key of each pin, which discovery recognises peers by.
+    pub fn load_keyed(&self) -> Arc<PinMap> {
+        self.read().1
+    }
+
+    /// Hands the pairing keys to `announcer` now and whenever the pins are re-read, so this device
+    /// announces itself to exactly the peers it is paired with. Only the first call counts.
+    pub fn announce_to(&self, announcer: Pairable) {
+        if self.announcer.set(announcer).is_ok() {
+            self.changed();
+        }
+    }
+
+    /// The cached reading, taken again if `pins.txt` changed.
+    pub(super) fn read(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
         let stamp = self.stamp();
         let mut cache = self.cache.relock();
         if cache.valid && cache.stamp == stamp {
-            return cache.pins.clone();
+            return (cache.pins.clone(), cache.keyed.clone());
         }
-        match self.store.pins() {
-            Ok(pins) => {
-                let pins = Arc::new(pins);
+        match self.store.pin_map() {
+            Ok(map) => {
+                let (pins, keyed) = (Arc::new(map.keys().copied().collect::<BTreeSet<_>>()), Arc::new(map));
+                if let Some(announcer) = self.announcer.get() {
+                    announcer.keys(keyed.values().flatten().copied());
+                }
                 *cache = PinCache {
                     stamp,
                     valid: true,
                     pins: pins.clone(),
+                    keyed: keyed.clone(),
                 };
                 self.failed.store(false, Ordering::SeqCst);
-                pins
+                (pins, keyed)
             }
             Err(e) => {
                 cache.valid = false;
                 if !self.failed.swap(true, Ordering::SeqCst) {
                     *self.warning.relock() = Some(e.to_string());
                 }
-                Arc::default()
+                (Arc::default(), Arc::default())
             }
         }
+    }
+
+    /// The pins were rewritten: the stamp can repeat after an unpin and a pin in one clock tick, so
+    /// the cache is never trusted for them, and what is announced follows at once.
+    fn changed(&self) {
+        self.cache.relock().valid = false;
+        self.read();
     }
 
     /// Whether `fp` is pinned (see [`load`](Self::load)).
@@ -190,31 +225,31 @@ impl PinBook {
         (file, mode, uid)
     }
 
-    /// Pins `fp` on a blocking thread, since it rewrites the file and syncs it.
+    /// Pins `fp` on a blocking thread, since it rewrites the file and syncs it, with the `key` its
+    /// pairing produced (`None` leaves a pin discovery does not recognise).
     ///
     /// # Errors
     ///
     /// [`NetError`] if the pins cannot be read or saved, or the blocking thread failed.
-    pub async fn pin_blocking(&self, fp: Fingerprint) -> Result<(), NetError> {
+    pub async fn pin_blocking(&self, fp: Fingerprint, key: Option<PairKey>) -> Result<(), NetError> {
         let store = self.store.clone();
-        let pinned = tokio::task::spawn_blocking(move || store.pin(fp))
+        let pinned = tokio::task::spawn_blocking(move || key.map_or_else(|| store.pin(fp), |k| store.pin_keyed(fp, k)))
             .await
             .unwrap_or_else(|e| Err(NetError::Io(e.to_string())));
-        self.cache.relock().valid = false;
+        self.changed();
         pinned
     }
 
-    /// Unpins `peer`, reporting a failure to `on_error`. Returns whether the peer was pinned at
-    /// all. Reads the file itself, not the cache, so a Forget never acts on a stale view. Takes the
-    /// store lock, which a Keychain prompt can hold for minutes: from async code use
+    /// Unpins `peer`, with its key, reporting a failure to `on_error`. Returns whether the peer was
+    /// pinned at all. Reads the file itself, not the cache, so a Forget never acts on a stale view.
+    /// Takes the store lock, which a Keychain prompt can hold for minutes: from async code use
     /// [`unpin_blocking`](Self::unpin_blocking).
     pub fn unpin_peer(&self, peer: PeerId, on_error: impl FnOnce(String)) -> bool {
         let (found, error) = unpin_in(&self.store, peer);
+        self.changed();
         if let Some(e) = error {
             on_error(e);
         }
-        // The file's stamp can repeat after an unpin and a pin in one clock tick: never trust it here.
-        self.cache.relock().valid = false;
         found
     }
 
@@ -225,7 +260,7 @@ impl PinBook {
         let done = tokio::task::spawn_blocking(move || unpin_in(&store, peer))
             .await
             .unwrap_or_else(|e| (false, Some(e.to_string())));
-        self.cache.relock().valid = false;
+        self.changed();
         done
     }
 
@@ -252,15 +287,12 @@ impl PinBook {
     }
 }
 
-/// Unpins `peer` from `store`: whether it was pinned, and the error text if that failed. A pin id is
-/// the first 16 bytes of the fingerprint, so at most one pin matches.
+/// Unpins `peer` from `store`, which reads, removes and writes under its own lock: whether it was
+/// pinned, and the error text if that failed.
 fn unpin_in(store: &Store, peer: PeerId) -> (bool, Option<String>) {
-    match store.pins() {
+    match store.unpin(peer) {
+        Ok(found) => (found, None),
         Err(e) => (false, Some(e.to_string())),
-        Ok(pins) => pins
-            .into_iter()
-            .find(|fp| peer_id(fp) == peer)
-            .map_or((false, None), |fp| (true, store.unpin(fp).err().map(|e| e.to_string()))),
     }
 }
 
@@ -318,8 +350,8 @@ pub struct PairingWindow {
     /// younger than [`ADMIT_TTL`]; at most [`ADMIT_MAX`].
     admitted: Mutex<Vec<(std::net::SocketAddr, Instant)>>,
     /// Per source (see `key`): exchanges that never got the user a usable code (stalled or dropped
-    /// before the code, saw it and never revealed, or hung up while it was shown), and when the last
-    /// one ended. At most [`DANGLE_MAX_IPS`] sources; the one charged longest ago goes first.
+    /// before the code, saw it and never revealed, or hung up while it was shown; the first stall or
+    /// drop is free), and when the last one ended. At most [`DANGLE_MAX_IPS`] sources; the one charged longest ago goes first.
     dangling: Mutex<Vec<(std::net::IpAddr, u32, Instant)>>,
     /// Maps an address to the source it is counted under; `None` counts each address by itself.
     key: Option<fn(std::net::IpAddr) -> std::net::IpAddr>,
@@ -479,21 +511,25 @@ impl PairingWindow {
     }
 
     /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
-    /// source's charges. A stranger's own doing is charged to its source only (a relay could
-    /// otherwise lock the user out from anywhere): a stall or drop before any code was shown (it
-    /// holds the one pairing slot meanwhile), a code seen and never revealed or revealed wrongly,
-    /// or a hang-up while the code was on screen. The backoff for every address counts what costs the user a
-    /// prompt: the user's own "doesn't match" and a link that failed after the code was `prompted`.
-    pub fn record(&self, from: std::net::IpAddr, result: &Result<Fingerprint, SessionError>, prompted: bool) {
+    /// source's charges. A stranger's own doing is charged to its source (a relay could otherwise
+    /// lock the user out from anywhere): a code seen and never revealed or revealed wrongly, or a
+    /// hang-up while the code was on screen, at once; a stall or drop before any code was shown (it
+    /// holds the one pairing slot meanwhile) from the second one within ten minutes, so a flaky
+    /// network never locks a real device out. The backoff for every address counts what costs the
+    /// user a prompt, however the stranger ended it: the user's own "doesn't match", a hang-up, or a
+    /// link that failed after the code was `prompted`.
+    pub fn record<T>(&self, from: std::net::IpAddr, result: &Result<T, SessionError>, prompted: bool) {
         let (now, from) = (Instant::now(), self.source(from));
-        let charged = match result {
-            Err(SessionError::Pairing(PairError::Dangling | PairError::BadReveal) | SessionError::PeerGone) => true,
-            Err(SessionError::TimedOut | SessionError::Net(_)) => !prompted,
-            _ => false,
+        let (sure, maybe) = match result {
+            Err(SessionError::Pairing(PairError::Dangling | PairError::BadReveal) | SessionError::PeerGone) => {
+                (true, false)
+            }
+            Err(SessionError::TimedOut | SessionError::Net(_)) => (false, !prompted),
+            _ => (false, false),
         };
         let mut seen = self.dangling.relock();
         seen.retain(|(a, _, t)| now.duration_since(*t) < DANGLE_MEMORY && !(result.is_ok() && *a == from));
-        if charged {
+        if sure || maybe {
             if let Some(e) = seen.iter_mut().find(|e| e.0 == from) {
                 (e.1, e.2) = (e.1.saturating_add(1), now);
             } else {
@@ -502,14 +538,15 @@ impl PairingWindow {
                 {
                     seen.swap_remove(i); // charged longest ago
                 }
-                seen.push((from, 1, now));
+                // The first doubtful failure only starts the window.
+                seen.push((from, u32::from(sure), now));
             }
         }
         drop(seen);
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
-            Err(_) if prompted && !charged => b.decline(now),
+            Err(_) if prompted => b.decline(now),
             Err(_) => {}
         }
     }
@@ -593,9 +630,9 @@ pub async fn pair_with_user(
         }
     ));
     match paired {
-        Ok(fp) => {
+        Ok(Paired { fingerprint: fp, key }) => {
             on_paired();
-            book.pin_blocking(fp).await.map_err(|e| {
+            book.pin_blocking(fp, Some(key)).await.map_err(|e| {
                 log::warn(format_args!("could not save the pairing: {e}"));
                 Unpaired::Failed("Couldn't save the pairing. Try again.".into())
             })
@@ -704,6 +741,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pairing_key_follows_its_pin_and_forget_deletes_it() {
+        let (book, dir) = book("keys");
+        let key = PairKey::from_bytes([5; 32]);
+        book.store.pin_keyed(fp(1), key).unwrap();
+        book.store.pin(fp(2)).unwrap();
+        assert_eq!(*book.load_keyed(), PinMap::from([(fp(1), Some(key)), (fp(2), None)]));
+        assert!(book.unpin_peer(peer_id(&fp(1)), drop));
+        assert_eq!(
+            *book.load_keyed(),
+            PinMap::from([(fp(2), None)]),
+            "no key, no recognition"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unreadable_pins_are_reported_once_and_trust_nobody() {
         let (book, dir) = book("bad");
         book.store.pin(fp(1)).unwrap();
@@ -743,7 +796,7 @@ mod tests {
     fn dangling_exchanges_are_charged_to_their_own_address() {
         let (w, other) = (PairingWindow::default(), "10.0.0.9".parse().unwrap());
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        let dangle = Err(SessionError::Pairing(PairError::Dangling));
+        let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
         for _ in 0..FREE_DANGLES - 1 {
             w.record(LAN, &dangle, false);
         }
@@ -762,8 +815,8 @@ mod tests {
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..FREE_DANGLES * 2 {
             w.record(LAN, &Ok([1; 32]), true);
-            w.record(LAN, &Err(SessionError::Declined), true);
-            w.record(LAN, &Err(SessionError::TimedOut), true); // after the code: the user's prompt, not a stall
+            w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
+            w.record(LAN, &Err::<(), _>(SessionError::TimedOut), true); // after the code: the user's prompt, not a stall
         }
         assert!(w.dangling.relock().is_empty());
     }
@@ -772,26 +825,60 @@ mod tests {
     fn a_stall_before_the_code_and_a_hang_up_after_it_are_charged_to_the_address_not_to_everyone() {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        let net = || Err(SessionError::Net(NetError::Closed("gone".into())));
-        for _ in 0..FREE_DANGLES - 1 {
-            w.record(LAN, &Err(SessionError::TimedOut), false);
+        let net = || Err::<(), _>(SessionError::Net(NetError::Closed("gone".into())));
+        for _ in 0..FREE_DANGLES {
+            w.record(LAN, &Err::<(), _>(SessionError::TimedOut), false);
         }
+        assert!(w.allowed_from(LAN), "the first stall is free");
         w.record(LAN, &net(), false);
         assert!(!w.allowed_from(LAN), "holding the pairing slot for nothing is not free");
         let other: std::net::IpAddr = "10.0.0.9".parse().unwrap();
         for _ in 0..FREE_DANGLES {
-            w.record(other, &Err(SessionError::PeerGone), true);
+            w.record(other, &Err::<(), _>(SessionError::PeerGone), true);
         }
         assert!(
             !w.allowed_from(other) && w.allowed(),
             "and the user's own backoff is untouched"
         );
-        w.record("10.0.0.7".parse().unwrap(), &Err(SessionError::Declined), true);
+        w.record("10.0.0.7".parse().unwrap(), &Err::<(), _>(SessionError::Declined), true);
         assert_eq!(
             w.backoff.relock().declined,
-            1,
-            "the user's own 'doesn't match' is the global count"
+            FREE_DANGLES + 1,
+            "a hang-up after the code costs the user a prompt, like their own 'doesn't match'"
         );
+    }
+
+    #[test]
+    fn hanging_up_after_the_code_from_many_addresses_still_meets_the_global_delay() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        for n in 0..=FREE_DECLINES {
+            w.record(
+                std::net::Ipv4Addr::from(n + 1).into(),
+                &Err::<(), _>(SessionError::PeerGone),
+                true,
+            );
+        }
+        assert!(!w.allowed(), "a stranger cannot dodge the count by changing address");
+    }
+
+    #[test]
+    fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        let stall = Err::<(), _>(SessionError::TimedOut);
+        for _ in 0..FREE_DANGLES {
+            w.record(LAN, &stall, false);
+        }
+        assert!(
+            w.allowed_from(LAN),
+            "flaky Wi-Fi: three tries and the real device still gets in"
+        );
+        w.record(LAN, &stall, false);
+        assert!(!w.allowed_from(LAN), "but a source that keeps stalling is refused");
+        w.dangling.relock()[0].2 = Instant::now() - DANGLE_MEMORY - Duration::from_secs(1);
+        w.record(LAN, &stall, false);
+        assert!(w.allowed_from(LAN), "ten quiet minutes make the next one free again");
     }
 
     #[test]
@@ -799,7 +886,7 @@ mod tests {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..FREE_DANGLES - 1 {
-            w.record(LAN, &Err(SessionError::TimedOut), false);
+            w.record(LAN, &Err::<(), _>(SessionError::TimedOut), false);
         }
         w.record(LAN, &Ok([1; 32]), true);
         assert!(w.dangling.relock().is_empty());
@@ -809,10 +896,10 @@ mod tests {
     fn a_key_function_counts_addresses_together() {
         let w = PairingWindow::with_key(|_| LAN);
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        for n in 0..FREE_DANGLES {
+        for n in 0..=FREE_DANGLES {
             w.record(
                 std::net::Ipv4Addr::from(n + 1).into(),
-                &Err(SessionError::TimedOut),
+                &Err::<(), _>(SessionError::TimedOut),
                 false,
             );
         }
@@ -828,7 +915,7 @@ mod tests {
         for n in 0..=DANGLE_MAX_IPS as u32 + 5 {
             w.record(
                 std::net::Ipv4Addr::from(n).into(),
-                &Err(SessionError::Pairing(PairError::Dangling)),
+                &Err::<(), _>(SessionError::Pairing(PairError::Dangling)),
                 false,
             );
         }
@@ -839,7 +926,7 @@ mod tests {
     fn a_refused_address_is_told_to_wait_and_the_oldest_charge_is_evicted_first() {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
-        let dangle = Err(SessionError::Pairing(PairError::Dangling));
+        let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
         for _ in 0..FREE_DANGLES {
             w.record(LAN, &dangle, false);
         }
@@ -868,7 +955,7 @@ mod tests {
         w.set(Some(deadline + Duration::from_secs(1)));
         assert!(!w.closes_at(deadline), "re-armed");
         for _ in 0..10 {
-            w.record(LAN, &Err(SessionError::Pairing(PairError::BadReveal)), false);
+            w.record(LAN, &Err::<(), _>(SessionError::Pairing(PairError::BadReveal)), false);
         }
         assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
@@ -951,7 +1038,7 @@ mod tests {
             "open and free"
         );
         for _ in 0..=FREE_DECLINES {
-            w.record(LAN, &Err(SessionError::Declined), true);
+            w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
         }
         let left = w.delay_left(LAN).expect("the sixth decline earns a delay");
         assert!(
@@ -977,7 +1064,7 @@ mod tests {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..=FREE_DECLINES {
-            w.record(LAN, &Err(SessionError::Declined), true);
+            w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
         }
         assert!(!w.allowed());
         w.set(Some(Instant::now() + Duration::from_secs(60)));
@@ -1006,11 +1093,15 @@ mod tests {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..10 {
-            w.record(LAN, &Err(SessionError::TimedOut), false);
-            w.record(LAN, &Err(SessionError::Net(NetError::Closed("gone".into()))), false);
+            w.record(LAN, &Err::<(), _>(SessionError::TimedOut), false);
+            w.record(
+                LAN,
+                &Err::<(), _>(SessionError::Net(NetError::Closed("gone".into()))),
+                false,
+            );
         }
         for _ in 0..FREE_DECLINES {
-            w.record(LAN, &Err(SessionError::Declined), true);
+            w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
         }
         assert!(
             w.allowed(),
@@ -1018,7 +1109,7 @@ mod tests {
         );
         w.record(
             LAN,
-            &Err(SessionError::Net(NetError::Closed("hung up after the code".into()))),
+            &Err::<(), _>(SessionError::Net(NetError::Closed("hung up after the code".into()))),
             true,
         );
         assert!(

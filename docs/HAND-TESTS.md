@@ -376,3 +376,19 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **33.3 Reduce motion (Windows).** Steps: turn off Settings → Accessibility → Visual effects → Animation effects, switch back to Overdesk, repeat 33.1. Expected: every change is instant.
 - [ ] **33.4 Reduce motion (Linux, GNOME and KDE).** Steps: turn on the desktop's reduced-motion setting (or turn animations off), restart Overdesk, repeat 33.1. Expected: every change is instant.
 - [ ] **33.5 Idle cost.** Steps: leave the packaged app on the Pair a device screen and watch Activity Monitor or Task Manager for a minute. Expected: about 0% CPU.
+
+## 34. Review round 25 (added 2026-12-01)
+
+- [ ] **34.1 Re-pair after updating.** Steps: update both computers to this build. Expected: they show as paired but don't find each other until you pair them again (the discovery key is new); after pairing, each lists the other once, not twice.
+- [ ] **34.2 Nothing announced when there's nothing to find.** Steps: on a computer with no paired devices and "Pair a device" closed, run `dns-sd -B _overdesk._udp` (or `avahi-browse -r _overdesk._udp`) from another machine. Expected: no Overdesk instance. Open "Pair a device": one instance appears with a random id, different each time the screen is reopened. Paired computers announce ids that change at midnight UTC.
+- [ ] **34.3 Sleep across midnight.** Steps: put a paired laptop to sleep before midnight UTC and wake it after. Expected: within 10 minutes the other computer finds it again.
+- [ ] **34.4 Forget stops recognition.** Steps: Forget computer B on A. Expected: B no longer shows A as nearby; pairing again works.
+- [ ] **34.5 Flaky Wi-Fi while pairing.** Steps: start pairing on a network that drops once. Expected: you can try again straight away; a device that hangs up three times is refused for 10 minutes.
+- [ ] **34.6 Unreadable peers file.** Steps: `chmod 000 peers.txt` in the settings folder (or hold it open exclusively on Windows), start Overdesk, connect a computer, then restore the permission. Expected: a notice says the saved devices couldn't be read; the file is unchanged afterwards (sides and names intact).
+- [ ] **34.7 Keyboard only.** Steps: unplug the mouse (or don't touch it) and use Tab, Shift+Tab, Enter and Space on every screen: Pair a device, Connecting, Check the code, Connected, Lost, Error, Permissions. Expected: every button and the address box can be reached in order with a visible ring, the page scrolls to keep the focused control in view, and nothing traps focus. "Open at login" and the gesture choices work by keyboard.
+- [ ] **34.8 Tray with a screen reader.** Steps: with VoiceOver (Mac) or Narrator (Windows), open the tray menu. Expected: it reads the status line ("Connected to X, cursor on X" or similar), "Pair a device…", "Connect to <name>" for each paired device nearby, and Disconnect; choosing them works.
+- [ ] **34.9 Hover and press.** Steps: in light and dark, hover and press the main button and a secondary one. Expected: a clearly visible change, and the main button's white text stays easy to read while hovered.
+- [ ] **34.10 Ribbon at rest.** Steps: while connected, switch to another app, then turn on reduce motion. Expected: the moving light on the connection line stops in both cases.
+- [ ] **34.11 X11 clipboard without a manager.** Steps: on a bare X11 window manager (i3, no clipboard manager), copy text on the other computer, then paste here. Expected: the text pastes.
+- [ ] **34.12 Wayland portal freeze while driven.** Steps: while this Linux computer is being controlled, `kill -STOP` xdg-desktop-portal for 10 s, then `kill -CONT`. Expected: input works again within about 7 s.
+- [ ] **34.13 Failed connect from the command line.** Steps: `overdeskd connect <address of a computer that isn't running Overdesk>`. Expected: "Couldn't connect." and a non-zero exit.

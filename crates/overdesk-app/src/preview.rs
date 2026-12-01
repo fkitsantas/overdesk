@@ -120,15 +120,22 @@ pub fn theme() -> ThemeMode {
     }
 }
 
-/// Waits for the first frames, screenshots the window, writes a PNG, exits.
+/// Waits for the first frames, screenshots the window, writes a PNG, exits. With
+/// `OVERDESK_PREVIEW_TABS=n`, presses Tab n times first, to show where the focus ring lands.
 pub fn shoot() -> Task<Message> {
+    let tabs: usize = std::env::var("OVERDESK_PREVIEW_TABS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
     // Give the window time to lay out and paint before capturing it.
-    Task::future(tokio::time::sleep(Duration::from_millis(900)))
-        .then(|_| iced::window::latest())
-        .then(|id| match id {
-            Some(id) => iced::window::screenshot(id).map(Message::Shot),
-            None => Task::none(),
-        })
+    Task::batch((0..tabs).map(|_| Task::done(Message::Tab(false)))).chain(
+        Task::future(tokio::time::sleep(Duration::from_millis(900)))
+            .then(|_| iced::window::latest())
+            .then(|id| match id {
+                Some(id) => iced::window::screenshot(id).map(Message::Shot),
+                None => Task::none(),
+            }),
+    )
 }
 
 /// Writes the screenshot as a PNG to `OVERDESK_SHOT` and exits.

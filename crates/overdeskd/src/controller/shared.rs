@@ -11,6 +11,7 @@ use overdesk_net::discovery::rid::Rids;
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::Me;
+use overdesk_net::store::PinMap;
 use overdesk_net::sync::Relock;
 use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::{Closer, NetError};
@@ -54,11 +55,16 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
 #[doc(hidden)]
 pub fn pins_or_warn(book: &PinBook, tell: impl FnOnce(String)) -> Arc<BTreeSet<Fingerprint>> {
     let pins = book.load();
+    warn_if_unreadable(book, tell);
+    pins
+}
+
+/// Hands `tell` what to tell the user when `book` found `pins.txt` unreadable, once.
+fn warn_if_unreadable(book: &PinBook, tell: impl FnOnce(String)) {
     if let Some(e) = book.take_warning() {
         log::warn(format_args!("pinned devices unreadable: {e}"));
         tell("Couldn't read the list of paired computers, so none can connect.".into());
     }
-    pins
 }
 
 /// Everything a session task needs from the controller.
@@ -91,6 +97,9 @@ pub(super) struct Shared<P> {
     /// survives a restart. Only a name and OS from an authenticated `Hello` are kept: what is heard on
     /// the network is never trusted.
     pub(super) peers: Mutex<BTreeMap<PeerId, Known>>,
+    /// Whether the peers file existed but could not be read at start: it is then never written, so
+    /// what is in it is not replaced by what this run learned.
+    peers_unreadable: bool,
     /// Peers whose Forget is still writing files: untrusted from the moment the command is read.
     forgetting: Mutex<BTreeSet<PeerId>>,
     /// Held while the peers file is written, so a Forget cannot slip between a learner's trust
@@ -129,12 +138,16 @@ impl<P> Shared<P> {
         dir: PathBuf,
         state: watch::Sender<AppState>,
         book: PinBook,
-        peers: BTreeMap<PeerId, Known>,
+        peers: Result<BTreeMap<PeerId, Known>, NetError>,
         me: Me,
         admit: Option<Arc<dyn Admit>>,
         platform: P,
     ) -> Self {
-        Self {
+        if let Err(e) = &peers {
+            log::warn(format_args!("could not read the saved computers: {e}"));
+        }
+        let peers_unreadable = peers.is_err();
+        let this = Self {
             dir,
             closer: Mutex::default(),
             left: Mutex::default(),
@@ -146,7 +159,8 @@ impl<P> Shared<P> {
             network: Notify::new(),
             state,
             book,
-            peers: Mutex::new(peers),
+            peers: Mutex::new(peers.unwrap_or_default()),
+            peers_unreadable,
             forgetting: Mutex::default(),
             files: Mutex::new(()),
             window: PairingWindow::default(),
@@ -160,7 +174,22 @@ impl<P> Shared<P> {
             vpn_warned: AtomicBool::new(false),
             vpn: overdesk_net::discovery::vpn_active,
             platform,
+        };
+        if peers_unreadable {
+            this.notify(
+                "Couldn't read the saved names of your paired computers, so changes to them won't be saved until Overdesk restarts."
+                    .into(),
+            );
         }
+        this
+    }
+
+    /// Saves `peers`, unless the file could not be read at start (see `peers_unreadable`).
+    fn save_peers(&self, peers: &BTreeMap<PeerId, Known>) -> Result<(), NetError> {
+        if self.peers_unreadable {
+            return Ok(());
+        }
+        write_peers(&self.dir, peers)
     }
 
     /// Opens pairing until `until`, or closes it with `None`, and tells the UI.
@@ -176,17 +205,23 @@ impl<P> Shared<P> {
     /// The pinned peers (see [`pins_or_warn`]), except those being forgotten, whose pin may still be
     /// on its way out of the file.
     pub(super) fn pins(&self) -> Arc<BTreeSet<Fingerprint>> {
-        let pins = pins_or_warn(&self.book, |text| self.notify(text));
+        self.pins_and_keys().0
+    }
+
+    /// [`pins`](Self::pins) and the same pins with their pairing keys, from one read of the file.
+    fn pins_and_keys(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
+        let (pins, keyed) = self.book.read();
+        warn_if_unreadable(&self.book, |text| self.notify(text));
         let forgetting = self.forgetting.relock();
         if forgetting.is_empty() {
-            return pins;
+            return (pins, keyed);
         }
-        Arc::new(
-            pins.iter()
-                .filter(|fp| !forgetting.contains(&peer_id(fp)))
-                .copied()
-                .collect(),
-        )
+        let keyed: PinMap = keyed
+            .iter()
+            .filter(|(fp, _)| !forgetting.contains(&peer_id(fp)))
+            .map(|(fp, key)| (*fp, *key))
+            .collect();
+        (Arc::new(keyed.keys().copied().collect()), Arc::new(keyed))
     }
 
     /// Drops the dial backoff of `id`, or of every peer with `None`: what failed before says
@@ -227,27 +262,47 @@ impl<P> Shared<P> {
         }
         peers.insert(id, known);
         // A value that could not be saved is still known for this run.
-        let saved = write_peers(&self.dir, &peers);
+        let saved = self.save_peers(&peers);
         *self.peers.relock() = peers;
         self.saved(saved);
         self.refresh_nearby();
     }
 
-    /// What a change heard on the network says about a real device (see [`recognise`]); `None` when
-    /// it is to be ignored.
-    pub(super) fn recognise(&self, change: Change) -> Option<Change> {
-        recognise(&mut self.rids.relock(), &self.pins(), change)
+    /// Reacts to one change heard on the network, reading the pins once: a change of this
+    /// computer's own addresses wakes the redial, anything else is mapped to the real device behind it
+    /// (see [`recognise`]) and folded in by [`hear_with`](Self::hear_with), unless it is to be ignored.
+    pub(super) fn on_change(&self, change: Change) {
+        let (pins, keyed) = self.pins_and_keys();
+        let Some(change) = recognise(&mut self.rids.relock(), &keyed, change) else {
+            return;
+        };
+        if change == Change::NetworkChanged {
+            log::info(format_args!("network changed; VPN active: {}", (self.vpn)()));
+            self.network.notify_one();
+            return;
+        }
+        if let Change::Lost(id) = &change {
+            // Gone from the network: a later reappearance is a fresh start. Anyone on the LAN
+            // can forge the goodbye, which at worst reconnects a paired device that left.
+            self.left.relock().remove(id);
+        }
+        self.hear_with(&pins, change);
+    }
+
+    /// [`hear_with`](Self::hear_with) for the pins as they are now, for tests that feed it a device directly.
+    #[cfg(test)]
+    pub(super) fn hear(&self, change: Change) {
+        self.hear_with(&self.pins(), change);
     }
 
     /// Folds in one change heard on the network and republishes the lists. A paired device that
     /// announces a new address loses its backoff (at most once a minute), so the new address is
     /// tried at once.
-    pub(super) fn hear(&self, change: Change) {
+    fn hear_with(&self, pins: &BTreeSet<Fingerprint>, change: Change) {
         let (Change::Found(Nearby { id, .. }) | Change::Lost(id)) = &change else {
             return;
         };
         let id = *id;
-        let pins = self.pins();
         let (moved, changed) = {
             let mut found = self.found.relock();
             let before = found.get(&id).cloned();
@@ -257,7 +312,7 @@ impl<P> Shared<P> {
             };
             // Back after being gone (or never seen) counts as a move: whatever failed before is old news.
             let back = before.is_none() && matches!(change, Change::Found(_));
-            let moved = apply_capped(&mut found, change, &pins, connected);
+            let moved = apply_capped(&mut found, change, pins, connected);
             (moved.or(back.then_some(id)), found.get(&id) != before.as_ref())
         };
         // Only a paired device earns a forgiven entry; a stranger's changing address must not.
@@ -273,7 +328,7 @@ impl<P> Shared<P> {
         }
         // A re-announcement of what is already known changes nothing, so the lists are not rebuilt.
         if changed {
-            self.refresh_with(&pins);
+            self.refresh_with(pins);
         }
     }
 
@@ -389,7 +444,7 @@ impl<P: Send + Sync + 'static> Shared<P> {
         let mut peers = self.peers.relock().clone();
         if peers.remove(&peer).is_some() {
             // Forgotten in memory even if the file could not be written.
-            let saved = write_peers(&self.dir, &peers);
+            let saved = self.save_peers(&peers);
             *self.peers.relock() = peers;
             self.saved(saved);
         }
@@ -400,8 +455,50 @@ impl<P: Send + Sync + 'static> Shared<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_notice, backoff};
-    use std::time::Duration;
+    use super::*;
+
+    #[test]
+    fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
+        let dir = std::env::temp_dir().join(format!("overdesk-shared-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(overdesk_net::store::Store::open(&dir).unwrap());
+        let (fp, id) = ([4u8; 32], PeerId([4; 16]));
+        store.pin(fp).unwrap();
+        let junk = vec![b'x'; 70 * 1024]; // over the cap: unreadable, though it is there
+        std::fs::write(dir.join(super::super::persist::PEERS_FILE), &junk).unwrap();
+        let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
+        let me = Me {
+            name: "me".into(),
+            os: Os::Linux,
+            width: 1,
+            height: 1,
+            features: 0,
+        };
+        let loaded = super::super::persist::load_peers(&dir);
+        let shared = Shared::new(
+            dir.clone(),
+            state,
+            PinBook::new(dir.clone(), store),
+            loaded,
+            me,
+            None,
+            (),
+        );
+        assert!(
+            rx.borrow()
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Couldn't read the saved names"))
+        );
+        shared.learn_peer(&fp, id, ("Desk", Os::Linux), None);
+        assert_eq!(shared.peers.relock()[&id].name, "Desk", "still known for this run");
+        assert_eq!(
+            std::fs::read(dir.join(super::super::persist::PEERS_FILE)).unwrap(),
+            junk,
+            "but the file was left as it was"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_failing_peer_is_left_alone_longer_each_time_up_to_a_minute() {

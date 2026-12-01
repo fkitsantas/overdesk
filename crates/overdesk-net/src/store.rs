@@ -12,16 +12,22 @@ mod keystore;
 #[doc(hidden)]
 pub use keystore::keychain_helper_main;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::pairing::Fingerprint;
+use crate::pairing::{Fingerprint, PairKey, peer_id};
 use crate::sync::Relock;
 use crate::transport::{Identity, NetError, io};
+use overdesk_proto::PeerId;
 use overdesk_proto::hex::{hex, unhex};
 
+/// The pinned peers and the key each was paired with; `None` for a pin without one, which discovery
+/// does not recognise (the user pairs again).
+pub type PinMap = BTreeMap<Fingerprint, Option<PairKey>>;
+
 /// A directory holding this device's certificate (`cert.der`), its private key (see the
-/// module docs for where) and its pinned peers (`pins.txt`, one hex fingerprint per line).
+/// module docs for where) and its pinned peers (`pins.txt`, one line per peer: the hex fingerprint,
+/// then the hex pairing key).
 ///
 /// Anyone who can read the directory can impersonate this device, and anyone who can
 /// write it can add a trusted peer, so it is kept owner-only.
@@ -470,6 +476,15 @@ impl Store {
     /// skipped (an unreadable pin is simply not trusted), so one bad line never blocks
     /// [`Store::pin`] and [`Store::unpin`].
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
+        Ok(self.pin_map()?.into_keys().collect())
+    }
+
+    /// [`Store::pins`] with the pairing key of each, for the ids discovery announces and recognises.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::pins`].
+    pub fn pin_map(&self) -> Result<PinMap, NetError> {
         // An error, never an empty set, when they are not loaded, so a rewrite cannot drop the ones there.
         if let Some(warning) = self.pins_refusal() {
             return Err(io(warning.to_string()));
@@ -501,9 +516,9 @@ impl Store {
     }
 
     /// Reads `pins.txt` whatever its permissions.
-    fn read_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
+    fn read_pins(&self) -> Result<PinMap, NetError> {
         let Some(bytes) = read_capped(&self.dir.join("pins.txt"), MAX_PINS_BYTES)? else {
-            return Ok(BTreeSet::new());
+            return Ok(PinMap::new());
         };
         // Lossy: a stray non-UTF-8 byte spoils only its own line, which is skipped below.
         let text = String::from_utf8_lossy(&bytes);
@@ -511,11 +526,13 @@ impl Store {
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| {
-                let pin = unhex(l.trim());
+                let mut fields = l.split_whitespace();
+                let pin = fields.next().and_then(unhex);
                 if pin.is_none() {
                     overdesk_proto::log::warn(format!("ignoring a malformed line in pins.txt ({} bytes)", l.len()));
                 }
-                pin
+                // A missing or malformed key leaves a pin discovery does not recognise.
+                Some((pin?, fields.next().and_then(unhex).map(PairKey::from_bytes)))
             })
             .collect())
     }
@@ -533,40 +550,62 @@ impl Store {
         Ok(f)
     }
 
-    /// Rewrites `pins.txt` atomically with `pins`, one hex fingerprint per line.
-    fn write_pins(&self, pins: &BTreeSet<Fingerprint>) -> Result<(), NetError> {
-        let text: String = pins.iter().map(|p| hex(p) + "\n").collect();
+    /// Rewrites `pins.txt` atomically with `pins`, one line per peer.
+    fn write_pins(&self, pins: &PinMap) -> Result<(), NetError> {
+        let text: String = pins
+            .iter()
+            .map(|(fp, key)| key.map_or_else(|| hex(fp) + "\n", |k| format!("{} {}\n", hex(fp), hex(k.as_bytes()))))
+            .collect();
         write_private(&self.dir.join("pins.txt"), text.as_bytes())
     }
 
-    /// Adds `fp` to the pinned peers and rewrites the file atomically. Pinning an
-    /// existing fingerprint is a no-op.
+    /// Adds `fp` to the pinned peers, without a pairing key (a pin already there keeps its own), and
+    /// rewrites the file atomically.
     ///
     /// # Errors
     ///
     /// Returns [`NetError::Io`] if the current pins cannot be read or the file cannot
     /// be written.
     pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
+        self.put(fp, None)
+    }
+
+    /// Pins `fp` with the `key` its pairing produced, replacing any older key, and rewrites the file
+    /// atomically.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::pin`].
+    pub fn pin_keyed(&self, fp: Fingerprint, key: PairKey) -> Result<(), NetError> {
+        self.put(fp, Some(key))
+    }
+
+    /// The shared body of [`Store::pin`] and [`Store::pin_keyed`].
+    fn put(&self, fp: Fingerprint, key: Option<PairKey>) -> Result<(), NetError> {
         let _dir = self.lock_dir()?;
-        let mut pins = self.pins()?;
-        pins.insert(fp);
+        let mut pins = self.pin_map()?;
+        let key = key.or_else(|| pins.get(&fp).copied().flatten());
+        pins.insert(fp, key);
         self.write_pins(&pins)
     }
 
-    /// Removes `fp` from the pinned peers and rewrites the file atomically. Unpinning a
-    /// fingerprint that is not pinned is a no-op.
+    /// Removes the pin of `peer`, with its key (a pin id is the first 16 bytes of the fingerprint, so at
+    /// most one matches), and rewrites the file atomically, all under the store lock. Returns whether
+    /// a pin was removed; there being none is not an error.
     ///
     /// # Errors
     ///
     /// Returns [`NetError::Io`] if the current pins cannot be read or the file cannot
     /// be written.
-    pub fn unpin(&self, fp: Fingerprint) -> Result<(), NetError> {
+    pub fn unpin(&self, peer: PeerId) -> Result<bool, NetError> {
         let _dir = self.lock_dir()?;
-        let mut pins = self.pins()?;
-        if !pins.remove(&fp) {
-            return Ok(());
-        }
-        self.write_pins(&pins)
+        let mut pins = self.pin_map()?;
+        let Some(fp) = pins.keys().find(|fp| peer_id(fp) == peer).copied() else {
+            return Ok(false);
+        };
+        pins.remove(&fp);
+        self.write_pins(&pins)?;
+        Ok(true)
     }
 }
 
@@ -635,10 +674,10 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         store.pin([1; 32]).unwrap();
         store.pin([2; 32]).unwrap();
-        store.unpin([3; 32]).unwrap(); // not pinned: fine
-        store.unpin([1; 32]).unwrap();
+        assert!(!store.unpin(PeerId([3; 16])).unwrap(), "not pinned: fine");
+        assert!(store.unpin(PeerId([1; 16])).unwrap());
         assert_eq!(store.pins().unwrap(), BTreeSet::from([[2; 32]]));
-        store.unpin([2; 32]).unwrap();
+        assert!(store.unpin(PeerId([2; 16])).unwrap());
         assert!(store.pins().unwrap().is_empty());
         cleanup(dir);
     }
@@ -878,7 +917,7 @@ mod tests {
             .pins()
             .expect_err("an error, so the caller reports it and never caches an empty set");
         assert!(e.to_string().contains("chmod -R go-w '"), "{e}");
-        assert!(s.pin([9; 32]).is_err() && s.unpin([7; 32]).is_err());
+        assert!(s.pin([9; 32]).is_err() && s.unpin(PeerId([7; 16])).is_err());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
         std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -997,6 +1036,31 @@ mod tests {
         assert_eq!(
             Store::open(&dir).unwrap().pins().unwrap(),
             BTreeSet::from([[7; 32], [9; 32]])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pairing_key_lives_beside_its_pin_and_goes_with_it() {
+        let dir = temp_dir("pinkeys");
+        let s = Store::open(&dir).unwrap();
+        let (k1, k2) = (PairKey::from_bytes([0xaa; 32]), PairKey::from_bytes([0xbb; 32]));
+        s.pin_keyed([1; 32], k1).unwrap();
+        s.pin([1; 32]).unwrap(); // a plain pin never drops the key already there
+        s.pin([2; 32]).unwrap(); // no key: a pin discovery does not recognise
+        s.pin_keyed([3; 32], k1).unwrap();
+        s.pin_keyed([3; 32], k2).unwrap(); // pairing again replaces it
+        let reopened = Store::open(&dir).unwrap().pin_map().unwrap();
+        assert_eq!(
+            reopened,
+            PinMap::from([([1; 32], Some(k1)), ([2; 32], None), ([3; 32], Some(k2))])
+        );
+        assert_eq!(s.pins().unwrap().len(), 3);
+        assert!(s.unpin(PeerId([1; 16])).unwrap());
+        assert!(
+            !std::fs::read_to_string(dir.join("pins.txt"))
+                .unwrap()
+                .contains(&hex(&[0xaa; 32]))
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

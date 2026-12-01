@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use overdesk_net::discovery::rid::{Rids, today};
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
+use overdesk_net::store::PinMap;
 use overdesk_proto::log::{self, short_id};
 use overdesk_proto::{Os, PeerId};
 use tokio::time::Instant;
@@ -31,7 +32,7 @@ pub fn auto_target(
 
 /// [`auto_target`], and with `either` also the devices with a lower id: where inbound traffic
 /// to the lower one is blocked, the higher one is the only side that can reconnect.
-pub(super) fn pick(
+pub fn pick(
     me: PeerId,
     nearby: &[NearbyDevice],
     retry_after: &BTreeMap<PeerId, Instant>,
@@ -51,7 +52,7 @@ pub(super) fn pick(
 /// listed under its permanent id (its announced id rotates daily), one from a stranger under the
 /// id it announced, and only if it carries a name, which it does only while its pairing window is
 /// open. `None` for a stranger without a name, and for the goodbye of a paired device's older id.
-pub(super) fn recognise(rids: &mut Rids, pins: &BTreeSet<Fingerprint>, change: Change) -> Option<Change> {
+pub(super) fn recognise(rids: &mut Rids, pins: &PinMap, change: Change) -> Option<Change> {
     let day = today();
     match change {
         Change::Found(n) => {
@@ -122,12 +123,18 @@ pub(super) fn apply_capped(
             .get(&n.id)
             .map_or_else(|| found.values().map(|o| o.seen + 1).max().unwrap_or(0), |old| old.seen);
     }
-    if let Change::Found(n) = &change
-        && !found.contains_key(&n.id)
-    {
+    if let Change::Found(n) = &change {
         let paired: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
+        // One device, one entry: a paired device that is also pairable announces twice, from one
+        // address, and the pairing instance is the lesser. Whichever is heard second decides.
+        if paired.contains(&n.id) {
+            found.retain(|id, o| paired.contains(id) || o.address != n.address);
+        } else if found.values().any(|o| paired.contains(&o.id) && o.address == n.address) {
+            return None;
+        }
         let unpaired = found.keys().filter(|id| !paired.contains(id)).count();
-        if unpaired >= MAX_UNPAIRED_NEARBY
+        if !found.contains_key(&n.id)
+            && unpaired >= MAX_UNPAIRED_NEARBY
             && !paired.contains(&n.id)
             && let Some(evict) = found
                 .values()
@@ -142,8 +149,8 @@ pub(super) fn apply_capped(
 }
 
 /// The list the UI shows: sorted by name, each device marked paired when a pinned
-/// fingerprint starts with its id (a [`PeerId`] is a fingerprint's first 16 bytes). A paired
-/// device that announced no name is called `saved`, else by its kind.
+/// fingerprint starts with its id (a [`PeerId`] is a fingerprint's first 16 bytes). A device is
+/// called `saved` if it has a saved name, else what it announced, else by its kind.
 pub fn nearby_list<'a>(
     found: &BTreeMap<PeerId, Nearby>,
     pins: &BTreeSet<Fingerprint>,
@@ -153,11 +160,14 @@ pub fn nearby_list<'a>(
     let mut list: Vec<_> = found
         .values()
         .map(|n| NearbyDevice {
-            name: if n.name.is_empty() {
-                saved(&n.id).map_or_else(|| kind_name(Some(n.os)), str::to_owned)
-            } else {
-                n.name.clone()
-            },
+            // What a paired device told us over the authenticated link beats what it announced.
+            name: saved(&n.id).map(str::to_owned).unwrap_or_else(|| {
+                if n.name.is_empty() {
+                    kind_name(Some(n.os))
+                } else {
+                    n.name.clone()
+                }
+            }),
             os: n.os,
             address: n.address,
             id: n.id,
@@ -216,6 +226,7 @@ const fn os_label(os: Os) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overdesk_net::pairing::PairKey;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::time::Duration;
 
@@ -226,7 +237,6 @@ mod tests {
             name: name.into(),
             os: Os::Windows,
             address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 24801),
-            pro: false,
             seen: 0,
         }
     }
@@ -394,11 +404,11 @@ mod tests {
 
     #[test]
     fn a_heard_announcement_is_mapped_to_the_paired_device_or_ignored() {
-        let (fp, mut rids) = ([7u8; 32], Rids::default());
-        let pins = BTreeSet::from([fp]);
+        let (fp, key, mut rids) = ([7u8; 32], PairKey::from_bytes([3; 32]), Rids::default());
+        let pins = PinMap::from([(fp, Some(key))]);
         let real = peer_id(&fp);
         let heard = |id: PeerId, name: &str| Change::Found(Nearby { id, ..seen(1, name) });
-        let rotating = overdesk_net::discovery::rid::rid(&fp, today());
+        let rotating = overdesk_net::discovery::rid::rid(&key, &fp, today());
         // A paired device is listed under its permanent id, named or not.
         for name in ["", "Desk"] {
             let Some(Change::Found(n)) = recognise(&mut rids, &pins, heard(rotating, name)) else {
@@ -412,6 +422,9 @@ mod tests {
         assert!(
             matches!(recognise(&mut rids, &pins, heard(stranger, "Cafe")), Some(Change::Found(n)) if n.id == stranger)
         );
+        // Nobody announces a paired device's permanent id: it is someone posing as it.
+        assert_eq!(recognise(&mut rids, &pins, heard(real, "Desk")), None);
+        assert_eq!(recognise(&mut rids, &pins, Change::Lost(real)), None);
         assert_eq!(
             recognise(&mut rids, &pins, Change::Lost(rotating)),
             Some(Change::Lost(real))
@@ -420,6 +433,34 @@ mod tests {
             recognise(&mut rids, &pins, Change::NetworkChanged),
             Some(Change::NetworkChanged)
         );
+    }
+
+    #[test]
+    fn a_paired_device_is_listed_once_and_by_the_name_it_proved() {
+        let mut fp = [0u8; 32];
+        fp[..16].fill(1);
+        let pins = BTreeSet::from([fp]);
+        let (mut found, paired_id) = (BTreeMap::new(), PeerId([1; 16]));
+        // Heard pairable first, as a stranger, from the address it will announce as paired.
+        let mut pairing = seen(5, "Desk");
+        pairing.address = seen(1, "").address;
+        apply_capped(&mut found, Change::Found(pairing.clone()), &pins, None);
+        assert_eq!(found.len(), 1);
+        apply_capped(&mut found, Change::Found(seen(1, "Evil")), &pins, None);
+        assert_eq!(
+            found.keys().copied().collect::<Vec<_>>(),
+            [paired_id],
+            "the pairing entry is gone"
+        );
+        // Its pairing instance announced again while the window is still open: not a second entry.
+        assert_eq!(apply_capped(&mut found, Change::Found(pairing), &pins, None), None);
+        assert_eq!(found.len(), 1);
+        // Another stranger elsewhere is untouched, and the saved name beats the announced one.
+        apply_capped(&mut found, Change::Found(seen(6, "Cafe")), &pins, None);
+        assert_eq!(found.len(), 2);
+        let list = nearby_list(&found, &pins, |id| (*id == paired_id).then_some("Studio Mac"));
+        let names: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.paired)).collect();
+        assert_eq!(names, [("Cafe", false), ("Studio Mac", true)]);
     }
 
     #[test]

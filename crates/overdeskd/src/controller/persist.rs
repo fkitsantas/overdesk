@@ -31,18 +31,6 @@ pub struct Known {
 /// Largest store file read: a desk has a handful of computers, so more is not ours.
 const MAX_BYTES: u64 = 64 * 1024;
 
-/// The text of `path`, empty if it is missing; any other error (too large included) is logged and
-/// read as empty.
-fn read_or_empty(path: &Path) -> String {
-    match read_capped(path, MAX_BYTES) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned(),
-        Err(e) => {
-            log::warn(format_args!("could not read a store file: {e}"));
-            String::new()
-        }
-    }
-}
-
 /// Reads [`PEERS_FILE`] text; malformed lines are skipped and names are made safe to show.
 fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
     text.lines()
@@ -70,9 +58,25 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
         .collect()
 }
 
-/// What is remembered, empty if nothing is or the file is unreadable.
-pub fn load_peers(dir: &Path) -> BTreeMap<PeerId, Known> {
-    parse_peers(&read_or_empty(&dir.join(PEERS_FILE)))
+/// What is remembered: empty if there is no file yet.
+///
+/// # Errors
+///
+/// [`NetError::Io`] if the file exists but cannot be read (a virus scanner holding it, no
+/// permission, too large). Never read that as empty and save: the next write would erase what is
+/// there.
+pub fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError> {
+    let bytes = read_capped(&dir.join(PEERS_FILE), MAX_BYTES)?.unwrap_or_default();
+    Ok(parse_peers(&String::from_utf8_lossy(&bytes)))
+}
+
+/// [`load_peers`] for a reader that only shows what is saved: empty, with a line in the log, if the
+/// file is unreadable.
+fn load_or_empty(dir: &Path) -> BTreeMap<PeerId, Known> {
+    load_peers(dir).unwrap_or_else(|e| {
+        log::warn(format_args!("could not read the saved computers: {e}"));
+        BTreeMap::new()
+    })
 }
 
 /// Saves `peers` in one atomic write.
@@ -86,13 +90,13 @@ pub fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result<(), Ne
 
 /// The saved side of `peer`'s screen, `Right` if none was saved or the file is unreadable.
 pub(super) fn load_side(dir: &Path, peer: &PeerId) -> Side {
-    load_peers(dir).get(peer).and_then(|k| k.side).unwrap_or(Side::Right)
+    load_or_empty(dir).get(peer).and_then(|k| k.side).unwrap_or(Side::Right)
 }
 
 /// The saved names, empty if nothing is saved or the file is unreadable. For Overdesk Pro.
 #[doc(hidden)]
 pub fn load_names(dir: &Path) -> BTreeMap<PeerId, String> {
-    load_peers(dir)
+    load_or_empty(dir)
         .into_iter()
         .filter(|(_, k)| !k.name.is_empty())
         .map(|(id, k)| (id, k.name))
@@ -102,7 +106,7 @@ pub fn load_names(dir: &Path) -> BTreeMap<PeerId, String> {
 /// The saved OSes, empty if nothing is saved or the file is unreadable. For Overdesk Pro.
 #[doc(hidden)]
 pub fn load_oses(dir: &Path) -> BTreeMap<PeerId, Os> {
-    load_peers(dir)
+    load_or_empty(dir)
         .into_iter()
         .filter_map(|(id, k)| Some((id, k.os?)))
         .collect()
@@ -113,14 +117,15 @@ pub fn load_oses(dir: &Path) -> BTreeMap<PeerId, Os> {
 ///
 /// # Errors
 ///
-/// [`NetError::Io`] if it cannot be written.
+/// [`NetError::Io`] if it cannot be written, or if the saved sides cannot be read (nothing is
+/// written then, so they are not lost).
 #[doc(hidden)]
 pub fn write_names_oses(
     dir: &Path,
     names: &BTreeMap<PeerId, String>,
     oses: &BTreeMap<PeerId, Os>,
 ) -> Result<(), NetError> {
-    let old = load_peers(dir);
+    let old = load_peers(dir)?;
     let peers = names
         .keys()
         .chain(oses.keys())
@@ -194,7 +199,7 @@ mod tests {
             },
         )]);
         write_peers(&dir, &peers).unwrap();
-        assert_eq!(load_peers(&dir), peers);
+        assert_eq!(load_peers(&dir).unwrap(), peers);
         assert_eq!(
             load_side(&dir, &PeerId([2; 16])),
             Side::Right,
@@ -222,7 +227,7 @@ mod tests {
             &BTreeMap::from([(a, Os::MacOs)]),
         )
         .unwrap();
-        let peers = load_peers(&dir);
+        let peers = load_peers(&dir).unwrap();
         assert_eq!(peers.len(), 1, "a computer in neither map is gone");
         assert_eq!(
             peers[&a],
@@ -232,6 +237,22 @@ mod tests {
                 side: Some(Side::Left)
             }
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_file_is_empty_but_an_unreadable_one_is_an_error_and_is_never_written_over() {
+        let dir = scratch("peers-unreadable");
+        assert_eq!(load_peers(&dir).unwrap(), BTreeMap::new(), "nothing saved yet");
+        // A directory where the file should be: reading it fails, as a locked or too-large file does.
+        std::fs::create_dir(dir.join(PEERS_FILE)).unwrap();
+        assert!(load_peers(&dir).is_err());
+        assert!(load_names(&dir).is_empty(), "a viewer shows nothing");
+        let named = BTreeMap::from([(PeerId([1; 16]), "Desk".to_owned())]);
+        assert!(write_names_oses(&dir, &named, &BTreeMap::new()).is_err());
+        std::fs::remove_dir(dir.join(PEERS_FILE)).unwrap();
+        std::fs::write(dir.join(PEERS_FILE), vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
+        assert!(load_peers(&dir).is_err(), "too large is an error, not a truncation");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -260,7 +281,7 @@ mod tests {
                 },
             )]);
             assert!(matches!(write_peers(&dir, &new), Err(NetError::Io(_))));
-            assert_eq!(load_peers(&dir), old);
+            assert_eq!(load_peers(&dir).unwrap(), old);
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

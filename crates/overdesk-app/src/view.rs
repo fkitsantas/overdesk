@@ -2,25 +2,23 @@
 //! What the app draws: the screens, their rows and buttons, and the banners above them.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::host::HostMsg;
 use iced::theme::Mode as ThemeMode;
-use iced::widget::{
-    Space, canvas, column, container, image, pick_list, row, scrollable, stack, text, text_input, toggler,
-};
+use iced::widget::{Space, canvas, column, container, image, row, scrollable, stack, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::{AppState, Command, PeerView, Phase};
+use overdeskd::gestures::GestureAction;
 use overdeskd::gestures::{self, Trigger};
-use overdeskd::gestures::{Desktop, GestureAction};
 use overdeskd::{Mode, Side};
 
 use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, muted, named, os_word, row_fx, small, subtitle, title, wide,
+    Fade, Motion, banner, big, bold, button, cancel, muted, named, os_word, row_fx, small, subtitle, tiny, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -116,6 +114,8 @@ impl App {
         // the window, so its bar sits in the right margin, clear of the content, and stays visible
         // (an affordance for everyone, not hidden for looks).
         let body = scrollable(container(container(body).max_width(560)).center_x(Fill))
+            .id(crate::focus::PAGE)
+            .on_scroll(|v| Message::Scrolled(v.absolute_offset().y))
             .width(Fill)
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new().width(6).scroller_width(6),
@@ -129,6 +129,7 @@ impl App {
             since,
             out: false,
             slide: 6.0,
+            scroll: 0.0,
         });
         let page = container(page)
             .padding(iced::Padding {
@@ -171,7 +172,8 @@ impl App {
             .spacing(8)
             .align_x(Alignment::Center)
             .into(),
-            Phase::Pairing { peer, code } => self.pairing_view(&who(state, peer), *code),
+            // By address only: a stranger can announce a paired device's address, so no name is matched to it.
+            Phase::Pairing { peer, code } => self.pairing_view(&format!("the other computer ({peer})"), *code),
             Phase::Connected { peer, mode } => self.connected_view(state, peer, *mode),
             Phase::Lost { peer } => column![
                 title(format!("Lost connection to {peer}")),
@@ -336,25 +338,40 @@ impl App {
                 .into();
         }
         let desktop = gestures::desktop();
-        // Built once for the run (the desktop never changes), shared by every row's list on every frame.
-        static CHOICES: std::sync::OnceLock<Arc<[Choice]>> = std::sync::OnceLock::new();
-        let choices = CHOICES.get_or_init(|| desktop.actions().into_iter().map(|a| Choice(a, desktop)).collect());
-        let rows = Trigger::ALL.into_iter().map(|t| {
-            row![
-                text(t.label()).size(13).style(muted).width(170),
-                pick_list(
-                    Arc::clone(choices),
-                    Some(Choice(self.gestures.map.get(t, desktop), desktop)),
-                    move |c: Choice| Message::Gesture(t, c.0)
-                )
-                .text_size(13)
-                .width(Fill),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
-        });
-        column![title].extend(rows).spacing(4).into()
+        // Built once for the run (the desktop never changes), shared by every frame.
+        static CHOICES: OnceLock<Vec<GestureAction>> = OnceLock::new();
+        let choices = CHOICES.get_or_init(|| desktop.actions());
+        let mut section = column![title, text("Press a choice to change it.").size(13).style(muted)].spacing(4);
+        for t in Trigger::ALL {
+            let open = self.picking == Some(t);
+            section = section.push(
+                row![
+                    text(t.label()).size(13).style(muted).width(170),
+                    tiny(self.gestures.map.get(t, desktop).label(desktop))
+                        .style(style::segment(open))
+                        .on_press(Message::PickGesture((!open).then_some(t))),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+            if open {
+                // Every choice is a button, so the list works from the keyboard as well as the mouse.
+                let current = self.gestures.map.get(t, desktop);
+                let options = choices.iter().map(|&a| {
+                    let label = a.label(desktop);
+                    tiny(if a == current {
+                        format!("\u{2713} {label}")
+                    } else {
+                        label.to_owned()
+                    })
+                    .style(style::segment(a == current))
+                    .on_press(Message::Gesture(t, a))
+                    .into()
+                });
+                section = section.push(row(options).spacing(6).wrap());
+            }
+        }
+        section.into()
     }
 
     /// "Pair a device": which side the other computer is on, the computers found on the
@@ -413,11 +430,13 @@ impl App {
         }
         // Quiet and last: a setting, not part of pairing.
         let mut settings = row![
-            toggler(self.login)
-                .label("Open at login")
-                .text_size(13)
-                .size(16)
-                .on_toggle(|_| Message::Host(HostMsg::ToggleLogin))
+            small(if self.login {
+                "Open at login: On"
+            } else {
+                "Open at login: Off"
+            })
+            .style(style::segment(self.login))
+            .on_press(Message::Host(HostMsg::ToggleLogin))
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -459,6 +478,7 @@ impl App {
             since: l.since,
             out: l.leaving,
             slide: 0.0,
+            scroll: self.scroll,
         };
         let confirming = self.confirm_forget == Some(d.id) && !l.leaving;
         let go = button(text(if d.paired { "Connect" } else { "Pair" }))
@@ -538,6 +558,7 @@ impl App {
             if let Some(line) = address_line(state.address, self.form.lan_ip) {
                 fallback = fallback.push(text(line).size(13).style(muted));
             }
+            fallback = fallback.push(text("Address of the other computer").size(13).style(muted));
             fallback = fallback.push(
                 row![
                     text_input("192.168.1.50", &self.form.address)
@@ -584,6 +605,7 @@ impl App {
                     container(
                         row![
                             named(d.os, text(d.name.as_str()).font(bold())),
+                            text(d.os.map_or("", os_word)).style(muted),
                             Space::new().width(Fill),
                             action
                         ]
@@ -798,16 +820,6 @@ fn who(state: &AppState, ip: &str) -> String {
         .iter()
         .find(|d| d.paired && d.address.ip().to_string() == ip)
         .map_or_else(|| format!("the other computer ({ip})"), |d| d.name.clone())
-}
-
-/// An action as the gesture picker lists it: its name depends on the desktop it runs on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Choice(GestureAction, Desktop);
-
-impl std::fmt::Display for Choice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.label(self.1))
-    }
 }
 
 #[cfg(test)]

@@ -276,7 +276,9 @@ impl Capture {
                     quitting: false,
                 };
                 let result = capture(&tx, cmd_rx, ready).await;
-                guard.quitting = result.is_ok(); // `Ok` is only the adapter dropped or the engine gone
+                // `Ok` is only the adapter dropped or the engine gone; a capture that never armed
+                // (`ready` untaken) had nothing to lose, so it must not end a drive.
+                guard.quitting = result.is_ok() || ready.is_some();
                 result
             })
         })?;
@@ -777,7 +779,7 @@ async fn inject(mut rx: MsgRx<Msg>, ready: &mut Ready, dir: &Path, warnings: &Wa
     let rd = RemoteDesktop::new().await.map_err(|e| e.to_string())?;
     let session = rd.create_session(Default::default()).await.map_err(|e| e.to_string())?;
     let result = inject_session(&mut rx, ready, dir, warnings, &rd, &session).await;
-    let _ = session.close().await;
+    let _ = within(session.close()).await;
     result
 }
 
@@ -812,7 +814,8 @@ async fn inject_session(
                 break;
             }
         }
-        notify(rd, session, msg).await.map_err(|e| e.to_string())?;
+        // A hung portal call ends the task (and `is_alive`), so the caller builds a new injector.
+        within(notify(rd, session, msg)).await?.map_err(|e| e.to_string())?;
     }
 }
 

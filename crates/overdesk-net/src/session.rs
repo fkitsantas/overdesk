@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, peer_id};
+use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, PairKey, peer_id};
 use crate::text::sanitize_name;
 use crate::transport::{CloseReason, Link, NetError, Role};
 
@@ -96,8 +96,17 @@ fn fresh_nonce() -> Result<Nonce, SessionError> {
     Ok(n)
 }
 
+/// What a confirmed pairing leaves to keep: the peer to pin and the secret only the two devices share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paired {
+    /// The peer's certificate fingerprint, to pin.
+    pub fingerprint: Fingerprint,
+    /// The pairing's key, to keep beside the pin (see [`PairKey`]).
+    pub key: PairKey,
+}
+
 /// Runs the 6-digit pairing. `confirm` shows the code and returns the user's answer.
-/// Returns the peer fingerprint to pin, only if both users confirmed. Protocol
+/// Returns the peer to pin (see [`Paired`]), only if both users confirmed. Protocol
 /// failures close the link. A clean decline leaves it open, because closing at once could
 /// discard our `Reject` before the peer reads it; the caller drops the link.
 ///
@@ -112,7 +121,7 @@ fn fresh_nonce() -> Result<Nonce, SessionError> {
 /// `SessionError::TimedOut` after `PAIRING_TIMEOUT` overall or `EXCHANGE_TIMEOUT` for the
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
-pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Fingerprint, SessionError> {
+pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Paired, SessionError> {
     pair_with_limits(link, confirm, EXCHANGE_TIMEOUT, PAIRING_TIMEOUT).await
 }
 
@@ -128,7 +137,7 @@ pub async fn pair_with_limits(
     confirm: impl AsyncFnOnce(u32) -> bool,
     exchange: std::time::Duration,
     limit: std::time::Duration,
-) -> Result<Fingerprint, SessionError> {
+) -> Result<Paired, SessionError> {
     let result = tokio::time::timeout(limit, pair_inner(link, confirm, exchange))
         .await
         .unwrap_or(Err(SessionError::TimedOut));
@@ -150,11 +159,11 @@ async fn pair_inner(
     link: &mut Link,
     confirm: impl AsyncFnOnce(u32) -> bool,
     exchange: std::time::Duration,
-) -> Result<Fingerprint, SessionError> {
+) -> Result<Paired, SessionError> {
     let peer_fp = link.peer_fingerprint();
     let nonce = fresh_nonce()?;
     let sent_nonce = AtomicBool::new(false);
-    let code = match tokio::time::timeout(exchange, exchange_code(link, nonce, &sent_nonce))
+    let (code, key) = match tokio::time::timeout(exchange, exchange_code(link, nonce, &sent_nonce))
         .await
         .unwrap_or(Err(SessionError::TimedOut))
     {
@@ -178,27 +187,30 @@ async fn pair_inner(
     }
     let theirs = link.recv_pairing().await?;
     if theirs == Pairing::Confirm {
-        Ok(peer_fp)
+        Ok(Paired {
+            fingerprint: peer_fp,
+            key,
+        })
     } else {
         Err(SessionError::Declined)
     }
 }
 
-/// The commit, nonce and reveal messages, ending with the code both users are shown.
+/// The commit, nonce and reveal messages, ending with the code both users are shown and the key.
 ///
 /// # Errors
 ///
 /// [`SessionError::Pairing`] for a broken protocol, [`SessionError::Net`] if the link fails.
 /// `sent_nonce` is set once a listener's nonce (and so the code) has gone out.
-async fn exchange_code(link: &mut Link, nonce: Nonce, sent_nonce: &AtomicBool) -> Result<u32, SessionError> {
+async fn exchange_code(link: &mut Link, nonce: Nonce, sent_nonce: &AtomicBool) -> Result<(u32, PairKey), SessionError> {
     let (my_fp, peer_fp) = (link.local_fingerprint(), link.peer_fingerprint());
     Ok(match link.role() {
         Role::Dialer => {
             let (d, commit) = Dialer::new(nonce, my_fp, peer_fp);
             link.send_pairing(&commit).await?;
-            let (reveal, code) = d.on_nonce(&link.recv_pairing().await?)?;
+            let (reveal, code, key) = d.on_nonce(&link.recv_pairing().await?)?;
             link.send_pairing(&reveal).await?;
-            code
+            (code, key)
         }
         Role::Listener => {
             // The fingerprints are passed in role order, so both sides hash the same input.

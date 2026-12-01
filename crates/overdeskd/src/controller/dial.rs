@@ -54,6 +54,8 @@ fn friendly(e: &NetError) -> &'static str {
             "The other computer isn't accepting pairing right now. Try again in a minute."
         }
         NetError::Refused(CloseReason::NeedsPro) => "Connecting to that device needs Overdesk Pro.",
+        NetError::Refused(CloseReason::HelloTimedOut) => "The other computer didn't answer in time.",
+        NetError::Refused(CloseReason::PairingFailed) => "Pairing didn't work. Try again.",
         NetError::Untrusted => "This computer isn't paired with that one. Pair them first.",
         _ => {
             "Couldn't reach the other computer. Check that Overdesk is open there and that both are on the same network."
@@ -232,11 +234,14 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             return self.fail(unexpected.to_string(), RETRY_AFTER_UNEXPECTED);
         }
         // An unknown device: pairing is the only way in.
-        if !self.shared.pins().contains(&peer_fp) && !self.pair(&mut link, direction).await {
+        let known = self.shared.pins().contains(&peer_fp);
+        if !known && !self.pair(&mut link, direction).await {
             return;
         }
+        // A paired computer that dialed in by itself and stalled did nothing the user should read about.
+        let quiet = known && direction == Direction::Inbound;
         let shared = &self.shared;
-        let Some((session, layout)) = self.establish(link, side, &peer_fp).await else {
+        let Some((session, layout)) = self.establish(link, side, &peer_fp, quiet).await else {
             return;
         };
         // This session starts, so a lost goodbye from before no longer stops reconnecting.
@@ -308,9 +313,19 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         setup_text(e).to_owned()
     }
 
+    /// A failed setup: for a `quiet` (peer-initiated, paired) attempt back to idle with no error screen, else [`Dial::unreachable`].
+    fn give_up(&self, quiet: bool, msg: String) {
+        if quiet {
+            log::info(format_args!("inbound attempt failed: {msg}"));
+            self.set(Phase::Idle, None);
+        } else {
+            self.unreachable(msg, RETRY_AFTER);
+        }
+    }
+
     /// Exchanges `Hello` and agrees on a Desk. `None` when it failed or the peer was forgotten
     /// meanwhile, with the screen already set.
-    async fn establish(&self, link: Link, side: Side, peer_fp: &Fingerprint) -> Option<(Session, Layout)> {
+    async fn establish(&self, link: Link, side: Side, peer_fp: &Fingerprint, quiet: bool) -> Option<(Session, Layout)> {
         let shared = &self.shared;
         // Read the pins again: pairing may have just added this peer.
         let pins = shared.pins();
@@ -349,11 +364,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         {
             Ok(s) => s,
             Err(DaemonError::Session(SessionError::TimedOut)) => {
-                self.unreachable("The other computer didn't answer in time.".into(), RETRY_AFTER);
+                self.give_up(quiet, "The other computer didn't answer in time.".into());
                 return None;
             }
             Err(DaemonError::Session(SessionError::Net(e))) => {
-                self.unreachable(dial_failed(&e), RETRY_AFTER);
+                self.give_up(quiet, dial_failed(&e));
                 return None;
             }
             // The embedder's hook turned the peer away: say why, whoever dialed.
@@ -377,7 +392,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             }
             Err(e) => {
                 let msg = self.setup_failed(&e);
-                self.fail(msg, RETRY_AFTER);
+                if quiet {
+                    self.give_up(quiet, msg);
+                } else {
+                    self.fail(msg, RETRY_AFTER);
+                }
                 return None;
             }
         };

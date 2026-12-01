@@ -5,7 +5,8 @@
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 pub mod engine;
 
-pub use overdesk_proto::{Desk, DeskScreen, Os, PeerId, Rect};
+pub use overdesk_proto::Rect;
+use overdesk_proto::{Desk, Os, PeerId};
 
 /// Why a Desk is not a valid pair of screens: this computer's and its peer's.
 #[derive(Debug, PartialEq, Eq)]
@@ -290,7 +291,7 @@ impl Switcher {
 /// Maps a HID key usage typed on a `from` keyboard to the usage the `to` OS should see.
 /// Mac <-> PC swaps Command and Control so Cmd+C on a Mac keyboard copies on Windows,
 /// and Ctrl+C on a PC keyboard copies on the Mac.
-pub fn remap_key(code: u32, from: Os, to: Os) -> u32 {
+pub(crate) fn remap_key(code: u32, from: Os, to: Os) -> u32 {
     if (from == Os::MacOs) == (to == Os::MacOs) {
         return code;
     }
@@ -306,6 +307,7 @@ pub fn remap_key(code: u32, from: Os, to: Os) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overdesk_proto::DeskScreen;
 
     /// A rectangle, for brevity; shared with the engine tests.
     pub(crate) fn r(x: i32, y: i32, w: u32, h: u32) -> Rect {

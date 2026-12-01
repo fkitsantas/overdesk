@@ -17,6 +17,31 @@ pub type Fingerprint = [u8; 32];
 /// a cryptographically secure RNG and must never be reused across attempts.
 pub type Nonce = [u8; 32];
 
+/// A secret both devices of one pairing derived from the exchange, which nobody who only saw the
+/// certificates can compute. It is kept beside the pin and keys the rotating ids the pair announces
+/// under (see `discovery::rid`); forgetting the peer deletes it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PairKey([u8; 32]);
+
+impl PairKey {
+    /// The key made of `bytes`, as read back from the store.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key's bytes, for the store and for keying a hash.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PairKey {
+    /// Never prints the secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairKey(..)")
+    }
+}
+
 /// SHA-256 of a certificate's DER bytes.
 pub fn fingerprint(cert_der: &[u8]) -> Fingerprint {
     sha256(&[cert_der])
@@ -50,6 +75,23 @@ pub fn code(dialer_nonce: &Nonce, listener_nonce: &Nonce, dialer_fp: &Fingerprin
         listener_nonce,
     ]);
     u32::from_be_bytes([h[0], h[1], h[2], h[3]]) % 1_000_000
+}
+
+/// The key of this pairing. It hashes both nonces, which only the two devices (and nobody who merely
+/// holds their certificates) saw inside the encrypted link, with both fingerprints in role order.
+pub(crate) fn pair_key(
+    dialer_nonce: &Nonce,
+    listener_nonce: &Nonce,
+    dialer_fp: &Fingerprint,
+    listener_fp: &Fingerprint,
+) -> PairKey {
+    PairKey(sha256(&[
+        b"overdesk-pair-key-v1",
+        dialer_fp,
+        listener_fp,
+        dialer_nonce,
+        listener_nonce,
+    ]))
 }
 
 /// Protocol violations detected by the pairing state machines. Either one aborts the
@@ -101,18 +143,19 @@ impl Dialer {
         )
     }
 
-    /// Handles the listener's `Nonce`, returning the `Reveal` to send and the code to
-    /// show. The exchange is complete on this side.
+    /// Handles the listener's `Nonce`, returning the `Reveal` to send, the code to
+    /// show and the pairing's key. The exchange is complete on this side.
     ///
     /// # Errors
     ///
     /// Returns [`PairError::Unexpected`] if `msg` is not a `Nonce`.
-    pub(crate) fn on_nonce(self, msg: &Pairing) -> Result<(Pairing, u32), PairError> {
+    pub(crate) fn on_nonce(self, msg: &Pairing) -> Result<(Pairing, u32, PairKey), PairError> {
         let Pairing::Nonce { nonce: theirs } = msg else {
             return Err(PairError::Unexpected);
         };
         let shown = code(&self.nonce, theirs, &self.dialer_fp, &self.listener_fp);
-        Ok((Pairing::Reveal { nonce: self.nonce }, shown))
+        let key = pair_key(&self.nonce, theirs, &self.dialer_fp, &self.listener_fp);
+        Ok((Pairing::Reveal { nonce: self.nonce }, shown, key))
     }
 }
 
@@ -171,14 +214,14 @@ impl Listener {
 }
 
 impl AwaitReveal {
-    /// Handles the dialer's `Reveal`, returning the code to show. Consumed either way,
+    /// Handles the dialer's `Reveal`, returning the code to show and the pairing's key. Consumed either way,
     /// so a failed reveal cannot be retried on the same attempt.
     ///
     /// # Errors
     ///
     /// Returns [`PairError::BadReveal`] if the revealed nonce does not open the
     /// commitment, and [`PairError::Unexpected`] if `msg` is not a `Reveal`.
-    pub(crate) fn on_reveal(self, msg: &Pairing) -> Result<u32, PairError> {
+    pub(crate) fn on_reveal(self, msg: &Pairing) -> Result<(u32, PairKey), PairError> {
         let Pairing::Reveal { nonce: theirs } = msg else {
             return Err(PairError::Unexpected);
         };
@@ -187,7 +230,10 @@ impl AwaitReveal {
         if commitment(theirs, &l.dialer_fp) != self.commit {
             return Err(PairError::BadReveal);
         }
-        Ok(code(theirs, &l.nonce, &l.dialer_fp, &l.listener_fp))
+        Ok((
+            code(theirs, &l.nonce, &l.dialer_fp, &l.listener_fp),
+            pair_key(theirs, &l.nonce, &l.dialer_fp, &l.listener_fp),
+        ))
     }
 }
 
@@ -200,10 +246,16 @@ mod tests {
 
     /// Runs a full exchange and returns (dialer code, listener code).
     fn run(dn: Nonce, ln: Nonce) -> (u32, u32) {
+        let ((dcode, _), (lcode, _)) = run_keys(dn, ln);
+        (dcode, lcode)
+    }
+
+    /// Runs a full exchange and returns (dialer code and key, listener code and key).
+    fn run_keys(dn: Nonce, ln: Nonce) -> ((u32, PairKey), (u32, PairKey)) {
         let (d, commit) = Dialer::new(dn, DFP, LFP);
         let (l, nonce) = Listener::new(ln, DFP, LFP).on_commit(&commit).unwrap();
-        let (reveal, dcode) = d.on_nonce(&nonce).unwrap();
-        (dcode, l.on_reveal(&reveal).unwrap())
+        let (reveal, dcode, dkey) = d.on_nonce(&nonce).unwrap();
+        ((dcode, dkey), l.on_reveal(&reveal).unwrap())
     }
 
     #[test]
@@ -211,6 +263,24 @@ mod tests {
         let (d, l) = run([1; 32], [2; 32]);
         assert_eq!(d, l);
         assert!(d < 1_000_000);
+    }
+
+    #[test]
+    fn both_sides_derive_the_same_key_and_an_outsider_with_the_certificates_cannot() {
+        let ((_, d), (_, l)) = run_keys([1; 32], [2; 32]);
+        assert_eq!(d, l);
+        assert_ne!(d, run_keys([3; 32], [2; 32]).0.1, "a new exchange, a new key");
+        assert_ne!(d, run_keys([1; 32], [4; 32]).0.1);
+        // Everything an outsider has: both fingerprints (every dialer is handed them), but no nonce.
+        for guess in [[0; 32], DFP, LFP, [1; 32], [2; 32]] {
+            assert_ne!(d, pair_key(&guess, &guess, &DFP, &LFP));
+        }
+        assert_ne!(
+            pair_key(&[1; 32], &[2; 32], &DFP, &LFP),
+            pair_key(&[1; 32], &[2; 32], &LFP, &DFP),
+            "roles matter"
+        );
+        assert_eq!(format!("{d:?}"), "PairKey(..)", "the secret is never printed");
     }
 
     #[test]

@@ -14,14 +14,15 @@ mod identity;
 mod link;
 mod node;
 
-pub(crate) use error::io;
 pub use error::{CloseReason, NetError};
+#[doc(hidden)]
+pub use error::{closed, io};
 pub use halves::{Closer, LinkRx, LinkTx, MotionRx, MotionSender, TransferOpener, TransferRx, TransferWriter};
 pub use identity::Identity;
 pub use link::{Link, Role};
 #[doc(hidden)]
 pub use node::{
-    Admission, HANDSHAKE_TIMEOUT, Slot, accept_admitted, close_endpoint, connect_on, endpoint_configs, endpoint_on,
-    setup_incoming,
+    Admission, HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP, Slot,
+    accept_admitted, close_endpoint, connect_on, endpoint_configs, endpoint_on, finish_incoming, setup_incoming,
 };
 pub use node::{Node, SETUP_TIMEOUT};

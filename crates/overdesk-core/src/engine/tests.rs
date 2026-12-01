@@ -778,12 +778,35 @@ fn alphabet() -> [Event; 8] {
 
 /// Runs `events` from `start`, checking the engine invariants after every step.
 fn check_run(start: Mode, events: &[Event]) {
-    let mut e = if start == Mode::Local { engine(MAC) } else { driving() };
-    let mut swallowing = start != Mode::Local;
+    let mut e = match start {
+        Mode::Local => engine(MAC),
+        Mode::Driving => driving(),
+        Mode::Driven => driven(0),
+    };
+    let mut swallowing = start == Mode::Driving;
     let mut peer_keys: Vec<u32> = Vec::new();
     for (step, ev) in events.iter().enumerate() {
         let ctx = format!("{start:?} then {:?} at step {step}", &events[..=step]);
+        let was = e.mode();
         let out = e.handle(ev.clone(), (step as u64 + 1) * 400);
+        if was == Mode::Driven && e.mode() != Mode::Driven {
+            assert!(
+                out.contains(&Action::Inject(Inject::ReleaseAll)),
+                "leaving Driven releases: {ctx}"
+            );
+        }
+        let typed = |a: &Action| {
+            matches!(
+                a,
+                Action::Inject(
+                    Inject::Key { .. } | Inject::Button { .. } | Inject::Scroll { .. } | Inject::Text { .. }
+                )
+            )
+        };
+        assert!(
+            e.mode() == Mode::Driven || !out.iter().any(typed),
+            "input injected outside Driven: {ctx}"
+        );
         for a in &out {
             match a {
                 Action::Swallow(on) => swallowing = *on,
@@ -827,6 +850,7 @@ fn every_event_sequence_up_to_four_keeps_the_engine_consistent() {
             let events: Vec<Event> = s.iter().map(|&i| alpha[i].clone()).collect();
             check_run(Mode::Local, &events);
             check_run(Mode::Driving, &events);
+            check_run(Mode::Driven, &events);
         }
         seqs = next;
     }

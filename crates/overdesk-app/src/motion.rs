@@ -2,29 +2,34 @@
 //! The app's motion, in one place: short ease-out changes (iced's [`Animation`]) that cost nothing at
 //! rest. Nothing here owns a timer or a subscription: a widget asks the shell for another frame only
 //! while its own change is under way ([`Fx`], [`Shift`]), so a still window is never redrawn.
-//! With the OS's "reduce motion" on ([`set_reduced`]) every change is instant. Public so the Pro
-//! screens move the same way.
+//! With the OS's "reduce motion" on ([`set_reduced`]) every change is instant. Private: screens of
+//! another build reach [`Shift`], [`Fade`] and [`Fx`] through the kit.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
+use iced::advanced::widget::operation::Focusable;
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, image, overlay};
 use iced::animation::{Animation, Easing};
 use iced::time::Instant;
-use iced::{Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, mouse, touch, window};
+use iced::{
+    Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
+};
 
 use crate::backdrop;
-use crate::style::{INK, PAPER, is_dark};
+use crate::style::{accent, ink};
 
 /// How long a screen or a list row takes to fade or glide.
 const CHANGE: Duration = Duration::from_millis(200);
 /// How long a button or row takes to warm to the cursor.
 const HOVER: Duration = Duration::from_millis(150);
 /// Opacity of the hover wash over a button or row; a press doubles it.
-const WASH: f32 = 0.05;
+const WASH: f32 = 0.10;
+/// The focus ring's thickness, and the gap between it and the control.
+const RING: f32 = 2.0;
 
 /// Whether the OS asked for less motion: set at start and when the window is focused.
 static REDUCED: AtomicBool = AtomicBool::new(false);
@@ -128,13 +133,9 @@ pub struct Fade {
     pub out: bool,
     /// How many pixels below its place the content starts when coming in.
     pub slide: f32,
-}
-
-impl Fade {
-    /// The content's opacity when the change is `p` of the way (0.0 to 1.0).
-    fn opacity(self, p: f32) -> f32 {
-        if self.out { 1.0 - p } else { p }
-    }
+    /// How far the scrollable around the content is scrolled (0.0 for none): the backdrop it fades
+    /// toward is laid out in window coordinates.
+    pub scroll: f32,
 }
 
 /// What a button or row remembers between frames: how warm it is, and whether the mouse is down on it.
@@ -143,7 +144,26 @@ struct State {
     warmth: Animation<f32>,
     /// Whether the left button went down over it and has not come up.
     down: bool,
+    /// Whether the keyboard has it: Enter and Space press it, and it wears the focus ring.
+    focused: bool,
 }
+
+impl Focusable for State {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
+}
+
+/// Whether a label is light in a theme.
+type LightLabel<'a> = Box<dyn Fn(&Theme) -> bool + 'a>;
 
 /// Wraps content to give it motion: a hover and press wash that eases in and out, and a fade over the
 /// page's backdrop. The content is drawn as if the cursor were away (the wash replaces its own hover
@@ -157,6 +177,11 @@ pub struct Fx<'a, M> {
     press: bool,
     /// The fade in progress, if any.
     fade: Option<Fade>,
+    /// What Enter or Space sends: set, the content can be reached with Tab and shows a focus ring.
+    activate: Option<Box<dyn Fn() -> M + 'a>>,
+    /// Whether the content's label is light in a theme: then the wash darkens, so hover and press only
+    /// ever raise the label's contrast (a light wash under white text would lower it).
+    light_label: Option<LightLabel<'a>>,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -167,12 +192,26 @@ impl<'a, M> Fx<'a, M> {
             wash: None,
             press: true,
             fade: None,
+            activate: None,
+            light_label: None,
         }
+    }
+
+    /// Makes the content reachable with Tab, and pressed by Enter and Space while it is: `message` is what that sends.
+    pub fn activate(mut self, message: impl Fn() -> M + 'a) -> Self {
+        self.activate = Some(Box::new(message));
+        self
     }
 
     /// Warms to the cursor with corners of `radius`; `live` is whether pressing it does anything.
     pub fn hover(mut self, radius: f32, live: bool) -> Self {
         self.wash = Some((radius, live));
+        self
+    }
+
+    /// Tells the wash whether the label is light in a theme (see [`Fx::light_label`]'s field).
+    pub fn light_label(mut self, light: impl Fn(&Theme) -> bool + 'a) -> Self {
+        self.light_label = Some(Box::new(light));
         self
     }
 
@@ -198,6 +237,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         tree::State::new(State {
             warmth: ease(0.0, HOVER),
             down: false,
+            focused: false,
         })
     }
 
@@ -220,6 +260,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
+        if self.activate.is_some() {
+            op.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, op);
@@ -255,8 +298,26 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         {
             shell.request_redraw();
         }
-        let Some((_, live)) = self.wash else { return };
         let st = tree.state.downcast_mut::<State>();
+        match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
+                repeat: false,
+                ..
+            }) if st.focused => {
+                if let Some(message) = &self.activate {
+                    shell.publish(message());
+                    shell.capture_event();
+                }
+            }
+            // The mouse takes over: the ring goes, so it never marks a control the user is not using.
+            Event::Mouse(mouse::Event::ButtonPressed(_)) if st.focused => {
+                st.focused = false;
+                shell.request_redraw();
+            }
+            _ => {}
+        }
+        let Some((_, live)) = self.wash else { return };
         let over = cursor.is_over(layout.bounds());
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => st.down = over,
@@ -311,7 +372,10 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         use iced::advanced::image::Renderer as _;
         let bounds = layout.bounds();
         let now = Instant::now();
-        let cover = self.fade.map(|f| (1.0 - f.opacity(progress(f.since, now)), f));
+        let cover = self.fade.map(|f| {
+            let p = progress(f.since, now);
+            (1.0 - if f.out { 1.0 - p } else { p }, f)
+        });
         // A slide moves what is drawn, not what is hit: a few pixels for a fifth of a second.
         let dy = cover.map_or(0.0, |(c, f)| if f.out { 0.0 } else { f.slide * c });
         // The wash stands in for the content's own hover look, so the content is drawn as at rest.
@@ -331,9 +395,14 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             renderer.with_translation(Vector::new(0.0, dy), draw);
         }
         if let Some((radius, _)) = self.wash {
-            let warmth = tree.state.downcast_ref::<State>().warmth.interpolate_with(|v| v, now);
+            let st = tree.state.downcast_ref::<State>();
+            let warmth = st.warmth.interpolate_with(|v| v, now);
             if warmth > 0.0 {
-                let ink = if is_dark(theme) { PAPER } else { INK };
+                let ink = if self.light_label.as_ref().is_some_and(|light| light(theme)) {
+                    Color::BLACK
+                } else {
+                    ink(theme)
+                };
                 renderer.fill_quad(
                     Quad {
                         bounds,
@@ -349,14 +418,36 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
                     },
                 );
             }
+            // Outside the control, with a gap, so it shows against a control of its own colour too.
+            if st.focused {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: bounds.expand(2.0 * RING),
+                        border: Border {
+                            color: accent(theme),
+                            width: RING,
+                            radius: (radius + 2.0 * RING).into(),
+                        },
+                        ..Quad::default()
+                    },
+                    Color::TRANSPARENT,
+                );
+            }
         }
         // Fading is the page's own backdrop laid back over the content, at the opacity the content lacks.
-        if let Some((c, _)) = cover.filter(|(c, _)| *c > 0.0)
+        if let Some((c, f)) = cover.filter(|(c, _)| *c > 0.0)
             && let Some(strips) = backdrop::current()
         {
-            for (rect, handle) in strips.iter() {
-                renderer.draw_image(image::Image::new(handle.clone()).opacity(c), *rect, bounds);
-            }
+            // The strips are in window coordinates and a scrollable shifts its content up by `scroll`.
+            let clip = Rectangle {
+                y: bounds.y - f.scroll,
+                ..bounds
+            };
+            renderer.with_translation(Vector::new(0.0, f.scroll), |renderer| {
+                for (rect, handle) in strips.iter() {
+                    renderer.draw_image(image::Image::new(handle.clone()).opacity(c), *rect, clip);
+                }
+            });
         }
     }
 

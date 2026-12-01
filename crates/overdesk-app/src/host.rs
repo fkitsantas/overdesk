@@ -75,6 +75,19 @@ impl App {
                     ])
                 })
             }
+            HostMsg::Tray(tray::Action::Connect(key)) => {
+                // The device's address is the one it announces now; a paired one is held to its pinned identity.
+                if let Screen::Running { state, .. } = &self.screen
+                    && let Some(d) = state.nearby.iter().find(|d| d.paired && tray::peer_key(&d.id) == key)
+                {
+                    self.send(Command::Connect {
+                        address: d.address,
+                        side: self.form.side,
+                        expect: Some(d.id),
+                    });
+                }
+                Task::none()
+            }
             HostMsg::Tray(tray::Action::Menu(id)) => {
                 if let Some(ext) = &self.ext {
                     ext.on_menu(&id);

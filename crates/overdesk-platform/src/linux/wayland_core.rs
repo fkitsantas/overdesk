@@ -349,7 +349,7 @@ struct Active {
     swallowing: bool,
     /// Clock reading at activation.
     since_ms: u64,
-    /// Keys and buttons that came before the engine's claim, sent when it claims (at most
+    /// Keys and buttons that came before the engine's claim, sent when it claims (presses at most
     /// [`PENDING_MAX`]); dropped with the activation if it never does.
     pending: Vec<Captured>,
 }
@@ -362,7 +362,10 @@ impl Active {
     fn forward_or_hold(&mut self, forward: bool, c: Captured, out: &mut Vec<Out>) {
         if forward {
             out.push(Out::Emit(c));
-        } else if self.pending.len() < PENDING_MAX {
+        } else if self.pending.len() < PENDING_MAX
+            // A release is always kept: dropping one whose press is held would stick the key.
+            || matches!(c, Captured::Key { pressed: false, .. } | Captured::Button { pressed: false, .. })
+        {
             self.pending.push(c);
         }
     }

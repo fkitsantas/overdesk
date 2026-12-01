@@ -130,6 +130,10 @@ pub struct NativePlatform {
     moves: Arc<MoveFilter>,
     /// Modifier and dead-key state of the character lookup, shared by every clone.
     typist: Arc<Mutex<Typist<NativeLayout>>>,
+    /// The one clipboard handle, built on first use and again after an error: on X11 the text
+    /// this computer set is served by the handle, so dropping it would lose the text at once.
+    #[cfg(free_unix)]
+    board: Arc<Mutex<Option<arboard::Clipboard>>>,
 }
 
 /// How many moves may wait for the injector thread; more are dropped.
@@ -148,16 +152,14 @@ struct InjectQueue {
 
 impl InjectQueue {
     /// A queue and its receiving end.
-    fn new() -> (Self, Receiver<Inject>, Arc<AtomicUsize>) {
+    fn new() -> (Self, Receiver<Inject>) {
         let (tx, rx) = channel();
-        let moves = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 tx,
-                moves: moves.clone(),
+                moves: Arc::default(),
             },
             rx,
-            moves,
         )
     }
 }
@@ -363,7 +365,8 @@ impl NativePlatform {
                 StartError::Capture(e.to_string())
             }
         })?;
-        let (inject, actions, pending) = InjectQueue::new();
+        let (inject, actions) = InjectQueue::new();
+        let pending = inject.moves.clone();
         let (ready_tx, ready) = channel::<Result<(), StartError>>();
         // The injector (a Quartz event source on macOS) stays on one thread.
         std::thread::Builder::new()
@@ -380,17 +383,44 @@ impl NativePlatform {
             slot,
             moves,
             typist: Arc::new(Mutex::new(Typist::new(NativeLayout::default()))),
+            #[cfg(free_unix)]
+            board: Arc::default(),
         })
     }
 }
 
+impl NativePlatform {
+    /// Runs `f` on the clipboard. macOS and Windows build a handle per call (arboard's macOS handle
+    /// is just NSPasteboard and its Windows handle opens the clipboard only for the call, so a
+    /// clipboard another app is holding fails one call, not the session); on Linux and BSD one
+    /// handle is kept and dropped after an error, so a lost display connection is made again.
+    fn board<T>(
+        &self,
+        f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+    ) -> Result<T, arboard::Error> {
+        #[cfg(free_unix)]
+        {
+            let mut slot = self.board.relock();
+            let c = match &mut *slot {
+                Some(c) => c,
+                empty => empty.insert(arboard::Clipboard::new()?),
+            };
+            let r = f(c);
+            // An empty or other-format clipboard says nothing about the connection.
+            if matches!(&r, Err(e) if !matches!(e, arboard::Error::ContentNotAvailable)) {
+                *slot = None;
+            }
+            r
+        }
+        #[cfg(not(free_unix))]
+        f(&mut arboard::Clipboard::new()?)
+    }
+}
+
 impl Clipboard for NativePlatform {
-    // A fresh handle per call: arboard's macOS handle is just NSPasteboard and its Windows
-    // handle opens the clipboard only for the call, so nothing is cached or tied to the
-    // main thread, and a clipboard another app is holding fails one call, not the session.
     // The loop in `run` checks privacy around this read, so it does not repeat it here.
     fn clipboard_text(&self) -> Option<String> {
-        arboard::Clipboard::new().ok()?.get_text().ok()
+        self.board(|c| c.get_text()).ok()
     }
 
     fn clipboard_is_private(&self) -> bool {
@@ -398,7 +428,7 @@ impl Clipboard for NativePlatform {
     }
 
     fn set_clipboard_text(&self, text: &str) {
-        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+        if let Err(e) = self.board(|c| c.set_text(text)) {
             overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
         }
     }
@@ -408,13 +438,13 @@ impl Clipboard for NativePlatform {
         if overdesk_platform::clipboard_is_private() {
             return None;
         }
-        let img = arboard::Clipboard::new().ok()?.get_image().ok()?;
+        let img = self.board(|c| c.get_image()).ok()?;
         Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
     }
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_image(&self, width: u32, height: u32, rgba: Vec<u8>) {
-        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| {
+        if let Err(e) = self.board(|c| {
             c.set_image(arboard::ImageData {
                 width: width as usize,
                 height: height as usize,
@@ -430,12 +460,12 @@ impl Clipboard for NativePlatform {
         if overdesk_platform::clipboard_is_private() {
             return None;
         }
-        arboard::Clipboard::new().ok()?.get().file_list().ok()
+        self.board(|c| c.get().file_list()).ok()
     }
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_files(&self, files: &[PathBuf]) {
-        if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set().file_list(files)) {
+        if let Err(e) = self.board(|c| c.set().file_list(files)) {
             overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
         }
     }
@@ -535,7 +565,7 @@ mod tests {
 
     #[test]
     fn a_full_injector_queue_drops_only_moves_and_never_blocks() {
-        let (q, rx, _) = InjectQueue::new();
+        let (q, rx) = InjectQueue::new();
         for x in 0..INJECT_QUEUE as i32 + 5 {
             assert!(queue_inject(&q, mv(x)), "a dropped move is not an error");
         }

@@ -13,7 +13,7 @@ use overdeskd::controller::{DeskPair, ScreenView};
 use crate::Message;
 use crate::motion::Shift;
 
-use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, muted};
+use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, mix, muted};
 
 /// The Desk map widget: draws the two screens of a session, scaled to fit, on a canvas.
 pub struct DeskMap<'a> {
@@ -199,12 +199,6 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) 
     if glow > 0.0 {
         frame.stroke(&bezel, Stroke::default().with_color(alpha(TEAL, glow)).with_width(2.0));
     }
-}
-
-/// `a` to `b` by `t`, channel by channel.
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let f = |a: f32, b: f32| a + (b - a) * t;
-    Color::from_rgba(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b), f(a.a, b.a))
 }
 
 /// A screen's labels: its `name` in `colour` and its `detail` line below. They shrink, shorten or

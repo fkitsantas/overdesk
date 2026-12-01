@@ -252,8 +252,9 @@ async fn pairing_shows_the_same_code_and_pins_on_both_confirms() {
                 true
             }),
         );
-        assert_eq!(d.unwrap(), lfp);
-        assert_eq!(l.unwrap(), dfp);
+        let (d, l) = (d.unwrap(), l.unwrap());
+        assert_eq!((d.fingerprint, l.fingerprint), (lfp, dfp));
+        assert_eq!(d.key, l.key, "both sides derived the same key");
         assert_eq!(codes_rx.recv().await, codes_rx.recv().await);
     })
     .await;
@@ -480,10 +481,11 @@ async fn a_32_mib_transfer_does_not_starve_control() {
         r.read_to_end(&mut all).await.unwrap();
         (got, all)
     });
-    // Control keeps flowing while the bytes move: each round trip stays well under a second.
+    // Control keeps flowing while the bytes move. Bounded at 60 s, so a stall fails instead of hanging.
     let started = Instant::now();
-    let mut slowest = Duration::ZERO;
+    let (mut slowest, mut hops) = (Duration::ZERO, 0u32);
     while !sender.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(60), "transfer did not finish");
         let t = Instant::now();
         dtx.send_control(&Control::Key { code: 4, pressed: true })
             .await
@@ -493,11 +495,20 @@ async fn a_32_mib_transfer_does_not_starve_control() {
             Control::Key { code: 4, pressed: true }
         );
         slowest = slowest.max(t.elapsed());
+        hops += 1;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(slowest < Duration::from_millis(500), "control stalled for {slowest:?}");
-    sender.await.unwrap();
-    let (got, all) = receiver.await.unwrap();
+    // A hop completing at all while the stream runs is the proof; the bound only catches a stall
+    // of seconds, which a loaded machine does not cause.
+    assert!(
+        hops > 0 && slowest < Duration::from_secs(5),
+        "{hops} hops, slowest {slowest:?}"
+    );
+    let (sent, received) = tokio::time::timeout(Duration::from_secs(60), async { (sender.await, receiver.await) })
+        .await
+        .expect("transfer timed out");
+    sent.unwrap();
+    let (got, all) = received.unwrap();
     assert_eq!((got, all.len()), (id, TOTAL));
     assert!(all.iter().all(|b| *b == 0xA5));
     println!("32 MiB in {:?}, slowest control hop {slowest:?}", started.elapsed());

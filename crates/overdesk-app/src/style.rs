@@ -26,6 +26,12 @@ pub fn alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
 }
 
+/// `a` to `b` by `t`, channel by channel.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let f = |a: f32, b: f32| a + (b - a) * t;
+    Color::from_rgba(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b), f(a.a, b.a))
+}
+
 /// The iced theme for light or dark mode, built from the brand palette alone.
 pub fn theme(mode: Mode) -> Theme {
     let dark = mode == Mode::Dark;
@@ -55,7 +61,7 @@ pub fn teal_text(theme: &Theme) -> Color {
 
 /// Secondary text: the theme's ink at reduced opacity.
 pub fn muted(theme: &Theme) -> Color {
-    alpha(ink(theme), 0.58)
+    alpha(ink(theme), 0.62)
 }
 
 /// Dividers and resting borders: the theme's ink, barely there.
@@ -84,6 +90,16 @@ pub fn badge(theme: &Theme) -> container::Style {
     }
 }
 
+/// The scrollbar thumb: the theme's ink at half opacity (3:1 against the page), stronger while hovered or dragged.
+fn thumb(theme: &Theme, strong: bool) -> Color {
+    alpha(ink(theme), if strong { 0.7 } else { 0.5 })
+}
+
+/// A text field's edge at rest: the ink at half opacity, 3:1 against the page.
+fn field_edge(theme: &Theme) -> Color {
+    alpha(ink(theme), 0.5)
+}
+
 /// Page scrollbars: no rail line, a rounded thumb in the muted ink, stronger while hovered or dragged.
 pub fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let strong = matches!(
@@ -94,7 +110,7 @@ pub fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            background: Background::Color(alpha(ink(theme), if strong { 0.55 } else { 0.35 })),
+            background: Background::Color(thumb(theme, strong)),
             border: Border {
                 radius: PILL.into(),
                 ..Border::default()
@@ -116,7 +132,9 @@ pub fn is_dark(theme: &Theme) -> bool {
 }
 
 /// A radius that always rounds a button's ends fully, whatever its height.
-const PILL: f32 = 999.0;
+pub const PILL: f32 = 999.0;
+/// The corner radius of a panel.
+pub const PANEL: f32 = 18.0;
 
 /// A glass fill: `PAPER` over dark surfaces, `INK` over light ones, both nearly transparent.
 fn glass(theme: &Theme, dark_alpha: f32, light_alpha: f32) -> Color {
@@ -127,16 +145,20 @@ fn glass(theme: &Theme, dark_alpha: f32, light_alpha: f32) -> Color {
     }
 }
 
-/// The filled gradient pill (Violet to Indigo) for the main action on a screen.
+/// The ends of the primary button's gradient: Violet, and Indigo with a tenth of Near-Black so the
+/// Near-White label has 4.5:1 on both.
+fn primary_stops() -> (Color, Color) {
+    (VIOLET, mix(INDIGO, INK, 0.1))
+}
+
+/// The filled gradient pill (Violet to Indigo) for the main action on a screen. Hover and press are
+/// the button's own wash ([`kit::Motion`](crate::kit::Motion)), so only rest and disabled are styled.
 pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
-    let a = match status {
-        button::Status::Hovered | button::Status::Pressed => 1.0,
-        button::Status::Disabled => 0.35,
-        button::Status::Active => 0.9,
-    };
+    let a = if status == button::Status::Disabled { 0.35 } else { 1.0 };
+    let (from, to) = primary_stops();
     let gradient = Linear::new(Radians(std::f32::consts::FRAC_PI_2))
-        .add_stop(0.0, alpha(VIOLET, a))
-        .add_stop(1.0, alpha(INDIGO, a));
+        .add_stop(0.0, alpha(from, a))
+        .add_stop(1.0, alpha(to, a));
     button::Style {
         background: Some(Background::Gradient(gradient.into())),
         text_color: if status == button::Status::Disabled {
@@ -154,18 +176,17 @@ pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// The translucent glass pill for every other action.
+/// The translucent glass pill for every other action; hover and press are the wash's, as for [`primary`].
 pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
-    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: Some(Background::Color(if hot {
-            glass(theme, 0.12, 0.08)
+        background: Some(Background::Color(glass(theme, 0.06, 0.04))),
+        text_color: if status == button::Status::Disabled {
+            muted(theme)
         } else {
-            glass(theme, 0.06, 0.04)
-        })),
-        text_color: ink(theme),
+            ink(theme)
+        },
         border: Border {
-            color: alpha(ink(theme), if hot { 0.22 } else { 0.14 }),
+            color: alpha(ink(theme), 0.3),
             width: 1.0,
             radius: PILL.into(),
         },
@@ -192,7 +213,7 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: Background::Color(glass(theme, 0.06, 0.04)),
         border: Border {
-            color: if focused { INDIGO } else { alpha(ink(theme), 0.16) },
+            color: if focused { INDIGO } else { field_edge(theme) },
             width: if focused { 2.0 } else { 1.0 },
             radius: 12.0.into(),
         },
@@ -210,7 +231,7 @@ pub fn panel(theme: &Theme) -> container::Style {
         border: Border {
             color: hairline(theme),
             width: 1.0,
-            radius: 18.0.into(),
+            radius: PANEL.into(),
         },
         // No blurred shadow (per-pixel work on the CPU renderer, under the animated Desk map); the hairline lifts it.
         ..container::Style::default()
@@ -228,6 +249,11 @@ pub fn glyph(_theme: &Theme) -> container::Style {
         },
         ..container::Style::default()
     }
+}
+
+/// Whether a label colour is light (white-ish), judged by its perceived brightness.
+pub(crate) fn is_light(c: Color) -> bool {
+    0.299 * c.r + 0.587 * c.g + 0.114 * c.b > 0.5
 }
 
 #[cfg(test)]
@@ -268,6 +294,35 @@ mod tests {
                 contrast(over(muted(&t), bg), bg) >= 4.5,
                 "muted text and placeholder, {mode:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_primary_label_meets_aa_at_both_ends_of_its_gradient_on_both_backdrops() {
+        let (from, to) = primary_stops();
+        for mode in [Mode::Light, Mode::Dark] {
+            let bg = theme(mode).palette().background;
+            for end in [from, to] {
+                // The button is opaque, so the backdrop shows through nowhere; `over` keeps the test honest if that changes.
+                assert!(contrast(PAPER, over(alpha(end, 1.0), bg)) >= 4.5, "{end:?}, {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn controls_and_the_focus_ring_stand_out_from_the_page_by_3_to_1() {
+        for mode in [Mode::Light, Mode::Dark] {
+            let t = theme(mode);
+            let bg = t.palette().background;
+            let edge = field(&t, text_input::Status::Active).border.color;
+            assert!(contrast(over(edge, bg), bg) >= 3.0, "field edge, {mode:?}");
+            assert!(
+                contrast(over(thumb(&t, false), bg), bg) >= 3.0,
+                "scrollbar thumb, {mode:?}"
+            );
+            assert!(contrast(accent(&t), bg) >= 3.0, "focus ring, {mode:?}");
+            let rim = secondary(&t, button::Status::Active).border.color;
+            assert!(contrast(over(rim, bg), bg) >= 1.8, "secondary rim, {mode:?}");
         }
     }
 }

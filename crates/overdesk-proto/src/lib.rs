@@ -597,20 +597,15 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     Ok(frame)
 }
 
-/// Decodes exactly one `T` from `bytes`; trailing bytes are [`FrameError::Malformed`].
-fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FrameError> {
-    let (msg, rest) = postcard::take_from_bytes(bytes).map_err(malformed)?;
+/// Decodes one message from a frame's payload (its length prefix already read and checked
+/// against [`MAX_FRAME_LEN`]); trailing bytes are [`FrameError::Malformed`].
+pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    let (msg, rest) = postcard::take_from_bytes(payload).map_err(malformed)?;
     if rest.is_empty() {
         Ok(msg)
     } else {
         Err(FrameError::Malformed(format!("{} trailing bytes", rest.len())))
     }
-}
-
-/// Decodes one message from a frame's payload (its length prefix already read and checked
-/// against [`MAX_FRAME_LEN`]); trailing bytes are [`FrameError::Malformed`].
-pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
-    exact(payload)
 }
 
 /// Decode one stream frame from the front of `buf`.
@@ -628,7 +623,7 @@ pub fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)
     let Some(payload) = buf.get(LEN_PREFIX..LEN_PREFIX + len) else {
         return Ok(None);
     };
-    Ok(Some((exact(payload)?, LEN_PREFIX + len)))
+    Ok(Some((decode_payload(payload)?, LEN_PREFIX + len)))
 }
 
 /// The longest encoded [`Motion`]: a `u32` and two `i32`s, each at most a 5-byte varint.
@@ -636,10 +631,12 @@ const MAX_MOTION_LEN: usize = 15;
 
 /// Encode a motion datagram (no length prefix: the datagram is the frame).
 pub fn encode_motion(m: &Motion) -> Vec<u8> {
-    // Three varints (5 bytes at most each) into a Vec that already has room cannot fail, and
-    // never regrows: one allocation, which is the whole cost (quinn's `send_datagram` takes
-    // `Bytes`, which owns heap memory either way).
-    postcard::to_extend(m, Vec::with_capacity(MAX_MOTION_LEN)).expect("postcard serialization of Motion is infallible")
+    // Encoded on the stack, then copied once at its exact size: the `Vec` becomes quinn's
+    // `Bytes` without a shrinking reallocation, so the whole cost is one allocation.
+    let mut buf = [0; MAX_MOTION_LEN];
+    postcard::to_slice(m, &mut buf)
+        .expect("three varints fit MAX_MOTION_LEN")
+        .to_vec()
 }
 
 /// Decode one motion datagram. The datagram must hold exactly one [`Motion`]: missing or

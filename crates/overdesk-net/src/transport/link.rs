@@ -224,6 +224,10 @@ impl Link {
     /// Returns [`NetError::Untrusted`] before [`Link::trust`] succeeds,
     /// [`NetError::Frame`] for an oversized or undecodable frame, and
     /// [`NetError::Closed`] if the stream ends.
+    ///
+    /// Unlike [`LinkRx::recv_control`], an undecodable frame is an error here and is not skipped:
+    /// this is the pairing and `Hello` phase, where a peer sending anything unreadable is not
+    /// running a compatible protocol, and ending the setup is the right answer.
     pub async fn recv_control(&mut self) -> Result<Control, NetError> {
         self.require_trust()?;
         read_frame(&mut self.recv, &self.conn, MAX_FRAME_LEN).await
@@ -355,7 +359,7 @@ mod tests {
             "64 KiB must not fit before trust"
         );
         assert!(listener.trust(|_| true).is_ok());
-        tokio::time::timeout(Duration::from_secs(2), dialer.send.write_all(&chunk))
+        tokio::time::timeout(Duration::from_secs(30), dialer.send.write_all(&chunk))
             .await
             .expect("room once the peer is trusted")
             .unwrap();

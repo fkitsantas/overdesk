@@ -351,15 +351,12 @@ async fn watch_clipboard<P: Clipboard + Sync>(
         .unwrap_or(Reading::Unreadable);
     let mut published = Some(key(&baseline));
     readings.put(baseline);
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let blind = watch.is_none() && last.is_none();
-    let mut period = every;
+    let mut pacer = Pacer::new(every, watch.is_none() && last.is_none());
     loop {
         if watch.is_some() {
             wake.notified().await; // one read covers a burst of notifications
         } else {
-            tick.tick().await;
+            pacer.tick().await;
             if !clipboard_moved(&mut last, platform.clipboard_change_count()) {
                 continue;
             }
@@ -373,11 +370,52 @@ async fn watch_clipboard<P: Clipboard + Sync>(
             published = Some(key(&reading));
             readings.put(reading);
         }
-        let want = blind_period(every, changed);
-        if blind && want != period {
-            period = want;
-            tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        pacer.observe(changed);
+    }
+}
+
+/// The clipboard poll clock: ticks every `every` (a late tick delays the next, never bursts), and
+/// when `blind` (no change counter, no watcher) slows or speeds up by [`blind_period`].
+pub struct Pacer {
+    /// The base period, which the blind period backs off from.
+    every: Duration,
+    /// The period now ticking.
+    period: Duration,
+    /// Whether the period follows [`blind_period`].
+    blind: bool,
+    /// The running clock.
+    tick: tokio::time::Interval,
+}
+
+impl Pacer {
+    /// A clock whose first tick comes after `every`.
+    pub fn new(every: Duration, blind: bool) -> Self {
+        Self {
+            every,
+            period: every,
+            blind,
+            tick: Self::clock(every),
+        }
+    }
+
+    /// An interval first ticking one `period` from now.
+    fn clock(period: Duration) -> tokio::time::Interval {
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    }
+
+    /// Waits for the next tick.
+    pub async fn tick(&mut self) {
+        self.tick.tick().await;
+    }
+
+    /// Tells the clock whether the last read found a change; a blind clock restarts at the new period.
+    pub fn observe(&mut self, changed: bool) {
+        let want = blind_period(self.every, changed);
+        if self.blind && want != self.period {
+            self.period = want;
+            self.tick = Self::clock(want);
         }
     }
 }

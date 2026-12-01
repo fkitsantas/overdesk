@@ -172,11 +172,10 @@ impl MotionSender {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Closed`] if the datagram cannot be sent.
-    pub fn send(&self, m: &Motion) -> Result<(), NetError> {
-        self.0
-            .send_datagram(encode_motion(m).into())
-            .map_err(|e| closed_on(&self.0, e))
+    /// Returns the bare datagram error if it cannot be sent (no text is built: callers drop it,
+    /// and the control lane reports why the link ended).
+    pub fn send(&self, m: &Motion) -> Result<(), quinn::SendDatagramError> {
+        self.0.send_datagram(encode_motion(m).into())
     }
 }
 

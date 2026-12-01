@@ -8,12 +8,13 @@ mod backdrop;
 mod desk;
 mod diag;
 mod ext;
+mod focus;
 mod form;
 mod host;
 mod icons;
 pub mod kit;
 mod login;
-pub mod motion;
+mod motion;
 #[cfg(feature = "preview")]
 mod preview;
 mod rows;
@@ -38,6 +39,7 @@ use iced::theme::Mode as ThemeMode;
 use iced::{Font, Subscription, Task, Theme};
 use overdesk_proto::PeerId;
 use overdeskd::controller::{self, AppState, Command, PairedDevice, Phase, StartError};
+use overdeskd::gestures::Trigger;
 use overdeskd::native::NativePlatform;
 use overdeskd::{Mode, Side};
 use tokio::sync::{mpsc, watch};
@@ -268,7 +270,7 @@ pub fn run(spawn: Spawn) -> iced::Result {
         .run()
 }
 
-/// The window: 760x560 (never below 640x480), with a transparent title bar merged into the
+/// The window: 760x720 (never below 640x480), with a transparent title bar merged into the
 /// content on macOS so the backdrop runs to the top edge.
 fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
@@ -396,13 +398,23 @@ struct App {
     key: u8,
     /// When the screen last changed, for its fade; `None` before the first change.
     changed: Option<Instant>,
+    /// The gesture whose choices are listed open, if any.
+    picking: Option<Trigger>,
+    /// How far the page is scrolled, for the fade of the rows in it.
+    scroll: f32,
 }
 
 /// Everything that can change the app: controller events, system events and user input.
 #[derive(Debug, Clone)]
 enum Message {
     /// The user chose what a gesture does.
-    Gesture(overdeskd::gestures::Trigger, overdeskd::gestures::GestureAction),
+    Gesture(Trigger, overdeskd::gestures::GestureAction),
+    /// The user opened (or closed, with `None`) the list of choices for a gesture.
+    PickGesture(Option<Trigger>),
+    /// Tab (or, `true`, Shift+Tab) was pressed: move the keyboard focus.
+    Tab(bool),
+    /// The page was scrolled to this offset.
+    Scrolled(f32),
     /// The controller started, or failed to.
     Started(Result<(mpsc::UnboundedSender<Command>, AppState), String>),
     /// The controller published a new state.
@@ -498,6 +510,8 @@ impl App {
             shown: Vec::new(),
             key: 0,
             changed: None,
+            picking: None,
+            scroll: 0.0,
         }
         .settled()
     }
@@ -698,7 +712,11 @@ impl App {
                 self.focused &= !m;
             }
             Message::DismissNotice => self.notice = None,
+            Message::PickGesture(t) => self.picking = t,
+            Message::Tab(back) => return focus::step(back),
+            Message::Scrolled(y) => self.scroll = y,
             Message::Gesture(trigger, action) => {
+                self.picking = None;
                 self.gestures.map.set(trigger, action);
                 overdeskd::gestures::set_live(self.gestures.map);
                 return self.save_gestures();
@@ -897,6 +915,15 @@ impl App {
             // A second launch asks this copy to come forward, as the tray's "Open" does.
             Subscription::run(sys::second_launches).map(|()| host::show()),
             iced::system::theme_changes().map(Message::Theme),
+            // Tab and Shift+Tab walk the controls; a field that wants the key has already taken it.
+            iced::event::listen_with(|event, status, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                    modifiers,
+                    ..
+                }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
+                _ => None,
+            }),
             iced::window::events().filter_map(|(_, e)| match e {
                 iced::window::Event::Focused => Some(Message::Focus(true)),
                 iced::window::Event::Unfocused => Some(Message::Focus(false)),
@@ -916,7 +943,8 @@ impl App {
             if self.pairing_wanted() {
                 subs.push(iced::time::every(Duration::from_secs(90)).map(|_| Message::KeepPairingOpen));
             }
-            // Animate the ribbon only while the cursor is on another device and the window shows.
+            // Animate the ribbon only while the cursor is on another device and the window is in use:
+            // not covered or in the background, and not under reduce-motion (it is drawn still then).
             let away = matches!(
                 state.phase,
                 Phase::Connected {
@@ -924,7 +952,7 @@ impl App {
                     ..
                 }
             );
-            if away && self.visible {
+            if away && self.visible && self.focused && !motion::reduced() {
                 subs.push(iced::time::every(FRAME_EVERY).map(Message::Frame));
             }
         }

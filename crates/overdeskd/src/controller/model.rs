@@ -237,7 +237,7 @@ pub enum Command {
     Disconnect,
     /// Clears the [`AppState::notice`].
     DismissNotice,
-    /// Forgets a paired device: any session with it ends, it is unpinned and it is not reconnected until paired again. Naming a device that is not paired is ignored.
+    /// Forgets a paired device: any session with it ends, it is unpinned and it is not reconnected until paired again. Naming a device that is not paired removes nothing, though an attempt aimed at no known device ends.
     Forget(PeerId),
     /// Opens (for [`PAIRING_WINDOW`]) or closes pairing for devices that dial in.
     AllowPairing(bool),

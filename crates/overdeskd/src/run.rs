@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use overdesk_core::engine::{Action, Engine, Event, Inject, Local, Mode};
 use overdesk_core::{Rect, desk_pair, touches};
-use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, NetError};
+use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, MotionSender, NetError};
 use overdesk_platform::input::Captured;
 use overdesk_proto::Control;
 use overdesk_proto::log;
@@ -84,7 +84,7 @@ fn ended_by(e: &NetError) -> Ended {
 }
 
 /// How often the display layout is compared with the one the session started with.
-const DISPLAY_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
+pub const DISPLAY_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 
 /// The screen size and monitors a session was agreed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +188,8 @@ struct Feed<'a> {
     sources: &'a mut Sources,
     /// Closes the link from outside `tx`, which a pending send borrows.
     closer: &'a Closer,
+    /// Sends motion datagrams, cloned once per session.
+    motion: &'a MotionSender,
     /// Start of the session, for the engine's clock.
     epoch: Instant,
     /// Hears every cursor-mode change.
@@ -255,7 +257,10 @@ async fn perform<P: Platform + Sync>(
                     }
                 };
                 // A peer that stops reading must not freeze the loop: a stalled send closes the link.
-                if let Err(e @ (NetError::Closed(_) | NetError::PeerLeft | NetError::Forgotten)) = sent {
+                // Any error but a bad frame or an unpaired peer means the link is closed (refused included).
+                if let Err(e) = sent
+                    && !matches!(e, NetError::Frame(_) | NetError::Untrusted)
+                {
                     if link_down.is_none() {
                         log::info(format_args!("link ended: {e}"));
                     }
@@ -264,7 +269,7 @@ async fn perform<P: Platform + Sync>(
             }
             Action::SendMotion(motion) => {
                 // Motion travels as datagrams and is best-effort: the next sample supersedes a lost one.
-                let _ = tx.motion_sender().send(&motion);
+                let _ = feed.motion.send(&motion);
             }
             // Not a send, so `route` runs it now rather than queueing it again.
             other => route(std::iter::once(other), actions, platform),
@@ -464,6 +469,7 @@ pub async fn run_with(
     let mut actions: VecDeque<Action> = VecDeque::new();
     let mut scratch: Vec<Action> = Vec::new();
     let closer = tx.closer();
+    let motion_tx = tx.motion_sender();
     // Performs `actions`, keeping the engine fed meanwhile; why the link is down, if a send found it so.
     macro_rules! flush {
         () => {
@@ -475,6 +481,7 @@ pub async fn run_with(
                     engine: &mut engine,
                     sources: &mut sources,
                     closer: &closer,
+                    motion: &motion_tx,
                     epoch,
                     on_mode: &mut on_mode,
                     scratch: &mut scratch,
