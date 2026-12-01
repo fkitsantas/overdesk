@@ -84,16 +84,17 @@ pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
 
 /// The licence row to preview for `which`, if it is a licence state.
 pub fn edition(which: &str) -> Option<crate::Edition> {
-    matches!(which, "licence" | "licence-error" | "licensed").then(|| crate::Edition {
-        licensed_to: (which == "licensed").then(|| "ada@example.org".into()),
-        activate: || crate::ActivationStart {
-            url: "https://overdesk.org/activate".into(),
-            code: "AB12-CD34".into(),
-            done: Box::pin(std::future::pending()),
-        },
-        pro: || false,
-        report: crate::free_report,
-    })
+    (matches!(which, "licence" | "licence-error" | "licensed") || std::env::var_os("OVERDESK_PREVIEW_PRO").is_some())
+        .then(|| crate::Edition {
+            licensed_to: (which == "licensed").then(|| "ada@example.org".into()),
+            activate: || crate::ActivationStart {
+                url: "https://overdesk.org/activate".into(),
+                code: "AB12-CD34".into(),
+                done: Box::pin(std::future::pending()),
+            },
+            pro: || std::env::var_os("OVERDESK_PREVIEW_PRO").is_some(),
+            report: crate::free_report,
+        })
 }
 
 /// Light, or dark when `OVERDESK_PREVIEW_THEME=dark`.

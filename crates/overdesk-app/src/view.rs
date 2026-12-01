@@ -93,7 +93,22 @@ impl App {
         // The brand lockup crowns every screen, at its native size so it reads as the logo
         // it is: the light lockup on light backdrops, the dark lockup on dark ones.
         let (lockup, (w, h)) = lockup(self.theme);
-        let top: Element<'_, Message> = container(image(lockup).width(w).height(h)).center_x(Fill).into();
+        let mark = image(lockup).width(w).height(h);
+        // Pro says so beside the logo, so the user always knows which edition is running.
+        let top: Element<'_, Message> = if self.pro {
+            let pro = text("PRO").size(12).font(bold()).style(|t: &Theme| text::Style {
+                color: Some(style::accent(t)),
+            });
+            container(
+                row![mark, container(pro).padding([2, 8]).style(style::badge)]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+            )
+            .center_x(Fill)
+            .into()
+        } else {
+            container(mark).center_x(Fill).into()
+        };
         let page = column![top, Space::new().height(if connected { 20 } else { 22 }), body]
             .max_width(560)
             .align_x(Alignment::Center);

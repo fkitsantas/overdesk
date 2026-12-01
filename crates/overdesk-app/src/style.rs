@@ -63,6 +63,27 @@ pub fn hairline(theme: &Theme) -> Color {
     alpha(ink(theme), 0.1)
 }
 
+/// The website's accent, for small labels: Violet on light, Indigo lifted toward white on dark.
+pub fn accent(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        Color::from_rgb8(0xAA, 0xA3, 0xFD) // Indigo 55% with Near-White, as the site's dark theme
+    } else {
+        VIOLET
+    }
+}
+
+/// The "PRO" badge beside the logo: a hairline pill, like the site's Pro tag.
+pub fn badge(theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            color: alpha(ink(theme), 0.12),
+            width: 1.0,
+            radius: PILL.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Whether the theme is the dark one.
 pub fn is_dark(theme: &Theme) -> bool {
     theme.palette().background == INK
