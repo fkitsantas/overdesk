@@ -215,7 +215,6 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             .map(|t| (t, state.phase.clone()))
         };
         if let Some((t, restore)) = picked {
-            let side = load_side(&self.shared.dir, &t.id);
             let good = self.shared.good.relock().get(&t.id).copied();
             let address = good.unwrap_or(t.address);
             self.aimed = Some(t.id);
@@ -229,7 +228,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 &self.node,
                 &self.shared,
                 address,
-                side,
+                None, // read from the store inside the dial, off the controller loop
                 Some(t.id),
                 Some(auto),
             )));
@@ -253,7 +252,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 shared.left.relock().clear();
                 self.aimed = expect;
                 self.stranger = false;
-                self.active = Some(AbortOnDrop(dial(&self.node, shared, address, side, expect, None)));
+                self.active = Some(AbortOnDrop(dial(&self.node, shared, address, Some(side), expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
@@ -530,7 +529,7 @@ fn dial<P: Platform + Clone + Sync>(
     node: &Arc<Node>,
     shared: &Arc<Shared<P>>,
     address: SocketAddrV4,
-    side: Side,
+    side: Option<Side>,
     expect: Option<PeerId>,
     auto: Option<Auto>,
 ) -> JoinHandle<()> {
@@ -545,6 +544,17 @@ fn dial<P: Platform + Clone + Sync>(
     let trust = shared.book.generation();
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
+        // `None`: the side saved for the peer, read on the blocking pool.
+        let side = match (side, expect) {
+            (Some(side), _) => side,
+            (None, Some(id)) => {
+                let (dir, id) = (task_shared.dir.clone(), id);
+                tokio::task::spawn_blocking(move || load_side(&dir, &id))
+                    .await
+                    .unwrap_or(Side::Right)
+            }
+            (None, None) => Side::Right,
+        };
         let link = node.connect(address).await;
         Dial::new(task_shared, generation, trust, auto)
             .run(link, side, Direction::Outbound, expect)

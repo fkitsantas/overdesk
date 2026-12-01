@@ -10,14 +10,19 @@ use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceEvent, Ser
 use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 /// DNS-SD service type under which Overdesk devices announce themselves.
 pub const SERVICE: &str = "_overdesk._udp.local.";
-/// Events buffered between the mDNS thread and the consumer; more are dropped.
-const EVENT_QUEUE: usize = 256;
+/// Events buffered between the mDNS thread and the consumer; more are dropped. Shared with the Pro browsers.
+#[doc(hidden)]
+pub const EVENT_QUEUE: usize = 256;
 
 /// Failure to start advertising or browsing.
 #[derive(Debug, thiserror::Error)]
@@ -314,11 +319,12 @@ fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
     }
 }
 
-/// The address to dial: routable IPv4, then link-local. `None` for an empty list.
+/// The address to dial: routable IPv4, then link-local, the lowest address first so the choice does
+/// not change between announcements. `None` for an empty list.
 ///
 /// shortcut: one address per device; returning all candidates needs a new `Nearby` field.
 fn best_address(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
-    addrs.iter().min_by_key(|a| a.is_link_local()).copied()
+    addrs.iter().copied().min_by_key(|a| (a.is_link_local(), *a))
 }
 
 /// Longest device name advertised, in bytes: a TXT `name=` entry must fit in 255 bytes.
@@ -451,8 +457,10 @@ impl Drop for Advertiser {
 
 /// Listens for other Overdesk devices until dropped.
 pub struct Browser {
-    /// The shared mDNS engine; ending the browse ends the event thread (the monitor thread ends at the next address change or daemon shutdown).
+    /// The shared mDNS engine; ending the browse ends the event thread.
     mdns: Mdns,
+    /// Set on drop so the network watch thread ends too.
+    stop: Arc<AtomicBool>,
 }
 
 impl Browser {
@@ -464,34 +472,19 @@ impl Browser {
     /// [`DiscoveryError::BrowserRunning`] if another `Browser` is live on `mdns` (one at a time);
     /// [`DiscoveryError::Mdns`] if the daemon refuses.
     pub fn start(mdns: &Mdns, own_id: PeerId) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
-        use std::sync::atomic::Ordering::SeqCst;
         if mdns.0.1.swap(true, SeqCst) {
             return Err(DiscoveryError::BrowserRunning);
         }
         let daemon = mdns.daemon();
         let events = daemon.browse(SERVICE).inspect_err(|_| mdns.0.1.store(false, SeqCst))?;
-        let monitor = match daemon.monitor() {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = daemon.stop_browse(SERVICE);
-                mdns.0.1.store(false, SeqCst);
-                return Err(e.into());
-            }
-        };
         // Bounded: a flood of announcements must not grow memory while the UI is slow.
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
-        // The daemon rescans interfaces itself (every 5 s); this blocks, so it costs no polling.
-        // It ends when the daemon shuts down and closes `monitor`.
-        let net_tx = tx.clone();
-        std::thread::spawn(move || {
-            while let Ok(event) = monitor.recv() {
-                if matches!(event, DaemonEvent::IpAdd(_) | DaemonEvent::IpDel(_))
-                    && !forward(&net_tx, Change::NetworkChanged)
-                {
-                    break; // receiver dropped
-                }
-            }
-        });
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Err(e) = watch_network(daemon, tx.clone(), || Change::NetworkChanged, stop.clone()) {
+            let _ = daemon.stop_browse(SERVICE);
+            mdns.0.1.store(false, SeqCst);
+            return Err(e.into());
+        }
         std::thread::spawn(move || {
             let mut subnets = (None::<Instant>, Vec::new());
             while let Ok(event) = events.recv() {
@@ -527,30 +520,70 @@ impl Browser {
                 }
             }
         });
-        Ok((Self { mdns: mdns.clone() }, rx))
+        Ok((
+            Self {
+                mdns: mdns.clone(),
+                stop,
+            },
+            rx,
+        ))
     }
 }
 
-/// Passes `change` on; `false` once the receiver is gone. Exported for the Pro discovery adapters.
+/// Passes `change` on; `false` once the receiver is gone. A full queue drops a `Found` or a network
+/// change (`lossy`: the next announcement refreshes the entry, and others stay queued), but a
+/// removal is announced once, so it waits for room. Shared with the Pro discovery adapters.
 #[doc(hidden)]
 pub fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
-    match change {
-        // A full queue drops a sighting; the next announcement refreshes the entry. A dropped
-        // network change leaves others queued, which the consumer answers the same way.
-        Change::Found(_) | Change::NetworkChanged => {
-            !matches!(tx.try_send(change), Err(mpsc::TrySendError::Disconnected(_)))
-        }
-        // A removal is announced once, so it waits for room instead of being lost.
-        Change::Lost(_) => tx.send(change).is_ok(),
+    let lossy = !matches!(change, Change::Lost(_));
+    forward_with(tx, change, lossy)
+}
+
+/// [`forward`] for any change type: `lossy` changes are dropped on a full queue, others wait.
+#[doc(hidden)]
+pub fn forward_with<T>(tx: &mpsc::SyncSender<T>, change: T, lossy: bool) -> bool {
+    if lossy {
+        !matches!(tx.try_send(change), Err(mpsc::TrySendError::Disconnected(_)))
+    } else {
+        tx.send(change).is_ok()
     }
+}
+
+/// Starts a thread that sends `changed()` on `tx` whenever an address of this computer comes or goes
+/// (the daemon rescans interfaces itself, every 5 s). It ends at the first event after
+/// `stop` is set, when the receiver drops, or when the daemon shuts down (a blocking wait: no idle wakeups). Shared with the Pro browsers.
+///
+/// # Errors
+///
+/// [`mdns_sd::Error`] if the daemon refuses to be monitored.
+#[doc(hidden)]
+pub fn watch_network<T: Send + 'static>(
+    daemon: &ServiceDaemon,
+    tx: mpsc::SyncSender<T>,
+    changed: fn() -> T,
+    stop: Arc<AtomicBool>,
+) -> Result<(), mdns_sd::Error> {
+    let monitor = daemon.monitor()?;
+    std::thread::spawn(move || {
+        while let Ok(event) = monitor.recv() {
+            if stop.load(SeqCst) {
+                break;
+            }
+            if matches!(event, DaemonEvent::IpAdd(_) | DaemonEvent::IpDel(_)) && !forward_with(&tx, changed(), true) {
+                break;
+            }
+        }
+    });
+    Ok(())
 }
 
 impl Drop for Browser {
-    /// Stops the browse, which closes the event stream and ends the event thread (the monitor thread outlives it until the next address change or daemon shutdown); the shared
-    /// engine keeps running for the others.
+    /// Stops the browse, which closes the event stream and ends the event thread, and the network
+    /// watch; the shared engine keeps running for the others.
     fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
         let _ = self.mdns.daemon().stop_browse(SERVICE);
-        self.mdns.0.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.mdns.0.1.store(false, SeqCst);
     }
 }
 
@@ -577,6 +610,14 @@ mod tests {
         assert_eq!(n.name, "Studio Mac");
         assert_eq!(n.os, Os::MacOs);
         assert_eq!(n.address, SocketAddrV4::new(V4, 4433));
+    }
+
+    #[test]
+    fn the_dialed_address_does_not_depend_on_announcement_order() {
+        let (a, b, ll) = (V4, Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(169, 254, 1, 1));
+        for order in [[a, b, ll], [ll, b, a], [b, ll, a]] {
+            assert_eq!(best_address(&order), Some(b));
+        }
     }
 
     #[test]

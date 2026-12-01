@@ -118,7 +118,12 @@ impl Program<Message> for DeskMap<'_> {
 /// One screen: its chrome, then its labels; `mine` is this device's.
 fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
     screen_chrome(frame, theme, r, on);
-    draw_labels(frame, theme, r, s, mine);
+    let detail = if mine {
+        "This device".to_owned()
+    } else {
+        format!("{} × {}", s.w, s.h)
+    };
+    draw_labels(frame, theme, r, (&s.name, &detail), ink(theme), |_, _, _| {});
 }
 
 /// A screen's depth, bezel, glow when it has the cursor, face and outline, without labels: public so
@@ -160,9 +165,18 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, on: bool) {
     );
 }
 
-/// The name and size of a screen. Labels shrink, shorten or drop so
-/// they always stay inside their screen.
-fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, mine: bool) {
+/// A screen's labels: its `name` in `colour` and its `detail` line below. They shrink, shorten or
+/// drop so they always stay inside the screen. `extra` draws anything else in the screen's corner,
+/// given the padding and the room left across; public so the Pro Desk map labels its screens the same way.
+#[doc(hidden)]
+pub fn draw_labels(
+    frame: &mut Frame,
+    theme: &Theme,
+    r: Rectangle,
+    (name, detail): (&str, &str),
+    colour: iced::Color,
+    extra: impl FnOnce(&mut Frame, f32, f32),
+) {
     let pad = (r.width * 0.08).clamp(6.0, 14.0);
     let room = r.width - 2.0 * pad;
     let name_size = if r.height >= 44.0 { 14.0 } else { 11.0 };
@@ -170,10 +184,9 @@ fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, m
         weight: iced::font::Weight::Semibold,
         ..iced::Font::with_name("Inter")
     };
-    let colour = ink(theme);
     if r.height >= name_size + 2.0 * 6.0 {
         frame.fill_text(Text {
-            content: fit(&s.name, room, name_size, name_font),
+            content: fit(name, room, name_size, name_font),
             position: Point::new(r.x + pad, r.y + pad.min(14.0)),
             color: colour,
             size: name_size.into(),
@@ -182,14 +195,10 @@ fn draw_labels(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, m
             ..Text::default()
         });
     }
+    extra(frame, pad, room);
     if r.height >= 58.0 {
-        let detail = if mine {
-            "This device".to_string()
-        } else {
-            format!("{} × {}", s.w, s.h)
-        };
         frame.fill_text(Text {
-            content: fit(&detail, room, 12.0, iced::Font::with_name("Inter")),
+            content: fit(detail, room, 12.0, iced::Font::with_name("Inter")),
             position: Point::new(r.x + pad, r.y + pad.min(14.0) + 20.0),
             color: muted(theme),
             size: 12.0.into(),

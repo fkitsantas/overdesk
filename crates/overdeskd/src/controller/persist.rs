@@ -114,6 +114,36 @@ fn render_tab<T>(map: &BTreeMap<PeerId, T>, show: impl Fn(&T) -> String) -> Stri
         .collect()
 }
 
+/// Sets `id` to `value` in `map` and rewrites `file`, atomically. `Ok(true)` if that changed
+/// anything; `map` has the value all the same if the file could not be written.
+fn learn_tab<T: PartialEq>(
+    (dir, file): (&std::path::Path, &str),
+    map: &mut BTreeMap<PeerId, T>,
+    id: PeerId,
+    value: T,
+    show: impl Fn(&T) -> String,
+) -> Result<bool, NetError> {
+    let changed = map.get(&id) != Some(&value);
+    if changed {
+        map.insert(id, value);
+        write_private(&dir.join(file), render_tab(map, show).as_bytes())?;
+    }
+    Ok(changed)
+}
+
+/// Removes `id` from `map` and rewrites `file`; `map` has forgotten it even if that fails.
+fn forget_tab<T>(
+    (dir, file): (&std::path::Path, &str),
+    map: &mut BTreeMap<PeerId, T>,
+    id: PeerId,
+    show: impl Fn(&T) -> String,
+) -> Result<(), NetError> {
+    if map.remove(&id).is_some() {
+        write_private(&dir.join(file), render_tab(map, show).as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Reads `names.txt` text: one `hex-id<TAB>name` per line; malformed lines are skipped.
 pub(super) fn parse_names(text: &str) -> BTreeMap<PeerId, String> {
     parse_tab(text, |n| Some(clean_name(n)).filter(|n| !n.is_empty()))
@@ -129,15 +159,6 @@ pub fn load_names(dir: &std::path::Path) -> BTreeMap<PeerId, String> {
     parse_names(&read_or_empty(&dir.join(NAMES_FILE)))
 }
 
-/// Saves `names`, atomically.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if it cannot be written; losing it only costs the names until they are heard again.
-pub(super) fn save_names(dir: &std::path::Path, names: &BTreeMap<PeerId, String>) -> Result<(), NetError> {
-    write_private(&dir.join(NAMES_FILE), render_names(names).as_bytes())
-}
-
 /// Remembers `name` for `id` in `names` and in `names.txt` as heard from the peer itself over
 /// its authenticated link, replacing whatever was known. `Ok(true)` if that changed anything.
 ///
@@ -151,12 +172,10 @@ pub fn learn_name(
     name: &str,
 ) -> Result<bool, NetError> {
     let name = clean_name(name);
-    let changed = !name.is_empty() && names.get(&id) != Some(&name);
-    if changed {
-        names.insert(id, name);
-        save_names(dir, names)?;
+    if name.is_empty() {
+        return Ok(false);
     }
-    Ok(changed)
+    learn_tab((dir, NAMES_FILE), names, id, name, |n| clean_name(n))
 }
 
 /// Forgets the name of `id` in `names` and in `names.txt`.
@@ -165,10 +184,7 @@ pub fn learn_name(
 ///
 /// [`NetError::Io`] if the change could not be saved; `names` has forgotten it all the same.
 pub fn forget_name(dir: &std::path::Path, names: &mut BTreeMap<PeerId, String>, id: PeerId) -> Result<(), NetError> {
-    if names.remove(&id).is_some() {
-        save_names(dir, names)?;
-    }
-    Ok(())
+    forget_tab((dir, NAMES_FILE), names, id, |n| clean_name(n))
 }
 
 /// Reads `oses.txt` text: one `hex-id<TAB>os-id` per line; malformed lines are skipped.
@@ -193,11 +209,7 @@ pub fn load_oses(dir: &std::path::Path) -> BTreeMap<PeerId, Os> {
 ///
 /// [`NetError::Io`] if the change could not be saved; `oses` has it all the same.
 pub fn learn_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: PeerId, os: Os) -> Result<bool, NetError> {
-    let changed = oses.insert(id, os) != Some(os);
-    if changed {
-        write_private(&dir.join(OSES_FILE), render_oses(oses).as_bytes())?;
-    }
-    Ok(changed)
+    learn_tab((dir, OSES_FILE), oses, id, os, |os| os.id().to_owned())
 }
 
 /// Forgets the OS of `id` in `oses` and in `oses.txt`.
@@ -206,10 +218,7 @@ pub fn learn_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: Peer
 ///
 /// [`NetError::Io`] if the change could not be saved; `oses` has forgotten it all the same.
 pub fn forget_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: PeerId) -> Result<(), NetError> {
-    if oses.remove(&id).is_some() {
-        write_private(&dir.join(OSES_FILE), render_oses(oses).as_bytes())?;
-    }
-    Ok(())
+    forget_tab((dir, OSES_FILE), oses, id, |os| os.id().to_owned())
 }
 
 #[cfg(test)]
@@ -323,12 +332,12 @@ mod tests {
         let dir = scratch("ro");
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
         save_side(&dir, &a, Side::Left).unwrap();
-        save_names(&dir, &BTreeMap::from([(a, "Old".to_owned())])).unwrap();
+        assert!(learn_name(&dir, &mut BTreeMap::new(), a, "Old").unwrap());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         // Root ignores directory permissions, so only assert where the folder really is read-only.
         if std::fs::File::create(dir.join("probe")).is_err() {
             assert!(matches!(save_side(&dir, &b, Side::Left), Err(NetError::Io(_))));
-            assert!(save_names(&dir, &BTreeMap::from([(a, "New".to_owned())])).is_err());
+            assert!(learn_name(&dir, &mut BTreeMap::new(), a, "New").is_err());
             assert_eq!(load_side(&dir, &a), Side::Left);
             assert_eq!(load_names(&dir), BTreeMap::from([(a, "Old".to_owned())]));
         }

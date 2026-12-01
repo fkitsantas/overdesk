@@ -2,9 +2,65 @@
 //! What one device's own user is doing, as far as it decides whether a peer may take the cursor
 //! (held buttons, a refocus cooldown) and whether local motion takes it back.
 
-use overdesk_proto::Button;
+use std::collections::BTreeSet;
+
+use overdesk_proto::{Button, Control};
 
 use super::{BUTTON_STALE_MS, REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS};
+
+/// Records a button change in `held`, in press order; a repeated press adds no duplicate.
+fn toggle(held: &mut Vec<Button>, button: Button, pressed: bool) {
+    held.retain(|b| *b != button);
+    if pressed {
+        held.push(button);
+    }
+}
+
+/// Keys and buttons pressed on the device being driven, so they can be released when driving ends.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// Keys held, by usage code.
+    pub keys: BTreeSet<u32>,
+    /// Buttons held, in press order.
+    pub buttons: Vec<Button>,
+}
+
+impl Held {
+    /// A key edge: remembered while down.
+    pub fn key(&mut self, code: u32, pressed: bool) {
+        if pressed {
+            self.keys.insert(code);
+        } else {
+            self.keys.remove(&code);
+        }
+    }
+
+    /// A button edge: remembered while down.
+    pub fn button(&mut self, button: Button, pressed: bool) {
+        toggle(&mut self.buttons, button, pressed);
+    }
+
+    /// Hands `send` a release for everything held (the buttons at cursor `(x, y)`) and forgets it all.
+    pub fn release(&mut self, (x, y): (i32, i32), mut send: impl FnMut(Control)) {
+        for code in std::mem::take(&mut self.keys) {
+            send(Control::Key { code, pressed: false });
+        }
+        for button in std::mem::take(&mut self.buttons) {
+            send(Control::Button {
+                button,
+                pressed: false,
+                x,
+                y,
+            });
+        }
+    }
+
+    /// Forgets everything held, for a peer that is gone and cannot be told.
+    pub fn forget(&mut self) {
+        self.keys.clear();
+        self.buttons.clear();
+    }
+}
 
 /// The local-input guard of one device: shared by the open engine and by an engine that keeps
 /// one per device. Time arrives as `now_ms`; nothing here reads a clock.
@@ -47,7 +103,7 @@ impl LocalGuard {
     /// so a button pressed while driven, which takes over, still guards a drag until released.
     /// A press also counts as the user being at the device.
     pub fn note_button(&mut self, button: Button, pressed: bool, now_ms: u64) {
-        super::Engine::toggle(&mut self.local_buttons, button, pressed);
+        toggle(&mut self.local_buttons, button, pressed);
         self.last_button_ms = now_ms;
         if pressed {
             self.last_local_ms = Some(now_ms);

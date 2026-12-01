@@ -628,13 +628,14 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
                 CGEvent::double_value_field(Some(ev), CGEventField::MouseEventDeltaX),
                 CGEvent::double_value_field(Some(ev), CGEventField::MouseEventDeltaY),
             );
-            if (dx, dy) != (0, 0) {
+            let swallowing = ctx.swallow.load(Ordering::Relaxed);
+            if (dx, dy) != (0, 0) && !ctx.tx.skips_move(dx, dy, swallowing) {
                 let Rect { x: ox, y: oy, .. } = desktop_bounds();
                 let origin = (ox, oy);
                 let at = CGEvent::location(Some(ev));
                 let (x, y) = (to_local(at.x as i32, origin.0), to_local(at.y as i32, origin.1));
                 // Far from every edge the engine has no use for a move: skip the send.
-                if ctx.tx.wants_move(dx, dy, x, y, ctx.swallow.load(Ordering::Relaxed)) {
+                if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
                     send(Captured::Moved { dx, dy, x, y });
                 }
             }

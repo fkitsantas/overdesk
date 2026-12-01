@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The one way a process tells the user (and, through a bug report, us) what it is doing:
-//! timestamped lines in `<store dir>/logs/overdesk.log`, rotated at [`LIMIT`] to `overdesk.log.1`.
+//! timestamped lines in `<store dir>/logs/overdesk.log`, rotated at 1 MiB to `overdesk.log.1`.
 //! Warnings also go to stderr; until a binary calls [`init`] (and whenever the file cannot be
 //! written) every line does.
 //! Library crates never print; they return the condition and the binary hands it here.
@@ -26,7 +26,7 @@ pub const FILE: &str = "overdesk.log";
 /// The previous log file's name, replaced at every rotation.
 pub const OLD: &str = "overdesk.log.1";
 /// Size at which the current file becomes the old one.
-pub const LIMIT: u64 = 1 << 20;
+const LIMIT: u64 = 1 << 20;
 
 /// The folder of the log files, set once by [`init`].
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -77,14 +77,14 @@ impl Latch {
 
     /// Logs `what` as a warning, unless it already did since the last [`clear`](Self::clear).
     pub fn warn_once(&self, what: impl std::fmt::Display) {
-        if !self.0.swap(true, Ordering::SeqCst) {
+        if !self.0.swap(true, Ordering::Relaxed) {
             warn(what);
         }
     }
 
     /// Lets the next [`warn_once`](Self::warn_once) log again.
     pub fn clear(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -125,12 +125,15 @@ impl Collapse {
     /// The pending repeat count as a line, and the count reset.
     fn take(&mut self) -> Option<(String, String)> {
         let n = std::mem::take(&mut self.repeats);
+        if n == 0 {
+            return None;
+        }
         let times = if n == 1 {
             "once".to_owned()
         } else {
             format!("{n} times")
         };
-        (n > 0).then(|| ("INFO".to_owned(), format!("last line repeated {times}")))
+        Some(("INFO".to_owned(), format!("last line repeated {times}")))
     }
 }
 
@@ -140,29 +143,36 @@ static LAST: Mutex<Collapse> = Mutex::new(Collapse { last: None, repeats: 0 });
 /// Writes the "repeated N times" line a run of identical lines still owes. Call before reading
 /// the log (the diagnostics file does), so the newest line says how often it happened.
 pub fn flush() {
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((level, what)) = last.take() {
-        emit(&level, &what);
-    }
+    let late = {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        last.take().and_then(|(level, what)| emit(&level, &what))
+    };
+    to_stderr(late);
 }
 
 /// Writes one line, unless it repeats the one before (see [`Collapse`]).
 fn line(level: &str, what: &str) {
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    for (level, what) in last.push(level, what) {
-        emit(&level, &what);
+    let late: String = {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        last.push(level, what).iter().filter_map(|(l, w)| emit(l, w)).collect()
+    };
+    to_stderr(Some(late));
+}
+
+/// Writes `text` to stderr, after the `LAST` guard is dropped so a slow terminal never holds it.
+/// Not eprint!: it panics on a closed stderr (EPIPE), and the panic hook logs through `LAST`.
+fn to_stderr(text: Option<String>) {
+    if let Some(text) = text.filter(|t| !t.is_empty()) {
+        let _ = std::io::stderr().write_all(text.as_bytes());
     }
 }
 
-/// Writes one line to the file. It also goes to stderr when it is a warning (a terminal run, or a
+/// Writes one line to the file. Returns the text for stderr when it is a warning (a terminal run, or a
 /// startup error before anything else is up, still shows it) or when there is no file to write.
-fn emit(level: &str, what: &str) {
+fn emit(level: &str, what: &str) -> Option<String> {
     let text = format_line(now(), level, what);
     let filed = DIR.get().is_some_and(|dir| append(dir, &text, LIMIT).is_ok());
-    if level == "WARN" || !filed {
-        // Not eprint!: it panics on a closed stderr (EPIPE) while `line` holds LAST, and the panic hook logs through LAST.
-        let _ = std::io::stderr().write_all(text.as_bytes());
-    }
+    (level == "WARN" || !filed).then_some(text)
 }
 
 /// Seconds since the Unix epoch now; 0 if the clock is before it.
@@ -228,12 +238,6 @@ pub fn utc(secs: u64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
-/// `secs` since the epoch as `20261128-123456` (UTC), for file names.
-pub fn stamp(secs: u64) -> String {
-    let (y, mo, d, h, mi, s) = civil(secs);
-    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,7 +279,6 @@ mod tests {
         assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc(1_000_000_000), "2001-09-09T01:46:40Z");
         assert_eq!(utc(1_767_225_599), "2025-12-31T23:59:59Z");
-        assert_eq!(stamp(1_000_000_000), "20010909-014640");
     }
 
     #[test]
@@ -334,12 +337,12 @@ mod tests {
     #[test]
     fn a_latch_fires_once_until_cleared() {
         let latch = Latch::new();
-        assert!(!latch.0.load(Ordering::SeqCst));
+        assert!(!latch.0.load(Ordering::Relaxed));
         latch.warn_once("x");
-        assert!(latch.0.load(Ordering::SeqCst));
+        assert!(latch.0.load(Ordering::Relaxed));
         latch.warn_once("x");
         latch.clear();
-        assert!(!latch.0.load(Ordering::SeqCst));
+        assert!(!latch.0.load(Ordering::Relaxed));
     }
 
     #[test]

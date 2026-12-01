@@ -309,3 +309,14 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **28.3 Quick reconnect after a crash.** Steps: while connected, force-quit Overdesk on the other computer and start it again at once. Expected: it reconnects within about a second, without a "busy" pause.
 - [ ] **28.4 Huge scroll from the other computer.** Steps: drive a Mac or a Wayland computer and flick a trackpad hard in a long document. Expected: it scrolls fast but not from top to bottom in one jump.
 - [ ] **28.5 Pinch or rotate cut off (Mac, Pro).** Steps: drive a Mac, start a pinch, and disconnect mid-pinch. Expected: no extra zoom step when it ends.
+
+## 29. Review round 21 (added 2026-12-01)
+
+- [ ] **29.1 Drag along the edge.** Steps: drive the other computer, hold the mouse button and drag along the edge of its screen that faces this one (a scrollbar or a text selection). Expected: the pointer keeps sliding along the edge; it does not freeze and does not cross back until you let go.
+- [ ] **29.2 UAC or lock screen while driving (Windows).** Steps: drive the other computer from a Windows PC, then trigger a UAC prompt, press Ctrl+Alt+Del or lock the PC. Expected: within about a second control is back on the Windows PC; nothing you type lands on the other computer; after you dismiss the prompt, crossing works again.
+- [ ] **29.3 Exact pointer on Windows.** Steps: drive a Windows PC (1920, 3840 and 5120 wide, mixed scaling if you have it) and move slowly to the far right and bottom edges and a few points in between. Expected: the pointer lands on the exact pixel, with no one-pixel jump or drift.
+- [ ] **29.4 Idle with no one connected.** Steps: open Overdesk with no other computer connected and move the mouse around for 30 s. Expected: Overdesk stays near 0% CPU. Then connect, cross over and back, disconnect and connect again: crossing works each time and typing is unaffected.
+- [ ] **29.5 Close to tray on Wayland (Linux).** Steps: with a tray, close the window; then quit and start Overdesk with `--background`. Expected: closing minimizes it and Show from the tray brings it back; the window no longer says it's ready to pair once hidden. The background start comes up minimized, not on screen.
+- [ ] **29.6 Forget a computer with a long name.** Steps: forget a paired computer whose name is very long. Expected: the question wraps on its own line above the buttons, inside the panel.
+- [ ] **29.7 Unreadable computer name.** Steps: run where the computer name can't be read. Expected: sentences read "Cursor is on this computer" and "Share this computer's keyboard…", with a small "t".
+- [ ] **29.8 Two network addresses.** Steps: give the other computer both Wi-Fi and Ethernet on the same network and leave it running for a few minutes. Expected: it stays connected; the address Overdesk uses doesn't keep changing.

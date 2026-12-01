@@ -57,7 +57,8 @@ fn read_displays() -> Vec<Rect> {
 
 /// Desktop size in points: the bounding box of all displays, this Mac's screen on the Desk.
 pub fn main_display_size() -> (u32, u32) {
-    let Rect { w, h, .. } = desktop_bounds();
+    // Fresh, like `monitors`, so the two always describe the same layout.
+    let Rect { w, h, .. } = read_desktop_bounds();
     (w, h)
 }
 

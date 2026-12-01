@@ -9,19 +9,17 @@
 //! Exiting Driving always releases keys held on the peer and stops swallowing. Exiting Driven
 //! always releases everything injected here. The engine knows this computer and one peer.
 
-use std::collections::BTreeSet;
-
 use overdesk_proto::{Button, Control, Desk, Gesture, Motion, Os, PeerId, Phase, ScrollUnit, SeqGate};
 
 mod guard;
 #[doc(hidden)]
-pub use guard::LocalGuard;
+pub use guard::{Held, LocalGuard};
 
-use crate::{LayoutError, Move, Rect, Switcher, desk_pair, exit_push, remap_key, snap_to_monitors};
+use crate::{LayoutError, Move, Rect, Switcher, desk_pair, exit_push, remap_key, slide, snap_to_monitors};
 
 /// After the source of input changes, it holds for this long, so two people bumping
 /// two mice don't fight over the cursor.
-pub(crate) const TAKEOVER_HOLD_MS: u64 = 300;
+pub const TAKEOVER_HOLD_MS: u64 = 300;
 /// After a local key or button press, or a local takeover, a peer's `Focus` naming this device is
 /// ignored for this long, so a peer cannot re-grab focus right after the user takes it back.
 pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
@@ -195,9 +193,7 @@ pub struct Engine {
     /// Current handoff role.
     mode: Mode,
     /// Keys and buttons we pressed on the peer we drive.
-    sent_keys: BTreeSet<u32>,
-    /// Buttons we hold down on the peer we drive, in press order.
-    sent_buttons: Vec<Button>,
+    sent: Held,
     /// What this device's own user is doing, which guards against a peer grabbing the cursor.
     guard: LocalGuard,
     /// Sequence number of the next outgoing motion datagram; wraps freely.
@@ -232,8 +228,7 @@ impl Engine {
             },
             switcher: Switcher::new(mine, theirs)?,
             mode: Mode::Local,
-            sent_keys: BTreeSet::new(),
-            sent_buttons: Vec::new(),
+            sent: Held::default(),
             guard: LocalGuard::default(),
             seq: 0,
             gate: SeqGate::default(),
@@ -263,8 +258,8 @@ impl Engine {
         out
     }
 
-    /// Like [`Engine::handle_into`], but appends the actions to `out` (not cleared first), so a
-    /// caller can reuse one buffer for every event.
+    /// Applies one event like `Engine::handle` (test builds only), but appends the actions to
+    /// `out` (not cleared first), so a caller can reuse one buffer for every event.
     pub fn handle_into(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         // Held local buttons are tracked in every mode (toggle is idempotent), so a button pressed
         // while driven, which takes over, still holds the drag guard until it is released.
@@ -300,26 +295,8 @@ impl Engine {
 
     /// Releases everything we hold down on the peer.
     fn release_sent(&mut self, out: &mut Vec<Action>) {
-        for code in std::mem::take(&mut self.sent_keys) {
-            out.push(Action::Send(Control::Key { code, pressed: false }));
-        }
-        let (x, y) = self.switcher.local();
-        for button in std::mem::take(&mut self.sent_buttons) {
-            out.push(Action::Send(Control::Button {
-                button,
-                pressed: false,
-                x,
-                y,
-            }));
-        }
-    }
-
-    /// Records a button change in `held`, in press order; a repeated press adds no duplicate.
-    pub(super) fn toggle(held: &mut Vec<Button>, button: Button, pressed: bool) {
-        held.retain(|b| *b != button);
-        if pressed {
-            held.push(button);
-        }
+        let at = self.switcher.local();
+        self.sent.release(at, |c| out.push(Action::Send(c)));
     }
 
     /// Becomes driven by the peer, starting a new focus period at motion sequence `seq`,
@@ -442,13 +419,24 @@ impl Engine {
     /// either sends the motion, or takes focus back when it crosses onto this screen.
     fn driving_move(&mut self, dx: i32, dy: i32, out: &mut Vec<Action>) {
         // Local cursor is frozen while swallowed: dead-reckon on the peer's screen.
-        let held = !self.sent_buttons.is_empty();
-        let before = self.switcher;
-        match self.switcher.move_by(dx, dy) {
-            Move::Switched { .. } if held => {
-                // No screen changes mid-drag: undo and stay on the edge.
-                self.switcher = before;
+        if !self.sent.buttons.is_empty() {
+            // No screen changes mid-drag: a crossing axis is undone, the other one still moves.
+            let step = |me: &mut Self, dx, dy| {
+                let before = me.switcher;
+                match me.switcher.move_by(dx, dy) {
+                    Move::Within { x, y } => Some((x, y)),
+                    Move::Switched { .. } => {
+                        me.switcher = before;
+                        None
+                    }
+                }
+            };
+            if let Some((x, y)) = slide(dx, dy, |dx, dy| step(self, dx, dy)) {
+                self.send_motion(x, y, out);
             }
+            return;
+        }
+        match self.switcher.move_by(dx, dy) {
             Move::Switched { x, y } => {
                 self.leave_driving(out);
                 // Announce the point the cursor really lands on, snapped once.
@@ -456,27 +444,26 @@ impl Engine {
                 self.send_focus(self.me, x, y, out);
                 out.push(Action::Inject(Inject::Move { x, y }));
             }
-            Move::Within { x, y } => {
-                out.push(Action::SendMotion(Motion { seq: self.seq, x, y }));
-                self.seq = self.seq.wrapping_add(1);
-            }
+            Move::Within { x, y } => self.send_motion(x, y, out),
         }
+    }
+
+    /// Sends the dead-reckoned position `x`, `y` on the motion lane.
+    fn send_motion(&mut self, x: i32, y: i32, out: &mut Vec<Action>) {
+        out.push(Action::SendMotion(Motion { seq: self.seq, x, y }));
+        self.seq = self.seq.wrapping_add(1);
     }
 
     /// A local key edge while driving the peer: remembered so it can be released, and sent.
     fn driving_key(&mut self, code: u32, pressed: bool, out: &mut Vec<Action>) {
-        if pressed {
-            self.sent_keys.insert(code);
-        } else {
-            self.sent_keys.remove(&code);
-        }
+        self.sent.key(code, pressed);
         out.push(Action::Send(Control::Key { code, pressed }));
     }
 
     /// A local button edge while driving the peer: remembered so it can be released, and sent
     /// with the dead-reckoned position.
     fn driving_button(&mut self, button: Button, pressed: bool, out: &mut Vec<Action>) {
-        Self::toggle(&mut self.sent_buttons, button, pressed);
+        self.sent.button(button, pressed);
         let (x, y) = self.switcher.local();
         out.push(Action::Send(Control::Button { button, pressed, x, y }));
     }
@@ -493,8 +480,7 @@ impl Engine {
 
     /// The peer being driven is gone: nobody is left to send key-ups to, so just forget them.
     fn driving_peer_lost(&mut self, out: &mut Vec<Action>) {
-        self.sent_keys.clear();
-        self.sent_buttons.clear();
+        self.sent.forget();
         self.leave_driving(out);
     }
 

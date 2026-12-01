@@ -92,36 +92,48 @@ const LAYOUT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 /// The desktop size and the RandR monitors.
 type Layout = ((u32, u32), Vec<Rect>);
 
+/// Runs `f` on the one long-lived query connection (a polling caller does not reconnect each
+/// time), connecting first if needed. The connection is dropped when `f` returns `None`, so the
+/// next call reconnects. It is taken out of the slot while `f` runs: no lock is held across the
+/// server.
+fn with_query<R>(f: impl FnOnce(&RustConnection, xproto::Window) -> Option<R>) -> Option<R> {
+    /// The kept connection and its root window.
+    static QUERY: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
+    let lock = || QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = lock().take();
+    let (conn, root) = kept.or_else(|| connect().ok())?;
+    let r = f(&conn, root)?;
+    *lock() = Some((conn, root));
+    Some(r)
+}
+
 /// The desktop size and the RandR monitors, read on one connection and reused for [`LAYOUT_TTL`].
 fn layout() -> Layout {
     /// The last reading.
-    static LAST: Mutex<Option<(std::time::Instant, Layout)>> = Mutex::new(None);
-    crate::input::ttl_cached(&LAST, LAYOUT_TTL, || {
-        let Ok((conn, root)) = connect() else {
-            return ((0, 0), vec![]);
-        };
-        let size = conn
-            .get_geometry(root)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map_or((0, 0), |g| (g.width.into(), g.height.into()));
-        let monitors = conn
-            .randr_get_monitors(root, true)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| {
-                r.monitors
-                    .iter()
-                    .map(|m| Rect {
-                        x: i32::from(m.x),
-                        y: i32::from(m.y),
-                        w: u32::from(m.width),
-                        h: u32::from(m.height),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        (size, monitors)
+    static LAST: Mutex<crate::input::Stamped<Layout>> = Mutex::new(crate::input::Stamped::new());
+    crate::input::Stamped::cached(&LAST, LAYOUT_TTL, || {
+        with_query(|conn, root| {
+            let g = conn.get_geometry(root).ok()?.reply().ok()?;
+            let size = (g.width.into(), g.height.into());
+            let monitors = conn
+                .randr_get_monitors(root, true)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| {
+                    r.monitors
+                        .iter()
+                        .map(|m| Rect {
+                            x: i32::from(m.x),
+                            y: i32::from(m.y),
+                            w: u32::from(m.width),
+                            h: u32::from(m.height),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((size, monitors))
+        })
+        .unwrap_or_default()
     })
 }
 
@@ -685,20 +697,8 @@ impl Injector {
 
     /// Where the system cursor is now (pixels); `(0, 0)` if no X server is reachable.
     pub fn cursor() -> (f64, f64) {
-        /// One long-lived connection for polling, so a caller that asks per event
-        /// does not reconnect each time.
-        static QUERY: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
-        let lock = || QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Taken out of the slot, so neither the connect nor the round trip holds the lock.
-        let kept = lock().take();
-        let Some((conn, root)) = kept.or_else(|| connect().ok()) else {
-            return (0.0, 0.0);
-        };
-        let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else {
-            return (0.0, 0.0); // the connection is dropped: reconnect on the next call
-        };
-        *lock() = Some((conn, root));
-        (p.root_x.into(), p.root_y.into())
+        with_query(|conn, root| conn.query_pointer(root).ok()?.reply().ok())
+            .map_or((0.0, 0.0), |p| (p.root_x.into(), p.root_y.into()))
     }
 
     /// Queues one `FakeInput` event without flushing, so several can share one flush.

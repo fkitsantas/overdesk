@@ -47,7 +47,7 @@ pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
         discovery: true,
         admit: None,
         me: Me {
-            name: name.unwrap_or_else(|_| "This computer".into()),
+            name: name.unwrap_or_else(|_| FALLBACK_NAME.into()),
             os: overdeskd::this_os(),
             width,
             height,
@@ -104,11 +104,19 @@ pub fn device_name() -> String {
     clean_name(&raw_device_name())
 }
 
+/// The name used when the real one is unreadable or empty.
+pub(crate) const FALLBACK_NAME: &str = "This computer";
+
+/// `name` for the middle of a sentence: the fallback name loses its capital there.
+pub(crate) fn mid(name: &str) -> &str {
+    if name == FALLBACK_NAME { "this computer" } else { name }
+}
+
 /// `raw` through [`sanitize_name`], or "This computer" when that leaves nothing.
 fn clean_name(raw: &str) -> String {
     let name = sanitize_name(raw);
     if name.trim().is_empty() {
-        "This computer".into()
+        FALLBACK_NAME.into()
     } else {
         name
     }
@@ -135,7 +143,7 @@ fn raw_device_name() -> String {
     if let Some(name) = command_output("hostname", &[]) {
         return name;
     }
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "This computer".into())
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| FALLBACK_NAME.into())
 }
 
 /// Whether Input Monitoring and Accessibility are granted.
@@ -551,6 +559,8 @@ mod tests {
     fn a_device_name_is_cleaned_and_never_empty() {
         assert_eq!(clean_name("Ada\u{202e}'s\nMac\u{0}"), "Ada'sMac");
         assert_eq!(clean_name(&"x".repeat(500)).chars().count(), 64);
+        assert_eq!(mid(&clean_name("")), "this computer", "lower-case inside a sentence");
+        assert_eq!(mid("Office PC"), "Office PC");
         assert_eq!(clean_name(""), "This computer");
         assert_eq!(clean_name("\u{202e}\n \u{200b}"), "This computer");
     }

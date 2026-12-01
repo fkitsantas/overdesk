@@ -3,9 +3,9 @@
 //! with no keyboard (an Android TV). The OS-specific part is a [`Layout`]; modifier tracking,
 //! dead-key bookkeeping and the "is this text at all" rule live here, pure and tested.
 
-use std::collections::BTreeSet;
-
 use overdesk_proto::{PAGE_KEYBOARD, key_text_is_valid};
+
+use crate::input::Pressed;
 
 /// What the sender's layout makes of a key press that is not a plain `Key` for the receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub struct Typist<L> {
     /// Modifiers held.
     mods: Mods,
     /// Keyboard-page usages currently down, to tell an auto-repeat from a new press.
-    down: BTreeSet<u32>,
+    down: Pressed<u32>,
     /// The dead key whose press armed the layout and has not been released, so its
     /// auto-repeats do not arm (and compose) it again.
     dead_key: Option<u32>,
@@ -208,7 +208,7 @@ impl<L: Layout> Typist<L> {
         layout.refresh();
         Self {
             mods: Mods::default(),
-            down: BTreeSet::new(),
+            down: Pressed::default(),
             dead_key: None,
             layout,
         }
@@ -243,9 +243,9 @@ impl<L: Layout> Typist<L> {
         }
         // A down for a usage already down is the OS's auto-repeat.
         let repeat = if pressed {
-            !self.down.insert(code)
+            self.down.set(code, true)
         } else {
-            self.down.remove(&code);
+            self.down.set(code, false);
             if self.dead_key == Some(code) {
                 self.dead_key = None;
             }
@@ -571,7 +571,7 @@ mod tests {
         t.seed(OsMods::default());
         assert!(!t.mods.caps);
         assert_eq!(t.key(0x04, true, true), Some(KeyChar::Text("a".into())));
-        assert!(t.down.contains(&0x04) && t.down.len() == 1);
+        assert!(t.down.as_slice() == [0x04]);
     }
 
     #[test]

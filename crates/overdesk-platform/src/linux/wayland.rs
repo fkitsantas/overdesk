@@ -233,7 +233,7 @@ impl Drop for EscapeOnDrop {
 pub struct Capture {
     /// Whether the engine wants swallowing on (only the latest value matters, so nothing
     /// queues); dropping it ends the task.
-    cmds: watch::Sender<bool>,
+    cmds: Option<watch::Sender<bool>>,
     /// Signalled when the task has closed its session.
     done: Mutex<Receiver<()>>,
 }
@@ -252,7 +252,7 @@ impl Capture {
             })
         })?;
         Ok(Self {
-            cmds,
+            cmds: Some(cmds),
             done: Mutex::new(done),
         })
     }
@@ -260,20 +260,22 @@ impl Capture {
     /// While on, the compositor keeps input from local apps (the activation is claimed); off
     /// releases it. Asynchronous.
     pub fn set_swallow(&self, on: bool) {
-        let _ = self.cmds.send(on);
+        if let Some(c) = &self.cmds {
+            let _ = c.send(on);
+        }
     }
 
     /// False once the portal task has ended (a portal or EIS failure), after which the adapter
     /// does nothing and the caller should build a new one.
     pub fn is_alive(&self) -> bool {
-        !self.cmds.is_closed()
+        self.cmds.as_ref().is_some_and(|c| !c.is_closed())
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         // Closing the channel ends the task, which closes the session.
-        drop(std::mem::replace(&mut self.cmds, watch::channel(false).0));
+        self.cmds = None;
         let _ = self
             .done
             .lock()
@@ -523,7 +525,7 @@ fn admit(msg: &Msg, free: usize) -> bool {
 /// Injects input through the RemoteDesktop portal.
 pub struct Injector {
     /// Requests to the injection task; closing it ends the task and its session.
-    tx: MsgTx<Msg>,
+    tx: Option<MsgTx<Msg>>,
     /// Signalled when the task has finished.
     done: Receiver<()>,
     /// Keys pressed and not yet released (Overdesk codes).
@@ -555,7 +557,7 @@ impl Injector {
         })?;
         with_pointer(Pointer::forget);
         Ok(Self {
-            tx,
+            tx: Some(tx),
             done,
             keys: Pressed::default(),
             buttons: Pressed::default(),
@@ -576,12 +578,13 @@ impl Injector {
     /// False once the portal task has ended (a portal failure), after which the adapter does
     /// nothing and the caller should build a new one.
     pub fn is_alive(&self) -> bool {
-        !self.tx.is_closed()
+        self.tx.as_ref().is_some_and(|t| !t.is_closed())
     }
 
     /// Queues `msg` for the portal task unless [`admit`] refuses it; `false` when it was dropped.
-    fn post(tx: &MsgTx<Msg>, msg: Msg) -> bool {
-        admit(&msg, tx.capacity()) && tx.try_send(msg).is_ok()
+    fn post(tx: &Option<MsgTx<Msg>>, msg: Msg) -> bool {
+        tx.as_ref()
+            .is_some_and(|tx| admit(&msg, tx.capacity()) && tx.try_send(msg).is_ok())
     }
 
     /// Logs the first key or button the queue dropped.
@@ -678,7 +681,7 @@ tracked_injector!(Injector, pre = forget_pointer);
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all(); // a full queue drops the releases: the compositor frees held keys when the session closes
-        drop(std::mem::replace(&mut self.tx, bounded(1).0));
+        self.tx = None;
         let _ = self.done.recv_timeout(DROP_WAIT);
     }
 }

@@ -8,10 +8,15 @@ const MAX_NAME_CHARS: usize = 64;
 /// device name, trims surrounding whitespace and keeps at most 64 characters; discovery uses it for
 /// announced names too. A name of only spaces comes back empty, which callers treat as invalid.
 pub fn sanitize_name(name: &str) -> String {
-    let kept: String = name
+    sanitize(name, MAX_NAME_CHARS)
+}
+
+/// [`sanitize_name`] with a limit of `max` characters, for longer text such as a transport error.
+pub(crate) fn sanitize(text: &str, max: usize) -> String {
+    let kept: String = text
         .chars()
         .filter(|c| !c.is_control() && !overdesk_proto::is_invisible(*c))
-        .take(MAX_NAME_CHARS)
+        .take(max)
         .collect();
     kept.trim().to_owned()
 }

@@ -48,17 +48,20 @@ static VIRTUAL: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
 /// OS four questions per event while monitor hot-plug is still picked up.
 pub(super) fn virtual_screen() -> Rect {
     let _ = ensure_dpi_aware(); // a refusal is reported to every caller; startup surfaces it
-    Stamped::cached(&VIRTUAL, VIRTUAL_TTL, || {
-        // SAFETY: plain Win32 calls.
-        unsafe {
-            Rect {
-                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-                w: GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32,
-                h: GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
-            }
+    Stamped::cached(&VIRTUAL, VIRTUAL_TTL, read_virtual_screen)
+}
+
+/// An uncached [`virtual_screen`] reading, for the layout read.
+fn read_virtual_screen() -> Rect {
+    // SAFETY: plain Win32 calls.
+    unsafe {
+        Rect {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            w: GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32,
+            h: GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
         }
-    })
+    }
 }
 
 /// The primary monitor in global pixels (origin 0,0): the span of an absolute pointer report
@@ -78,7 +81,9 @@ pub(super) fn primary_screen() -> Rect {
 /// Desktop size in pixels: the virtual screen spanning all monitors, this PC's screen on
 /// the Desk.
 pub fn main_display_size() -> (u32, u32) {
-    let Rect { w, h, .. } = virtual_screen();
+    let _ = ensure_dpi_aware(); // see `virtual_screen`
+    // Fresh, like `monitors`, so the two always describe the same layout.
+    let Rect { w, h, .. } = read_virtual_screen();
     (w, h)
 }
 

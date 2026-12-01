@@ -42,6 +42,10 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 /// or refused. It does not bound handshakes in flight once accepted; see
 /// [`MAX_HANDSHAKES`].
 const MAX_INCOMING: usize = 64;
+/// Bytes buffered for one not-yet-accepted connection beyond its first packet.
+const INCOMING_BUFFER: u64 = 64 * 1024;
+/// Bytes buffered for all not-yet-accepted connections together.
+const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
 /// Upper bound on handshakes in flight on one endpoint, from accepting the connection
 /// until its [`Link`] exists; further ones are refused, so a burst of connections cannot
 /// exhaust memory before any of them is authenticated.
@@ -104,8 +108,6 @@ pub(super) fn trusted_window(transfers: bool) -> u32 {
 pub struct Node {
     /// The underlying quinn endpoint, configured as both server and client.
     endpoint: Endpoint,
-    /// The IPv4 address the socket was bound to; with the endpoint's port it is [`Node::local_addr`].
-    ip: Ipv4Addr,
     /// This device's certificate fingerprint, copied into every [`Link`].
     local: Fingerprint,
     /// Counts handshakes in flight, overall and per source address.
@@ -226,6 +228,11 @@ pub fn endpoint_configs(
     // A desk has a handful of devices; bound the queue of not-yet-accepted connections
     // here and the accepted handshakes in `Node::accept`.
     server.max_incoming(MAX_INCOMING);
+    // Packets after the first of a not-yet-accepted connection (quinn's default is 10 MiB each,
+    // 100 MiB in all); a client's handshake flight is a few KB, and drops are retransmitted.
+    server
+        .incoming_buffer_size(INCOMING_BUFFER)
+        .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
 
     let mut client = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -359,7 +366,6 @@ impl Node {
         let endpoint = endpoint_on(identity, UdpSocket::bind(addr).map_err(io)?, transfers)?;
         Ok(Self {
             endpoint,
-            ip: *addr.ip(),
             local: identity.fingerprint(),
             admission: Arc::default(),
             unpaired: Arc::default(),
@@ -376,10 +382,10 @@ impl Node {
     ///
     /// Returns [`NetError::Io`] if the socket address cannot be read.
     pub fn local_addr(&self) -> Result<SocketAddrV4, NetError> {
-        Ok(SocketAddrV4::new(
-            self.ip,
-            self.endpoint.local_addr().map_err(io)?.port(),
-        ))
+        match self.endpoint.local_addr().map_err(io)? {
+            SocketAddr::V4(addr) => Ok(addr),
+            SocketAddr::V6(_) => Err(io("not an IPv4 socket")),
+        }
     }
 
     /// Closes the endpoint: every link ends and [`Node::accept`] returns `None`. Call it on

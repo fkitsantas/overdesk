@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Platform-neutral captured input, shared by every OS adapter and the engine.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -60,24 +59,6 @@ pub(crate) fn abs_delta_unless_own(last: &mut Option<(i32, i32)>, now: (i32, i32
         return (0, 0);
     }
     abs_delta(last, now)
-}
-
-/// Returns `read()`, or the reading in `slot` if it is younger than `ttl`; a slow reading (a
-/// connection to a server) is then paid for at most about once per `ttl`. The lock is never held
-/// across `read`, so a slow server stalls only its own caller (two callers may both read).
-#[cfg(any(free_unix, test))]
-pub(crate) fn ttl_cached<T: Clone>(
-    slot: &std::sync::Mutex<Option<(Instant, T)>>,
-    ttl: Duration,
-    read: impl FnOnce() -> T,
-) -> T {
-    let lock = || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, v)) = lock().as_ref().filter(|(at, _)| at.elapsed() < ttl) {
-        return v.clone();
-    }
-    let v = read();
-    *lock() = Some((Instant::now(), v.clone()));
-    v
 }
 
 /// Turns scroll deltas into whole wheel notches, keeping the fractional rest so slow
@@ -226,6 +207,8 @@ const MID_SCREEN_EVERY_MS: u64 = 250;
 pub struct MoveFilter {
     /// Whether a set is published; false forwards every move without taking the lock.
     active: AtomicBool,
+    /// Whether nobody listens: every plain move is dropped, whatever the published set says.
+    idle: AtomicBool,
     /// The published monitors, valid while `active`.
     monitors: RwLock<Vec<Rect>>,
     /// The largest per-event delta seen since the set was published, which sizes the margin.
@@ -249,6 +232,12 @@ impl MoveFilter {
             .store(monitors.is_some_and(|m| !m.is_empty()), Ordering::Release);
     }
 
+    /// Marks that no session listens (`true`: plain moves are dropped, keys and buttons are not
+    /// affected) or that one does (`false`).
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Release);
+    }
+
     /// Whether the move by `(dx, dy)` can be dropped without even asking where the cursor is: it
     /// started mid-screen, is too short to reach the margin, and a mid-screen move went through
     /// lately. Cheap (atomics only); false means "query the cursor and call [`MoveFilter::wants`]".
@@ -258,7 +247,13 @@ impl MoveFilter {
 
     /// [`MoveFilter::skips`] at time `now`.
     fn skips_at(&self, dx: i32, dy: i32, swallowing: bool, now: u64) -> bool {
-        if swallowing || !self.active.load(Ordering::Acquire) {
+        if swallowing {
+            return false;
+        }
+        if self.idle.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.active.load(Ordering::Acquire) {
             return false;
         }
         let step = dx.unsigned_abs().max(dy.unsigned_abs()).min(MAX_MARGIN as u32) as i32;
@@ -281,7 +276,13 @@ impl MoveFilter {
 
     /// [`MoveFilter::wants`] at time `now`.
     fn wants_at(&self, dx: i32, dy: i32, x: i32, y: i32, swallowing: bool, now: u64) -> bool {
-        if swallowing || !self.active.load(Ordering::Acquire) {
+        if swallowing {
+            return true;
+        }
+        if self.idle.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.active.load(Ordering::Acquire) {
             return true;
         }
         let step = dx.unsigned_abs().max(dy.unsigned_abs()).min(MAX_MARGIN as u32) as i32;
@@ -494,12 +495,12 @@ impl Sink {
 /// A value read from the OS that is trusted for a short time, so a hot path does not query
 /// the OS for every event but a change it was never told about is still picked up.
 #[derive(Debug, Clone, Copy)]
-pub struct Stamped<T: Copy> {
+pub struct Stamped<T: Clone> {
     /// The value and when it was read; `None` before the first read.
     value: Option<(T, std::time::Instant)>,
 }
 
-impl<T: Copy> Stamped<T> {
+impl<T: Clone> Stamped<T> {
     /// An empty cache.
     pub const fn new() -> Self {
         Self { value: None }
@@ -507,8 +508,8 @@ impl<T: Copy> Stamped<T> {
 
     /// The value, if it was read less than `ttl` before `now`.
     pub fn get(&self, now: std::time::Instant, ttl: std::time::Duration) -> Option<T> {
-        let (v, at) = self.value?;
-        (now.saturating_duration_since(at) < ttl).then_some(v)
+        let (v, at) = self.value.as_ref()?;
+        (now.saturating_duration_since(*at) < ttl).then(|| v.clone())
     }
 
     /// Remembers `v`, read at `now`.
@@ -525,13 +526,13 @@ impl<T: Copy> Stamped<T> {
         }
         let v = read();
         if let Ok(mut c) = cache.lock() {
-            c.set(v, now);
+            c.set(v.clone(), now);
         }
         v
     }
 }
 
-impl<T: Copy> Default for Stamped<T> {
+impl<T: Clone> Default for Stamped<T> {
     fn default() -> Self {
         Self::new()
     }
@@ -886,7 +887,7 @@ pub fn with_ctrl<S>(s: &mut S, ctrl_held: bool, key: fn(&mut S, u32, bool) -> bo
 #[derive(Debug, Default)]
 pub(crate) struct EscapeChord {
     /// Overdesk codes of every key currently held down, as seen by this detector.
-    held: BTreeSet<u32>,
+    held: Pressed<u32>,
     /// When the last edge arrived: a long silence means the machine slept or the session
     /// switched, and the releases that went unseen would leave `held` stale.
     last: Option<Instant>,
@@ -913,12 +914,11 @@ impl EscapeChord {
         /// HID keyboard-page usage of the Escape key.
         const ESC: u32 = 0x29;
         if !pressed {
-            self.held.remove(&code);
+            self.held.set(code, false);
             return false;
         }
-        // `insert` is false for a key already held, so auto-repeat of Escape never
-        // fires the chord a second time.
-        let fresh = self.held.insert(code);
+        // `set` says a key was already held, so auto-repeat of Escape never fires the chord twice.
+        let fresh = !self.held.set(code, true);
         // HID usages: 0xE0/0xE4 Control, 0xE2/0xE6 Option/Alt, 0xE3/0xE7 Command/Win,
         // left and right respectively; either side satisfies each modifier.
         let either = |l: u32, r: u32| self.held.contains(&l) || self.held.contains(&r);
@@ -951,6 +951,11 @@ impl<T: Copy + PartialEq> Pressed<T> {
             self.0.retain(|i| *i != item);
         }
         held
+    }
+
+    /// Forgets everything held.
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 
     /// Whether `item` is held.
@@ -986,7 +991,7 @@ pub enum Held {
 pub struct LocalDowns(
     /// Keys and buttons whose press was delivered to local apps and whose release has
     /// not been seen yet.
-    BTreeSet<Held>,
+    Pressed<Held>,
 );
 
 impl LocalDowns {
@@ -999,11 +1004,11 @@ impl LocalDowns {
     pub fn deliver_locally(&mut self, held: Held, down: bool, swallowing: bool) -> bool {
         if down {
             if !swallowing {
-                self.0.insert(held);
+                self.0.set(held, true);
             }
             !swallowing
         } else {
-            self.0.remove(&held) || !swallowing
+            self.0.set(held, false) || !swallowing
         }
     }
 }
@@ -1048,21 +1053,6 @@ mod tests {
             (10, 0),
             "re-based on it"
         );
-    }
-
-    #[test]
-    fn a_reading_is_reused_until_its_ttl_passes() {
-        let slot = std::sync::Mutex::new(None);
-        let mut reads = 0;
-        let mut get = |slot: &std::sync::Mutex<Option<(Instant, u32)>>, ttl| {
-            ttl_cached(slot, ttl, || {
-                reads += 1;
-                reads
-            })
-        };
-        assert_eq!(get(&slot, Duration::from_secs(60)), 1);
-        assert_eq!(get(&slot, Duration::from_secs(60)), 1);
-        assert_eq!(get(&slot, Duration::ZERO), 2, "an expired reading is read again");
     }
 
     #[test]
@@ -1180,7 +1170,7 @@ mod tests {
 
     #[test]
     fn every_action_has_a_unique_id_a_label_and_ends_in_a_non_modifier() {
-        let ids: BTreeSet<_> = GestureAction::ALL.iter().map(|a| a.id()).collect();
+        let ids: std::collections::BTreeSet<_> = GestureAction::ALL.iter().map(|a| a.id()).collect();
         assert_eq!(ids.len(), GestureAction::ALL.len());
         for a in GestureAction::ALL {
             assert_eq!(GestureAction::from_id(a.id()), Some(a));
@@ -1274,6 +1264,17 @@ mod tests {
         assert!(at(&f, 1, 500, 400, false, 10));
         assert!(!at(&f, 1, 500, 400, false, 10 + MID_SCREEN_EVERY_MS - 1));
         assert!(at(&f, 1, 500, 400, false, 10 + MID_SCREEN_EVERY_MS));
+    }
+
+    #[test]
+    fn an_idle_filter_drops_plain_moves_but_never_swallowed_ones() {
+        let f = MoveFilter::default();
+        f.set_idle(true);
+        assert!(f.skips_at(1, 0, false, 5));
+        assert!(!f.wants_at(1, 0, 500, 400, false, 5));
+        assert!(!f.skips_at(1, 0, true, 5) && f.wants_at(1, 0, 500, 400, true, 5));
+        f.set_idle(false);
+        assert!(f.wants_at(1, 0, 500, 400, false, 5), "no set: forward everything");
     }
 
     #[test]

@@ -284,6 +284,11 @@ fn window_settings() -> iced::window::Settings {
 /// The argument the login item passes: start hidden in the tray instead of opening the window.
 pub(crate) const BACKGROUND_ARG: &str = "--background";
 
+/// Whether the session is Wayland, where winit ignores hiding a window: it is minimised instead.
+fn wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
 /// Whether this run was started at login, to sit in the tray.
 fn background() -> bool {
     std::env::args().skip(1).any(|a| a == BACKGROUND_ARG)
@@ -542,7 +547,14 @@ impl App {
             ..Self::new(screen, ThemeMode::Light)
         };
         let theme = iced::system::theme().map(Message::Theme);
-        let theme = Task::batch([theme, Task::perform(tray::probe(), Message::CreateTray)]);
+        let mut theme = Task::batch([theme, Task::perform(tray::probe(), Message::CreateTray)]);
+        if background() && wayland() {
+            // `visible: false` is ignored there, so the window is minimised as it opens.
+            theme = Task::batch([
+                theme,
+                iced::window::oldest().and_then(|id| iced::window::minimize(id, true)),
+            ]);
+        }
         (
             app,
             if starting {
@@ -623,7 +635,10 @@ impl App {
                         .map(|m| Message::Minimized(m.unwrap_or(false)));
                 }
             }
-            Message::Minimized(m) => self.visible &= !m, // a hidden window stays hidden
+            Message::Minimized(m) => {
+                self.visible &= !m; // a hidden window stays hidden
+                self.focused &= !m;
+            }
             Message::DismissNotice => self.notice = None,
             Message::Gesture(trigger, action) => {
                 self.gestures.map.set(trigger, action);

@@ -352,9 +352,14 @@ impl NativePlatform {
         // tokio sender's `send` is sync and works from any thread): no bridge thread. With no
         // session, input is dropped. Always `Ok`: a session ending must not stop capture.
         let moves = Arc::new(MoveFilter::default());
+        moves.set_idle(true);
+        let idle = moves.clone();
         let sink = Sink::new(move |c| {
-            if let Some(tx) = current.relock().as_ref() {
-                let _ = tx.send(c);
+            let mut slot = current.relock();
+            // A dropped receiver means no session: forget it and let the filter drop moves early.
+            if slot.as_ref().is_some_and(|tx| tx.send(c).is_err()) {
+                *slot = None;
+                idle.set_idle(true);
             }
             Ok(())
         })
@@ -504,7 +509,10 @@ impl Platform for NativePlatform {
     fn capture(&self) -> UnboundedReceiver<Captured> {
         // Unbounded on purpose: a captured release must never be dropped; moves are merged downstream.
         let (tx, rx) = unbounded_channel();
-        *self.slot.relock() = Some(tx);
+        let mut slot = self.slot.relock();
+        *slot = Some(tx);
+        self.moves.set_idle(false); // under the lock, so a dead send cannot undo it
+        drop(slot);
         #[cfg(free_unix)]
         self.revive_capture();
         rx

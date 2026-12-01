@@ -19,6 +19,16 @@ use crate::task::AbortOnDrop;
 /// counter (macOS `changeCount`): a tick reads only the counter, contents when it moves.
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
 
+/// How often `p`'s clipboard is polled where it gives no change notification: [`CLIPBOARD_POLL`]
+/// with a change counter, [`CLIPBOARD_POLL_BLIND`] without.
+pub fn poll_interval<P: Clipboard + ?Sized>(p: &P) -> Duration {
+    if p.clipboard_change_count().is_some() {
+        CLIPBOARD_POLL
+    } else {
+        CLIPBOARD_POLL_BLIND
+    }
+}
+
 /// The same where there is no counter either (Wayland): every tick reads the clipboard
 /// through the portal or data-control, so it is slower.
 pub const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
@@ -196,7 +206,7 @@ impl ClipboardSync {
 
     /// Forgets a text from [`received`](Self::received) that was replaced before it was ever
     /// written: it never reaches the clipboard, so copying it later is a real copy, not an echo.
-    fn unreceive(&mut self, text: &str) {
+    pub fn unreceive(&mut self, text: &str) {
         let d = digest(text);
         if let Some(i) = self.remote.iter().rposition(|r| *r == d) {
             self.remote.remove(i);
@@ -302,11 +312,7 @@ async fn watch_clipboard<P: Clipboard + Sync>(
 ) {
     let _close = CloseOnDrop(readings.clone());
     // A change counter makes a tick nearly free; without one every tick reads the clipboard.
-    let every = if platform.clipboard_change_count().is_some() {
-        CLIPBOARD_POLL
-    } else {
-        CLIPBOARD_POLL_BLIND
-    };
+    let every = poll_interval(&*platform);
     // Taken before the baseline, so a copy landing during it is read on the first tick.
     let mut last = platform.clipboard_change_count();
     let baseline = tokio::time::timeout(BASELINE_TIMEOUT, read_clean(platform.clone(), None))
@@ -341,42 +347,60 @@ async fn watch_clipboard<P: Clipboard + Sync>(
 /// The shortest time between two writes of the peer's text to the OS clipboard.
 pub const WRITE_EVERY: Duration = Duration::from_millis(250);
 
-/// What the clipboard writer thread waits on: the newest text not yet applied, and whether the
+/// What the clipboard writer thread waits on: the newest payload not yet applied, and whether the
 /// owner is gone.
-#[derive(Default)]
-struct WriteSlot {
-    /// The newest text from the peer; a newer one replaces it, so memory stays at one text even
+struct WriteSlot<W> {
+    /// The newest payload from the peer; a newer one replaces it, so memory stays at one payload even
     /// while the OS clipboard is held by another app.
-    text: Option<String>,
+    next: Option<W>,
     /// Set when the [`ClipboardWriter`] drops: the thread ends.
     closed: bool,
 }
 
-/// Applies the peer's clipboard text off the async threads through a latest-wins slot: a
-/// blocked write holds at most one pending text. The thread ends when this drops.
-struct ClipboardWriter(Arc<(Mutex<WriteSlot>, Condvar)>);
+/// Applies what the peer sent to the OS clipboard off the async threads through a latest-wins slot: a
+/// blocked write holds at most one pending payload. The thread ends when this drops. The open daemon
+/// writes texts; the Pro hub writes its own payload type through [`ClipboardWriter::with`].
+pub struct ClipboardWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
-impl ClipboardWriter {
-    /// Starts the writer thread for `platform`.
+impl ClipboardWriter<String> {
+    /// Starts a writer of texts for `platform`.
     fn spawn<P: Clipboard + Sync>(platform: Arc<P>) -> Self {
-        let shared = Arc::new((Mutex::new(WriteSlot::default()), Condvar::new()));
+        Self::with(move |text: String| {
+            platform.set_clipboard_text(&text);
+            true
+        })
+    }
+}
+
+impl<W: Send + 'static> ClipboardWriter<W> {
+    /// Starts the writer thread. `apply` puts one payload on the clipboard and says whether to pause
+    /// [`WRITE_EVERY`] before the next.
+    pub fn with(mut apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
+        let shared = Arc::new((
+            Mutex::new(WriteSlot {
+                next: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
         let slot = shared.clone();
         // Its own thread: a write blocked by another app must not pin one of the blocking pool's.
         drop(std::thread::spawn(move || {
             let (lock, wake) = &*slot;
             loop {
                 let mut state = lock.relock();
-                while state.text.is_none() && !state.closed {
+                while state.next.is_none() && !state.closed {
                     state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
                 if state.closed {
                     return;
                 }
-                let text = state.text.take();
+                let next = state.next.take();
                 drop(state); // never hold the slot across the (possibly blocked) write
-                if let Some(text) = text {
-                    platform.set_clipboard_text(&text);
-                    // A peer cannot make this device write the clipboard faster than this: texts that
+                if let Some(next) = next
+                    && apply(next)
+                {
+                    // A peer cannot make this device write the clipboard faster than this: payloads that
                     // arrive meanwhile replace each other, and the newest is written next.
                     drop(wake.wait_timeout_while(lock.relock(), WRITE_EVERY, |s| !s.closed));
                 }
@@ -385,16 +409,16 @@ impl ClipboardWriter {
         Self(shared)
     }
 
-    /// Queues `text` to be applied, replacing one still waiting, which is returned: it will
+    /// Queues `next` to be applied, replacing one still waiting, which is returned: it will
     /// never be written.
-    fn write(&self, text: String) -> Option<String> {
-        let replaced = self.0.0.relock().text.replace(text);
+    pub fn write(&self, next: W) -> Option<W> {
+        let replaced = self.0.0.relock().next.replace(next);
         self.0.1.notify_one();
         replaced
     }
 }
 
-impl Drop for ClipboardWriter {
+impl<W> Drop for ClipboardWriter<W> {
     fn drop(&mut self) {
         self.0.0.relock().closed = true;
         self.0.1.notify_one();
@@ -405,7 +429,7 @@ impl Drop for ClipboardWriter {
 /// the peer's text, and the [`ClipboardSync`] that decides what is worth sending.
 pub(crate) struct ClipboardPump {
     /// Applies the peer's text off the async threads; ends when this drops.
-    writes: ClipboardWriter,
+    writes: ClipboardWriter<String>,
     /// Watches or polls the local clipboard; aborted on drop.
     _poll: AbortOnDrop,
     /// The newest reading of the local clipboard, from [`watch_clipboard`]; a newer one replaces

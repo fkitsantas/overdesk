@@ -66,8 +66,9 @@ impl CapsTracker {
 /// (pair with `MOUSEEVENTF_VIRTUALDESK`); `x`/`y` are relative to its origin.
 pub fn absolute(x: i32, y: i32, width: u32, height: u32) -> (i32, i32) {
     let scale = |v: i32, size: u32| {
-        let max = (size.max(2) - 1) as i64;
-        (v.clamp(0, max as i32) as i64 * 65535 / max) as i32
+        let size = i64::from(size.max(2));
+        // Windows maps back with floor(norm * size / 65536), so round the other way.
+        ((i64::from(v).clamp(0, size - 1) * 65536 + size - 1) / size).min(65535) as i32
     };
     (scale(x, width), scale(y, height))
 }
@@ -276,8 +277,18 @@ mod tests {
     #[test]
     fn absolute_spans_the_screen_and_clamps() {
         assert_eq!(absolute(0, 0, 1920, 1080), (0, 0));
-        assert_eq!(absolute(1919, 1079, 1920, 1080), (65535, 65535));
-        assert_eq!(absolute(960, 540, 1920, 1080), (32784, 32797)); // 960*65535/1919, 540*65535/1079, truncated
-        assert_eq!(absolute(-50, 5000, 1920, 1080), (0, 65535));
+        assert_eq!(absolute(1919, 1079, 1920, 1080), (65502, 65476)); // the last pixel's own slot
+        assert_eq!(absolute(960, 540, 1920, 1080), (32768, 32768));
+        assert_eq!(absolute(-50, 5000, 1920, 1080), (0, 65476));
+    }
+
+    #[test]
+    fn absolute_lands_on_every_pixel() {
+        for size in [1920u32, 3840, 5120] {
+            for v in 0..size as i32 {
+                let norm = absolute(v, 0, size, 2).0 as i64;
+                assert_eq!(norm * i64::from(size) / 65536, i64::from(v), "{v} of {size}");
+            }
+        }
     }
 }

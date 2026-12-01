@@ -81,6 +81,9 @@ fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
 
+/// Largest `pins.txt` read: some 900 pins, far more than a desk has.
+const MAX_PINS_BYTES: u64 = 64 * 1024;
+
 /// Makes a store folder whose only fault is that others can read it private again: 0700 for the
 /// folder, 0600 for `pins.txt`. Only a folder that holds `cert.der` is treated as a store (never a
 /// home folder it merely sits in), only when this user owns the folder, `cert.der` and a plain
@@ -237,14 +240,16 @@ impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, NetError> {
         let given = dir.into();
         let existed = given.is_dir();
-        std::fs::create_dir_all(&given).map_err(io)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700); // private from creation, no open window
+        builder.create(&given).map_err(io)?;
         let dir = std::fs::canonicalize(&given).map_err(io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if !existed {
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
-            } else if std::fs::metadata(&dir).map_err(io)?.permissions().mode() & 0o077 != 0 {
+            if existed && std::fs::metadata(&dir).map_err(io)?.permissions().mode() & 0o077 != 0 {
                 overdesk_proto::log::warn(format!("the store folder {} is open to other users", dir.display()));
             }
             tighten_own_store(&dir);
@@ -467,11 +472,17 @@ impl Store {
 
     /// Reads `pins.txt` whatever its permissions.
     fn read_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
-        let text = match std::fs::read_to_string(self.dir.join("pins.txt")) {
-            Ok(t) => t,
+        use std::io::Read;
+        let mut text = String::new();
+        match std::fs::File::open(self.dir.join("pins.txt")) {
+            Ok(f) => f.take(MAX_PINS_BYTES + 1).read_to_string(&mut text).map_err(io)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
             Err(e) => return Err(io(e)),
         };
+        // An error, not a truncation: a partial read must never be rewritten over the real file.
+        if text.len() as u64 > MAX_PINS_BYTES {
+            return Err(io("pins.txt is too large"));
+        }
         Ok(text
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -764,6 +775,15 @@ mod tests {
         std::fs::create_dir(s.dir.join("cert.der")).unwrap(); // reading a directory fails, not NotFound
         assert!(s.identity().is_err());
         std::fs::remove_dir(s.dir.join("cert.der")).unwrap();
+        cleanup(dir);
+    }
+
+    #[test]
+    fn an_oversized_pins_file_is_an_error_not_a_truncation() {
+        let dir = temp_dir("bigpins");
+        let s = Store::open(&dir).unwrap();
+        std::fs::write(s.dir.join("pins.txt"), vec![b'a'; MAX_PINS_BYTES as usize + 1]).unwrap();
+        assert!(s.read_pins().is_err());
         cleanup(dir);
     }
 

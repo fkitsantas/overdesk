@@ -14,6 +14,9 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Inverse of [`hex`]. `None` for any length other than `2 * N` or a non-hex character
 /// (so a malformed line never panics on a slice boundary).
 pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N {
+        return None;
+    }
     unhex_vec(s)?.try_into().ok()
 }
 

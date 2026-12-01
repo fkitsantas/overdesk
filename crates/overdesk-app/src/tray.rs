@@ -202,7 +202,7 @@ fn status_text(state: &AppState) -> String {
         Mode::Local => format!("Connected to {peer}"),
         Mode::Driving => format!("Using {peer}"),
         Mode::Driven => {
-            format!("{peer} is using {}", state.name)
+            format!("{peer} is using {}", crate::sys::mid(&state.name))
         }
     }
 }

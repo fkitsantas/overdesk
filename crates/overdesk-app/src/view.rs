@@ -19,6 +19,7 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{banner, big, bold, cancel, muted, named, os_word, small, subtitle, title, wide};
+use crate::sys::mid;
 
 /// The wordmark lockup for light backdrops, cut from `04_light_lockup.png` with its card
 /// background removed (`assets/brand/lockup-light.png`).
@@ -117,7 +118,7 @@ impl App {
 
     /// The screen for each controller phase.
     fn running_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        let me = &state.name;
+        let me = mid(&state.name);
         // The page of a connected session carries the gesture choices; no other page has them.
         let gestures = match &state.phase {
             Phase::Connected { peer, .. } => self
@@ -217,7 +218,7 @@ impl App {
 
     /// The Desk map with its status line and Disconnect.
     fn connected_view<'a>(&'a self, state: &'a AppState, peer: &'a PeerView, mode: Mode) -> Element<'a, Message> {
-        let me = &state.name;
+        let me = mid(&state.name);
         let name = peer.name.as_str();
         let status = match mode {
             Mode::Local => format!("Cursor is on {me}"),
@@ -326,7 +327,7 @@ impl App {
     /// "Pair a device": which side the other computer is on, the computers found on the
     /// network, and a collapsed fallback for typing an address.
     fn idle_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        let me = &state.name;
+        let me = mid(&state.name);
         let side = |s: Side, label: &'static str| {
             // The selected one also carries a check mark, so colour is not the only cue.
             button(text(if self.form.side == s {
@@ -646,7 +647,11 @@ fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
 fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: bool) -> Element<'a, Message> {
     let item = |granted: bool, name: &'a str, why: &'a str, which: Permission| {
         let state: Element<'a, Message> = if granted {
-            text("Granted").color(style::TEAL).into()
+            text("Granted")
+                .style(|t: &Theme| text::Style {
+                    color: Some(style::teal_text(t)),
+                })
+                .into()
         } else {
             button(text("Open Settings"))
                 .padding([8, 14])
@@ -706,13 +711,18 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
 /// the nearby list and the paired list.
 fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, Message> {
     if confirming {
-        row![
+        // The question has its own line, capped in width so a long name wraps instead of overflowing.
+        column![
             text(forget_prompt(name)).size(13),
-            small("Forget").style(style::primary).on_press(Message::ConfirmForget),
-            small("Cancel").style(style::secondary).on_press(Message::CancelForget),
+            row![
+                small("Forget").style(style::primary).on_press(Message::ConfirmForget),
+                small("Cancel").style(style::secondary).on_press(Message::CancelForget),
+            ]
+            .spacing(8),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center)
+        .spacing(6)
+        .max_width(280)
+        .align_x(Alignment::End)
         .into()
     } else {
         small("Forget")

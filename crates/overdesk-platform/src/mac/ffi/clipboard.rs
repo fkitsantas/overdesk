@@ -11,7 +11,9 @@ pub fn clipboard_change_count() -> i64 {
 /// apps) use for secrets: nspasteboard.org's concealed, transient and auto-generated
 /// types, 1Password's legacy marker, or the legacy nspasteboard.org types. Such a copy must never leave this machine.
 pub fn clipboard_is_private() -> bool {
+    use objc2::rc::Retained;
     use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::NSString;
     const MARKERS: [&str; 7] = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -21,9 +23,16 @@ pub fn clipboard_is_private() -> bool {
         "com.typeit4me.clipping",
         "Pasteboard generator type",
     ];
+    // Built once per thread (an NSString is not `Sync`), so a check compares strings without
+    // allocating a `String` per pasteboard type.
+    thread_local! {
+        static MARKER_STRINGS: Vec<Retained<NSString>> = MARKERS.iter().map(|m| NSString::from_str(m)).collect();
+    }
     // Worker threads have no autorelease pool, so the array and strings would pile up.
     objc2::rc::autoreleasepool(|_| {
         let types = NSPasteboard::generalPasteboard().types();
-        types.is_some_and(|t| t.iter().any(|ty| MARKERS.contains(&ty.to_string().as_str())))
+        types.is_some_and(|t| {
+            MARKER_STRINGS.with(|markers| t.iter().any(|ty| markers.iter().any(|m| ty.isEqualToString(m))))
+        })
     })
 }

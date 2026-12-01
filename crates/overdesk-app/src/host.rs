@@ -7,7 +7,8 @@ use overdeskd::controller::{Command, Phase};
 
 use super::ext::{Opaque, Request};
 use super::{
-    App, EDITION, EditionReport, Message, SHUTDOWN_GRACE, Screen, background, diag, free_report, login, store_dir, tray,
+    App, EDITION, EditionReport, Message, SHUTDOWN_GRACE, Screen, background, diag, free_report, login, store_dir,
+    tray, wayland,
 };
 
 impl App {
@@ -20,7 +21,12 @@ impl App {
                 // With no tray there would be no way back, so closing must quit then.
                 if self.tray.is_some() {
                     self.visible = false;
-                    iced::window::set_mode(id, iced::window::Mode::Hidden)
+                    self.focused = false; // pairing only stays open while the window is in use
+                    if wayland() {
+                        iced::window::minimize(id, true)
+                    } else {
+                        iced::window::set_mode(id, iced::window::Mode::Hidden)
+                    }
                 } else {
                     iced::exit()
                 }

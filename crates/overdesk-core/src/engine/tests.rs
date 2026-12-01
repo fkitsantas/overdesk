@@ -668,7 +668,7 @@ fn held_keys_and_buttons_are_released_on_every_way_out_of_driving() {
             assert!(!out.contains(&Action::Swallow(true)), "{held:?} via {exit}");
             assert!(out.contains(&Action::Swallow(false)), "{held:?} via {exit}");
             assert!(
-                e.sent_keys.is_empty() && e.sent_buttons.is_empty(),
+                e.sent.keys.is_empty() && e.sent.buttons.is_empty(),
                 "{held:?} via {exit}"
             );
         }
@@ -698,7 +698,7 @@ fn escape_chord_keys_held_before_a_crossing_are_never_released_on_the_peer() {
     e.handle(mv(5, 0, 1439, 450), 1);
     assert_eq!(e.mode(), Mode::Driving);
     assert!(
-        e.sent_keys.is_empty(),
+        e.sent.keys.is_empty(),
         "keys pressed before the crossing were never sent"
     );
     // The user finishes the chord on the peer's side: that last key was sent, and gets released.
@@ -802,9 +802,9 @@ fn check_run(start: Mode, events: &[Event]) {
         let driving = matches!(e.mode(), Mode::Driving);
         assert_eq!(swallowing, driving, "swallow follows driving: {ctx}");
         assert!(!out.contains(&Action::Swallow(true)) || driving, "{ctx}");
-        assert_eq!(e.sent_keys, peer_keys, "held on the peer = presses - releases: {ctx}");
+        assert_eq!(e.sent.keys, peer_keys, "held on the peer = presses - releases: {ctx}");
         if !driving {
-            assert!(peer_keys.is_empty() && e.sent_buttons.is_empty(), "{ctx}");
+            assert!(peer_keys.is_empty() && e.sent.buttons.is_empty(), "{ctx}");
         }
     }
 }
@@ -934,4 +934,19 @@ fn a_long_drag_with_motion_refuses_a_refocus_throughout() {
         e.handle(focus(PC, 0, 450, i), now);
         assert_eq!(e.mode(), Mode::Local, "at {now} ms");
     }
+}
+
+#[test]
+fn a_drag_along_the_edge_facing_us_keeps_its_other_component() {
+    let mut e = driving();
+    e.handle(btn(Button::Left, true), 1);
+    // Pushing back onto our screen is held off, but the vertical part of the drag still goes.
+    let out = e.handle(mv(-5, 10, 0, 0), 2);
+    assert_eq!(e.mode(), Mode::Driving);
+    assert!(
+        matches!(out.as_slice(), [Action::SendMotion(Motion { x: 4, y: 550, .. })]),
+        "{out:?}"
+    );
+    // Only the crossing axis: nothing moves, nothing is sent.
+    assert!(e.handle(mv(-5, 0, 0, 0), 3).is_empty());
 }

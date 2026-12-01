@@ -16,7 +16,6 @@ use overdesk_proto::log::{self, short_id};
 use tokio::time::Instant;
 
 use super::model::{DeskPair, PeerView, Phase, ScreenView, Side};
-use super::persist::save_side;
 use super::shared::Shared;
 use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
 use crate::{DaemonError, Ended, Layout, Platform, Session, establish, run_with};
@@ -376,15 +375,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         // are written on the blocking pool, in one hop: fsync must not stall the async workers or Connected.
         let saver = shared.clone();
         let (id, name, os) = (s.peer, s.peer_name.clone(), s.peer_os);
+        let fp = *peer_fp;
         // Not awaited: a stale generation makes the write a no-op, and Connected must not wait on fsync.
         drop(tokio::task::spawn_blocking(move || {
-            if saver.generation.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            saver.learn_name(id, &name);
-            saver.learn_os(id, os);
-            if let Some(side) = side {
-                saver.saved(save_side(&saver.dir, &id, side));
+            if saver.generation.load(Ordering::SeqCst) == generation {
+                saver.learn_peer(&fp, id, (&name, os), side);
             }
         }));
         // A peer that sent no usable name is shown as "the other computer".

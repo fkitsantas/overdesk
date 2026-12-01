@@ -150,15 +150,20 @@ pub fn clipboard_is_private() -> bool {
         ("CanIncludeInClipboardHistory", true),
         ("CanUploadToCloudClipboard", true),
     ];
-    MARKERS.iter().any(|&(name, value_matters)| {
-        let wide = wide(name);
-        // SAFETY: `wide` is NUL-terminated and outlives the call; neither function needs
-        // the clipboard to be open.
-        let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-        // Registration failed, so this marker cannot be checked: fail closed.
-        if format == 0 {
-            return true;
+    // Registered once; a failed registration is not kept, so it is retried (and fails closed).
+    static FORMATS: std::sync::OnceLock<[u32; MARKERS.len()]> = std::sync::OnceLock::new();
+    let formats = match FORMATS.get() {
+        Some(f) => *f,
+        None => {
+            // SAFETY: each name is NUL-terminated and outlives the call; no clipboard is needed.
+            let f = MARKERS.map(|(name, _)| unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) });
+            if f.contains(&0) {
+                return true; // a marker that cannot be registered cannot be checked: fail closed
+            }
+            *FORMATS.get_or_init(|| f)
         }
+    };
+    MARKERS.iter().zip(formats).any(|(&(_, value_matters), format)| {
         // SAFETY: `format` is a registered format id and the call only reads clipboard state.
         if unsafe { IsClipboardFormatAvailable(format) } == 0 {
             return false;

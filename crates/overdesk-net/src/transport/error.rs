@@ -58,9 +58,10 @@ pub(crate) fn io(e: impl std::fmt::Display) -> NetError {
 }
 
 /// Wraps any displayable error as [`NetError::Closed`], for use with `map_err`. The text can
-/// carry a reason the peer chose, so it is made safe to show like a peer's device name.
+/// carry a reason the peer chose, so it is made safe to show like a peer's device name, but
+/// keeps up to 200 characters so quinn's diagnostics survive.
 pub(super) fn closed(e: impl std::fmt::Display) -> NetError {
-    NetError::Closed(crate::text::sanitize_name(&e.to_string()))
+    NetError::Closed(crate::text::sanitize(&e.to_string(), 200))
 }
 
 /// Why this device closed a link on purpose, as the peer learns it. It crosses the wire as a
@@ -87,6 +88,18 @@ pub enum CloseReason {
 }
 
 impl CloseReason {
+    /// Every reason; [`CloseReason::Other`] is last, the one `from_code` falls back to.
+    const ALL: [CloseReason; 8] = [
+        CloseReason::NotPaired,
+        CloseReason::Busy,
+        CloseReason::UnexpectedPeer,
+        CloseReason::PairingFailed,
+        CloseReason::HelloTimedOut,
+        CloseReason::NeedsPro,
+        CloseReason::PairingPaused,
+        CloseReason::Other,
+    ];
+
     /// The one place a reason becomes wire bytes.
     pub(super) fn code(self) -> &'static [u8] {
         match self {
@@ -103,18 +116,10 @@ impl CloseReason {
 
     /// The one place wire bytes become a reason; anything unknown is [`CloseReason::Other`].
     fn from_code(code: &[u8]) -> Self {
-        [
-            CloseReason::NotPaired,
-            CloseReason::Busy,
-            CloseReason::UnexpectedPeer,
-            CloseReason::PairingFailed,
-            CloseReason::HelloTimedOut,
-            CloseReason::NeedsPro,
-            CloseReason::PairingPaused,
-        ]
-        .into_iter()
-        .find(|r| r.code() == code)
-        .unwrap_or(CloseReason::Other)
+        Self::ALL
+            .into_iter()
+            .find(|r| r.code() == code)
+            .unwrap_or(CloseReason::Other)
     }
 }
 
@@ -149,16 +154,8 @@ mod tests {
 
     #[test]
     fn every_close_reason_round_trips_and_a_peers_words_are_other() {
-        use CloseReason::*;
-        for r in [
-            NotPaired,
-            Busy,
-            UnexpectedPeer,
-            PairingFailed,
-            HelloTimedOut,
-            NeedsPro,
-            Other,
-        ] {
+        use CloseReason::Other;
+        for r in CloseReason::ALL {
             assert_eq!(CloseReason::from_code(r.code()), r);
         }
         for words in [&b"Your bank needs you to click here."[..], b"", b"bye", b"BUSY"] {
@@ -175,6 +172,6 @@ mod tests {
         let NetError::Closed(text) = closed("x".repeat(500)) else {
             panic!()
         };
-        assert_eq!(text.chars().count(), 64);
+        assert_eq!(text.chars().count(), 200);
     }
 }

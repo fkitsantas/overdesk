@@ -15,6 +15,7 @@ use overdesk_proto::{Button, Phase, ScrollUnit};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_SWITCHDESKTOP, OpenInputDesktop};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -168,6 +169,29 @@ fn escape_locally() {
             send(ctx, Captured::Escape);
         }
     });
+}
+
+/// While swallowing, hands control back if the input desktop is not ours (UAC, Ctrl+Alt+Del,
+/// lock): the hooks are blind there, so keys meant for the peer could reach that prompt.
+fn escape_if_secure_desktop() {
+    let swallowing = CTX.try_with(|c| {
+        c.try_borrow()
+            .is_ok_and(|c| c.as_ref().is_some_and(|x| x.swallow.load(Ordering::Relaxed)))
+    });
+    if swallowing != Ok(true) {
+        return;
+    }
+    // SAFETY: plain Win32 call; the handle is closed right below.
+    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP) };
+    if desktop.is_null() {
+        overdesk_proto::log::warn(format_args!(
+            "the input desktop is not ours; control returned to this PC"
+        ));
+        escape_locally();
+    } else {
+        // SAFETY: `desktop` was just opened and is not used again.
+        unsafe { CloseDesktop(desktop) };
+    }
 }
 
 /// Called when a hook procedure panicked: logs it and returns control to this PC.
@@ -780,6 +804,7 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
             if kb.is_none() {
                 escape_locally();
             }
+            escape_if_secure_desktop();
         }
         let changed = msg.message == WM_SWALLOW_CHANGED && msg.hwnd.is_null();
         if changed {

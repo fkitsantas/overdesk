@@ -52,6 +52,36 @@ pub fn desk_pair(desk: &Desk, me: PeerId, peer: PeerId) -> Result<(Rect, Rect), 
     }
 }
 
+/// Whether `r` can be a screen: it has a size, no side beyond [`overdesk_proto::MAX_SCREEN_SIDE`], and
+/// its far edges fit `i32`, which keeps every global and local coordinate within `i32`.
+///
+/// # Errors
+/// [`LayoutError::ZeroSize`] or [`LayoutError::OutOfRange`].
+pub fn check_rect(r: &Rect) -> Result<(), LayoutError> {
+    let max = overdesk_proto::MAX_SCREEN_SIDE;
+    if r.w == 0 || r.h == 0 {
+        Err(LayoutError::ZeroSize)
+    } else if r.w > max || r.h > max || r.right() > i64::from(i32::MAX) || r.bottom() > i64::from(i32::MAX) {
+        Err(LayoutError::OutOfRange)
+    } else {
+        Ok(())
+    }
+}
+
+/// Moves a cursor by (`dx`, `dy`) without letting it change screens: `step` applies a delta and
+/// returns the new position, or undoes itself and returns `None` when it would cross. When the
+/// whole delta crosses, each axis is tried alone, so a drag along an edge keeps its other
+/// component. `None` if nothing could move.
+#[doc(hidden)]
+pub fn slide<T>(dx: i32, dy: i32, mut step: impl FnMut(i32, i32) -> Option<T>) -> Option<T> {
+    step(dx, dy).or_else(|| {
+        // A zero axis would only report the unmoved cursor.
+        let vertical = if dy != 0 { step(0, dy) } else { None };
+        let horizontal = if dx != 0 { step(dx, 0) } else { None };
+        horizontal.or(vertical)
+    })
+}
+
 /// Whether the screen `n` lies directly across `cur`'s edge in direction (`sx`, `sy`), sharing part of it.
 pub fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
     let overlap = |a0: i64, a1: i64, b0: i64, b1: i64| a0 < b1 && b0 < a1;
@@ -181,16 +211,8 @@ impl Switcher {
     /// # Errors
     /// A [`LayoutError`] if a screen has no size or does not fit `i32` coordinates, or they overlap.
     pub fn new(mine: Rect, theirs: Rect) -> Result<Self, LayoutError> {
-        for r in [&mine, &theirs] {
-            if r.w == 0 || r.h == 0 {
-                return Err(LayoutError::ZeroSize);
-            }
-            // Bounding size and far edges keeps every global and local coordinate within i32.
-            let too_big = r.w > i32::MAX as u32 || r.h > i32::MAX as u32;
-            if too_big || r.right() > i32::MAX as i64 || r.bottom() > i32::MAX as i64 {
-                return Err(LayoutError::OutOfRange);
-            }
-        }
+        check_rect(&mine)?;
+        check_rect(&theirs)?;
         if mine.overlaps(&theirs) {
             return Err(LayoutError::Overlap);
         }

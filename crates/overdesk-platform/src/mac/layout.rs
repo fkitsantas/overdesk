@@ -113,7 +113,9 @@ fn tis_property<'a>(src: &'a CFType, key: &CFString) -> Option<&'a CFType> {
 fn uchr_of(src: &CFType) -> Option<Uchr> {
     // SAFETY: reading an immutable Carbon constant.
     let key = unsafe { kTISPropertyUnicodeKeyLayoutData };
-    aligned_copy(&tis_property(src, key)?.downcast_ref::<CFData>()?.to_vec())
+    let data = tis_property(src, key)?.downcast_ref::<CFData>()?;
+    // SAFETY: the bytes are copied at once; no CoreFoundation call can change `data` meanwhile.
+    aligned_copy(unsafe { data.as_bytes_unchecked() })
 }
 
 /// Reads the active keyboard layout from TIS. Call on the main queue only (tests excepted).

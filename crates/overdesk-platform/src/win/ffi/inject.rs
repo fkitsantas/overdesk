@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::display::{cursor_local, virtual_screen};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
-use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, tracked_injector, wheel_units, with_ctrl};
+use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, tracked_injector, wheel_units};
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -43,6 +43,45 @@ fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
             },
         },
     }
+}
+
+/// One keyboard record for `code` (its scan code, so the active layout maps it like a physical
+/// key; the `0xE0` prefix becomes a flag), or `None` for codes Windows has no key for.
+fn key_input(code: u32, pressed: bool) -> Option<INPUT> {
+    let scan = code_to_scan(code)?;
+    let mut flags = KEYEVENTF_SCANCODE;
+    if scan & 0xE000 == 0xE000 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    Some(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: scan & 0xFF,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INJECTED_TAG,
+            },
+        },
+    })
+}
+
+/// The vertical then horizontal wheel records for a scroll, and how many of the two are used.
+fn wheel_inputs(dx: i32, dy: i32, unit: ScrollUnit) -> ([INPUT; 2], usize) {
+    let mut out = [mouse_input(0, 0, 0, 0); 2];
+    let mut n = 0;
+    // `mouseData` is a DWORD, but Windows reads the wheel delta as signed.
+    for (d, flag) in [(dy, MOUSEEVENTF_WHEEL), (dx, MOUSEEVENTF_HWHEEL)] {
+        if d != 0 {
+            out[n] = mouse_input(0, 0, wheel_units(d, unit) as u32, flag);
+            n += 1;
+        }
+    }
+    (out, n)
 }
 
 /// Injects `inputs` in one `SendInput` call, so Windows keeps them together and in
@@ -131,27 +170,8 @@ impl Injector {
 
     /// Returns `false` for codes Windows has no key for (e.g. Fn/Globe).
     pub fn key(&mut self, code: u32, pressed: bool) -> bool {
-        let Some(scan) = code_to_scan(code) else { return false };
-        // Inject the scan code rather than a virtual key, so the active layout maps it
-        // exactly as it would a physical key; the `0xE0` prefix becomes a flag.
-        let mut flags = KEYEVENTF_SCANCODE;
-        if scan & 0xE000 == 0xE000 {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !pressed {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: scan & 0xFF,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: INJECTED_TAG,
-                },
-            },
+        let Some(input) = key_input(code, pressed) else {
+            return false;
         };
         // Tracked only once sent, so a failed release stays held and `release_all` retries it.
         if send_inputs(&[input]) {
@@ -162,26 +182,29 @@ impl Injector {
 
     /// Windows has no scroll phases; the Mac's momentum events already carry the inertia.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, _phase: Phase) {
-        let mut inputs = Vec::with_capacity(2);
-        if dy != 0 {
-            // `mouseData` is a DWORD, but Windows reads the wheel delta as signed.
-            inputs.push(mouse_input(0, 0, wheel_units(dy, unit) as u32, MOUSEEVENTF_WHEEL));
-        }
-        if dx != 0 {
-            inputs.push(mouse_input(0, 0, wheel_units(dx, unit) as u32, MOUSEEVENTF_HWHEEL));
-        }
-        let _ = send_inputs(&inputs);
+        let (inputs, n) = wheel_inputs(dx, dy, unit);
+        let _ = send_inputs(&inputs[..n]);
     }
 
     /// Replays a pinch as Ctrl+mouse wheel, the zoom shortcut of browsers, editors and
     /// Office. Rotate and smart zoom have no public Windows equivalent and are ignored.
-    pub fn gesture(&mut self, gesture: Gesture, phase: Phase) {
+    pub fn gesture(&mut self, gesture: Gesture, _phase: Phase) {
         let Some(wheel) = pinch_wheel(gesture) else { return };
-        // Ctrl stays held only for this wheel, unless the remote user already holds it.
-        let held = self.keys.contains(&CTRL_KEY);
-        with_ctrl(self, held, Self::key, |s| {
-            s.scroll(0, wheel, ScrollUnit::Notch120, phase)
-        });
+        let (Some(down), Some(up)) = (key_input(CTRL_KEY, true), key_input(CTRL_KEY, false)) else {
+            return;
+        };
+        let (wheel, n) = wheel_inputs(0, wheel, ScrollUnit::Notch120);
+        if n == 0 {
+            return;
+        }
+        // Ctrl stays held only for this wheel, unless the remote user already holds it; one call
+        // keeps the three together.
+        if self.keys.contains(&CTRL_KEY) {
+            let _ = send_inputs(&wheel[..1]);
+        } else if !send_inputs(&[down, wheel[0], up]) {
+            // Unknown how far it got: track Ctrl so `release_all` lets go of it.
+            self.keys.set(CTRL_KEY, true);
+        }
     }
 }
 

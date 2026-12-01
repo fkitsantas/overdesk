@@ -16,9 +16,10 @@ use overdesk_proto::{Os, PeerId};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
+use super::Side;
 use super::model::{AppState, DeskPair, Phase};
 use super::nearby::{apply_capped, drop_at, nearby_list, paired_list};
-use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os};
+use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os, save_side};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
 
@@ -82,6 +83,9 @@ pub(super) struct Shared<P> {
     /// The OS of each paired device as it said over an authenticated `Hello`, kept in
     /// [`OSES_FILE`](super::persist::OSES_FILE), so a device that is away still has one.
     pub(super) oses: Mutex<BTreeMap<PeerId, Os>>,
+    /// Held while a peer's name, OS and side are written or forgotten, so a Forget cannot slip
+    /// between a learner's trust check and its writes.
+    files: Mutex<()>,
     /// When unknown devices may pair, and the answer to the code on screen.
     pub(super) window: PairingWindow,
     /// Which session may write state. Bumped on Disconnect and whenever a session starts,
@@ -127,6 +131,7 @@ impl<P> Shared<P> {
             book,
             names: Mutex::new(names),
             oses: Mutex::new(oses),
+            files: Mutex::new(()),
             window: PairingWindow::default(),
             generation: AtomicU64::new(0),
             found: Mutex::default(),
@@ -172,6 +177,21 @@ impl<P> Shared<P> {
     pub(super) fn learn_os(&self, id: PeerId, os: Os) {
         let learned = learn_outside_lock(&self.oses, id, |oses| learn_os(&self.dir, oses, id, os));
         self.learned(learned);
+    }
+
+    /// Keeps what an authenticated peer said of itself (and the side its screen is on), unless it
+    /// was forgotten meanwhile (its pin is gone): the check and the writes share a lock
+    /// with [`forget_files`](Self::forget_files). Blocks on the files.
+    pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), side: Option<Side>) {
+        let _files = self.files.relock();
+        if !self.book.load().0.contains(fp) {
+            return;
+        }
+        self.learn_name(id, name);
+        self.learn_os(id, os);
+        if let Some(side) = side {
+            self.saved(save_side(&self.dir, &id, side));
+        }
     }
 
     /// Reports the result of learning a name or OS and republishes the lists if it changed
@@ -304,6 +324,7 @@ impl<P: Send + Sync + 'static> Shared<P> {
 
     /// The blocking half of [`unpair`](Self::unpair): the files, then the lists.
     fn forget_files(&self, peer: PeerId) {
+        let _files = self.files.relock();
         self.book.unpin_peer(peer, |e| {
             log::warn(format_args!("could not forget a computer: {e}"));
             self.notify("Couldn't forget that computer. Try again.".into());
