@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Design review only (`--features preview`): render one fixed state, save a screenshot
-//! of the window to `OVERDESK_SHOT`, exit. Never part of a shipped build.
+//! of the window to `OVERDESK_SHOT`, exit; or, with `OVERDESK_PREVIEW_FILM`, play several states in
+//! turn with motion on, for recording the window. Never part of a shipped build.
 
 use std::time::Duration;
 
@@ -136,6 +137,23 @@ pub fn shoot() -> Task<Message> {
                 None => Task::none(),
             }),
     )
+}
+
+/// `OVERDESK_PREVIEW_FILM="state:seconds,..."`: the states to show in turn and how long each is held.
+/// A malformed step is left out.
+pub fn film() -> Option<Vec<(String, Duration)>> {
+    let spec = std::env::var("OVERDESK_PREVIEW_FILM").ok()?;
+    let steps = spec.split(',').filter_map(|step| {
+        let (which, secs) = step.trim().split_once(':')?;
+        Some((which.to_owned(), Duration::try_from_secs_f64(secs.parse().ok()?).ok()?))
+    });
+    Some(steps.collect())
+}
+
+/// Waits out step `i` of `film`, then asks for the next one.
+pub fn next(film: &[(String, Duration)], i: usize) -> Task<Message> {
+    let hold = film.get(i).map_or(Duration::ZERO, |(_, d)| *d);
+    Task::future(tokio::time::sleep(hold)).map(move |()| Message::Film(i + 1))
 }
 
 /// Writes the screenshot as a PNG to `OVERDESK_SHOT` and exits.

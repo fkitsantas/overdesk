@@ -478,6 +478,9 @@ enum Message {
     /// The preview screenshot is ready to save.
     #[cfg(feature = "preview")]
     Shot(iced::window::Screenshot),
+    /// The preview film moves on to its step with this index (past the end: exit).
+    #[cfg(feature = "preview")]
+    Film(usize),
 }
 
 impl App {
@@ -556,13 +559,14 @@ impl App {
     /// controller. With `OVERDESK_PREVIEW` set, renders a fixed preview state instead.
     fn boot() -> (Self, Task<Message>) {
         #[cfg(feature = "preview")]
-        if let Ok(which) = std::env::var("OVERDESK_PREVIEW") {
-            let (state, perms) = preview::state(&which);
-            // An extension may bring its own preview states (and the state its screens draw).
-            let (state, ext_state) = match EXTENSION.get().and_then(|e| e.preview(&which)) {
-                Some((state, ext)) => (state, Some(ext)),
-                None => (state, None),
-            };
+        let film = preview::film();
+        #[cfg(feature = "preview")]
+        if let Some(which) = film
+            .as_ref()
+            .and_then(|f| f.first().map(|(w, _)| w.clone()))
+            .or_else(|| std::env::var("OVERDESK_PREVIEW").ok())
+        {
+            let (state, perms, ext_state) = preview_state(&which);
             if let Some(edition) = preview::edition(&which) {
                 let _ = EDITION.set(edition);
             }
@@ -576,7 +580,8 @@ impl App {
                     state,
                 },
             };
-            motion::set_reduced(true); // a screenshot is of the settled screen
+            // A screenshot is of the settled screen; a film is of the motion.
+            motion::set_reduced(film.is_none());
             let app = Self {
                 phase: 0.3,
                 ext_state,
@@ -587,7 +592,10 @@ impl App {
                 },
                 ..Self::new(screen, preview::theme())
             };
-            return (app, preview::shoot());
+            return match film {
+                Some(film) => (app, preview::next(&film, 0)),
+                None => (app, preview::shoot()),
+            };
         }
         login::apply_default(&store_dir());
         let (granted_listen, granted_post) = permissions();
@@ -791,6 +799,16 @@ impl App {
             }
             #[cfg(feature = "preview")]
             Message::Shot(shot) => preview::save(shot),
+            #[cfg(feature = "preview")]
+            Message::Film(i) => {
+                let film = preview::film().unwrap_or_default();
+                let Some((which, _)) = film.get(i) else {
+                    return iced::exit();
+                };
+                let (state, _, ext_state) = preview_state(which);
+                self.ext_state = ext_state;
+                return Task::batch([self.on_state(state), preview::next(&film, i)]);
+            }
             Message::Host(m) => return self.apply_host(m),
         }
         Task::none()
@@ -905,9 +923,18 @@ impl App {
     /// Follows the system theme and the controller's state, plus animation frames while
     /// the cursor is on another device.
     fn subscription(&self) -> Subscription<Message> {
-        // A preview renders one frozen state; a live state would overwrite it.
-        if cfg!(feature = "preview") && std::env::var_os("OVERDESK_PREVIEW").is_some() {
-            return Subscription::none();
+        // A preview renders made-up states; a live state would overwrite them. A film keeps the ribbon moving.
+        #[cfg(feature = "preview")]
+        if std::env::var_os("OVERDESK_PREVIEW").is_some() || std::env::var_os("OVERDESK_PREVIEW_FILM").is_some() {
+            let away = matches!(&self.screen, Screen::Running { state, .. } if matches!(
+                state.phase,
+                Phase::Connected { mode: Mode::Driving | Mode::Driven, .. }
+            ));
+            return if away && !motion::reduced() {
+                iced::time::every(FRAME_EVERY).map(Message::Frame)
+            } else {
+                Subscription::none()
+            };
         }
         let mut subs = vec![
             iced::window::close_requests().map(|id| Message::Host(HostMsg::CloseRequested(id))),
@@ -962,6 +989,21 @@ impl App {
     /// The brand theme for the current light or dark mode.
     fn theme(&self) -> Option<Theme> {
         Some(style::theme(self.theme))
+    }
+}
+
+/// What an extension's screens draw from.
+#[cfg(feature = "preview")]
+type ExtState = Arc<dyn Any + Send + Sync>;
+
+/// The preview named `which`: the window state, the permission flags if it is the permissions
+/// screen, and the extension's state. An extension may bring its own preview states.
+#[cfg(feature = "preview")]
+fn preview_state(which: &str) -> (AppState, Option<(bool, bool)>, Option<ExtState>) {
+    let (state, perms) = preview::state(which);
+    match EXTENSION.get().and_then(|e| e.preview(which)) {
+        Some((state, ext)) => (state, perms, Some(ext)),
+        None => (state, perms, None),
     }
 }
 
