@@ -39,15 +39,9 @@ impl std::error::Error for LayoutError {}
 /// # Errors
 /// [`LayoutError::NotThisPair`] unless `desk` has exactly one screen for `me` and one for `peer`.
 pub fn desk_pair(desk: &Desk, me: PeerId, peer: PeerId) -> Result<(Rect, Rect), LayoutError> {
-    let rect = |s: &DeskScreen| Rect {
-        x: s.x,
-        y: s.y,
-        w: s.w,
-        h: s.h,
-    };
     match desk.screens.as_slice() {
-        [a, b] if a.peer == me && b.peer == peer => Ok((rect(a), rect(b))),
-        [a, b] if b.peer == me && a.peer == peer => Ok((rect(b), rect(a))),
+        [a, b] if a.peer == me && b.peer == peer => Ok((a.into(), b.into())),
+        [a, b] if b.peer == me && a.peer == peer => Ok((b.into(), a.into())),
         _ => Err(LayoutError::NotThisPair),
     }
 }
@@ -75,7 +69,10 @@ pub fn check_rect(r: &Rect) -> Result<(), LayoutError> {
 #[doc(hidden)]
 pub fn slide<T>(dx: i32, dy: i32, mut step: impl FnMut(i32, i32) -> Option<T>) -> Option<T> {
     step(dx, dy).or_else(|| {
-        // A zero axis would only report the unmoved cursor.
+        // `step` moves the cursor as a side effect, so the order is fixed: the vertical move is
+        // applied first (always), then the horizontal one on top of it; the later call's result,
+        // taken from the cursor after both, is the one returned. A zero axis would only report
+        // the unmoved cursor.
         let vertical = if dy != 0 { step(0, dy) } else { None };
         let horizontal = if dx != 0 { step(dx, 0) } else { None };
         horizontal.or(vertical)

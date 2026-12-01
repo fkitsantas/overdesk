@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use overdesk_net::discovery::rid::{Rids, today};
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_proto::log::{self, short_id};
@@ -44,6 +45,22 @@ pub(super) fn pick(
         .filter(|d| retry_after.get(&d.id).is_none_or(|t| now >= *t))
         .min_by_key(|d| d.id)
         .cloned()
+}
+
+/// Turns what was heard into a change about a real device: an announcement of a paired device is
+/// listed under its permanent id (its announced id rotates daily), one from a stranger under the
+/// id it announced, and only if it carries a name, which it does only while its pairing window is
+/// open. `None` for a stranger without a name, and for the goodbye of a paired device's older id.
+pub(super) fn recognise(rids: &mut Rids, pins: &BTreeSet<Fingerprint>, change: Change) -> Option<Change> {
+    let day = today();
+    match change {
+        Change::Found(n) => {
+            let id = rids.found(day, pins, n.id, !n.name.is_empty())?;
+            Some(Change::Found(Nearby { id, ..n }))
+        }
+        Change::Lost(id) => rids.lost(day, pins, id).map(Change::Lost),
+        Change::NetworkChanged => Some(change),
+    }
 }
 
 /// Folds one network change into the devices heard so far: a device is kept by id, so
@@ -125,13 +142,22 @@ pub(super) fn apply_capped(
 }
 
 /// The list the UI shows: sorted by name, each device marked paired when a pinned
-/// fingerprint starts with its id (a [`PeerId`] is a fingerprint's first 16 bytes).
-pub fn nearby_list(found: &BTreeMap<PeerId, Nearby>, pins: &BTreeSet<Fingerprint>) -> Vec<NearbyDevice> {
+/// fingerprint starts with its id (a [`PeerId`] is a fingerprint's first 16 bytes). A paired
+/// device that announced no name is called `saved`, else by its kind.
+pub fn nearby_list<'a>(
+    found: &BTreeMap<PeerId, Nearby>,
+    pins: &BTreeSet<Fingerprint>,
+    saved: impl Fn(&PeerId) -> Option<&'a str>,
+) -> Vec<NearbyDevice> {
     let paired: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
     let mut list: Vec<_> = found
         .values()
         .map(|n| NearbyDevice {
-            name: n.name.clone(),
+            name: if n.name.is_empty() {
+                saved(&n.id).map_or_else(|| kind_name(Some(n.os)), str::to_owned)
+            } else {
+                n.name.clone()
+            },
             os: n.os,
             address: n.address,
             id: n.id,
@@ -156,15 +182,7 @@ pub fn paired_list<'a>(
         .into_iter()
         .map(|id| {
             let os = os(&id).or_else(|| nearby.iter().find(|d| d.id == id).map(|d| d.os));
-            let name = name(&id).map_or_else(
-                || {
-                    os.map_or_else(
-                        || "A paired computer".to_owned(),
-                        |os| format!("A paired {}", os_label(os)),
-                    )
-                },
-                str::to_owned,
-            );
+            let name = name(&id).map_or_else(|| kind_name(os), str::to_owned);
             PairedDevice {
                 id,
                 name,
@@ -175,6 +193,14 @@ pub fn paired_list<'a>(
         .collect();
     list.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     list
+}
+
+/// What to call a paired computer nothing is known of but its kind.
+pub fn kind_name(os: Option<Os>) -> String {
+    os.map_or_else(
+        || "A paired computer".to_owned(),
+        |os| format!("A paired {}", os_label(os)),
+    )
 }
 
 /// How a person says `os` in a sentence.
@@ -311,7 +337,7 @@ mod tests {
         for n in [seen(1, "Zed"), seen(2, "Alpha"), seen(1, "Zed renamed")] {
             apply(&mut found, Change::Found(n));
         }
-        let names: Vec<_> = nearby_list(&found, &BTreeSet::new())
+        let names: Vec<_> = nearby_list(&found, &BTreeSet::new(), |_| None)
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -355,12 +381,54 @@ mod tests {
     }
 
     #[test]
+    fn a_paired_device_that_announced_no_name_is_listed_by_its_saved_name_or_kind() {
+        let mut found = BTreeMap::new();
+        apply(&mut found, Change::Found(seen(1, "")));
+        let list = nearby_list(&found, &BTreeSet::new(), |_| Some("Desk"));
+        assert_eq!(list[0].name, "Desk");
+        assert_eq!(
+            nearby_list(&found, &BTreeSet::new(), |_| None)[0].name,
+            "A paired Windows computer"
+        );
+    }
+
+    #[test]
+    fn a_heard_announcement_is_mapped_to_the_paired_device_or_ignored() {
+        let (fp, mut rids) = ([7u8; 32], Rids::default());
+        let pins = BTreeSet::from([fp]);
+        let real = peer_id(&fp);
+        let heard = |id: PeerId, name: &str| Change::Found(Nearby { id, ..seen(1, name) });
+        let rotating = overdesk_net::discovery::rid::rid(&fp, today());
+        // A paired device is listed under its permanent id, named or not.
+        for name in ["", "Desk"] {
+            let Some(Change::Found(n)) = recognise(&mut rids, &pins, heard(rotating, name)) else {
+                panic!("kept")
+            };
+            assert_eq!((n.id, n.name.as_str()), (real, name));
+        }
+        // A stranger counts only with a name (its pairing window is open).
+        let stranger = PeerId([9; 16]);
+        assert_eq!(recognise(&mut rids, &pins, heard(stranger, "")), None);
+        assert!(
+            matches!(recognise(&mut rids, &pins, heard(stranger, "Cafe")), Some(Change::Found(n)) if n.id == stranger)
+        );
+        assert_eq!(
+            recognise(&mut rids, &pins, Change::Lost(rotating)),
+            Some(Change::Lost(real))
+        );
+        assert_eq!(
+            recognise(&mut rids, &pins, Change::NetworkChanged),
+            Some(Change::NetworkChanged)
+        );
+    }
+
+    #[test]
     fn lost_removes_the_entry() {
         let mut found = BTreeMap::new();
         apply(&mut found, Change::Found(seen(1, "A")));
         apply(&mut found, Change::Lost(PeerId([1; 16])));
         apply(&mut found, Change::Lost(PeerId([9; 16])));
-        assert!(nearby_list(&found, &BTreeSet::new()).is_empty());
+        assert!(nearby_list(&found, &BTreeSet::new(), |_| None).is_empty());
     }
 
     #[test]
@@ -371,7 +439,7 @@ mod tests {
         let mut fp = [0u8; 32];
         fp[..16].fill(1);
         fp[16..].fill(0xff); // the rest of the fingerprint must not matter
-        let list = nearby_list(&found, &BTreeSet::from([fp]));
+        let list = nearby_list(&found, &BTreeSet::from([fp]), |_| None);
         assert_eq!(
             list.iter().map(|d| (d.name.as_str(), d.paired)).collect::<Vec<_>>(),
             [("Known", true), ("Stranger", false)]

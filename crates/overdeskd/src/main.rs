@@ -131,16 +131,20 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
     let mut reopen = tokio::time::interval(PAIRING_WINDOW / 2);
     let (mut stdin, mut shown, mut code) = (Some(BufReader::new(tokio::io::stdin()).lines()), Phase::Idle, None);
     let mut started = false;
-    let deadline = args
-        .exit_after
-        .map(|s| (s, tokio::time::Instant::now() + Duration::from_secs(s)));
+    let exit = async {
+        match args.exit_after {
+            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(exit);
     loop {
         tokio::select! {
             // Say goodbye first: the exit must release held injected keys, which a bare process exit skips.
-            () = async { tokio::time::sleep_until(deadline.map_or_else(tokio::time::Instant::now, |d| d.1)).await }, if deadline.is_some() => {
+            () = &mut exit => {
                 send(Command::Disconnect);
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                println!("--exit-after {}s reached; exiting.", deadline.map_or(0, |d| d.0));
+                println!("--exit-after {}s reached; exiting.", args.exit_after.unwrap_or(0));
                 return Ok(());
             }
             _ = reopen.tick(), if args.pair => send(Command::AllowPairing(true)),
@@ -169,7 +173,12 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
                         code = Some(*c);
                     }
                     Phase::Connected { peer, .. } => println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os())),
-                    Phase::Error(e) => return Err(e.clone()),
+                    Phase::Error(e) if args.connect.is_some() => return Err(e.clone()),
+                    // A listener outlives a failed inbound attempt: say so and clear the screen.
+                    Phase::Error(e) => {
+                        println!("{e}");
+                        send(Command::Disconnect);
+                    }
                     Phase::Lost { .. } | Phase::Idle if started && args.connect.is_some() => {
                         println!("Disconnected.");
                         return Ok(());

@@ -3,6 +3,7 @@
 //! OpenBSD). Cargo manifests cannot see custom cfgs, so those spell the list out.
 
 fn main() {
+    println!("cargo::rerun-if-changed=../../build/free_unix.rs");
     println!("cargo::rustc-check-cfg=cfg(free_unix)");
     if matches!(
         std::env::var("CARGO_CFG_TARGET_OS").as_deref(),

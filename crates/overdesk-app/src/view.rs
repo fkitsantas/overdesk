@@ -109,8 +109,17 @@ impl App {
         } else {
             container(mark).center_x(Fill).into()
         };
+        // The page scrolls under the fixed logo when it is taller than the window. The scroll area spans
+        // the window, so its bar sits in the right margin, clear of the content, and stays visible
+        // (an affordance for everyone, not hidden for looks).
+        let body = scrollable(container(container(body).max_width(560)).center_x(Fill))
+            .width(Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(6).scroller_width(6),
+            ))
+            .style(style::scrollbar);
         let page = column![top, Space::new().height(if connected { 20 } else { 22 }), body]
-            .max_width(560)
+            .width(Fill)
             .align_x(Alignment::Center);
         stack![
             canvas(backdrop::Backdrop).width(Fill).height(Fill),
@@ -123,11 +132,7 @@ impl App {
                 })
                 .center_x(Fill)
                 .height(Fill)
-                .align_y(if connected {
-                    iced::alignment::Vertical::Top
-                } else {
-                    iced::alignment::Vertical::Center
-                })
+                .align_y(iced::alignment::Vertical::Center)
         ]
         .into()
     }
@@ -160,7 +165,9 @@ impl App {
             Phase::Connected { peer, mode } => self.connected_view(state, peer, *mode),
             Phase::Lost { peer } => column![
                 title(format!("Lost connection to {peer}")),
-                subtitle(format!("Your keyboard and mouse are back on {me}.")),
+                subtitle(format!(
+                    "Your keyboard and mouse are back on {me}. Overdesk will keep trying."
+                )),
                 Space::new().height(18),
                 cancel(big("Done")),
             ]
@@ -372,14 +379,9 @@ impl App {
                 .style(muted),
             row![side(Side::Left, "On the left"), side(Side::Right, "On the right")].spacing(8),
             Space::new().height(6),
-            // Two rows fit without scrolling; more scroll inside a fixed band so the
-            // fallback button never falls off the bottom of the window.
-            column![
-                text("Nearby devices").font(bold()),
-                container(scrollable(self.nearby_view(state)).spacing(4)).max_height(NEARBY_MAX_HEIGHT)
-            ]
-            .spacing(8)
-            .width(Fill),
+            column![text("Nearby devices").font(bold()), self.nearby_view(state)]
+                .spacing(8)
+                .width(Fill),
             self.paired_view(state),
             self.address_view(state),
         ]
@@ -645,9 +647,6 @@ fn help_buttons<'a>() -> Element<'a, Message> {
     .into()
 }
 
-/// The tallest the Nearby list grows before it scrolls: two rows and their spacing.
-const NEARBY_MAX_HEIGHT: f32 = 156.0;
-
 /// The lockup for the current theme and its native size in pixels.
 fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
     if theme == ThemeMode::Dark {
@@ -769,6 +768,26 @@ fn forget_prompt(name: &str) -> String {
     format!("Forget {name}? You'll need to pair again.")
 }
 
+/// How to call the device at `ip`: its name only if it is paired, since an announcement anyone on
+/// the network can make proves nothing; else "the other computer" and its address.
+fn who(state: &AppState, ip: &str) -> String {
+    state
+        .nearby
+        .iter()
+        .find(|d| d.paired && d.address.ip().to_string() == ip)
+        .map_or_else(|| format!("the other computer ({ip})"), |d| d.name.clone())
+}
+
+/// An action as the gesture picker lists it: its name depends on the desktop it runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Choice(GestureAction, Desktop);
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.label(self.1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,42 +807,30 @@ mod tests {
     }
 
     #[test]
-    fn a_device_is_called_by_name_when_nearby_and_never_by_address() {
+    fn only_a_paired_device_is_called_by_name() {
         let mut state = AppState::new("Mac".into(), overdesk_proto::Os::MacOs);
-        assert_eq!(who(&state, "192.168.1.5"), "the other computer");
-        state.nearby.push(NearbyDevice {
+        assert_eq!(who(&state, "192.168.1.5"), "the other computer (192.168.1.5)");
+        let mut ada = NearbyDevice {
             name: "Ada's PC".into(),
             os: overdesk_proto::Os::Windows,
             address: "192.168.1.5:24801".parse().unwrap(),
             id: overdesk_proto::PeerId([1; 16]),
-            paired: true,
-        });
+            paired: false,
+        };
+        state.nearby.push(ada.clone());
+        assert_eq!(
+            who(&state, "192.168.1.5"),
+            "the other computer (192.168.1.5)",
+            "an announced name is not trusted"
+        );
+        ada.paired = true;
+        state.nearby = vec![ada];
         assert_eq!(who(&state, "192.168.1.5"), "Ada's PC");
-        assert_eq!(who(&state, "192.168.1.6"), "the other computer");
+        assert_eq!(who(&state, "192.168.1.6"), "the other computer (192.168.1.6)");
     }
 
     #[test]
     fn forgetting_asks_by_name() {
         assert_eq!(forget_prompt("MacBook"), "Forget MacBook? You'll need to pair again.");
-    }
-}
-
-/// How to call the device at `ip`: its name if it is in the nearby list, else "the other computer".
-/// Never the address itself, which means nothing to most people.
-fn who(state: &AppState, ip: &str) -> String {
-    state
-        .nearby
-        .iter()
-        .find(|d| d.address.ip().to_string() == ip)
-        .map_or_else(|| "the other computer".to_owned(), |d| d.name.clone())
-}
-
-/// An action as the gesture picker lists it: its name depends on the desktop it runs on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Choice(GestureAction, Desktop);
-
-impl std::fmt::Display for Choice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.label(self.1))
     }
 }

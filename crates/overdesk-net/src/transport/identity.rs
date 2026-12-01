@@ -96,8 +96,8 @@ impl Identity {
     }
 
     /// The certificate and signing key as one resolver for both the server and the client side of
-    /// a configuration. The key is parsed from a borrow of the wiped buffer, so no plain copy of
-    /// the private key is made.
+    /// a configuration. The key is parsed from a borrow of the wiped buffer, so this code makes
+    /// no copy of its own (the TLS library may keep one).
     ///
     /// # Errors
     ///

@@ -66,6 +66,13 @@ pub enum StoreWarning {
         "Overdesk's settings folder belongs to another user, so paired devices aren't trusted. Use your own settings folder."
     )]
     PinsOwnedByOther,
+    /// The store folder is outside the user's profile (Windows), so other accounts may be able to
+    /// change it, pins included. Overdesk cannot check that itself.
+    #[error(
+        "Overdesk's settings folder {} is outside your user folder, so other users of this computer may be able to change it.",
+        .0.display()
+    )]
+    OutsideProfile(PathBuf),
 }
 
 /// The effective user id of this process.
@@ -181,6 +188,33 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
     Ok(())
 }
 
+/// The bytes of the file at `path`, `None` if it does not exist.
+///
+/// # Errors
+///
+/// [`NetError::Io`], naming the file, if it cannot be read or is longer than `cap` bytes: an error,
+/// not a truncation, so a partial read is never rewritten over the real file.
+pub fn read_capped(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, NetError> {
+    use std::io::Read;
+    let named = |e: &dyn std::fmt::Display| {
+        io(format!(
+            "{}: {e}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    };
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(named(&e)),
+    };
+    let mut bytes = Vec::new();
+    f.take(cap + 1).read_to_end(&mut bytes).map_err(|e| named(&e))?;
+    if bytes.len() as u64 > cap {
+        return Err(named(&"too large"));
+    }
+    Ok(Some(bytes))
+}
+
 /// Renames `from` over `to`, trying again a few times: on Windows a virus scanner or indexer
 /// holding either file fails the rename for a moment. Blocks, like the rest of the write.
 fn rename_retrying(from: &Path, to: &Path) -> Result<(), NetError> {
@@ -257,10 +291,56 @@ impl Store {
         }
         #[cfg(not(unix))]
         let _ = existed;
-        Ok(Self {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut warnings = Vec::new();
+        // No ACL code: a folder outside the profile is only reported (the profile's own are per-user).
+        #[cfg(windows)]
+        if !["APPDATA", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|root| dir.starts_with(std::fs::canonicalize(root).unwrap_or_default()))
+        {
+            warnings.push(StoreWarning::OutsideProfile(dir.clone()));
+        }
+        let store = Self {
             dir,
-            warnings: std::sync::Mutex::new(Vec::new()),
-        })
+            warnings: std::sync::Mutex::new(warnings),
+        };
+        store.sweep_temp_files();
+        Ok(store)
+    }
+
+    /// Deletes what a crash left of [`write_private`]: `<file>.<pid>.<n>.tmp`, which can hold a
+    /// plaintext key on file backends. Only with the folder lock free (never waits for it) and only
+    /// files untouched for a minute, so a writer in another process is not cut off.
+    fn sweep_temp_files(&self) {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let stale = |name: &str| {
+            let mut parts = name.strip_suffix(".tmp").unwrap_or("").rsplitn(3, '.');
+            matches!((parts.next(), parts.next(), parts.next()), (Some(n), Some(pid), Some(f)) if digits(n) && digits(pid) && !f.is_empty())
+        };
+        // No `.lock` yet means nothing has written under it, so there is nothing to sweep.
+        let Ok(lock) = std::fs::OpenOptions::new().write(true).open(self.dir.join(".lock")) else {
+            return;
+        };
+        if lock.try_lock().is_err() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let old = e.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|a| a.as_secs() >= 60)
+            });
+            if old && e.file_name().to_str().is_some_and(stale) && std::fs::remove_file(e.path()).is_ok() {
+                overdesk_proto::log::warn(format!("removed a leftover temporary file in {}", self.dir.display()));
+            }
+        }
     }
 
     /// Loads this device's identity, generating and saving one on first run.
@@ -306,10 +386,18 @@ impl Store {
                 }
                 Ok(Identity::from_der(cert, key))
             }
-            (Some(_), None) => Err(io(
+            (Some(_), None) => Err(io(format!(
                 "cert.der exists but its private key was not found (keyring locked or unreachable, or the \
-                 entry was removed); not regenerating, as that would orphan every pairing",
-            )),
+                 entry was removed); not regenerating, as that would orphan every pairing{}",
+                if cfg!(target_os = "macos") {
+                    format!(
+                        ". If this folder was moved or renamed, delete cert.der and pins.txt in {} to start over (you'll pair again).",
+                        self.dir.display()
+                    )
+                } else {
+                    String::new()
+                }
+            ))),
             (None, _) => {
                 let id = Identity::generate()?;
                 let (cert, key) = id.to_der();
@@ -382,13 +470,9 @@ impl Store {
     /// skipped (an unreadable pin is simply not trusted), so one bad line never blocks
     /// [`Store::pin`] and [`Store::unpin`].
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
+        // An error, never an empty set, when they are not loaded, so a rewrite cannot drop the ones there.
         if let Some(warning) = self.pins_refusal() {
-            let mut w = self.warnings.relock();
-            let text = warning.to_string();
-            if !w.contains(&warning) {
-                w.push(warning);
-            }
-            return Err(io(text));
+            return Err(io(warning.to_string()));
         }
         self.read_pins()
     }
@@ -418,17 +502,11 @@ impl Store {
 
     /// Reads `pins.txt` whatever its permissions.
     fn read_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
-        use std::io::Read;
-        let mut text = String::new();
-        match std::fs::File::open(self.dir.join("pins.txt")) {
-            Ok(f) => f.take(MAX_PINS_BYTES + 1).read_to_string(&mut text).map_err(io)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-            Err(e) => return Err(io(e)),
+        let Some(bytes) = read_capped(&self.dir.join("pins.txt"), MAX_PINS_BYTES)? else {
+            return Ok(BTreeSet::new());
         };
-        // An error, not a truncation: a partial read must never be rewritten over the real file.
-        if text.len() as u64 > MAX_PINS_BYTES {
-            return Err(io("pins.txt is too large"));
-        }
+        // Lossy: a stray non-UTF-8 byte spoils only its own line, which is skipped below.
+        let text = String::from_utf8_lossy(&bytes);
         Ok(text
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -455,15 +533,6 @@ impl Store {
         Ok(f)
     }
 
-    /// The pins to change: an error, never an empty set, when they are not loaded, so a rewrite
-    /// cannot drop the ones that are there.
-    fn writable_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
-        if let Some(warning) = self.pins_refusal() {
-            return Err(io(warning.to_string()));
-        }
-        self.read_pins()
-    }
-
     /// Rewrites `pins.txt` atomically with `pins`, one hex fingerprint per line.
     fn write_pins(&self, pins: &BTreeSet<Fingerprint>) -> Result<(), NetError> {
         let text: String = pins.iter().map(|p| hex(p) + "\n").collect();
@@ -479,7 +548,7 @@ impl Store {
     /// be written.
     pub fn pin(&self, fp: Fingerprint) -> Result<(), NetError> {
         let _dir = self.lock_dir()?;
-        let mut pins = self.writable_pins()?;
+        let mut pins = self.pins()?;
         pins.insert(fp);
         self.write_pins(&pins)
     }
@@ -493,7 +562,7 @@ impl Store {
     /// be written.
     pub fn unpin(&self, fp: Fingerprint) -> Result<(), NetError> {
         let _dir = self.lock_dir()?;
-        let mut pins = self.writable_pins()?;
+        let mut pins = self.pins()?;
         if !pins.remove(&fp) {
             return Ok(());
         }
@@ -697,6 +766,56 @@ mod tests {
     }
 
     #[test]
+    fn a_non_utf8_byte_spoils_only_its_own_line_and_the_error_names_the_file() {
+        let dir = temp_dir("lossy");
+        let s = Store::open(&dir).unwrap();
+        let mut text = format!("{}\n", hex(&[5; 32])).into_bytes();
+        text.extend_from_slice(b"\xff\xfe junk\n");
+        std::fs::write(s.dir.join("pins.txt"), text).unwrap();
+        assert_eq!(s.pins().unwrap(), BTreeSet::from([[5; 32]]));
+        std::fs::write(s.dir.join("pins.txt"), vec![b'a'; MAX_PINS_BYTES as usize + 1]).unwrap();
+        assert!(s.pins().unwrap_err().to_string().contains("pins.txt"));
+        cleanup(dir);
+    }
+
+    #[test]
+    fn open_sweeps_old_crash_leftovers_and_only_those() {
+        let dir = temp_dir("sweep");
+        let s = Store::open(&dir).unwrap();
+        s.pin([1; 32]).unwrap(); // makes `.lock`
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let make = |name: &str, aged: bool| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"k").unwrap();
+            if aged {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        };
+        make("key.der.123.4.tmp", true);
+        make("key.der.123.5.tmp", false); // maybe a live writer
+        make("notes.tmp", true);
+        make("key.der.x.4.tmp", true);
+        Store::open(&dir).unwrap();
+        let left: BTreeSet<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert_eq!(
+            left,
+            ["key.der.123.5.tmp", "key.der.x.4.tmp", "notes.tmp"]
+                .map(String::from)
+                .into()
+        );
+        cleanup(dir);
+    }
+
+    #[test]
     fn open_canonicalises_the_directory() {
         let dir = temp_dir("canon");
         let spelled = dir.join("sub").join("..");
@@ -755,12 +874,10 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         s.pin([7; 32]).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(
-            s.pins().is_err(),
-            "an error, so the caller reports it and never caches an empty set"
-        );
-        let w = s.take_warnings();
-        assert!(matches!(&w[..], [StoreWarning::PinsOpenToOthers(_)]) && w[0].to_string().contains("chmod -R go-w '"));
+        let e = s
+            .pins()
+            .expect_err("an error, so the caller reports it and never caches an empty set");
+        assert!(e.to_string().contains("chmod -R go-w '"), "{e}");
         assert!(s.pin([9; 32]).is_err() && s.unpin([7; 32]).is_err());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
@@ -824,10 +941,6 @@ mod tests {
             let again = Store::open(&dir).unwrap();
             assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (dir_mode, pins_mode));
             assert!(again.pins().is_err());
-            assert!(matches!(
-                &again.take_warnings()[..],
-                [StoreWarning::PinsOpenToOthers(_)]
-            ));
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             cleanup(dir);
         }

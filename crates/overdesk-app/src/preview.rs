@@ -73,6 +73,20 @@ pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
                     address: "192.168.1.50:24801".parse().unwrap(),
                     paired: false,
                 },
+                NearbyDevice {
+                    id: PeerId([5; 16]),
+                    name: "Living room TV".into(),
+                    os: Os::Android,
+                    address: "192.168.1.60:24801".parse().unwrap(),
+                    paired: true,
+                },
+                NearbyDevice {
+                    id: PeerId([6; 16]),
+                    name: "Projector".into(),
+                    os: Os::Android,
+                    address: "192.168.1.61:24801".parse().unwrap(),
+                    paired: false,
+                },
             ]
         } else {
             vec![]

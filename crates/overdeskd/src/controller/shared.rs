@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use overdesk_net::discovery::rid::Rids;
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::Me;
@@ -20,7 +21,7 @@ use tokio::time::Instant;
 
 use super::Side;
 use super::model::{AppState, DeskPair, Phase};
-use super::nearby::{apply_capped, drop_at, nearby_list, paired_list};
+use super::nearby::{apply_capped, drop_at, nearby_list, paired_list, recognise};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
@@ -51,9 +52,9 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
 /// The pinned peers of `book`, re-read only when `pins.txt` changed. An unreadable file counts as
 /// no pins (nobody is trusted) and `tell` is handed what to tell the user, once, rather than failing silently.
 #[doc(hidden)]
-pub fn pins_or_warn(book: &PinBook, tell: impl FnOnce(String)) -> BTreeSet<Fingerprint> {
-    let (pins, unreadable) = book.load();
-    if let Some(e) = unreadable {
+pub fn pins_or_warn(book: &PinBook, tell: impl FnOnce(String)) -> Arc<BTreeSet<Fingerprint>> {
+    let pins = book.load();
+    if let Some(e) = book.take_warning() {
         log::warn(format_args!("pinned devices unreadable: {e}"));
         tell("Couldn't read the list of paired computers, so none can connect.".into());
     }
@@ -100,6 +101,8 @@ pub(super) struct Shared<P> {
     /// Which session may write state. Bumped on Disconnect and whenever a session starts,
     /// so a task that outlives its abort cannot overwrite a newer phase.
     pub(super) generation: AtomicU64,
+    /// Maps the rotating ids heard on the network to the paired devices behind them.
+    rids: Mutex<Rids>,
     /// Devices heard on the network, by id.
     pub(super) found: Mutex<BTreeMap<PeerId, Nearby>>,
     /// Who this device is, as sent to peers.
@@ -148,6 +151,7 @@ impl<P> Shared<P> {
             files: Mutex::new(()),
             window: PairingWindow::default(),
             generation: AtomicU64::new(0),
+            rids: Mutex::default(),
             found: Mutex::default(),
             me,
             admit,
@@ -171,13 +175,18 @@ impl<P> Shared<P> {
 
     /// The pinned peers (see [`pins_or_warn`]), except those being forgotten, whose pin may still be
     /// on its way out of the file.
-    pub(super) fn pins(&self) -> BTreeSet<Fingerprint> {
-        let mut pins = pins_or_warn(&self.book, |text| self.notify(text));
+    pub(super) fn pins(&self) -> Arc<BTreeSet<Fingerprint>> {
+        let pins = pins_or_warn(&self.book, |text| self.notify(text));
         let forgetting = self.forgetting.relock();
-        if !forgetting.is_empty() {
-            pins.retain(|fp| !forgetting.contains(&peer_id(fp)));
+        if forgetting.is_empty() {
+            return pins;
         }
-        pins
+        Arc::new(
+            pins.iter()
+                .filter(|fp| !forgetting.contains(&peer_id(fp)))
+                .copied()
+                .collect(),
+        )
     }
 
     /// Drops the dial backoff of `id`, or of every peer with `None`: what failed before says
@@ -201,7 +210,7 @@ impl<P> Shared<P> {
     /// with [`forget_files`](Self::forget_files). Blocks on the file.
     pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), side: Option<Side>) {
         let _files = self.files.relock();
-        if !self.book.load().0.contains(fp) {
+        if !self.book.contains(fp) {
             return;
         }
         // The lock is only held to copy and to swap, never across the disk.
@@ -222,6 +231,12 @@ impl<P> Shared<P> {
         *self.peers.relock() = peers;
         self.saved(saved);
         self.refresh_nearby();
+    }
+
+    /// What a change heard on the network says about a real device (see [`recognise`]); `None` when
+    /// it is to be ignored.
+    pub(super) fn recognise(&self, change: Change) -> Option<Change> {
+        recognise(&mut self.rids.relock(), &self.pins(), change)
     }
 
     /// Folds in one change heard on the network and republishes the lists. A paired device that
@@ -296,9 +311,9 @@ impl<P> Shared<P> {
 
     /// [`refresh_nearby`](Self::refresh_nearby) for `pins` already read.
     fn refresh_with(&self, pins: &BTreeSet<Fingerprint>) {
-        let list = nearby_list(&self.found.relock(), pins);
         let peers = self.peers.relock();
         let name = |id: &PeerId| peers.get(id).map(|k| k.name.as_str()).filter(|n| !n.is_empty());
+        let list = nearby_list(&self.found.relock(), pins, name);
         let paired = paired_list(pins, &list, name, |id| peers.get(id).and_then(|k| k.os));
         self.state.send_if_modified(|s| {
             let changed = s.nearby != list || s.paired != paired;
@@ -344,7 +359,7 @@ impl<P: Send + Sync + 'static> Shared<P> {
     /// Unpairs `peer`: deletes its pin, name, OS and side, and makes every session that is still setting
     /// up with it stale, so it cannot finish connecting with the old trust.
     pub(super) async fn unpair(self: &Arc<Self>, peer: PeerId) {
-        self.book.revoke();
+        self.book.revoke(peer);
         if let Err(e) = self.forget_blocking(peer).await {
             log::warn(format_args!("could not forget a computer: {e}"));
         }

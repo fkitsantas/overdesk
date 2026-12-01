@@ -38,6 +38,13 @@ pub const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
 /// next read that differs brings the faster poll back.
 const CLIPBOARD_POLL_IDLE: Duration = Duration::from_secs(5);
 
+/// The period of the next blind poll: `every` after a read that found a change, the slow idle one after
+/// an unchanged read. Shared with the embedder's own poller so both slow down alike.
+#[doc(hidden)]
+pub const fn blind_period(every: Duration, changed: bool) -> Duration {
+    if changed { every } else { CLIPBOARD_POLL_IDLE }
+}
+
 /// Longest the session start waits for the baseline clipboard read; a clipboard owner that
 /// never answers then counts as an unknown clipboard instead of hanging the session.
 const BASELINE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -156,6 +163,23 @@ impl ClipboardSync {
             baseline_unknown: true,
             ..Self::new(None)
         }
+    }
+
+    /// Starts over from `initial` like [`ClipboardSync::new`], but keeps the texts peers sent, so one
+    /// still on its way back is not taken for a copy by the user.
+    pub fn rebase(&mut self, initial: Option<String>) {
+        *self = Self {
+            remote: std::mem::take(&mut self.remote),
+            ..Self::new(initial)
+        };
+    }
+
+    /// [`ClipboardSync::rebase`] when the clipboard could not be read cleanly, as [`ClipboardSync::unknown`].
+    pub fn rebase_unknown(&mut self) {
+        *self = Self {
+            remote: std::mem::take(&mut self.remote),
+            ..Self::unknown()
+        };
     }
 
     /// Feeds one local reading; returns the text to send if it is a new, sendable copy.
@@ -349,7 +373,7 @@ async fn watch_clipboard<P: Clipboard + Sync>(
             published = Some(key(&reading));
             readings.put(reading);
         }
-        let want = if changed { every } else { CLIPBOARD_POLL_IDLE };
+        let want = blind_period(every, changed);
         if blind && want != period {
             period = want;
             tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);

@@ -537,6 +537,14 @@ impl Sink {
         was
     }
 
+    /// Capture ended without being asked to (a failed loop, a panic): stops swallowing and always
+    /// sends [`Captured::Escape`], since a driven machine's engine would otherwise never learn of it.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn capture_lost(&self, swallow: &AtomicBool) {
+        swallow.store(false, Ordering::Relaxed);
+        let _ = self.send(Captured::Escape);
+    }
+
     /// Sends `c`; if nobody listens any more (engine gone) clears `swallow`, so local input is
     /// never kept from the user. Returns whether it cleared a flag that was set.
     #[cfg(any(target_os = "macos", windows))]
@@ -824,9 +832,17 @@ pub struct LocalDowns(
     /// Keys and buttons whose press was delivered to local apps and whose release has
     /// not been seen yet.
     Pressed<Held>,
+    /// The key whose press ended in the escape chord: it and its release never reach local apps.
+    Option<Held>,
 );
 
 impl LocalDowns {
+    /// Marks `held`, a press that just completed the escape chord, as swallowed: the press and
+    /// its release must not reach local apps (the chord's Esc would otherwise close a dialog).
+    pub fn swallow_until_release(&mut self, held: Held) {
+        self.1 = Some(held);
+    }
+
     /// Records one press (`down`) or release edge and returns whether the event should
     /// reach local apps. `swallowing` is `true` while focus is on another peer.
     ///
@@ -834,6 +850,13 @@ impl LocalDowns {
     /// release passes if its press was delivered locally, or if nothing is being
     /// swallowed, so local apps always see balanced press/release pairs.
     pub fn deliver_locally(&mut self, held: Held, down: bool, swallowing: bool) -> bool {
+        if self.1 == Some(held) {
+            // Its repeats and its release stay away from local apps too, as its press did.
+            if !down {
+                self.1 = None;
+            }
+            return false;
+        }
         if down {
             if !swallowing {
                 self.0.set(held, true);
@@ -858,6 +881,30 @@ mod tests {
         assert_eq!(cap_scroll(-120, 17, ScrollUnit::Notch120), (-120, 17));
         assert_eq!(cap_scroll(-3, 3840, ScrollUnit::Pixel), (-3, 3840));
         assert_eq!(pinch_wheel(Gesture::Magnify { milli: i32::MAX }), Some(7680));
+    }
+
+    #[test]
+    fn the_chords_escape_never_reaches_local_apps_but_the_next_one_does() {
+        let mut local = LocalDowns::default();
+        let esc = Held::Key(0x29);
+        local.swallow_until_release(esc);
+        assert!(!local.deliver_locally(esc, true, false), "repeat");
+        assert!(!local.deliver_locally(esc, false, false), "release");
+        assert!(local.deliver_locally(esc, true, false), "a later press is ordinary");
+        assert!(local.deliver_locally(esc, false, false));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_capture_lost_tells_the_engine_even_when_not_swallowing() {
+        let (sink, rx) = Sink::channel();
+        let swallow = AtomicBool::new(false);
+        sink.capture_lost(&swallow);
+        assert_eq!(rx.try_recv(), Ok(Captured::Escape));
+        swallow.store(true, Ordering::Relaxed);
+        sink.capture_lost(&swallow);
+        assert!(!swallow.load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv(), Ok(Captured::Escape));
     }
 
     #[test]

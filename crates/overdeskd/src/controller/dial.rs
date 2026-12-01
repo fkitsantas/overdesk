@@ -70,8 +70,17 @@ fn turned_away(why: CloseReason) -> &'static str {
     }
 }
 
+/// What the user reads when the link could not be set up after it came up.
+pub fn setup_text(e: &DaemonError) -> &'static str {
+    if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
+        "The other computer runs a different version of Overdesk. Update both."
+    } else {
+        "Couldn't connect to the other computer. Try again."
+    }
+}
+
 /// Logs a failed dial once, where it is handled, and returns what the user reads.
-fn dial_failed(e: &NetError) -> String {
+pub fn dial_failed(e: &NetError) -> String {
     log::warn(format_args!("connection failed: {e}"));
     friendly(e).to_owned()
 }
@@ -293,11 +302,10 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         }
         if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
             log::info(format_args!("attempt failed: {e}"));
-            "The other computer runs a different version of Overdesk. Update both.".to_owned()
         } else {
             log::warn(format_args!("could not set up the link: {e}"));
-            "Couldn't connect to the other computer. Try again.".to_owned()
         }
+        setup_text(e).to_owned()
     }
 
     /// Exchanges `Hello` and agrees on a Desk. `None` when it failed or the peer was forgotten
@@ -310,26 +318,25 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         // The device walk behind the features is blocking IOKit work on a Mac: keep it off the async worker.
         // A platform call that hangs must not stall dialing for good: fall back to the start-up values
         // (an empty layout is never a baseline, so the session adopts the first real reading).
-        let (layout, me) = within(
-            SETUP_TIMEOUT,
-            async {
-                let layout = Layout::read(&shared.platform).await;
-                let (base, size) = (shared.me.clone(), layout.size);
-                let platform = shared.platform.clone();
-                let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
-                    .await
-                    .unwrap_or_else(|_| shared.me.clone());
-                (layout, me)
-            },
+        let (layout, me) = tokio::time::timeout(SETUP_TIMEOUT, async {
+            let layout = Layout::read(&shared.platform).await;
+            let (base, size) = (shared.me.clone(), layout.size);
+            let platform = shared.platform.clone();
+            let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
+                .await
+                .unwrap_or_else(|_| shared.me.clone());
+            (layout, me)
+        })
+        .await
+        .unwrap_or_else(|_| {
             (
                 Layout {
                     size: None,
                     monitors: Vec::new(),
                 },
                 shared.me.clone(),
-            ),
-        )
-        .await;
+            )
+        });
         let s = match establish(
             link,
             |fp| pins.contains(fp),
@@ -356,12 +363,16 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             }
             // Not transient: leave the TV alone for a while instead of redialing every few seconds.
             Err(e @ DaemonError::NeedsPro) => {
-                if self.auto.is_some() {
-                    // An automatic dial is silent, but this one will never work: say why.
+                if let Some(a) = &self.auto {
+                    // An automatic dial is silent, but this one will never work: say why, and stop
+                    // (a Connect from the user clears `left`).
                     log::warn(format_args!("automatic dial will not work: {e}"));
                     shared.notify("That device needs Overdesk Pro, so Overdesk won't try again on its own.".into());
+                    shared.left.relock().insert(a.peer);
+                    self.set(a.restore.clone(), None);
+                } else {
+                    self.fail(e.to_string(), RETRY_AFTER_UNEXPECTED);
                 }
-                self.fail(e.to_string(), RETRY_AFTER_UNEXPECTED);
                 return None;
             }
             Err(e) => {
@@ -488,11 +499,6 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     }
 }
 
-/// What `work` gives, or `fallback` if it takes longer than `limit`.
-async fn within<T>(limit: Duration, work: impl std::future::Future<Output = T>, fallback: T) -> T {
-    tokio::time::timeout(limit, work).await.unwrap_or(fallback)
-}
-
 /// `base` with the display size and device name read for this session, if the platform reports them.
 pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> Me {
     let mut me = base.clone();
@@ -537,8 +543,9 @@ mod tests {
     #[tokio::test]
     async fn a_platform_read_that_hangs_gives_the_fallback_after_the_limit() {
         let limit = Duration::from_millis(20);
-        assert_eq!(within(limit, std::future::pending::<u8>(), 7).await, 7);
-        assert_eq!(within(limit, async { 1 }, 7).await, 1);
+        let hung = tokio::time::timeout(limit, std::future::pending::<u8>());
+        assert_eq!(hung.await.unwrap_or(7), 7);
+        assert_eq!(tokio::time::timeout(limit, async { 1 }).await.unwrap_or(7), 1);
     }
 
     #[test]

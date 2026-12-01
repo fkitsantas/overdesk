@@ -200,7 +200,7 @@ pub struct Engine {
     seq: u32,
     /// Filters incoming motion datagrams from the driving peer to the current focus period.
     gate: SeqGate,
-    /// `now_ms` when this device last entered `Driving` or `Driven`; the takeover hold
+    /// `now_ms` when this device last became `Driven`; the takeover hold
     /// ([`TAKEOVER_HOLD_MS`]) counts from here.
     mode_since_ms: u64,
 }
@@ -366,7 +366,6 @@ impl Engine {
                 }
                 if let Move::Switched { x, y } = self.switcher.move_by(push_x, push_y) {
                     self.mode = Mode::Driving;
-                    self.mode_since_ms = now_ms;
                     self.send_focus(self.peer, x, y, out);
                     out.push(Action::Swallow(true));
                 }

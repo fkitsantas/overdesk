@@ -26,6 +26,10 @@ pub enum SessionError {
     /// pinned.
     #[error("pairing declined")]
     Declined,
+    /// The peer hung up while its code was on this screen, so nobody answered. Its address, not the
+    /// user, is to blame.
+    #[error("the peer hung up while the code was shown")]
+    PeerGone,
     /// The peer's `Hello` names a protocol version other than ours.
     #[error("peer speaks protocol {theirs}, we speak {ours}")]
     VersionMismatch {
@@ -163,7 +167,7 @@ async fn pair_inner(
     // A peer that declines hangs up soon after: the prompt here ends then instead of waiting for this user.
     let ok = tokio::select! {
         ok = confirm(code) => ok,
-        () = link.gone() => return Err(SessionError::Declined),
+        () = link.gone() => return Err(SessionError::PeerGone),
     };
     link.send_pairing(&if ok { Pairing::Confirm } else { Pairing::Reject })
         .await?;

@@ -5,9 +5,9 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -24,18 +24,18 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSLLHOOKSTRUCT,
-    PostThreadMessageW, SPI_GETMOUSE, SPI_GETMOUSESPEED, SetTimer, SetWindowsHookExW, SystemParametersInfoW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP,
+    CallNextHookEx, DefWindowProcW, DispatchMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
+    LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, PostThreadMessageW, SPI_GETMOUSE, SPI_GETMOUSESPEED,
+    SetTimer, SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use super::display::{cursor_local, ensure_dpi_aware, primary_screen, virtual_screen};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{
-    CAPS_CODE, EscapeChord, Held, LocalDowns, MoveFilter, Sink, abs_delta_unless_own, passes_unforwarded, scale_abs,
+    CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta_unless_own, passes_unforwarded, scale_abs,
 };
 use crate::win::events::{Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, raw_button_edges};
 use crate::win::keymap::scan_to_code;
@@ -121,9 +121,11 @@ impl HookClock {
 }
 
 thread_local! {
-    /// Whether the keyboard is registered for Raw Input now. Like the keyboard hook it is only
-    /// while someone listens or swallowing; see [`sync_keyboard`]. Capture thread only.
-    static KB_RAW: Cell<bool> = const { Cell::new(false) };
+    /// Whether the keyboard and mouse are registered for Raw Input now. Like the keyboard hook that
+    /// is only while someone listens or swallowing; see [`sync_listeners`]. Capture thread only.
+    static RAW_ON: Cell<bool> = const { Cell::new(false) };
+    /// Whether the hook check timer runs now (only while the hooks are wanted). Capture thread only.
+    static TIMER_ON: Cell<bool> = const { Cell::new(false) };
     /// Whether the mouse hook is installed now (it is only while swallowing). While it is not,
     /// the button edges come from Raw Input instead; see [`raw_input_message`]. Capture thread only.
     static MOUSE_HOOK_ON: Cell<bool> = const { Cell::new(false) };
@@ -139,6 +141,13 @@ const WM_SWALLOW_CHANGED: u32 = WM_APP;
 fn wake(thread: u32) {
     // SAFETY: posting a thread message with no pointer in it to a thread id is always allowed.
     unsafe { PostThreadMessageW(thread, WM_SWALLOW_CHANGED, 0, 0) };
+}
+
+/// [`wake`] for `thread` unless its capture thread has ended (`gone` is dead): the id may be reused.
+fn wake_while(gone: &Weak<()>, thread: u32) {
+    if gone.strong_count() > 0 {
+        wake(thread);
+    }
 }
 
 /// [`wake`] for the calling (capture) thread.
@@ -216,6 +225,8 @@ fn edge(ctx: &mut HookCtx, held: Held, down: bool, captured: Captured) -> bool {
         ctx.swallow.store(false, Ordering::Relaxed);
         wake_self();
         send(ctx, Captured::Escape);
+        // The Esc that completes the chord does not reach local apps either.
+        ctx.local.swallow_until_release(held);
     } else {
         send(ctx, captured);
     }
@@ -573,8 +584,6 @@ pub struct Capture {
     thread: Option<JoinHandle<()>>,
     /// Set before the quit message on drop, so a thread that ends any other way hands control back.
     stop: Arc<AtomicBool>,
-    /// The consumer's filter, whose idle flag decides whether the keyboard is listened to.
-    moves: Arc<MoveFilter>,
 }
 
 impl Capture {
@@ -591,20 +600,24 @@ impl Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let (swallow_t, stop_t) = (swallow.clone(), stop.clone());
         let moves = tx.filter().clone();
+        // Held by the capture thread's guard: once the thread has ended nothing may post to its id.
+        let alive = Arc::new(());
+        let (alive_t, gone) = (alive.clone(), Arc::downgrade(&alive));
         let thread = std::thread::Builder::new()
             .name("overdesk-win-capture".into())
-            .spawn(move || run_capture(tx, swallow_t, stop_t, ready_tx))
+            .spawn(move || run_capture(tx, swallow_t, stop_t, alive_t, ready_tx))
             .map_err(|_| WinError::HookFailed)?;
+        drop(alive);
         let thread_id = ready_rx.recv().map_err(|_| WinError::HookFailed)??;
-        // The keyboard is listened to only while a session exists (or swallowing): follow the flag.
-        moves.watch_idle(Some(Box::new(move || wake(thread_id))));
+        // The keyboard and mouse are listened to only while a session exists (or swallowing): follow
+        // the flag. A newer capture replaces this watch; it is never cleared, so a successor keeps its own.
+        moves.watch_idle(Some(Box::new(move || wake_while(&gone, thread_id))));
         wake(thread_id); // a change between the thread's start and the watch
         Ok(Self {
             swallow,
             thread_id,
             thread: Some(thread),
             stop,
-            moves,
         })
     }
 
@@ -632,7 +645,6 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.moves.watch_idle(None);
         if let Some(t) = self.thread.take() {
             quit_thread(t, self.thread_id);
         }
@@ -704,14 +716,15 @@ struct CtxGuard {
     swallow: Arc<AtomicBool>,
     /// Set by [`Capture`]'s drop: the end is wanted.
     stop: Arc<AtomicBool>,
+    /// Dies with the thread, which tells the idle watch to stop posting to its id.
+    _alive: Arc<()>,
 }
 
 impl Drop for CtxGuard {
     fn drop(&mut self) {
-        // The thread id may be reused once it ends: nothing may post to it any more.
-        self.tx.filter().watch_idle(None);
+        // Escape even when not swallowing: a driven PC's engine must learn its capture is gone.
         if !self.stop.load(Ordering::Relaxed) {
-            self.tx.hand_back(&self.swallow);
+            self.tx.capture_lost(&self.swallow);
         }
         CAPS.store(-1, Ordering::Relaxed);
         let _ = CTX.try_with(|c| {
@@ -800,9 +813,26 @@ fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
     } else {
         *mouse = None;
     }
+    if mouse.is_some() && !MOUSE_HOOK_ON.get() {
+        drain_raw_input();
+    }
     MOUSE_HOOK_ON.set(mouse.is_some());
     if swallowing && mouse.is_none() {
         escape_locally();
+    }
+}
+
+/// Handles the Raw Input reports already queued while [`MOUSE_HOOK_ON`] is still false, so a press
+/// that came before the hook existed is sent from here: left in the queue it would be skipped once the
+/// hook is on, and its release (seen by the hook, unmatched locally) would be swallowed, sticking the button.
+fn drain_raw_input() {
+    // SAFETY: MSG is plain data for which all-zero bytes are valid.
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // SAFETY: `msg` is writable; a null window takes this thread's windows, and each message is
+    // dispatched to the window it names, on the thread that owns it.
+    while unsafe { PeekMessageW(&mut msg, null_mut(), WM_INPUT, WM_INPUT, PM_REMOVE) } != 0 {
+        // SAFETY: `msg` was just filled in by `PeekMessageW`.
+        unsafe { DispatchMessageW(&msg) };
     }
 }
 
@@ -831,24 +861,47 @@ fn raw_devices(window: HWND, usages: &[u16], add: bool) -> bool {
 
 /// Usage of the keyboard for [`raw_devices`].
 const KEYBOARD: u16 = 0x06;
+/// Usage of the mouse for [`raw_devices`].
+const MOUSE: u16 = 0x02;
 
-/// Brings the keyboard listeners (the low-level hook and its Raw Input registration) in line with
-/// `want`: while nobody listens and nothing is swallowed they are removed, so no keystroke of the
-/// system passes through this program. Installing starts from a forgotten chord, as keys went
-/// unseen. Capture thread only.
-fn sync_keyboard(kb: &mut Option<HookGuard>, window: HWND, want: bool) {
+/// Brings the listeners (the keyboard hook, Raw Input for keyboard and mouse, and the hook check
+/// timer) in line with `want`: while nobody listens and nothing is swallowed they are removed, so no
+/// keystroke or mouse movement of the system passes through this program. Installing starts from
+/// a forgotten chord and a fresh Caps Lock reading, as keys went unseen. Capture thread only.
+fn sync_listeners(kb: &mut Option<HookGuard>, window: HWND, want: bool) {
     if want {
         if kb.is_none() {
             forget_held(); // the hook was off or its install failed: keys went unseen meanwhile
+            seed_caps(); // and so may Caps Lock; no hook runs yet, so nothing changes it before this
         }
-        if !KB_RAW.get() {
-            KB_RAW.set(raw_devices(window, &[KEYBOARD], true));
+        if !RAW_ON.get() {
+            RAW_ON.set(raw_devices(window, &[KEYBOARD, MOUSE], true));
+        }
+        if !TIMER_ON.get() {
+            // SAFETY: the window is ours and the timer is killed with it or below.
+            TIMER_ON.set(unsafe { SetTimer(window, CHECK_TIMER, CHECK_EVERY_MS, None) } != 0);
         }
         recheck(kb, WH_KEYBOARD_LL, keyboard_hook, &KB_CLOCK);
-    } else if kb.is_some() || KB_RAW.get() {
+    } else {
         *kb = None;
-        raw_devices(window, &[KEYBOARD], false);
-        KB_RAW.set(false);
+        if TIMER_ON.replace(false) {
+            // SAFETY: the timer was set on this window above.
+            unsafe { KillTimer(window, CHECK_TIMER) };
+        }
+        if RAW_ON.replace(false) {
+            raw_devices(window, &[KEYBOARD, MOUSE], false);
+        }
+    }
+}
+
+/// The first [`sync_listeners`], whose failure to put them in place refuses to start. Without the
+/// timer a hook Windows removed is never reinstalled.
+fn start_listeners(kb: &mut Option<HookGuard>, window: HWND, want: bool) -> Result<(), WinError> {
+    sync_listeners(kb, window, want);
+    match (want, RAW_ON.get(), kb.is_some(), TIMER_ON.get()) {
+        (true, false, ..) => Err(WinError::RawInputFailed),
+        (true, _, false, _) | (true, _, _, false) => Err(WinError::HookFailed),
+        _ => Ok(()),
     }
 }
 
@@ -891,8 +944,8 @@ fn install_ctx(tx: Sink, swallow: Arc<AtomicBool>) {
 }
 
 /// Seeds the Caps Lock tracker. Only once this thread has a message queue (its window exists)
-/// does `GetKeyState` stop answering from a stale snapshot; no hook is installed yet, so no key
-/// can change Caps Lock between this read and the tracker starting.
+/// does `GetKeyState` stop answering from a stale snapshot; called while no keyboard hook is
+/// installed, so no key can change Caps Lock between this read and the tracker starting.
 fn seed_caps() {
     // SAFETY: a plain query on this thread.
     let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
@@ -904,47 +957,35 @@ fn seed_caps() {
     });
 }
 
-/// Body of the capture thread: installs [`CTX`], creates the Raw Input window, registers the
-/// mouse for Raw Input, installs the keyboard hook if anyone listens (the keyboard listeners and
-/// the mouse hook come and go, see [`sync_keyboard`] and [`sync_mouse_hook`]), reports its thread
-/// id (or the first failure) on `ready`, then pumps messages until `WM_QUIT`.
-/// Low-level hooks only run while their installing thread pumps messages. Whatever way it
-/// returns, the hooks are removed, the window destroyed and the context cleared.
-fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<u32, WinError>>) {
+/// Body of the capture thread: installs [`CTX`], creates the Raw Input window, starts the listeners
+/// if anyone listens (they and the mouse hook come and go, see [`sync_listeners`] and
+/// [`sync_mouse_hook`]), reports its thread id (or the first failure) on `ready`, then pumps
+/// messages until `WM_QUIT`. Low-level hooks only run while their installing thread pumps messages.
+/// Whatever way it returns, the hooks are removed, the window destroyed and the context cleared.
+fn run_capture(
+    tx: Sink,
+    swallow: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    alive: Arc<()>,
+    ready: Sender<Result<u32, WinError>>,
+) {
     let _ctx = CtxGuard {
         tx: tx.clone(),
         swallow: swallow.clone(),
         stop,
+        _alive: alive,
     };
-    let want_mouse_hook = swallow.clone();
     let moves = tx.filter().clone();
-    install_ctx(tx, swallow);
+    install_ctx(tx, swallow.clone());
     let window = message_window("OverdeskRawInput", raw_input_window);
     if window.0.is_null() {
         let _ = ready.send(Err(WinError::WindowFailed));
         return;
     }
-    seed_caps();
-    if !raw_devices(window.0, &[0x02], true) {
-        let _ = ready.send(Err(WinError::RawInputFailed));
-        return;
-    }
     let (mut kb, mut mouse) = (None, None);
     // The mouse hook waits for the first swallow; see `sync_mouse_hook`.
-    let want_kb = want_mouse_hook.load(Ordering::Relaxed) || !moves.is_idle();
-    sync_keyboard(&mut kb, window.0, want_kb);
-    if want_kb && !KB_RAW.get() {
-        let _ = ready.send(Err(WinError::RawInputFailed));
-        return;
-    }
-    if want_kb && kb.is_none() {
-        let _ = ready.send(Err(WinError::HookFailed));
-        return;
-    }
-    // Without the timer a hook Windows removed is never reinstalled: refuse to start.
-    // SAFETY: the window is ours and the timer is killed with it.
-    if unsafe { SetTimer(window.0, CHECK_TIMER, CHECK_EVERY_MS, None) } == 0 {
-        let _ = ready.send(Err(WinError::HookFailed));
+    if let Err(e) = start_listeners(&mut kb, window.0, swallow.load(Ordering::Relaxed) || !moves.is_idle()) {
+        let _ = ready.send(Err(e));
         return;
     }
     // SAFETY: plain Win32 call.
@@ -954,9 +995,9 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready:
         let check = msg.message == WM_TIMER && msg.wParam == CHECK_TIMER;
         let changed = msg.message == WM_SWALLOW_CHANGED && msg.hwnd.is_null();
         if check || changed {
-            let want = want_mouse_hook.load(Ordering::Relaxed);
+            let want = swallow.load(Ordering::Relaxed);
             // Keys first: they must be back before the first swallow takes effect.
-            sync_keyboard(&mut kb, window.0, want || !moves.is_idle());
+            sync_listeners(&mut kb, window.0, want || !moves.is_idle());
             // Without the keyboard hook, keys meant for the peer would reach this PC's apps.
             if want && kb.is_none() {
                 escape_locally();

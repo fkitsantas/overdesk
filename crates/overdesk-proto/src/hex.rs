@@ -15,17 +15,9 @@ pub fn hex(bytes: &[u8]) -> String {
 /// (so a malformed line never panics on a slice boundary).
 pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != 2 * N {
-        return None;
+        return None; // before allocating anything for a hostile long line
     }
-    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (o, pair) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
-        // Both bytes are ASCII hex digits, so the pair is valid UTF-8 and a valid number.
-        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
+    unhex_vec(s)?.try_into().ok()
 }
 
 /// Inverse of [`hex`] for any even length. `None` for an odd length or a non-hex character.

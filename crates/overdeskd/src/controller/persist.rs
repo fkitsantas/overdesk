@@ -7,7 +7,7 @@ use std::path::Path;
 
 use overdesk_proto::{Os, PeerId, log};
 
-use overdesk_net::store::write_private;
+use overdesk_net::store::{read_capped, write_private};
 use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::NetError;
 
@@ -28,15 +28,18 @@ pub struct Known {
     pub side: Option<Side>,
 }
 
-/// The text of `path`, empty if it is missing; any other error is logged and read as empty.
+/// Largest store file read: a desk has a handful of computers, so more is not ours.
+const MAX_BYTES: u64 = 64 * 1024;
+
+/// The text of `path`, empty if it is missing; any other error (too large included) is logged and
+/// read as empty.
 fn read_or_empty(path: &Path) -> String {
-    match std::fs::read_to_string(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    match read_capped(path, MAX_BYTES) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned(),
         Err(e) => {
             log::warn(format_args!("could not read a store file: {e}"));
             String::new()
         }
-        Ok(text) => text,
     }
 }
 
@@ -54,14 +57,15 @@ fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
         .collect()
 }
 
-/// The text of [`PEERS_FILE`] for `peers`; a peer with nothing known is left out.
+/// The text of [`PEERS_FILE`] for `peers`; a peer with nothing known is left out. Names are already
+/// safe (made so where they are learned and read).
 fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
     peers
         .iter()
         .filter(|(_, k)| !k.name.is_empty() || k.os.is_some() || k.side.is_some())
         .map(|(id, k)| {
             let (os, side) = (k.os.map_or("", Os::id), k.side.map_or("", Side::as_str));
-            format!("{}\t{}\t{os}\t{side}\n", id.to_hex(), sanitize_name(&k.name))
+            format!("{}\t{}\t{os}\t{side}\n", id.to_hex(), k.name)
         })
         .collect()
 }

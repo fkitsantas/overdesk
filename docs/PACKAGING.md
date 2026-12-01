@@ -7,7 +7,7 @@ Uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) (pure Ru
 
 - macOS: `Overdesk.app` and `Overdesk_<version>_<arch>.dmg`.
 - Windows: NSIS installer, `installMode: currentUser` (per-user, never needs admin; see ARCHITECTURE.md section 8). Must be built on Windows; not tested from macOS.
-- Linux: `Overdesk_<version>_<arch>.AppImage` (per user, no install) `overdesk_<version>_<arch>.deb` (system install under `/usr`), `overdesk_<version>_<arch>.tar.gz` + `PKGBUILD` (pacman) and an `.rpm`.  Build on Linux (the script picks `appimage,deb,pacman`, then runs `cargo generate-rpm`). Icons and the `.desktop` entry (name, `Utility` category, icon) come from `packager.json`; the PNGs in `assets/brand/icons/` are installed into the hicolor theme.
+- Linux: `Overdesk_<version>_<arch>.AppImage` (per user, no install), `overdesk_<version>_<arch>.deb` (system install under `/usr`), `overdesk_<version>_<arch>.tar.gz` + `PKGBUILD` (pacman) and an `.rpm`.  Build on Linux (the script picks `appimage,deb,pacman`, then runs `cargo generate-rpm`). Icons and the `.desktop` entry (name, `Utility` category, icon) come from `packager.json`; the PNGs in `assets/brand/icons/` are installed into the hicolor theme.
   - The tray uses the StatusNotifierItem D-Bus protocol (tray-icon's `ksni` backend), so neither package needs GTK or libayatana-appindicator. KDE, XFCE, Cinnamon, MATE and others show it; stock GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension. With no tray host the app skips the icon and closing the window quits.
   - The .deb `Depends` are listed in `packager.json` (see "What's inside the installers"); `libxdo3` was dropped because nothing uses it (input goes through x11rb/XTest).
   - Open at login writes `~/.config/autostart/org.overdesk.Overdesk.desktop` with `--background` (an AppImage registers its own path from `$APPIMAGE`, never the temporary mount).
@@ -34,7 +34,7 @@ Nothing to install first: no Rust, no Visual C++ Redistributable, no .NET, no ex
   | Anything else | `Overdesk_<v>_<arch>.AppImage` | bundles the window-system libraries (`appimage.libs`) |
 
   The rpm and pacman lists name the same libraries as the deb. pacman cannot express "vulkan or GL", so Arch depends on both (`libglvnd`, `vulkan-icd-loader`); the rpm requires `libEGL.so.1` only. Mesa and the GPU driver are never bundled.
-- **Linux build machine**: Ubuntu 22.04 with the window-system libraries installed (for the AppImage `libs` lookup), `libarchive-tools` (`bsdtar`, reads the rpm for the second `check_deps`) and `cargo-generate-rpm` (`scripts/package.sh` runs `cargo install cargo-generate-rpm --locked` if it is missing). `check_deps` runs on the release binary and again on the binary extracted from the rpm and the pacman tarball.
+- **Linux build machine**: Ubuntu 22.04 with the window-system libraries installed (for the AppImage `libs` lookup), `libarchive-tools` (`bsdtar`, reads the rpm for the second `check_deps`) and `cargo-generate-rpm` (`scripts/package.sh` runs `cargo install cargo-generate-rpm --locked` if it is missing). `check_deps` runs on the release binary and again on the binary extracted from the rpm and the pacman tarball; it does not look inside the `.deb` or the AppImage.
 
 ## Signing limits
 

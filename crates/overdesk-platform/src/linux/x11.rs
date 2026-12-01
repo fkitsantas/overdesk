@@ -33,8 +33,8 @@ use super::keymap::{
 };
 use crate::input::EscapeChord;
 use crate::input::{
-    CTRL_KEY, Captured, MoveFilter, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches,
-    tracked_injector, with_ctrl,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches, tracked_injector,
+    with_ctrl,
 };
 
 /// Command telling the capture thread to start grabbing local input.
@@ -170,8 +170,6 @@ pub struct Capture {
     cmds: Sender<u32>,
     /// The capture thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
-    /// The consumer's filter, whose idle flag decides whether keys are listened to.
-    moves: Arc<MoveFilter>,
 }
 
 impl Capture {
@@ -191,10 +189,10 @@ impl Capture {
         let screen = screen_size(&conn, root);
         let wake = conn.generate_id().map_err(x11)?;
         input_only_window(&conn, wake, root)?;
-        // The keys are listened to only while a session exists or input is swallowed; see `Thread::sync_keys`.
+        // Input is listened to only while a session exists or input is swallowed; see `Thread::sync_raw`.
         let moves = tx.filter().clone();
-        let keys = !moves.is_idle();
-        select_raw(&conn, root, keys)?;
+        let listen = !moves.is_idle();
+        select_raw(&conn, root, listen)?;
         // Best effort: without RandR the cached screen size merely stays as it was.
         let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         // Best effort: without XFixes the cursor merely stays visible while swallowing.
@@ -216,7 +214,7 @@ impl Capture {
             frozen: None,
             warned: false,
             quitting: false,
-            keys,
+            listen,
         };
         let thread = std::thread::Builder::new()
             .name("overdesk-x11-capture".into())
@@ -236,7 +234,6 @@ impl Capture {
             wake,
             cmds,
             thread: Some(thread),
-            moves,
         })
     }
 
@@ -281,14 +278,20 @@ fn wake_thread(conn: &RustConnection, wake: xproto::Window, cmd: u32) {
     let _ = conn.flush();
 }
 
-/// Selects the raw events on `root`: motion and buttons always, keys only when `keys`. Raw events
-/// go to every client that selects them, grab or not, so the escape chord keeps working while
-/// input is swallowed. Hierarchy changes (a tablet plugged in later) refresh the device tables.
-fn select_raw(conn: &RustConnection, root: xproto::Window, keys: bool) -> Result<(), LinuxError> {
-    let mut mask = XIEventMask::RAW_MOTION | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE;
-    if keys {
-        mask |= XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
-    }
+/// Selects the raw events on `root`: motion, buttons and keys when `listen`, none otherwise, so
+/// with no session no input of the system reaches this program. Raw events go to every client that
+/// selects them, grab or not, so the escape chord keeps working while input is swallowed.
+/// Hierarchy changes (a tablet plugged in later) refresh the device tables.
+fn select_raw(conn: &RustConnection, root: xproto::Window, listen: bool) -> Result<(), LinuxError> {
+    let mask = if listen {
+        XIEventMask::RAW_MOTION
+            | XIEventMask::RAW_BUTTON_PRESS
+            | XIEventMask::RAW_BUTTON_RELEASE
+            | XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE
+    } else {
+        XIEventMask::from(0u32)
+    };
     let select = [
         xinput::EventMask {
             deviceid: xinput::Device::ALL_MASTER.into(),
@@ -307,7 +310,6 @@ fn select_raw(conn: &RustConnection, root: xproto::Window, keys: bool) -> Result
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.moves.watch_idle(None);
         self.command(CMD_QUIT);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -422,8 +424,8 @@ struct Thread {
     warned: bool,
     /// Set once [`Capture`] asked the thread to quit, so its end sends no [`Captured::Escape`].
     quitting: bool,
-    /// Whether raw key events are selected now: only while a session listens or input is swallowed.
-    keys: bool,
+    /// Whether raw input events are selected now: only while a session listens or input is swallowed.
+    listen: bool,
 }
 
 impl Thread {
@@ -434,7 +436,7 @@ impl Thread {
         let mut carried = None;
         while let Some(event) = carried.take().or_else(|| self.conn.wait_for_event().ok()) {
             let proceed = match event {
-                Event::ClientMessage(_) => self.drain() && self.sync_keys(),
+                Event::ClientMessage(_) => self.drain() && self.sync_raw(),
                 Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
                     // A burst of motions costs one pointer query, not one each.
                     let (mut dx, mut dy) = self.feed(&e);
@@ -510,15 +512,27 @@ impl Thread {
         true
     }
 
-    /// Selects or deselects raw key events to match who listens: a session (or a swallow) wants
-    /// them, otherwise no keystroke of the system reaches this program. `false` only when the keys are
+    /// Selects or deselects the raw events to match who listens: a session (or a swallow) wants
+    /// them, otherwise nothing the user does reaches this program. `false` only when they are
     /// wanted for a swallow and cannot be selected (the engine is told, like a refused grab).
-    fn sync_keys(&mut self) -> bool {
+    fn sync_raw(&mut self) -> bool {
         let want = self.frozen.is_some() || !self.tx.filter().is_idle();
-        if want != self.keys && select_raw(&self.conn, self.root, want).is_ok() {
-            self.keys = want;
+        if want != self.listen {
+            self.select(want);
         }
-        want == self.keys || !want || self.send(Captured::Escape)
+        want == self.listen || !want || self.send(Captured::Escape)
+    }
+
+    /// Selects (`listen`) or deselects the raw events; on success what the thread remembered of
+    /// input it did not see (the chord's held keys, tablet positions) is forgotten. False if refused.
+    fn select(&mut self, listen: bool) -> bool {
+        let ok = select_raw(&self.conn, self.root, listen).is_ok();
+        if ok {
+            self.listen = listen;
+            self.chord = EscapeChord::default();
+            self.last_abs.clear();
+        }
+        ok
     }
 
     /// Runs one command from [`Capture::set_swallow`] or drop; `false` ends the thread.
@@ -546,10 +560,9 @@ impl Thread {
             return true;
         }
         // The escape chord needs the keys before the grab, whoever listens.
-        if !self.keys && select_raw(&self.conn, self.root, true).is_err() {
+        if !self.listen && !self.select(true) {
             return self.send(Captured::Escape);
         }
-        self.keys = true;
         let ok = |status: Result<GrabStatus, ()>| status == Ok(GrabStatus::SUCCESS);
         let pointer = ok(self
             .conn

@@ -48,18 +48,6 @@ impl<P: Platform + Sync> Drop for Cleanup<P> {
     }
 }
 
-/// Runs a session until the peer is lost. Leaves the platform safe: not swallowing,
-/// nothing held (also if the session panics or is aborted). `on_mode` hears every
-/// cursor-mode change. Returns why it ended.
-pub async fn run(
-    session: Session,
-    local: UnboundedReceiver<Captured>,
-    platform: impl Platform + Send + Sync + 'static,
-    on_mode: impl FnMut(Mode) + Send,
-) -> Ended {
-    let layout = Layout::read_now(&platform);
-    run_with(session, local, platform, layout, on_mode, |_| {}).await
-}
 /// Reads the peer's control messages into `events` until the link is lost, telling `why` how it
 /// ended. A frame read must never be cancelled mid-way, hence its own task.
 /// If the queue is full, reading waits for room: the peer is throttled by QUIC flow control, and
@@ -412,7 +400,9 @@ fn trace(on: bool, line: impl FnOnce() -> String) {
     }
 }
 
-/// [`run`], and `on_notice` hears each problem worth telling the user (a copy too large to share).
+/// Runs a session until the peer is lost. Leaves the platform safe: not swallowing, nothing held
+/// (also if the session panics or is aborted). `on_mode` hears every cursor-mode change and
+/// `on_notice` each problem worth telling the user (a copy too large to share). Returns why it ended.
 /// `layout` is what this device announced in the session's `Hello` and Desk, read before it was
 /// set up (see [`Layout::read`]); a lasting change from it ends the session.
 pub async fn run_with(

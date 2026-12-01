@@ -780,7 +780,7 @@ fn alphabet() -> [Event; 8] {
 fn check_run(start: Mode, events: &[Event]) {
     let mut e = if start == Mode::Local { engine(MAC) } else { driving() };
     let mut swallowing = start != Mode::Local;
-    let mut peer_keys = std::collections::BTreeSet::new();
+    let mut peer_keys: Vec<u32> = Vec::new();
     for (step, ev) in events.iter().enumerate() {
         let ctx = format!("{start:?} then {:?} at step {step}", &events[..=step]);
         let out = e.handle(ev.clone(), (step as u64 + 1) * 400);
@@ -788,10 +788,11 @@ fn check_run(start: Mode, events: &[Event]) {
             match a {
                 Action::Swallow(on) => swallowing = *on,
                 Action::Send(Control::Key { code, pressed: true }) => {
-                    peer_keys.insert(*code);
+                    peer_keys.retain(|c| c != code);
+                    peer_keys.push(*code);
                 }
                 Action::Send(Control::Key { code, pressed: false }) => {
-                    peer_keys.remove(code);
+                    peer_keys.retain(|c| c != code);
                 }
                 _ => {}
             }

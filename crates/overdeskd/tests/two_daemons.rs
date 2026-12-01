@@ -12,7 +12,22 @@ use overdesk_net::transport::{Identity, Node};
 use overdesk_platform::input::Captured;
 use overdesk_proto::{ClipItem, ClipKind, Control, Os};
 use overdeskd::testing::{Recording, wait_for};
-use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side, establish, run};
+use overdeskd::{
+    Admit, AdmitFuture, Clipboard, DaemonError, Ended, Introduced, Layout, Mode, Platform, Session, Side, establish,
+    run_with,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// A session on `platform` with the layout read now and no notices.
+async fn run(
+    session: Session,
+    local: UnboundedReceiver<Captured>,
+    platform: impl Platform + Send + Sync + 'static,
+    on_mode: impl FnMut(Mode) + Send,
+) -> Ended {
+    let layout = Layout::read_now(&platform);
+    run_with(session, local, platform, layout, on_mode, |_| {}).await
+}
 
 #[tokio::test]
 async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {

@@ -96,7 +96,7 @@ impl Link {
                 let mut preamble = [0u8];
                 recv.read_exact(&mut preamble).await.map_err(|e| closed_on(&conn, e))?;
                 if preamble[0] != STREAM_PREAMBLE {
-                    conn.close(1u32.into(), b"unknown stream format");
+                    CloseReason::Other.close(&conn);
                     return Err(closed("unknown stream format"));
                 }
                 (send, recv)
@@ -287,7 +287,7 @@ pub(super) async fn write_frame_timeout<T: Serialize>(
     if let Ok(r) = tokio::time::timeout(limit, write_frame(send, conn, msg)).await {
         r
     } else {
-        conn.close(0u32.into(), b"send stalled");
+        CloseReason::Other.close(conn);
         Err(closed("send timed out"))
     }
 }
@@ -311,7 +311,7 @@ pub(super) async fn read_frame<T: DeserializeOwned>(
     recv.read_exact(&mut len).await.map_err(|e| closed_on(conn, e))?;
     let n = u32::from_be_bytes(len) as usize;
     if n > max_len {
-        conn.close(0u32.into(), b"frame too large");
+        CloseReason::Other.close(conn);
         return Err(FrameError::TooLarge(n).into());
     }
     // A frame that arrives whole (the common case) is decoded in place; a split one is
@@ -395,7 +395,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_bad_transfer_stream_is_skipped_and_the_next_one_arrives() {
-        use super::super::error::LEAVE_REASON;
         let id = crate::transport::Identity::generate().unwrap();
         let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
         let addr = server.local_addr().unwrap();
@@ -422,7 +421,7 @@ mod tests {
         let () = good;
         assert_eq!(accepted.unwrap().unwrap().0, [5; 16]);
         // A peer that leaves is seen as leaving, not as a lost link.
-        dtx.conn.close(0u32.into(), LEAVE_REASON);
+        CloseReason::Leave.close(&dtx.conn);
         let err = tokio::time::timeout(Duration::from_secs(2), incoming.accept())
             .await
             .unwrap()

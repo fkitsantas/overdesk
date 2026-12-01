@@ -2,25 +2,23 @@
 //! What one device's own user is doing, as far as it decides whether a peer may take the cursor
 //! (held buttons, a refocus cooldown) and whether local motion takes it back.
 
-use std::collections::BTreeSet;
-
 use overdesk_proto::{Button, Control};
 
 use super::{BUTTON_STALE_MS, REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS};
 
-/// Records a button change in `held`, in press order; a repeated press adds no duplicate.
-fn toggle(held: &mut Vec<Button>, button: Button, pressed: bool) {
-    held.retain(|b| *b != button);
+/// Records a change of `item` in `held`, in press order; a repeated press adds no duplicate.
+fn toggle<T: PartialEq>(held: &mut Vec<T>, item: T, pressed: bool) {
+    held.retain(|i| *i != item);
     if pressed {
-        held.push(button);
+        held.push(item);
     }
 }
 
 /// Keys and buttons pressed on the device being driven, so they can be released when driving ends.
 #[derive(Debug, Default)]
 pub struct Held {
-    /// Keys held, by usage code.
-    pub(super) keys: BTreeSet<u32>,
+    /// Keys held, by usage code, in press order.
+    pub(super) keys: Vec<u32>,
     /// Buttons held, in press order.
     pub(super) buttons: Vec<Button>,
 }
@@ -33,11 +31,7 @@ impl Held {
 
     /// A key edge: remembered while down.
     pub fn key(&mut self, code: u32, pressed: bool) {
-        if pressed {
-            self.keys.insert(code);
-        } else {
-            self.keys.remove(&code);
-        }
+        toggle(&mut self.keys, code, pressed);
     }
 
     /// A button edge: remembered while down.

@@ -19,8 +19,8 @@ mod task;
 pub mod testing;
 
 pub use clipboard::{
-    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, ClipboardWriter, WRITE_EVERY, clipboard_moved, poll_interval,
-    read_checked,
+    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, ClipboardWriter, WRITE_EVERY, blind_period, clipboard_moved,
+    poll_interval, read_checked,
 };
 pub use controller::Side;
 #[doc(hidden)]
@@ -35,5 +35,5 @@ pub use platform::{Clipboard, Platform};
 pub use redact::redact_action;
 #[doc(hidden)]
 pub use run::next_local;
-pub use run::{Ended, Layout, changed_twice, run, run_with, to_local};
+pub use run::{Ended, Layout, changed_twice, run_with, to_local};
 pub use session::{Admit, AdmitFuture, DaemonError, Introduced, Session, establish, introduce};

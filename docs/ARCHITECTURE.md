@@ -113,6 +113,16 @@ offers anything. Sharing images and files is **Pro**, implemented outside this r
 Each device has a long-lived key pair inside a self-signed certificate. Its `PeerId` is
 the first 16 bytes of the SHA-256 fingerprint of that certificate.
 
+**What a network sees.** A device never announces its `PeerId` over mDNS, so nobody on a shared
+network can follow a laptop from place to place. It announces a rotating id instead: the first
+16 bytes of SHA-256 of a fixed label, its certificate fingerprint and the UTC day number. It
+announces its name only while its pairing window is open. Each paired device knows the other's
+fingerprint, so it works out the other's ids for yesterday, today and tomorrow and recognises it
+(a day of clock difference is tolerated); anyone else sees an id that looks random and changes
+every day. A device without a name in its announcement and not paired is not listed, since it
+cannot be paired with anyway. Everything after discovery is unchanged: the real id appears only
+inside the encrypted connection, and trust still rests on the pinned certificate fingerprint.
+
 1. The devices connect over mutual TLS 1.3. Certificate *chains* are not checked, but the
    handshake signature always is, so a device must hold the private key of the
    certificate it presents.

@@ -4,7 +4,7 @@
 
 use iced::gradient::Linear;
 use iced::theme::{Mode, Palette};
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, scrollable, text_input};
 use iced::{Background, Border, Color, Radians, Shadow, Theme};
 
 /// Electric Indigo, from the palette board: buttons, focus and selection.
@@ -81,6 +81,32 @@ pub fn badge(theme: &Theme) -> container::Style {
             radius: PILL.into(),
         },
         ..container::Style::default()
+    }
+}
+
+/// Page scrollbars: no rail line, a rounded thumb in the muted ink, stronger while hovered or dragged.
+pub fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let strong = matches!(
+        status,
+        scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. }
+    );
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: Background::Color(alpha(ink(theme), if strong { 0.55 } else { 0.35 })),
+            border: Border {
+                radius: PILL.into(),
+                ..Border::default()
+            },
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: scrollable::default(theme, status).auto_scroll,
     }
 }
 

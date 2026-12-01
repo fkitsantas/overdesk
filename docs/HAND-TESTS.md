@@ -350,3 +350,21 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **31.10 Settings folder chmod hint with a quote (Linux/Mac).** Steps: use a settings folder whose path contains `'`, make it group-writable. Expected: the shown command works when pasted.
 - [ ] **31.11 Typed address hint.** Steps: type `my-pc.local` in the address box. Expected: "Type an IPv4 address like 192.168.1.50".
 - [ ] **31.12 Gesture choice applies at once.** Steps: change a gesture choice and use the gesture straight away. Expected: the new choice applies.
+
+## 32. Review round 24 (added 2026-12-01)
+
+- [ ] **32.1 Discovery no longer announces a fixed identity.** Steps: on a Mac, run `dns-sd -B _overdesk._udp` (or `avahi-browse -r _overdesk._udp` on Linux) next to a running Overdesk. Expected: the announced name is a random-looking id that changes at midnight UTC, and the computer's name appears only while "Pair a device" is open. Paired computers still find each other and reconnect, also across midnight.
+- [ ] **32.2 Unpaired computers appear only while pairable.** Steps: on computer B close "Pair a device". Expected: B disappears from A's list of nearby devices within a few seconds; it comes back as soon as B opens "Pair a device" again.
+- [ ] **32.3 Pairing prompt names the address.** Steps: start pairing from a computer that isn't paired yet. Expected: the prompt on the other side says "the other computer (<its address>)", not a name it announced.
+- [ ] **32.4 Quitting reads as leaving.** Steps: connect two computers, quit Overdesk on one. Expected: the other shows "<name> disconnected." (not "Lost connection") and doesn't keep redialling.
+- [ ] **32.5 A dead capture on the driven computer.** Steps: let another computer drive this one, then turn off Input Monitoring (Mac) or kill the hook (Windows) here. Expected: control goes back to the other computer's own screen at once.
+- [ ] **32.6 Escape chord's Escape stays private.** Steps: while driving, press the escape chord with a text editor focused on the local computer. Expected: control comes back and no Escape reaches the local editor.
+- [ ] **32.7 Idle mouse input off (Windows, X11).** Steps: open Overdesk with nobody connected and move the mouse for a minute. Expected: Overdesk stays near 0% CPU with no 1 s timer wakeups; connecting a computer brings crossing back within a second.
+- [ ] **32.8 Caps lock after an idle period (Windows).** Steps: turn caps lock on while nobody is connected, then connect and type on the other computer. Expected: the other side types capitals.
+- [ ] **32.9 Keys typed right after crossing (Wayland).** Steps: cross to the other computer and type at once. Expected: the first letters arrive there, none on the local computer.
+- [ ] **32.10 Mac pinch from a peer.** Steps: pinch hard and fast on a trackpad driving a Mac. Expected: zoom works, no runaway zoom.
+- [ ] **32.11 Stranger holding the pairing slot.** Steps: from a third machine, repeatedly open a connection to Overdesk's port and send nothing (a TLS client that stalls). Expected: after a few tries that address is ignored for 10 minutes, and pairing between your own computers still works.
+- [ ] **32.12 Android TV needing Pro.** Steps: with a paired Android TV and no Pro, leave Overdesk open for 5 minutes. Expected: no repeated dialling or flashing notice.
+- [ ] **32.13 A failed connection doesn't stop reconnects.** Steps: let a connection fail with an error screen, leave the window hidden. Expected: paired computers still reconnect by themselves when they come back.
+- [ ] **32.14 CLI listener.** Steps: run `overdeskd` listening, and have a stranger's pairing fail. Expected: the CLI prints the error and keeps listening.
+- [ ] **32.15 Settings left by a crash.** Steps: kill Overdesk during a save (or create a `cert.der.123.1.tmp` file in the settings folder), restart. Expected: the stray `.tmp` file is gone.

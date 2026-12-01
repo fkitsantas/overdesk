@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use overdesk_proto::{Control, FrameError, MAX_FRAME_LEN, Motion, decode_motion, encode_motion};
 
-use super::error::{CloseReason, FORGET_REASON, LEAVE_REASON, NetError, closed_on};
+use super::error::{CloseReason, NetError, closed_on};
 use super::link::{read_frame, write_frame, write_frame_timeout};
 use super::node::SETUP_TIMEOUT;
 
@@ -26,7 +26,7 @@ impl Closer {
     /// Closes the connection with the "bye" reason, so the peer sees a deliberate
     /// disconnect ([`NetError::PeerLeft`]) rather than a lost link.
     pub fn leave(&self) {
-        self.0.close(0u32.into(), LEAVE_REASON);
+        CloseReason::Leave.close(&self.0);
     }
 
     /// Closes the connection with `reason`, which the peer sees as [`NetError::Refused`]. For a
@@ -38,7 +38,7 @@ impl Closer {
     /// Closes the connection with the "forgotten" reason: this device has unpaired the peer,
     /// which sees [`NetError::Forgotten`] and may unpair this device in turn.
     pub fn forget(&self) {
-        self.0.close(0u32.into(), FORGET_REASON);
+        CloseReason::Forgotten.close(&self.0);
     }
 }
 
@@ -292,7 +292,7 @@ impl MotionRx {
     pub async fn recv(&self) -> Result<Motion, NetError> {
         loop {
             let d = self.conn.read_datagram().await.map_err(|e| closed_on(&self.conn, e))?;
-            if let Ok(m) = decode_motion(&d) {
+            if let Some(m) = decode_motion(&d) {
                 return Ok(m);
             }
         }

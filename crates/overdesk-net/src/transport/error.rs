@@ -78,13 +78,17 @@ pub enum CloseReason {
     NeedsPro,
     /// The device has pairing open but is refusing it for a while after declined codes.
     PairingPaused,
+    /// The device is quitting or disconnecting on purpose; the peer sees [`NetError::PeerLeft`].
+    Leave,
+    /// The device has unpaired the peer; the peer sees [`NetError::Forgotten`].
+    Forgotten,
     /// Any other reason, including every code this build does not know.
     Other,
 }
 
 impl CloseReason {
     /// Every reason; [`CloseReason::Other`] is last, the one `from_code` falls back to.
-    const ALL: [CloseReason; 8] = [
+    const ALL: [CloseReason; 10] = [
         CloseReason::NotPaired,
         CloseReason::Busy,
         CloseReason::UnexpectedPeer,
@@ -92,6 +96,8 @@ impl CloseReason {
         CloseReason::HelloTimedOut,
         CloseReason::NeedsPro,
         CloseReason::PairingPaused,
+        CloseReason::Leave,
+        CloseReason::Forgotten,
         CloseReason::Other,
     ];
 
@@ -105,6 +111,8 @@ impl CloseReason {
             CloseReason::HelloTimedOut => "hello timed out",
             CloseReason::NeedsPro => "needs pro",
             CloseReason::PairingPaused => "pairing paused",
+            CloseReason::Leave => "bye",
+            CloseReason::Forgotten => "forgotten",
             CloseReason::Other => "other",
         }
     }
@@ -130,19 +138,15 @@ impl std::fmt::Display for CloseReason {
     }
 }
 
-/// The application close reason sent by [`Closer::leave`].
-pub(super) const LEAVE_REASON: &[u8] = b"bye";
-
-/// The application close reason sent by [`Closer::forget`].
-pub(super) const FORGET_REASON: &[u8] = b"forgotten";
-
 /// Like [`closed`], but recognises a deliberate close by the peer.
 pub(super) fn closed_on(conn: &Connection, e: impl std::fmt::Display) -> NetError {
     match conn.close_reason() {
-        Some(ConnectionError::ApplicationClosed(c)) if c.reason == LEAVE_REASON => NetError::PeerLeft,
-        Some(ConnectionError::ApplicationClosed(c)) if c.reason == FORGET_REASON => NetError::Forgotten,
         Some(ConnectionError::ApplicationClosed(c)) if !c.reason.is_empty() => {
-            NetError::Refused(CloseReason::from_code(&c.reason))
+            match CloseReason::from_code(&c.reason) {
+                CloseReason::Leave => NetError::PeerLeft,
+                CloseReason::Forgotten => NetError::Forgotten,
+                r => NetError::Refused(r),
+            }
         }
         _ => closed(e),
     }
@@ -158,7 +162,7 @@ mod tests {
         for r in CloseReason::ALL {
             assert_eq!(CloseReason::from_code(r.code().as_bytes()), r);
         }
-        for words in [&b"Your bank needs you to click here."[..], b"", b"bye", b"BUSY"] {
+        for words in [&b"Your bank needs you to click here."[..], b"", b"BYE", b"BUSY"] {
             assert_eq!(CloseReason::from_code(words), Other);
         }
     }

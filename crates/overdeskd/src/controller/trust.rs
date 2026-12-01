@@ -43,7 +43,7 @@ fn pairing_backoff(over: u32) -> Duration {
 
 /// Prompts declined (or abandoned) and the time before which no inbound pairing is accepted.
 /// Global on purpose: an attacker can change address. A broken exchange that never showed a code
-/// is not counted: it costs the user nothing, and any LAN host could use it to lock them out.
+/// is not counted here: it costs the user nothing, and any LAN host could use it to lock them out.
 #[derive(Default)]
 pub(super) struct Backoff {
     /// Prompts declined since the last successful pairing: past [`FREE_DECLINES`] each delays the
@@ -90,12 +90,12 @@ struct PinCache {
     stamp: (Option<FileStamp>, u32, u32),
     /// Whether `pins` holds a real reading.
     valid: bool,
-    /// The fingerprints read.
-    pins: BTreeSet<Fingerprint>,
+    /// The fingerprints read; handed out as a pointer, so a hit costs no copy.
+    pins: Arc<BTreeSet<Fingerprint>>,
 }
 
 /// The pinned peers of one store folder: a cached view of `pins.txt`, pinning and unpinning, and
-/// the trust generation that makes a session started before a Forget stale.
+/// the trust generation that makes a session started before its peer's Forget stale.
 pub struct PinBook {
     /// The store folder, where `pins.txt` lives.
     dir: PathBuf,
@@ -105,8 +105,13 @@ pub struct PinBook {
     cache: Mutex<PinCache>,
     /// Whether the file is known to be unreadable, so that is reported once per outage.
     failed: AtomicBool,
+    /// What to tell the user about an unreadable file, until [`take_warning`](Self::take_warning)
+    /// hands it over: any reader may find the file unreadable, but only one tells the user.
+    warning: Mutex<Option<String>>,
     /// Bumped by every [`revoke`](Self::revoke).
     trust: AtomicU64,
+    /// Each forgotten peer and the generation its Forget made.
+    revoked: Mutex<BTreeMap<PeerId, u64>>,
 }
 
 impl PinBook {
@@ -117,35 +122,50 @@ impl PinBook {
             store,
             cache: Mutex::default(),
             failed: AtomicBool::new(false),
+            warning: Mutex::default(),
             trust: AtomicU64::new(0),
+            revoked: Mutex::default(),
         }
     }
 
-    /// The pinned peers, re-read only when `pins.txt` changed, and, as the second value, the error
-    /// text the first time the file is found unreadable (until it reads again). An unreadable
-    /// file counts as no pins: nobody is trusted until it is readable again.
-    pub fn load(&self) -> (BTreeSet<Fingerprint>, Option<String>) {
+    /// The pinned peers, re-read only when `pins.txt` changed. An unreadable file counts as no
+    /// pins (nobody is trusted until it reads again) and leaves its error for
+    /// [`take_warning`](Self::take_warning), once per outage.
+    pub fn load(&self) -> Arc<BTreeSet<Fingerprint>> {
         let stamp = self.stamp();
         let mut cache = self.cache.relock();
         if cache.valid && cache.stamp == stamp {
-            return (cache.pins.clone(), None);
+            return cache.pins.clone();
         }
         match self.store.pins() {
             Ok(pins) => {
+                let pins = Arc::new(pins);
                 *cache = PinCache {
                     stamp,
                     valid: true,
                     pins: pins.clone(),
                 };
                 self.failed.store(false, Ordering::SeqCst);
-                (pins, None)
+                pins
             }
             Err(e) => {
                 cache.valid = false;
-                let first = !self.failed.swap(true, Ordering::SeqCst);
-                (BTreeSet::new(), first.then(|| e.to_string()))
+                if !self.failed.swap(true, Ordering::SeqCst) {
+                    *self.warning.relock() = Some(e.to_string());
+                }
+                Arc::default()
             }
         }
+    }
+
+    /// Whether `fp` is pinned (see [`load`](Self::load)).
+    pub fn contains(&self, fp: &Fingerprint) -> bool {
+        self.load().contains(fp)
+    }
+
+    /// The error text of an unreadable `pins.txt`, if the user has not been given it yet.
+    pub fn take_warning(&self) -> Option<String> {
+        self.warning.relock().take()
     }
 
     /// What the cache is valid for: `pins.txt`'s time, length, mode and owner, and the folder's mode
@@ -209,10 +229,11 @@ impl PinBook {
         done
     }
 
-    /// Makes every session that started before now stale: it may not finish connecting with the
-    /// trust it began with. Called by every Forget.
-    pub fn revoke(&self) {
-        self.trust.fetch_add(1, Ordering::SeqCst);
+    /// Makes every session with `peer` that started before now stale: it may not finish connecting
+    /// with the trust it began with. Sessions with other peers are not affected. Called by every Forget.
+    pub fn revoke(&self, peer: PeerId) {
+        let generation = self.trust.fetch_add(1, Ordering::SeqCst) + 1;
+        self.revoked.relock().insert(peer, generation);
     }
 
     /// The trust generation to remember when a session starts, for [`still_trusted`](Self::still_trusted).
@@ -220,10 +241,14 @@ impl PinBook {
         self.trust.load(Ordering::SeqCst)
     }
 
-    /// Whether a session that began at `generation` may still connect to the peer `fp`: nothing
-    /// was forgotten since, and `fp` is still pinned.
+    /// Whether a session that began at `generation` may still connect to the peer `fp`: that peer
+    /// was not forgotten since, and `fp` is still pinned.
     pub fn still_trusted(&self, generation: u64, fp: &Fingerprint) -> bool {
-        self.generation() == generation && self.load().0.contains(fp)
+        self.revoked
+            .relock()
+            .get(&peer_id(fp))
+            .is_none_or(|forgotten| *forgotten <= generation)
+            && self.contains(fp)
     }
 }
 
@@ -292,12 +317,15 @@ pub struct PairingWindow {
     /// Inbound links let in by [`PairingWindow::admit`], not yet [`PairingWindow::admitted`] and
     /// younger than [`ADMIT_TTL`]; at most [`ADMIT_MAX`].
     admitted: Mutex<Vec<(std::net::SocketAddr, Instant)>>,
-    /// Per address: exchanges that saw a code and never revealed, and when the last one ended.
-    /// At most [`DANGLE_MAX_IPS`] addresses; the one charged longest ago goes first.
+    /// Per source (see `key`): exchanges that never got the user a usable code (stalled or dropped
+    /// before the code, saw it and never revealed, or hung up while it was shown), and when the last
+    /// one ended. At most [`DANGLE_MAX_IPS`] sources; the one charged longest ago goes first.
     dangling: Mutex<Vec<(std::net::IpAddr, u32, Instant)>>,
+    /// Maps an address to the source it is counted under; `None` counts each address by itself.
+    key: Option<fn(std::net::IpAddr) -> std::net::IpAddr>,
 }
 
-/// Exchanges that saw a code and never revealed which one address may cause before it is refused.
+/// Failed exchanges (see [`PairingWindow`]'s `dangling`) one source may cause before it is refused.
 const FREE_DANGLES: u32 = 3;
 /// How long an address stays refused after its last dangling exchange, and how long they count.
 const DANGLE_MEMORY: Duration = Duration::from_secs(600);
@@ -321,6 +349,20 @@ impl Drop for PairingSlot<'_> {
 }
 
 impl PairingWindow {
+    /// A window that counts failed exchanges per `key(address)` instead of per address, for an
+    /// embedder whose sources span many addresses.
+    pub fn with_key(key: fn(std::net::IpAddr) -> std::net::IpAddr) -> Self {
+        Self {
+            key: Some(key),
+            ..Self::default()
+        }
+    }
+
+    /// The source `ip` is counted under.
+    fn source(&self, ip: std::net::IpAddr) -> std::net::IpAddr {
+        self.key.map_or(ip, |key| key(ip))
+    }
+
     /// [`PairingWindow::allowed`], and if so remembers the link from `at`, so the check made again
     /// once the attempt is on screen (which makes the app close the window) does not turn away a
     /// link that already passed it. See [`PairingWindow::admitted`].
@@ -359,9 +401,9 @@ impl PairingWindow {
         self.dangle_left(ip).is_none() && self.allowed()
     }
 
-    /// How long `ip` stays refused for exchanges that saw a code and never revealed it, if it is.
+    /// How long `ip` stays refused for its failed exchanges, if it is.
     fn dangle_left(&self, ip: std::net::IpAddr) -> Option<Duration> {
-        let now = Instant::now();
+        let (now, ip) = (Instant::now(), self.source(ip));
         let seen = self.dangling.relock();
         let (_, _, t) = seen.iter().find(|(a, n, _)| *a == ip && *n >= FREE_DANGLES)?;
         DANGLE_MEMORY
@@ -395,10 +437,15 @@ impl PairingWindow {
 
     /// Opens the window until `until`, or closes it with `None`.
     pub fn set(&self, until: Option<Instant>) {
-        // No reset here: the open app re-sends this on every focus change, so strangers' delays
-        // fade only by DECLINE_MEMORY or a successful pairing.
-        let mut open = self.until.relock();
-        *open = until;
+        // No reset of the delays: the open app re-sends this on every focus change, so strangers'
+        // delays fade only by DECLINE_MEMORY or a successful pairing.
+        *self.until.relock() = until;
+        // Closing is the user's (or the timer's), so links let in under it are no longer welcome,
+        // except while a pairing is on screen: the app closes the window then, and a link let in
+        // before must still reach its turn.
+        if until.is_none() && !self.busy.load(Ordering::SeqCst) {
+            self.admitted.relock().clear();
+        }
     }
 
     /// Whether the window is still the one that closes at `deadline`, that is, nobody re-armed
@@ -420,27 +467,33 @@ impl PairingWindow {
     }
 
     /// Delivers the user's answer to the pairing code on screen. With `code` set, only to that
-    /// code: a click on an older prompt is ignored.
-    pub fn answer(&self, code: Option<u32>, matches: bool) {
+    /// code: a click on an older prompt is ignored. Whether the answer was taken.
+    pub fn answer(&self, code: Option<u32>, matches: bool) -> bool {
         let mut slot = self.answer.relock();
         if code.is_none_or(|c| slot.as_ref().is_some_and(|(shown, _)| *shown == c))
             && let Some((_, tx)) = slot.take()
         {
-            let _ = tx.send(matches);
+            return tx.send(matches).is_ok();
         }
+        false
     }
 
-    /// Records how an inbound pairing from `from` ended: a success clears the backoff, and every
-    /// failure after a code was `prompted` counts past the first five, whether it was declined or
-    /// the link was dropped. A failure before any code was shown costs the user nothing and a real
-    /// device can hit it too, so it leaves the backoff alone. A peer that saw the code and never
-    /// revealed it (or revealed a wrong one) is charged to its own address only: a relay could
-    /// otherwise try codes without ever showing one here.
+    /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
+    /// source's charges. A stranger's own doing is charged to its source only (a relay could
+    /// otherwise lock the user out from anywhere): a stall or drop before any code was shown (it
+    /// holds the one pairing slot meanwhile), a code seen and never revealed or revealed wrongly,
+    /// or a hang-up while the code was on screen. The backoff for every address counts what costs the user a
+    /// prompt: the user's own "doesn't match" and a link that failed after the code was `prompted`.
     pub fn record(&self, from: std::net::IpAddr, result: &Result<Fingerprint, SessionError>, prompted: bool) {
-        let now = Instant::now();
-        if let Err(SessionError::Pairing(PairError::Dangling | PairError::BadReveal)) = result {
-            let mut seen = self.dangling.relock();
-            seen.retain(|(_, _, t)| now.duration_since(*t) < DANGLE_MEMORY);
+        let (now, from) = (Instant::now(), self.source(from));
+        let charged = match result {
+            Err(SessionError::Pairing(PairError::Dangling | PairError::BadReveal) | SessionError::PeerGone) => true,
+            Err(SessionError::TimedOut | SessionError::Net(_)) => !prompted,
+            _ => false,
+        };
+        let mut seen = self.dangling.relock();
+        seen.retain(|(a, _, t)| now.duration_since(*t) < DANGLE_MEMORY && !(result.is_ok() && *a == from));
+        if charged {
             if let Some(e) = seen.iter_mut().find(|e| e.0 == from) {
                 (e.1, e.2) = (e.1.saturating_add(1), now);
             } else {
@@ -452,10 +505,11 @@ impl PairingWindow {
                 seen.push((from, 1, now));
             }
         }
+        drop(seen);
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
-            Err(_) if prompted => b.decline(now),
+            Err(_) if prompted && !charged => b.decline(now),
             Err(_) => {}
         }
     }
@@ -534,7 +588,7 @@ pub async fn pair_with_user(
         "pairing {}",
         match &paired {
             Ok(_) => "succeeded".to_owned(),
-            Err(SessionError::Declined) => "declined".to_owned(),
+            Err(SessionError::Declined | SessionError::PeerGone) => "declined".to_owned(),
             Err(e) => format!("failed: {e}"),
         }
     ));
@@ -546,7 +600,9 @@ pub async fn pair_with_user(
                 Unpaired::Failed("Couldn't save the pairing. Try again.".into())
             })
         }
-        Err(SessionError::Declined) => Err(Unpaired::Failed("Pairing was cancelled on one of the devices.".into())),
+        Err(SessionError::Declined | SessionError::PeerGone) => {
+            Err(Unpaired::Failed("Pairing was cancelled on one of the devices.".into()))
+        }
         Err(e) => {
             log::warn(format_args!("pairing failed: {e}"));
             Err(Unpaired::Failed("Pairing failed. Try again.".into()))
@@ -619,24 +675,31 @@ mod tests {
     #[test]
     fn pins_follow_the_file_and_forget_revokes() {
         let (book, dir) = book("pins");
-        assert!(book.load().0.is_empty());
+        assert!(book.load().is_empty());
         let before = book.generation();
         book.store.pin(fp(1)).unwrap();
         book.store.pin(fp(2)).unwrap();
-        assert_eq!(book.load(), (BTreeSet::from([fp(1), fp(2)]), None));
+        assert_eq!(*book.load(), BTreeSet::from([fp(1), fp(2)]));
         assert!(book.still_trusted(before, &fp(1)));
         assert!(!book.still_trusted(before, &fp(3)));
         let mut errors = Vec::new();
         assert!(book.unpin_peer(peer_id(&fp(1)), |e| errors.push(e)));
         assert!(!book.unpin_peer(peer_id(&fp(1)), |e| errors.push(e)), "already gone");
         assert!(errors.is_empty());
-        assert_eq!(book.load().0, BTreeSet::from([fp(2)]));
-        book.revoke();
+        assert_eq!(*book.load(), BTreeSet::from([fp(2)]));
+        book.revoke(peer_id(&fp(1)));
+        assert!(
+            book.still_trusted(before, &fp(2)),
+            "another peer's Forget leaves it alone"
+        );
+        book.revoke(peer_id(&fp(2)));
         assert!(
             !book.still_trusted(before, &fp(2)),
             "a Forget made the old session stale"
         );
         assert!(book.still_trusted(book.generation(), &fp(2)));
+        let (a, b) = (book.load(), book.load());
+        assert!(Arc::ptr_eq(&a, &b), "a hit hands out the cached set, not a copy");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -644,14 +707,20 @@ mod tests {
     fn unreadable_pins_are_reported_once_and_trust_nobody() {
         let (book, dir) = book("bad");
         book.store.pin(fp(1)).unwrap();
-        assert!(book.load().1.is_none());
+        assert!(!book.load().is_empty() && book.take_warning().is_none());
         // A file that cannot be read at all (a malformed line is only skipped, by the store).
         std::fs::remove_file(dir.join("pins.txt")).unwrap();
         std::fs::create_dir(dir.join("pins.txt")).unwrap();
-        let (pins, first) = book.load();
-        assert!(pins.is_empty());
-        assert!(first.is_some(), "the first failure is reported");
-        assert_eq!(book.load(), (BTreeSet::new(), None), "and not again");
+        assert!(book.load().is_empty(), "nobody is trusted");
+        assert!(!book.contains(&fp(1)));
+        assert!(
+            book.take_warning().is_some(),
+            "any reader's failure is kept for whoever tells the user"
+        );
+        assert!(
+            book.take_warning().is_none() && book.load().is_empty(),
+            "once per outage"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -694,9 +763,63 @@ mod tests {
         for _ in 0..FREE_DANGLES * 2 {
             w.record(LAN, &Ok([1; 32]), true);
             w.record(LAN, &Err(SessionError::Declined), true);
-            w.record(LAN, &Err(SessionError::TimedOut), false);
+            w.record(LAN, &Err(SessionError::TimedOut), true); // after the code: the user's prompt, not a stall
         }
         assert!(w.dangling.relock().is_empty());
+    }
+
+    #[test]
+    fn a_stall_before_the_code_and_a_hang_up_after_it_are_charged_to_the_address_not_to_everyone() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        let net = || Err(SessionError::Net(NetError::Closed("gone".into())));
+        for _ in 0..FREE_DANGLES - 1 {
+            w.record(LAN, &Err(SessionError::TimedOut), false);
+        }
+        w.record(LAN, &net(), false);
+        assert!(!w.allowed_from(LAN), "holding the pairing slot for nothing is not free");
+        let other: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+        for _ in 0..FREE_DANGLES {
+            w.record(other, &Err(SessionError::PeerGone), true);
+        }
+        assert!(
+            !w.allowed_from(other) && w.allowed(),
+            "and the user's own backoff is untouched"
+        );
+        w.record("10.0.0.7".parse().unwrap(), &Err(SessionError::Declined), true);
+        assert_eq!(
+            w.backoff.relock().declined,
+            1,
+            "the user's own 'doesn't match' is the global count"
+        );
+    }
+
+    #[test]
+    fn a_success_clears_that_addresss_charges() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        for _ in 0..FREE_DANGLES - 1 {
+            w.record(LAN, &Err(SessionError::TimedOut), false);
+        }
+        w.record(LAN, &Ok([1; 32]), true);
+        assert!(w.dangling.relock().is_empty());
+    }
+
+    #[test]
+    fn a_key_function_counts_addresses_together() {
+        let w = PairingWindow::with_key(|_| LAN);
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        for n in 0..FREE_DANGLES {
+            w.record(
+                std::net::Ipv4Addr::from(n + 1).into(),
+                &Err(SessionError::TimedOut),
+                false,
+            );
+        }
+        assert!(
+            !w.allowed_from("10.9.9.9".parse().unwrap()),
+            "one source, however many addresses"
+        );
     }
 
     #[test]
@@ -759,18 +882,22 @@ mod tests {
             ("10.0.0.2:5000".parse().unwrap(), "10.0.0.3:5001".parse().unwrap());
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         assert!(w.admit(a) && w.admit(b));
-        w.set(None);
+        let slot = w.claim().expect("a pairing is on screen");
+        w.set(None); // the app closes the window when a code appears
         assert!(
             w.admitted(a) && w.admitted(b),
             "the second admit did not overwrite the first"
         );
+        drop(slot);
         assert!(!w.admitted(a) && !w.admitted(b), "once each");
         // An admission nobody used expires, so a later redial from the same port is a stranger.
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         assert!(w.admit(a));
         w.admitted.relock()[0].1 = Instant::now() - ADMIT_TTL - Duration::from_secs(1);
+        let slot = w.claim().expect("free");
         w.set(None);
         assert!(!w.admitted(a));
+        drop(slot);
     }
 
     #[test]
@@ -782,6 +909,7 @@ mod tests {
         for port in 5000..5020 {
             assert!(w.admit(std::net::SocketAddr::from(([10, 0, 0, 2], port))));
         }
+        let _slot = w.claim().expect("free");
         w.set(None);
         assert!(w.admitted(other), "the other host's place survived");
         let held = (5000..5020).filter(|p| w.admitted(([10, 0, 0, 2], *p).into())).count();
@@ -796,11 +924,20 @@ mod tests {
         assert!(!w.admitted(at));
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         assert!(w.admit(at));
+        let slot = w.claim().expect("free");
         w.set(None);
         assert!(!w.allowed());
         assert!(!w.admitted("10.0.0.3:5000".parse().unwrap()), "only that link");
         assert!(w.admitted(at));
         assert!(!w.admitted(at), "once");
+        drop(slot);
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(w.admit(at));
+        w.set(None);
+        assert!(
+            !w.admitted(at),
+            "the user closing the window with nothing on screen withdraws it"
+        );
     }
 
     #[test]
@@ -894,7 +1031,7 @@ mod tests {
     fn a_pin_after_an_unpin_is_seen_even_when_the_file_stamp_repeats() {
         let (book, dir) = book("stamp");
         book.store.pin(fp(1)).unwrap();
-        assert_eq!(book.load().0, BTreeSet::from([fp(1)]));
+        assert_eq!(*book.load(), BTreeSet::from([fp(1)]));
         let stamp = book.cache.relock().stamp.0.unwrap();
         book.unpin_peer(peer_id(&fp(1)), drop);
         book.store.pin(fp(2)).unwrap();
@@ -905,7 +1042,7 @@ mod tests {
             .unwrap()
             .set_modified(stamp.0)
             .unwrap();
-        assert_eq!(book.load().0, BTreeSet::from([fp(2)]));
+        assert_eq!(*book.load(), BTreeSet::from([fp(2)]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -915,9 +1052,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (book, dir) = book("mode");
         book.store.pin(fp(1)).unwrap();
-        assert_eq!(book.load().0, BTreeSet::from([fp(1)]));
+        assert_eq!(*book.load(), BTreeSet::from([fp(1)]));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(book.load().0.is_empty(), "refused again, not served from the cache");
+        assert!(book.load().is_empty(), "refused again, not served from the cache");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -926,12 +1063,13 @@ mod tests {
     fn an_answer_reaches_only_the_code_it_names() {
         let w = PairingWindow::default();
         let mut rx = w.prompt(7);
-        w.answer(Some(8), true);
+        assert!(!w.answer(Some(8), true));
         assert!(rx.try_recv().is_err(), "a click on another code is ignored");
-        w.answer(Some(7), true);
+        assert!(w.answer(Some(7), true));
         assert_eq!(rx.try_recv(), Ok(true));
+        assert!(!w.answer(Some(7), true), "nothing is left to answer");
         let mut rx = w.prompt(7);
-        w.answer(None, false);
+        assert!(w.answer(None, false));
         assert_eq!(rx.try_recv(), Ok(false), "an unnamed answer takes whatever is showing");
     }
 

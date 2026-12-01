@@ -35,12 +35,12 @@ use shared::Shared;
 pub use shared::pins_or_warn;
 use trust::{Direction, PinBook};
 
-pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, session_me};
+pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};
 pub use model::{
     AppState, Command, Config, DeskPair, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, ScreenView, Side,
     StartError, UnknownSide, ends_attempt,
 };
-pub use nearby::{apply, auto_target, nearby_list, paired_list};
+pub use nearby::{apply, auto_target, kind_name, nearby_list, paired_list};
 
 /// How long without a session before the higher id dials too, for the case where the lower one
 /// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
@@ -91,15 +91,30 @@ pub async fn spawn<P: Platform + Clone + Sync>(
     // A device that cannot use mDNS (no interface) has no nearby list; it is told so.
     let started = config.discovery.then(|| -> Result<_, String> {
         let port = node.local_addr().map_err(|e| e.to_string())?.port();
-        let id = peer_id(&identity.fingerprint());
+        let fp = identity.fingerprint();
         let mdns = Mdns::start().map_err(|e| e.to_string())?;
         let advertiser =
-            Advertiser::start(&mdns, id, &shared.me.name, shared.me.os, port).map_err(|e| e.to_string())?;
-        let (browser, changes) = Browser::start(&mdns, id).map_err(|e| e.to_string())?;
+            Advertiser::start(&mdns, &fp, &shared.me.name, shared.me.os, port).map_err(|e| e.to_string())?;
+        let (browser, changes) = Browser::start(&mdns, fp).map_err(|e| e.to_string())?;
+        // The name is announced only while pairing is open; the task ends when the state is dropped.
+        let pairable = advertiser.pairable();
+        let mut open = shared.state.subscribe();
+        tokio::spawn(async move {
+            let mut was = false;
+            while open.changed().await.is_ok() {
+                let now = open.borrow_and_update().pairing_open;
+                if std::mem::replace(&mut was, now) != now {
+                    pairable.set(now);
+                }
+            }
+        });
         let shared = shared.clone();
         // Ends when the browser drops with the controller and closes the channel.
         std::thread::spawn(move || {
             while let Ok(change) = changes.recv() {
+                let Some(change) = shared.recognise(change) else {
+                    continue;
+                };
                 if change == Change::NetworkChanged {
                     log::info(format_args!("network changed; VPN active: {}", (shared.vpn)()));
                     shared.network.notify_one();
@@ -196,9 +211,13 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 && self.stranger
     }
 
-    /// Whether an automatic dial runs: it is invisible (the phase stays Idle or Lost), and only it can be busy then.
+    /// Whether an automatic dial runs: it is invisible (the phase stays Idle, Lost or Error), and only it can be busy then.
     fn auto_dialing(&self) -> bool {
-        self.busy() && matches!(self.shared.state.borrow().phase, Phase::Idle | Phase::Lost { .. })
+        self.busy()
+            && matches!(
+                self.shared.state.borrow().phase,
+                Phase::Idle | Phase::Lost { .. } | Phase::Error(_)
+            )
     }
 
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
@@ -212,7 +231,8 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 self.suppressed = false;
                 return;
             }
-            if self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. }) {
+            // An error screen waits for the user, but the computers already paired keep reconnecting behind it.
+            if self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. } | Phase::Error(_)) {
                 return;
             }
             let now = Instant::now();
@@ -260,7 +280,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     }
 
     /// Carries out one UI command.
-    async fn command(&mut self, cmd: Command) {
+    fn command(&mut self, cmd: Command) {
         let shared = &self.shared;
         match cmd {
             Command::Connect { address, side, expect } if !self.busy() || self.displaceable() => {
@@ -276,8 +296,11 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             Command::Connect { .. } => {}
             Command::Answer { code, matches } => {
                 // Only the code the user saw: a click on an old prompt is ignored.
+                // Set before the answer is sent: the dial reads it as soon as it hears a "no".
                 shared.declined_here.store(!matches, Ordering::SeqCst);
-                shared.window.answer(Some(code), matches);
+                if !shared.window.answer(Some(code), matches) {
+                    shared.declined_here.store(false, Ordering::SeqCst);
+                }
             }
             Command::AllowPairing(open) => {
                 let until = open.then(|| tokio::time::Instant::now() + PAIRING_WINDOW);
@@ -311,7 +334,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 log::info(format_args!("forgetting {}", log::short_id(&peer)));
                 let ends = forgetting_ends(&shared.state.borrow().phase, self.busy(), self.aimed, peer);
                 // First, so every session that has not published yet is stale, even one mid-handshake.
-                shared.book.revoke();
+                shared.book.revoke(peer);
                 // Untrusted from here on, in memory; the files follow without holding this loop.
                 shared.unpair_later(peer);
                 if ends {
@@ -436,7 +459,7 @@ async fn control<P: Platform + Clone + Sync>(
             () = ctl.shared.backoff_set.notified() => {}
             cmd = commands.recv() => match cmd {
                 None => break,
-                Some(cmd) => ctl.command(cmd).await,
+                Some(cmd) => ctl.command(cmd),
             },
             // Pinned peers are never charged an unpaired slot, so strangers stalling in pairing
             // cannot keep a paired computer out.
@@ -781,12 +804,12 @@ mod tests {
     #[tokio::test]
     async fn closing_pairing_always_closes_even_while_an_inbound_device_stalls_and_one_timer_is_kept() {
         let (mut sup, _rx) = backing_off("pairing", Phase::Idle);
-        sup.command(Command::AllowPairing(true)).await;
+        sup.command(Command::AllowPairing(true));
         assert!(sup.shared.window.allowed());
         // An inbound claim: busy, aimed at nobody known.
         sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
         sup.aimed = None;
-        sup.command(Command::AllowPairing(false)).await;
+        sup.command(Command::AllowPairing(false));
         assert!(
             !sup.shared.window.allowed(),
             "a stranger stalling at the prompt cannot keep the window open"
@@ -794,9 +817,9 @@ mod tests {
         assert!(!sup.shared.state.borrow().pairing_open);
         assert!(sup.pairing_timer.is_none());
         // Opening twice leaves one timer, and the first is aborted.
-        sup.command(Command::AllowPairing(true)).await;
+        sup.command(Command::AllowPairing(true));
         let first = sup.pairing_timer.as_ref().map(|t| t.0.abort_handle()).unwrap();
-        sup.command(Command::AllowPairing(true)).await;
+        sup.command(Command::AllowPairing(true));
         tokio::task::yield_now().await;
         assert!(first.is_finished(), "the replaced timer is gone");
     }
@@ -898,8 +921,7 @@ mod tests {
             address: "127.0.0.1:9".parse().unwrap(),
             side: Side::Right,
             expect: None,
-        })
-        .await;
+        });
         tokio::task::yield_now().await;
         assert!(old.is_finished(), "Connect replaces an invisible automatic dial");
     }
@@ -1093,10 +1115,10 @@ mod tests {
             code: 1,
         };
         let (mut sup, _rx) = backing_off("cancel-pairing", pairing);
-        sup.command(Command::Disconnect).await;
+        sup.command(Command::Disconnect);
         assert!(!sup.suppressed);
         sup.shared.begin(connected_to(OTHER));
-        sup.command(Command::Disconnect).await;
+        sup.command(Command::Disconnect);
         assert!(sup.suppressed, "leaving a live session still means leave me alone");
     }
 

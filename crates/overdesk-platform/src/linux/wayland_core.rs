@@ -349,6 +349,23 @@ struct Active {
     swallowing: bool,
     /// Clock reading at activation.
     since_ms: u64,
+    /// Keys and buttons that came before the engine's claim, sent when it claims (at most
+    /// [`PENDING_MAX`]); dropped with the activation if it never does.
+    pending: Vec<Captured>,
+}
+
+/// How many keys and buttons wait for the engine's claim.
+const PENDING_MAX: usize = 32;
+
+impl Active {
+    /// Sends `c` on (`forward`, the engine has claimed), or keeps it for the claim.
+    fn forward_or_hold(&mut self, forward: bool, c: Captured, out: &mut Vec<Out>) {
+        if forward {
+            out.push(Out::Emit(c));
+        } else if self.pending.len() < PENDING_MAX {
+            self.pending.push(c);
+        }
+    }
 }
 
 /// Where the capture is in its life.
@@ -467,7 +484,10 @@ impl Machine {
                 out.push(Out::Rearm);
             }
             Input::Swallow(true) => match &mut self.state {
-                State::Active(a) => a.swallowing = true,
+                State::Active(a) => {
+                    a.swallowing = true;
+                    out.extend(a.pending.drain(..).map(Out::Emit));
+                }
                 // Nothing is captured, so the engine cannot drive a peer: send it back.
                 _ => out.push(Out::Emit(Captured::Escape)),
             },
@@ -525,6 +545,7 @@ impl Machine {
             pos: entry,
             swallowing: false,
             since_ms: now_ms,
+            pending: Vec::new(),
         });
         out.push(Out::Emit(Captured::Moved { dx: ox, dy: oy, x, y }));
     }
@@ -552,8 +573,8 @@ impl Machine {
                 }
             }
             Input::Button(code, pressed) => {
-                if let (true, Some(button)) = (forward, button_from_evdev(code)) {
-                    out.push(Out::Emit(Captured::Button { button, pressed }));
+                if let Some(button) = button_from_evdev(code) {
+                    a.forward_or_hold(forward, Captured::Button { button, pressed }, out);
                 }
             }
             Input::Key(evdev, pressed) => {
@@ -564,8 +585,8 @@ impl Machine {
                 if self.chord.key(code, pressed) {
                     out.extend(self.release());
                     out.push(Out::Emit(Captured::Escape));
-                } else if forward {
-                    out.push(Out::Emit(Captured::Key { code, pressed }));
+                } else {
+                    a.forward_or_hold(forward, Captured::Key { code, pressed }, out);
                 }
             }
             Input::ScrollSmooth(dx, dy) => {
@@ -1003,6 +1024,41 @@ mod tests {
         cross(&mut m, 0, Edge::Left, (0.0, 10.0));
         assert!(m.step(1, Input::Motion(-4.0, 0.0)).is_empty());
         assert!(m.step(1, Input::Key(30, true)).is_empty());
+    }
+
+    #[test]
+    fn keys_and_buttons_before_the_claim_are_sent_when_it_comes() {
+        let mut m = armed(&[Z]);
+        cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+        m.step(1, Input::Key(30, true));
+        m.step(1, Input::Button(0x110, true));
+        m.step(1, Input::Key(30, false));
+        let out = m.step(2, Input::Swallow(true));
+        assert!(matches!(
+            out.as_slice(),
+            [
+                Out::Emit(Captured::Key { pressed: true, .. }),
+                Out::Emit(Captured::Button { pressed: true, .. }),
+                Out::Emit(Captured::Key { pressed: false, .. })
+            ]
+        ));
+        assert!(m.step(3, Input::Swallow(false)).len() == 1, "only the release");
+        // A release without a claim drops what was held.
+        cross(&mut m, 4, Edge::Right, (1920.0, 5.0));
+        m.step(5, Input::Key(30, true));
+        m.step(6, Input::Swallow(false));
+        cross(&mut m, 7, Edge::Right, (1920.0, 5.0));
+        assert!(m.step(8, Input::Swallow(true)).is_empty());
+    }
+
+    #[test]
+    fn at_most_32_keys_wait_for_the_claim() {
+        let mut m = armed(&[Z]);
+        cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+        for _ in 0..100 {
+            m.step(1, Input::Key(30, true));
+        }
+        assert_eq!(m.step(2, Input::Swallow(true)).len(), 32);
     }
 
     #[test]

@@ -289,6 +289,9 @@ impl Drop for Capture {
 }
 
 /// The events the tap listens to, as a `CGEventMask` (bit n set: events of type n are delivered).
+/// One tap serves keys, buttons and moves alike, and macOS cannot narrow a tap's mask while it
+/// runs, so moves cannot be dropped at the source when no session exists; they are filtered in
+/// [`translate`] before anything is sent.
 const TAP_MASK: u64 = {
     const TYPES: [CGEventType; 20] = [
         CGEventType::LeftMouseDown,
@@ -397,6 +400,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
     // Whether the last look found the tap disabled (a revoked permission keeps it so).
     let mut deaf = false;
+    let _end = EndGuard { ctx: &ctx, stop: &stop };
     while !stop.load(Ordering::Relaxed) {
         // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
         // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
@@ -428,8 +432,23 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
             recover_after_disable(&ctx);
         }
     }
-    if !stop.load(Ordering::Relaxed) {
-        ctx.tx.hand_back(&ctx.swallow);
+}
+
+/// Tells the engine when the tap thread ends without [`Capture`] asking (a dead port, a panic in
+/// the loop): control goes back to this Mac, and the escape is sent even when not swallowing,
+/// as a driven Mac's engine would otherwise never learn the capture is gone.
+struct EndGuard<'a> {
+    /// The tap's context, which holds the sink and the swallow flag.
+    ctx: &'a TapCtx,
+    /// Set by [`Capture`]'s drop: the end is wanted.
+    stop: &'a AtomicBool,
+}
+
+impl Drop for EndGuard<'_> {
+    fn drop(&mut self) {
+        if !self.stop.load(Ordering::Relaxed) {
+            self.ctx.tx.capture_lost(&self.ctx.swallow);
+        }
     }
 }
 
@@ -622,6 +641,8 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
             // not swallowing: on a driven Mac it takes control back, and it clears a lost button release.
             ctx.swallow.store(false, Ordering::Relaxed);
             let _ = ctx.tx.send(Captured::Escape);
+            // Nor does the Esc reach this Mac's apps.
+            ctx.local.borrow_mut().swallow_until_release(Held::Key(code));
         } else {
             send(Captured::Key { code, pressed });
         }

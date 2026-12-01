@@ -122,7 +122,7 @@ Builds from source update by rebuilding.
 | 2 | **macOS** capture and injection with native Magic Mouse, trackpad and keyboard feel | ✅ Hand-tested ([evidence](docs/tdd/macos-adapter.tdd.md)) |
 | 3 | QUIC lanes, 6-digit pairing, replicated Desk, latency benchmark | ✅ Tested over loopback |
 | 3b | `overdeskd` daemon: Desk engine, saved pairings, failsafe escape chord | ✅ Hand-tested ([evidence](docs/tdd/daemon.tdd.md)) |
-| 3c | Discovery over mDNS: nearby devices by name, no IP addresses | ✅ Hand-tested |
+| 3c | Discovery over mDNS: nearby devices by name, no IP addresses; a device announces only a daily-changing id, and its name only while pairing is open | ✅ Hand-tested (daily id: test pending) |
 | 4 | **Windows**: low-level hooks, Raw Input, `SendInput` | 🧪 Built; real-PC test pending |
 | 5 | Desktop app in pure Rust ([iced](https://iced.rs)): Desk map, pairing, tray, light and dark | ✅ Hand-tested on a Mac |
 | 6 | **Linux**: X11 (XInput2, XTest) and Wayland via the desktop portals, picked at run time; .deb (Ubuntu, Debian, Mint), .rpm (Fedora, openSUSE, RHEL), pacman and the AUR (Arch, Manjaro), AppImage | 🧪 Built; real-desktop test pending ([Wayland notes](docs/WAYLAND.md)) |

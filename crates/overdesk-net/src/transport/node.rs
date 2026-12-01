@@ -11,7 +11,7 @@ use quinn::{Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
 
 use overdesk_proto::{LEN_PREFIX, MAX_FRAME_LEN};
 
-use super::error::{NetError, closed, io, tls};
+use super::error::{CloseReason, NetError, closed, io, tls};
 use super::identity::{Identity, PinLater, SERVER_NAME};
 use super::link::{Link, Role};
 use crate::pairing::Fingerprint;
@@ -59,8 +59,8 @@ const MAX_HANDSHAKES_PER_IP: usize = 4;
 const MAX_UNPAIRED: usize = 8;
 /// Unpaired links allowed from one source IP.
 const MAX_UNPAIRED_PER_IP: usize = 2;
-/// QUIC application close code for [`Node::close`]: the node is shutting down.
-const CLOSE_SHUTDOWN: u32 = 0;
+/// One control frame with its length prefix: the unit of every flow-control window.
+const FRAME_BYTES: u32 = (MAX_FRAME_LEN + LEN_PREFIX) as u32;
 /// QUIC transport settings shared by the server and client sides: liveness timers,
 /// tight flow-control windows and small datagram buffers, sized for one control stream
 /// and a trickle of motion datagrams. With `transfers`, the peer may also open one
@@ -74,7 +74,7 @@ fn transport(transfers: bool) -> Arc<TransportConfig> {
     // One control stream per connection and windows just above one frame: quinn's
     // defaults (100+100 streams, unbounded connection window) let any peer that merely
     // completes TLS make us buffer hundreds of megabytes.
-    let frame = (MAX_FRAME_LEN + LEN_PREFIX) as u32;
+    let frame = FRAME_BYTES;
     t.max_concurrent_bidi_streams(1u32.into());
     t.max_concurrent_uni_streams(u32::from(transfers).into());
     t.stream_receive_window((2 * frame).into());
@@ -96,7 +96,7 @@ pub(super) const PRE_TRUST_WINDOW: u32 = 8 * 1024;
 
 /// The connection receive window of a trusted peer: two frames, four with transfers.
 pub(super) fn trusted_window(transfers: bool) -> u32 {
-    let frame = (MAX_FRAME_LEN + LEN_PREFIX) as u32;
+    let frame = FRAME_BYTES;
     (if transfers { 4 } else { 2 }) * frame
 }
 
@@ -268,7 +268,8 @@ pub fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> R
 /// Closes `endpoint` as [`Node::close`] does.
 #[doc(hidden)]
 pub fn close_endpoint(endpoint: &Endpoint) {
-    endpoint.close(CLOSE_SHUTDOWN.into(), b"shutting down");
+    // The leave reason, so a quitting app reads as "left" on the other side, not as a lost link.
+    endpoint.close(0u32.into(), CloseReason::Leave.code().as_bytes());
 }
 
 /// Dials `addr` and opens the control stream, bounded by `setup_timeout`: [`Node::connect`] on any endpoint.
@@ -453,7 +454,10 @@ impl Node {
             }
             match unpaired.enter(ip, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP) {
                 Some(held) => Ok(link.hold(held)),
-                None => Err(closed("too many unpaired links")),
+                None => {
+                    link.close(CloseReason::Busy);
+                    Err(closed("too many unpaired links"))
+                }
             }
         })
     }
@@ -605,7 +609,9 @@ mod tests {
             _: &[u8],
             _: rustls::pki_types::UnixTime,
         ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            let _ = self.0.relock().recv();
+            // Hand this worker's queued tasks to another thread while stalling: a plain block can strand the
+            // server's wake-up in this worker's LIFO slot, so its handshake timer never fires and the test hangs.
+            let _ = tokio::task::block_in_place(|| self.0.relock().recv());
             Err(rustls::Error::General("released".into()))
         }
         fn verify_tls12_signature(

@@ -98,7 +98,7 @@ impl App {
                     Ok(saved) => saved.notice(),
                     Err(e) => {
                         overdesk_proto::log::warn(format_args!("diagnostics not saved: {e}"));
-                        "Couldn't save the diagnostics file. Check that Downloads is writable, then try again.".into()
+                        "Couldn't save the diagnostics file. Check that your Downloads folder is writable.".into()
                     }
                 });
                 // The notice is in the window, which may be hidden in the tray.

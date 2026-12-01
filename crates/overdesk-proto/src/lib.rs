@@ -310,8 +310,9 @@ fn check_lease_bytes<S: serde::Serializer>(b: &Vec<u8>, s: S) -> Result<S::Ok, S
 
 /// Serde hook: reads the bytes and refuses an empty or over-long lease.
 fn lease_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    let b = Vec::<u8>::deserialize(d)?;
-    if !lease_ok(&b) {
+    // `capped` stops at byte MAX + 1, so a small frame cannot claim a big allocation first.
+    let b = capped::<_, u8, MAX_LEASE_LEN>(d)?;
+    if b.is_empty() {
         return Err(serde::de::Error::custom("lease size out of range"));
     }
     Ok(b)
@@ -418,7 +419,7 @@ fn is_hidden(c: char) -> bool {
 /// for [`key_text_is_valid`] plus the joiners ZWJ and ZWNJ (U+200C, U+200D). Key text
 /// keeps the joiners; names (devices, files) drop or reject them. Variation selectors are
 /// allowed in both.
-pub fn is_invisible(c: char) -> bool {
+fn is_invisible(c: char) -> bool {
     is_hidden(c) || matches!(c, '\u{200C}' | '\u{200D}')
 }
 
@@ -430,12 +431,12 @@ pub fn is_unsafe_char(c: char) -> bool {
 
 /// Longest [`ClipItem::name`] [`clip_name_is_valid`] accepts, in bytes (a common file
 /// system limit).
-pub const MAX_CLIP_NAME_BYTES: usize = 255;
+const MAX_CLIP_NAME_BYTES: usize = 255;
 
 /// Whether `name` is safe to use as a [`ClipItem::name`] when saving received content on
-/// any OS: non-empty, at most [`MAX_CLIP_NAME_BYTES`] bytes, exactly one normal path
+/// any OS: non-empty, at most 255 bytes, exactly one normal path
 /// component, no separator (`/`, `\`), no `..`, none of the Windows-reserved characters
-/// `: < > " | ? *`, no control or invisible character ([`is_invisible`], which rejects
+/// `: < > " | ? *`, no control or invisible character (which rejects
 /// the joiners too), not ending in `.` or a space, and not a reserved device name (CON,
 /// PRN, AUX, NUL, CONIN$, CONOUT$, CLOCK$, COM0-9, LPT0-9 including the superscript digits,
 /// any case, with or without an extension).
@@ -502,6 +503,17 @@ pub struct DeskScreen {
     pub w: u32,
     /// Height in logical pixels; must be non-zero.
     pub h: u32,
+}
+
+impl From<&DeskScreen> for Rect {
+    fn from(s: &DeskScreen) -> Self {
+        Self {
+            x: s.x,
+            y: s.y,
+            w: s.w,
+            h: s.h,
+        }
+    }
 }
 
 /// The replicated Desk document. Carries layout only, never trust.
@@ -619,18 +631,22 @@ pub fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)
     Ok(Some((exact(payload)?, LEN_PREFIX + len)))
 }
 
+/// The longest encoded [`Motion`]: a `u32` and two `i32`s, each at most a 5-byte varint.
+const MAX_MOTION_LEN: usize = 15;
+
 /// Encode a motion datagram (no length prefix: the datagram is the frame).
 pub fn encode_motion(m: &Motion) -> Vec<u8> {
-    // Three varints into a Vec cannot fail. Measured: the one allocation is the whole cost
-    // (~30 ns); encoding on the stack and copying out costs the same, because quinn's
-    // `send_datagram` takes `Bytes`, which owns heap memory either way.
-    postcard::to_stdvec(m).expect("postcard serialization of Motion is infallible")
+    // Three varints (5 bytes at most each) into a Vec that already has room cannot fail, and
+    // never regrows: one allocation, which is the whole cost (quinn's `send_datagram` takes
+    // `Bytes`, which owns heap memory either way).
+    postcard::to_extend(m, Vec::with_capacity(MAX_MOTION_LEN)).expect("postcard serialization of Motion is infallible")
 }
 
-/// Decode one motion datagram. The datagram must hold exactly one [`Motion`]: missing
-/// or trailing bytes are [`FrameError::Malformed`].
-pub fn decode_motion(datagram: &[u8]) -> Result<Motion, FrameError> {
-    exact(datagram)
+/// Decode one motion datagram. The datagram must hold exactly one [`Motion`]: missing or
+/// trailing bytes give `None`, with no error text built, since a bad datagram is just dropped.
+pub fn decode_motion(datagram: &[u8]) -> Option<Motion> {
+    let (m, rest) = postcard::take_from_bytes(datagram).ok()?;
+    rest.is_empty().then_some(m)
 }
 
 /// Accepts only motion newer than the last accepted one, using wrap-safe
@@ -1145,18 +1161,27 @@ mod tests {
         };
         let d = encode_motion(&m);
         assert!(d.len() <= 16, "motion datagram is {} bytes", d.len());
-        assert_eq!(decode_motion(&d), Ok(m));
+        assert_eq!(decode_motion(&d), Some(m));
+    }
+
+    #[test]
+    fn the_largest_motion_fits_its_one_allocation() {
+        let big = Motion {
+            seq: u32::MAX,
+            x: i32::MIN,
+            y: i32::MIN,
+        };
+        let d = encode_motion(&big);
+        assert_eq!((d.len(), d.capacity()), (MAX_MOTION_LEN, MAX_MOTION_LEN));
+        assert_eq!(decode_motion(&d), Some(big));
     }
 
     #[test]
     fn motion_with_trailing_or_missing_bytes_is_malformed() {
         let mut d = encode_motion(&Motion { seq: 1, x: 2, y: 3 });
-        assert!(matches!(
-            decode_motion(&d[..d.len() - 1]),
-            Err(FrameError::Malformed(_))
-        ));
+        assert_eq!(decode_motion(&d[..d.len() - 1]), None);
         d.push(0);
-        assert!(matches!(decode_motion(&d), Err(FrameError::Malformed(_))));
+        assert_eq!(decode_motion(&d), None);
     }
 
     #[test]

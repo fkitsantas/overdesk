@@ -231,7 +231,6 @@ impl iced::Executor for Executor {
 /// Opens the window: Inter as the default font, the brand theme, and the controller's
 /// state as a subscription. `spawn` starts the controller, so another build can bring its own.
 pub fn run(spawn: Spawn) -> iced::Result {
-    overdesk_proto::log::init(&store_dir());
     log_panics();
     let report = EDITION.get().map_or_else(|| free_report(0), |e| (e.report)(0));
     overdesk_proto::log::info(format_args!(
@@ -273,7 +272,7 @@ fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
         // Opened at login (`--background`): stay in the tray until the user asks for the window.
         visible: !background(),
-        size: iced::Size::new(760.0, 560.0),
+        size: iced::Size::new(760.0, 720.0),
         min_size: Some(iced::Size::new(640.0, 480.0)),
         #[cfg(target_os = "macos")]
         platform_specific: iced::window::settings::PlatformSpecific {
@@ -676,7 +675,8 @@ impl App {
                 }
             }
             Message::Send(c) => {
-                if let Command::Answer { code, .. } = &c {
+                // A "no" ends the prompt: only a match waits for the other side.
+                if let Command::Answer { code, matches: true } = &c {
                     self.answered = Some(*code);
                 }
                 self.send(c);
