@@ -18,7 +18,7 @@ workspace = true
 objc2 = "0.6.5"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSEvent", "objc2-core-graphics", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSEvent", "NSWorkspace", "NSAccessibility", "objc2-core-graphics", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
 
 [target."cfg(windows)".dependencies]
@@ -26,7 +26,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Wi
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 x11rb = { version = "0.14.0", default-features = false, features = ["xinput", "xtest", "xfixes", "randr", "xkb"] }
-ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "input_capture", "remote_desktop", "screencast"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "input_capture", "remote_desktop", "screencast", "settings"] }
 reis = { version = "0.7.1", features = ["tokio"] }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 futures-util = { version = "0.3", default-features = false }

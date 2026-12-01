@@ -5,6 +5,7 @@
 //! re-rasterising 144 translucent circles on every repaint.
 
 use std::cell::Cell;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use iced::advanced::image::{Handle, Image};
 use iced::mouse::Cursor;
@@ -19,6 +20,17 @@ const DOWNSCALE: f32 = 8.0;
 
 /// The bitmap is drawn in this many horizontal strips (fewer when it has fewer rows).
 const STRIPS: u32 = 8;
+
+/// The drawn strips: where each goes in the window, and its pixels.
+pub type Strips = Arc<[(Rectangle, Handle)]>;
+
+/// The strips of the backdrop drawn last (the window's), kept so a fade can lay the same pixels over the page.
+static CURRENT: Mutex<Option<Strips>> = Mutex::new(None);
+
+/// The backdrop as last drawn, if it has been drawn.
+pub fn current() -> Option<Strips> {
+    CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 /// The backdrop widget; its drawing is cached in [`BackdropState`].
 pub struct Backdrop;
@@ -95,6 +107,28 @@ fn render(w: u32, h: u32, size: iced::Size, dark: bool) -> Vec<u8> {
     out
 }
 
+/// The backdrop of a window of `size` as strips of a small bitmap.
+fn strips(size: iced::Size, dark: bool) -> Strips {
+    let (w, h) = (
+        (size.width / DOWNSCALE).ceil().max(1.0) as u32,
+        (size.height / DOWNSCALE).ceil().max(1.0) as u32,
+    );
+    let pixels = render(w, h, size, dark);
+    // The CPU renderer stretches a whole image for every damage rectangle, however small: in
+    // strips, only those the rectangle touches are drawn.
+    let (rows, sy) = (h.div_ceil(STRIPS), size.height / h as f32);
+    pixels
+        .chunks(rows as usize * w as usize * 4)
+        .enumerate()
+        .map(|(i, part)| {
+            let n = (part.len() / (w as usize * 4)) as u32;
+            let top = i as f32 * rows as f32 * sy;
+            let bounds = Rectangle::new(Point::new(0.0, top), iced::Size::new(size.width, n as f32 * sy));
+            (bounds, Handle::from_rgba(w, n, part.to_vec()))
+        })
+        .collect()
+}
+
 impl<Message> Program<Message> for Backdrop {
     type State = BackdropState;
 
@@ -111,21 +145,11 @@ impl<Message> Program<Message> for Backdrop {
             state.cache.clear();
         }
         vec![state.cache.draw(renderer, bounds.size(), |frame| {
-            let size = bounds.size();
-            let (w, h) = (
-                (size.width / DOWNSCALE).ceil().max(1.0) as u32,
-                (size.height / DOWNSCALE).ceil().max(1.0) as u32,
-            );
-            let pixels = render(w, h, size, dark);
-            // The CPU renderer stretches a whole image for every damage rectangle, however small: in
-            // strips, only those the rectangle touches are drawn.
-            let (rows, sy) = (h.div_ceil(STRIPS), size.height / h as f32);
-            for (i, part) in pixels.chunks(rows as usize * w as usize * 4).enumerate() {
-                let n = (part.len() / (w as usize * 4)) as u32;
-                let top = i as f32 * rows as f32 * sy;
-                let bounds = Rectangle::new(Point::new(0.0, top), iced::Size::new(size.width, n as f32 * sy));
-                frame.draw_image(bounds, Image::new(Handle::from_rgba(w, n, part.to_vec())));
+            let strips = strips(bounds.size(), dark);
+            for (rect, handle) in strips.iter() {
+                frame.draw_image(*rect, Image::new(handle.clone()));
             }
+            *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(strips);
         })]
     }
 }

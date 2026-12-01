@@ -13,8 +13,10 @@ mod host;
 mod icons;
 pub mod kit;
 mod login;
+pub mod motion;
 #[cfg(feature = "preview")]
 mod preview;
+mod rows;
 pub mod style;
 mod sys;
 mod tray;
@@ -388,6 +390,12 @@ struct App {
     gestures: overdeskd::gestures::Settings,
     /// Counts the gesture saves, so the newest one wins when they finish out of order.
     save_seq: u64,
+    /// The nearby devices on screen, those fading out included.
+    shown: Vec<rows::Listed>,
+    /// Which screen is showing (see [`App::screen_key`]), to notice a change.
+    key: u8,
+    /// When the screen last changed, for its fade; `None` before the first change.
+    changed: Option<Instant>,
 }
 
 /// Everything that can change the app: controller events, system events and user input.
@@ -401,6 +409,10 @@ enum Message {
     State(AppState),
     /// The system switched between light and dark.
     Theme(ThemeMode),
+    /// The OS's "reduce motion" setting, as just read.
+    ReduceMotion(bool),
+    /// A device that left the list has finished fading out.
+    Sweep,
     /// An animation tick, at the given time, while the cursor is on another device.
     Frame(Instant),
     /// Show or hide the address fallback.
@@ -483,7 +495,47 @@ impl App {
             notice: None,
             gestures: overdeskd::gestures::Settings::load(&store_dir()),
             save_seq: 0,
+            shown: Vec::new(),
+            key: 0,
+            changed: None,
         }
+        .settled()
+    }
+
+    /// Takes the screen as it is, with nothing fading: the start, and a preview.
+    fn settled(mut self) -> Self {
+        self.key = self.screen_key();
+        let _ = self.sync_nearby(false); // nothing animates, so there is nothing to sweep
+        self
+    }
+
+    /// Which screen shows, as a number: it changes when the screen does, not when what it says does.
+    fn screen_key(&self) -> u8 {
+        match &self.screen {
+            Screen::Permissions { .. } => 0,
+            Screen::Starting => 1,
+            Screen::Failed(_) => 2,
+            Screen::Running { state, .. } => match state.phase {
+                Phase::Idle => 3,
+                Phase::Connecting { .. } => 4,
+                Phase::Pairing { .. } => 5,
+                Phase::Connected { .. } => 6,
+                Phase::Lost { .. } => 7,
+                Phase::Error(_) => 8,
+            },
+        }
+    }
+
+    /// Lines the nearby list on screen up with the controller's. Whoever is leaving is swept
+    /// off the list once the fade is over.
+    fn sync_nearby(&mut self, animate: bool) -> Task<Message> {
+        let Screen::Running { state, .. } = &self.screen else {
+            return Task::none();
+        };
+        if rows::reconcile(&mut self.shown, &state.nearby, Instant::now(), animate) {
+            return Task::future(tokio::time::sleep(rows::STAY)).map(|()| Message::Sweep);
+        }
+        Task::none()
     }
 
     /// Builds the first screen: the permissions check on macOS, otherwise starting the
@@ -510,6 +562,7 @@ impl App {
                     state,
                 },
             };
+            motion::set_reduced(true); // a screenshot is of the settled screen
             let app = Self {
                 phase: 0.3,
                 ext_state,
@@ -541,6 +594,7 @@ impl App {
         let mut theme = Task::batch([
             theme,
             Task::perform(tray::probe(), |b| Message::Host(HostMsg::CreateTray(b))),
+            Task::perform(read_reduce_motion(), Message::ReduceMotion),
         ]);
         if background() && wayland() {
             // `visible: false` is ignored there, so the window is minimised as it opens.
@@ -570,6 +624,9 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let before = self.pairing_wanted();
         let task = self.apply(message);
+        if self.screen_key() != self.key {
+            (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
+        }
         let after = self.pairing_wanted();
         if before != after {
             self.send(Command::AllowPairing(after));
@@ -587,6 +644,7 @@ impl App {
                 self.screen = Screen::Running { commands, state };
                 // A later failure is a plain failure, not a permissions one.
                 self.late_start = false;
+                let _ = self.sync_nearby(false);
             }
             Message::Started(Err(e)) if self.late_start => {
                 // Permissions were just granted and the start failed: reopening is the way out.
@@ -605,6 +663,8 @@ impl App {
             Message::State(new) => return self.on_state(new),
             Message::PollPermissions => return self.poll_permissions(),
             Message::Theme(mode) => self.theme = mode,
+            Message::ReduceMotion(on) => motion::set_reduced(on),
+            Message::Sweep => return self.sync_nearby(true),
             Message::Frame(at) => {
                 // f64: an f32 clock loses the fraction of a turn after a few hours of uptime.
                 self.phase = ((at.saturating_duration_since(self.epoch).as_secs_f64() * PHASE_PER_SEC) % 1.0) as f32;
@@ -627,6 +687,10 @@ impl App {
                     return iced::window::oldest()
                         .and_then(iced::window::is_minimized)
                         .map(|m| Message::Minimized(m.unwrap_or(false)));
+                }
+                // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, read once at start.
+                if cfg!(not(free_unix)) {
+                    return Task::perform(read_reduce_motion(), Message::ReduceMotion);
                 }
             }
             Message::Minimized(m) => {
@@ -738,7 +802,7 @@ impl App {
                 tray.sync(state);
             }
         }
-        saving
+        Task::batch([saving, self.sync_nearby(true)])
     }
 
     /// Remembers a connected Mac that reports a pointing device, so its gesture choices stay
@@ -871,6 +935,13 @@ impl App {
     fn theme(&self) -> Option<Theme> {
         Some(style::theme(self.theme))
     }
+}
+
+/// The OS's "reduce motion" setting, read off the UI thread (on Linux it asks the desktop portal).
+async fn read_reduce_motion() -> bool {
+    tokio::task::spawn_blocking(overdesk_platform::reduce_motion)
+        .await
+        .unwrap_or(false)
 }
 
 /// Streams what the extension asks for as [`HostMsg::Request`].

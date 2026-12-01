@@ -7,11 +7,11 @@ use std::sync::{Arc, OnceLock};
 use crate::host::HostMsg;
 use iced::theme::Mode as ThemeMode;
 use iced::widget::{
-    Space, button, canvas, column, container, image, pick_list, row, scrollable, stack, text, text_input, toggler,
+    Space, canvas, column, container, image, pick_list, row, scrollable, stack, text, text_input, toggler,
 };
 use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
-use overdeskd::controller::{AppState, Command, NearbyDevice, PeerView, Phase};
+use overdeskd::controller::{AppState, Command, PeerView, Phase};
 use overdeskd::gestures::{self, Trigger};
 use overdeskd::gestures::{Desktop, GestureAction};
 use overdeskd::{Mode, Side};
@@ -19,7 +19,10 @@ use overdeskd::{Mode, Side};
 use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
-use crate::kit::{banner, big, bold, cancel, muted, named, os_word, small, subtitle, title, wide};
+use crate::kit::{
+    Fade, Motion, banner, big, bold, button, cancel, muted, named, os_word, row_fx, small, subtitle, title, wide,
+};
+use crate::rows::Listed;
 use crate::sys::mid;
 
 /// The wordmark lockup for light backdrops, cut from `04_light_lockup.png` with its card
@@ -121,18 +124,25 @@ impl App {
         let page = column![top, Space::new().height(if connected { 20 } else { 22 }), body]
             .width(Fill)
             .align_x(Alignment::Center);
+        // A change of screen fades in over the backdrop, with a short slide.
+        let fade = self.changed.map(|since| Fade {
+            since,
+            out: false,
+            slide: 6.0,
+        });
+        let page = container(page)
+            .padding(iced::Padding {
+                top: TITLE_BAR + 6.0,
+                right: 32.0,
+                bottom: 24.0,
+                left: 32.0,
+            })
+            .center_x(Fill)
+            .height(Fill)
+            .align_y(iced::alignment::Vertical::Center);
         stack![
             canvas(backdrop::Backdrop).width(Fill).height(Fill),
-            container(page)
-                .padding(iced::Padding {
-                    top: TITLE_BAR + 6.0,
-                    right: 32.0,
-                    bottom: 24.0,
-                    left: 32.0
-                })
-                .center_x(Fill)
-                .height(Fill)
-                .align_y(iced::alignment::Vertical::Center)
+            Motion::new(page).fade(fade)
         ]
         .into()
     }
@@ -426,7 +436,7 @@ impl App {
 
     /// The computers heard on the network, one row each, or a waiting message.
     fn nearby_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        let mut rows: Vec<Element<'a, Message>> = state.nearby.iter().map(|d| self.nearby_row(d)).collect();
+        let mut rows: Vec<Element<'a, Message>> = self.shown.iter().map(|l| self.nearby_row(l)).collect();
         rows.extend(self.ext_view(Slot::Nearby, state, None));
         if rows.is_empty() {
             return column![
@@ -442,19 +452,28 @@ impl App {
     }
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).
-    fn nearby_row<'a>(&'a self, d: &'a NearbyDevice) -> Element<'a, Message> {
-        let confirming = self.confirm_forget == Some(d.id);
+    fn nearby_row<'a>(&'a self, l: &'a Listed) -> Element<'a, Message> {
+        let d = &l.dev;
+        // One that is fading in or out; a leaving one offers nothing to press.
+        let fade = Fade {
+            since: l.since,
+            out: l.leaving,
+            slide: 0.0,
+        };
+        let confirming = self.confirm_forget == Some(d.id) && !l.leaving;
         let go = button(text(if d.paired { "Connect" } else { "Pair" }))
             .padding([8, 20])
             .style(style::primary)
-            .on_press(Message::Send(Command::Connect {
-                address: d.address,
-                side: self.form.side,
-                // Hold a paired device to its pinned identity; a first pairing has none.
-                expect: d.paired.then_some(d.id),
+            .on_press_maybe((!l.leaving).then(|| {
+                Message::Send(Command::Connect {
+                    address: d.address,
+                    side: self.form.side,
+                    // Hold a paired device to its pinned identity; a first pairing has none.
+                    expect: d.paired.then_some(d.id),
+                })
             }));
         // A paired device can be forgotten: unpaired and taken off the Desk.
-        let forget: Element<'a, Message> = if d.paired {
+        let forget: Element<'a, Message> = if d.paired && !l.leaving {
             forget_control(&d.name, d.id, confirming)
         } else {
             Space::new().into()
@@ -470,28 +489,30 @@ impl App {
             Os::MacOs => 'M',
             _ => d.name.chars().next().map_or(' ', |c| c.to_ascii_uppercase()),
         };
-        container(
-            row![
-                container(text(initial.to_string()).size(15).font(bold()))
-                    .center(38)
-                    .style(style::glyph),
-                column![named(Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
-                Space::new().width(Fill),
-                forget,
-                // Asking first: the row offers only the answer to the question.
-                if confirming {
-                    Space::new().into()
-                } else {
-                    Element::from(go)
-                },
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center),
+        row_fx(
+            container(
+                row![
+                    container(text(initial.to_string()).size(15).font(bold()))
+                        .center(38)
+                        .style(style::glyph),
+                    column![named(Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
+                    Space::new().width(Fill),
+                    forget,
+                    // Asking first: the row offers only the answer to the question.
+                    if confirming {
+                        Space::new().into()
+                    } else {
+                        Element::from(go)
+                    },
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 16])
+            .width(Fill)
+            .style(style::panel),
+            Some(fade),
         )
-        .padding([12, 16])
-        .width(Fill)
-        .style(style::panel)
-        .into()
     }
 
     /// The collapsed "Enter an address instead" fallback and, when open, the address field.
@@ -559,7 +580,7 @@ impl App {
         if self.show_paired {
             for d in away {
                 let action = forget_control(&d.name, d.id, self.confirm_forget == Some(d.id));
-                section = section.push(
+                section = section.push(row_fx(
                     container(
                         row![
                             named(d.os, text(d.name.as_str()).font(bold())),
@@ -572,7 +593,8 @@ impl App {
                     .padding([10, 16])
                     .width(Fill)
                     .style(style::panel),
-                );
+                    None,
+                ));
             }
         }
         section.into()
@@ -791,6 +813,7 @@ impl std::fmt::Display for Choice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overdeskd::controller::NearbyDevice;
 
     #[test]
     fn the_address_to_type_uses_the_lan_ip_when_listening_everywhere() {

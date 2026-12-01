@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Whether the user asked the operating system for less motion.
+
+/// `true` when the OS says to cut animation (macOS "Reduce motion", Windows "Animation effects"
+/// off, the desktop portal's reduced-motion or GNOME's `enable-animations` off). `false` when it
+/// does not say, or the question cannot be asked. Read-only; may block briefly on Linux (D-Bus,
+/// at most one second), so call it off the UI thread.
+pub fn reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    return objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    });
+    #[cfg(windows)]
+    return windows();
+    #[cfg(target_os = "linux")]
+    return linux();
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    false
+}
+
+/// `SPI_GETCLIENTAREAANIMATION`: whether the user keeps "Animation effects" on.
+#[cfg(windows)]
+#[allow(unsafe_code)] // one SystemParametersInfoW call writing a BOOL into a local
+fn windows() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: i32 = 1;
+    // SAFETY: for this action `pvParam` is a pointer to a BOOL (i32), which `on` is and outlives the call.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    ok != 0 && on == 0
+}
+
+/// The desktop portal's `reduced-motion`, else GNOME's `enable-animations` switched off.
+#[cfg(target_os = "linux")]
+fn linux() -> bool {
+    use ashpd::desktop::settings::{ReducedMotion, Settings};
+    use std::time::Duration;
+    let ask = async {
+        let settings = Settings::new().await.ok()?;
+        if let Ok(m) = settings.reduced_motion().await {
+            return Some(m == ReducedMotion::ReducedMotion);
+        }
+        let animations = settings
+            .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+            .await
+            .ok()?;
+        Some(!animations)
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return false;
+    };
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), ask).await })
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}

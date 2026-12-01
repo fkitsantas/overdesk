@@ -368,3 +368,11 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **32.13 A failed connection doesn't stop reconnects.** Steps: let a connection fail with an error screen, leave the window hidden. Expected: paired computers still reconnect by themselves when they come back.
 - [ ] **32.14 CLI listener.** Steps: run `overdeskd` listening, and have a stranger's pairing fail. Expected: the CLI prints the error and keeps listening.
 - [ ] **32.15 Settings left by a crash.** Steps: kill Overdesk during a save (or create a `cert.der.123.1.tmp` file in the settings folder), restart. Expected: the stray `.tmp` file is gone.
+
+## 33. App animation (added 2026-12-01)
+
+- [ ] **33.1 Motion on.** Steps: with the system's reduce-motion setting off, step through the screens (Pair a device, Connecting, Check the code, Connected), hover and press buttons and device rows, cross the cursor to the other computer, and let a device appear and leave. Expected: a short fade between screens, hover and press that ease in, the teal highlight gliding to the other screen, devices fading in and out; light and dark both look right.
+- [ ] **33.2 Reduce motion (Mac).** Steps: turn on System Settings → Accessibility → Display → Reduce motion, then repeat 33.1 (switching back to Overdesk is enough to pick it up). Expected: every change is instant.
+- [ ] **33.3 Reduce motion (Windows).** Steps: turn off Settings → Accessibility → Visual effects → Animation effects, switch back to Overdesk, repeat 33.1. Expected: every change is instant.
+- [ ] **33.4 Reduce motion (Linux, GNOME and KDE).** Steps: turn on the desktop's reduced-motion setting (or turn animations off), restart Overdesk, repeat 33.1. Expected: every change is instant.
+- [ ] **33.5 Idle cost.** Steps: leave the packaged app on the Pair a device screen and watch Activity Monitor or Task Manager for a minute. Expected: about 0% CPU.

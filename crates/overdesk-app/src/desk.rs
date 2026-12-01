@@ -3,12 +3,15 @@
 //! cursor glows teal; while crossing, light flows along the ribbon toward it.
 
 use iced::mouse::Cursor;
+use iced::time::Instant;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke, Text, gradient::Linear};
+use iced::{Color, Event};
 use iced::{Point, Rectangle, Renderer, Size, Theme, alignment};
 use overdeskd::Mode;
 use overdeskd::controller::{DeskPair, ScreenView};
 
 use crate::Message;
+use crate::motion::Shift;
 
 use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, muted};
 
@@ -25,6 +28,8 @@ pub struct DeskMap<'a> {
 /// What the map keeps between frames: the drawn screens and ribbon with the inputs they were drawn from.
 #[derive(Default)]
 pub struct DeskState {
+    /// Which screen has the cursor, gliding from one to the other.
+    shift: Option<Shift<bool>>,
     /// The drawn screens and ribbon; redrawn when [`DeskState::key`] changes or the size does.
     cache: canvas::Cache,
     /// What the cache was drawn from, with the layout worked out from it.
@@ -36,8 +41,8 @@ pub struct DeskState {
 struct Drawn {
     /// The screens drawn.
     desk: DeskPair,
-    /// Whether this device's screen had the cursor.
-    on_me: bool,
+    /// How much this device's screen glowed (the peer's is the rest).
+    glow: f32,
     /// Whether the theme was dark.
     dark: bool,
     /// The canvas size.
@@ -56,6 +61,16 @@ const PAD: f32 = 20.0;
 impl Program<Message> for DeskMap<'_> {
     type State = DeskState;
 
+    fn update(&self, state: &mut DeskState, event: &Event, _: Rectangle, _: Cursor) -> Option<canvas::Action<Message>> {
+        let Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
+            return None;
+        };
+        let shift = state.shift.get_or_insert_with(|| Shift::new(*now));
+        shift.follow(self.on_me(), *now);
+        // Frames are asked for only while the glow is gliding.
+        shift.busy(*now).then(canvas::Action::request_redraw)
+    }
+
     fn draw(
         &self,
         state: &DeskState,
@@ -66,14 +81,17 @@ impl Program<Message> for DeskMap<'_> {
     ) -> Vec<Geometry> {
         let Some(desk) = self.desk else { return Vec::new() };
         let dark = is_dark(theme);
-        let on_me = !matches!(self.mode, Mode::Driving);
+        let on_me = self.on_me();
+        let glow = state
+            .shift
+            .map_or_else(|| f32::from(u8::from(on_me)), |s| s.weight(true, on_me, Instant::now()));
         // The screens and ribbon change only with the Desk, the cursor, the theme or the size: neither
         // they nor their layout are redone on every animation frame for the light that flows along them.
         let mut memo = state.key.borrow_mut();
         let size = bounds.size();
         if !memo
             .as_ref()
-            .is_some_and(|m| m.desk == *desk && m.on_me == on_me && m.dark == dark && m.size == size)
+            .is_some_and(|m| m.desk == *desk && m.glow == glow && m.dark == dark && m.size == size)
         {
             // A degenerate Desk has nothing to scale; draw nothing rather than divide by zero.
             let Some(rects) = layout(desk, bounds.width, bounds.height) else {
@@ -84,7 +102,7 @@ impl Program<Message> for DeskMap<'_> {
             state.cache.clear();
             *memo = Some(Drawn {
                 desk: desk.clone(),
-                on_me,
+                glow,
                 dark,
                 size,
                 rects,
@@ -95,8 +113,8 @@ impl Program<Message> for DeskMap<'_> {
             return Vec::new();
         };
         let fixed = state.cache.draw(renderer, bounds.size(), |frame| {
-            draw_screen(frame, theme, rects[0], &desk.me, on_me, true);
-            draw_screen(frame, theme, rects[1], &desk.peer, !on_me, false);
+            draw_screen(frame, theme, rects[0], &desk.me, glow, true);
+            draw_screen(frame, theme, rects[1], &desk.peer, 1.0 - glow, false);
             if let Some(ribbon) = ribbon {
                 draw_ribbon(frame, ribbon);
             }
@@ -115,9 +133,16 @@ impl Program<Message> for DeskMap<'_> {
     }
 }
 
+impl DeskMap<'_> {
+    /// Whether this device's screen has the cursor.
+    fn on_me(&self) -> bool {
+        !matches!(self.mode, Mode::Driving)
+    }
+}
+
 /// One screen: its chrome, then its labels; `mine` is this device's.
-fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, on: bool, mine: bool) {
-    screen_chrome(frame, theme, r, on);
+fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, glow: f32, mine: bool) {
+    screen_chrome(frame, theme, r, glow);
     let detail = if mine {
         "This device".to_owned()
     } else {
@@ -127,9 +152,10 @@ fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, o
 }
 
 /// A screen's depth, bezel, glow when it has the cursor, face and outline, without labels: public so
-/// the Pro Desk map draws its screens the same way.
+/// the Pro Desk map draws its screens the same way. `glow` is how much the screen has the cursor, 0.0 to
+/// 1.0: between the two a screen is part way lit, as the glow glides from one screen to the other.
 #[doc(hidden)]
-pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, on: bool) {
+pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) {
     let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
     // Depth: the bezel behind the face (a stack of fake shadows cost four fills per screen on every repaint).
     let bezel = Path::rounded_rectangle(
@@ -139,7 +165,7 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, on: bool) {
     );
     frame.fill(&bezel, alpha(ink(theme), if is_dark(theme) { 0.1 } else { 0.05 }));
     frame.stroke(&bezel, Stroke::default().with_color(hairline(theme)).with_width(1.0));
-    if on {
+    if glow > 0.0 {
         // The glow: strokes that grow outward while fading, around the teal outline.
         for i in 1..=6 {
             let grow = 4.0 + i as f32 * 2.5;
@@ -151,18 +177,34 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, on: bool) {
             frame.stroke(
                 &halo,
                 Stroke::default()
-                    .with_color(alpha(TEAL, 0.2 / i as f32))
+                    .with_color(alpha(TEAL, 0.2 / i as f32 * glow))
                     .with_width(2.5),
             );
         }
     }
-    frame.fill(&face, if on { alpha(TEAL, 0.14) } else { alpha(ink(theme), 0.04) });
-    frame.stroke(
-        &if on { bezel } else { face },
-        Stroke::default()
-            .with_color(if on { TEAL } else { hairline(theme) })
-            .with_width(if on { 2.0 } else { 1.0 }),
-    );
+    let (off, on) = (alpha(ink(theme), 0.04), alpha(TEAL, 0.14));
+    frame.fill(&face, mix(off, on, glow));
+    // The outline: the face's hairline fades out as the bezel's teal fades in.
+    if glow < 1.0 {
+        frame.stroke(
+            &face,
+            Stroke::default()
+                .with_color(Color {
+                    a: hairline(theme).a * (1.0 - glow),
+                    ..hairline(theme)
+                })
+                .with_width(1.0),
+        );
+    }
+    if glow > 0.0 {
+        frame.stroke(&bezel, Stroke::default().with_color(alpha(TEAL, glow)).with_width(2.0));
+    }
+}
+
+/// `a` to `b` by `t`, channel by channel.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let f = |a: f32, b: f32| a + (b - a) * t;
+    Color::from_rgba(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b), f(a.a, b.a))
 }
 
 /// A screen's labels: its `name` in `colour` and its `detail` line below. They shrink, shorten or

@@ -9,11 +9,13 @@ mod folders;
 pub mod input;
 pub mod linux;
 pub mod mac;
+mod motion;
 pub mod text;
 mod version;
 pub mod win;
 
 pub use folders::downloads_dir;
+pub use motion::reduce_motion;
 pub use version::os_version;
 
 /// A running clipboard-change watcher; dropping it stops the watcher thread.

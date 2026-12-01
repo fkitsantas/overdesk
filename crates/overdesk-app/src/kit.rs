@@ -5,12 +5,13 @@
 //!
 //! The open Desk map is exactly two screens and is not exported: a build that draws more brings its own.
 
-use iced::widget::{Button, Space, button, canvas, container, row, text, tooltip};
-use iced::{Alignment, Element, Fill, Font, Theme, font};
+use iced::widget::{self, Space, canvas, container, row, text, tooltip};
+use iced::{Alignment, Element, Fill, Font, Padding, Theme, font};
 use overdesk_proto::Os;
 use overdeskd::controller::Command;
 
 use crate::INTER;
+use crate::motion::Fx;
 
 /// A label shortened with an ellipsis to fit a width, remembered: the Desk map's own helper, public for the Pro Desk map.
 #[doc(hidden)]
@@ -19,7 +20,69 @@ pub use crate::desk::fit;
 #[doc(hidden)]
 pub use crate::desk::{Ribbon, draw_labels, draw_light, draw_ribbon, fit_rects, ribbon_between, screen_chrome};
 pub use crate::icons::{Icon, Logo};
+pub use crate::motion::{self, Fade, Fx as Motion, Shift};
 pub use crate::style;
+
+/// A radius that rounds a button's ends fully, whatever its height (as the button styles do).
+const PILL: f32 = 999.0;
+/// The corner radius of a panel (as [`style::panel`]).
+const PANEL: f32 = 18.0;
+
+/// A button that warms to the cursor and presses with an eased wash ([`Motion`]) instead of the
+/// instant colour change of the plain widget. It has the plain button's builder, so screens use it the same way.
+pub struct Button<'a, M> {
+    /// The widget underneath.
+    inner: widget::Button<'a, M>,
+    /// Whether pressing it does anything (it has a message).
+    live: bool,
+}
+
+/// A button around `content`, not yet pressable.
+pub fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
+    Button {
+        inner: widget::button(content),
+        live: false,
+    }
+}
+
+impl<'a, M: 'a> Button<'a, M> {
+    /// The space between the button's edge and its content.
+    pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
+        self.inner = self.inner.padding(padding);
+        self
+    }
+
+    /// The look at rest; hover and press are the wash's.
+    pub fn style(mut self, style: impl Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a) -> Self {
+        self.inner = self.inner.style(style);
+        self
+    }
+
+    /// What pressing sends.
+    pub fn on_press(mut self, message: M) -> Self {
+        self.inner = self.inner.on_press(message);
+        self.live = true;
+        self
+    }
+
+    /// What pressing sends, or a disabled button for `None`.
+    pub fn on_press_maybe(mut self, message: Option<M>) -> Self {
+        self.live = message.is_some();
+        self.inner = self.inner.on_press_maybe(message);
+        self
+    }
+}
+
+impl<'a, M: Clone + 'a> From<Button<'a, M>> for Element<'a, M> {
+    fn from(b: Button<'a, M>) -> Self {
+        Fx::new(b.inner).hover(PILL, b.live).into()
+    }
+}
+
+/// A panel row (a nearby device) that warms to the cursor, fading as `fade` says.
+pub fn row_fx<'a, M: 'a>(content: impl Into<Element<'a, M>>, fade: Option<Fade>) -> Element<'a, M> {
+    Fx::new(content).hover(PANEL, true).hover_only().fade(fade).into()
+}
 
 /// The side of an OS mark: about the cap height of the text beside it.
 const MARK: f32 = 13.0;
