@@ -493,6 +493,11 @@ impl App {
         #[cfg(feature = "preview")]
         if let Ok(which) = std::env::var("OVERDESK_PREVIEW") {
             let (state, perms) = preview::state(&which);
+            // An extension may bring its own preview states (and the state its screens draw).
+            let (state, ext_state) = match EXTENSION.get().and_then(|e| e.preview(&which)) {
+                Some((state, ext)) => (state, Some(ext)),
+                None => (state, None),
+            };
             if let Some(edition) = preview::edition(&which) {
                 let _ = EDITION.set(edition);
             }
@@ -508,6 +513,7 @@ impl App {
             };
             let app = Self {
                 phase: 0.3,
+                ext_state,
                 licence: if which == "licence-error" {
                     Activation::Failed("There is no active Pro licence on that account.".into())
                 } else {

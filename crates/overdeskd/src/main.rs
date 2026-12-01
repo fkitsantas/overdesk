@@ -114,7 +114,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
             .listen
             .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
         me,
-        // A dialer is not announced and finds nobody; a listener shows up under Nearby computers.
+        // A dialer is not announced and finds nobody; a listener shows up under Nearby devices.
         discovery: args.connect.is_none(),
         admit: None,
     };

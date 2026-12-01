@@ -36,7 +36,7 @@ Slide the cursor off one screen and keep working on the next, with input that fe
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/app-idle-light.png">
-  <img src="docs/images/app-idle-dark.png" alt="The Overdesk app listing nearby computers to pair with" width="620">
+  <img src="docs/images/app-idle-dark.png" alt="The Overdesk app listing nearby devices to pair with" width="620">
 </picture>
 
 </div>
@@ -92,7 +92,7 @@ marked as private by password managers are never shared. No accounts, no cloud.
 <td valign="top">
 
 #### 🧭 Finds your computers by itself
-Nearby computers appear by name, each with its operating system's logo (Apple, Windows, Linux, Android; drawn in the text colour, with the name on hover). Pair once; after a restart, sleep or a dropped Wi-Fi
+Nearby devices appear by name, each with its operating system's logo (Apple, Windows, Linux, Android; drawn in the text colour, with the name on hover). Pair once; after a restart, sleep or a dropped Wi-Fi
 they find each other and reconnect on their own. Uneven screens line up, even laptops
 beside taller monitors, and with Pro you arrange them by dragging on the Desk map. A paired
 device that is switched off still appears under **Paired devices**, where you can forget it;
@@ -122,7 +122,7 @@ Builds from source update by rebuilding.
 | 2 | **macOS** capture and injection with native Magic Mouse, trackpad and keyboard feel | ✅ Hand-tested ([evidence](docs/tdd/macos-adapter.tdd.md)) |
 | 3 | QUIC lanes, 6-digit pairing, replicated Desk, latency benchmark | ✅ Tested over loopback |
 | 3b | `overdeskd` daemon: Desk engine, saved pairings, failsafe escape chord | ✅ Hand-tested ([evidence](docs/tdd/daemon.tdd.md)) |
-| 3c | Discovery over mDNS: nearby computers by name, no IP addresses | ✅ Hand-tested |
+| 3c | Discovery over mDNS: nearby devices by name, no IP addresses | ✅ Hand-tested |
 | 4 | **Windows**: low-level hooks, Raw Input, `SendInput` | 🧪 Built; real-PC test pending |
 | 5 | Desktop app in pure Rust ([iced](https://iced.rs)): Desk map, pairing, tray, light and dark | ✅ Hand-tested on a Mac |
 | 6 | **Linux**: X11 (XInput2, XTest) and Wayland via the desktop portals, picked at run time; .deb (Ubuntu, Debian, Mint), .rpm (Fedora, openSUSE, RHEL), pacman and the AUR (Arch, Manjaro), AppImage | 🧪 Built; real-desktop test pending ([Wayland notes](docs/WAYLAND.md)) |
@@ -174,7 +174,7 @@ flowchart LR
 | [`overdesk-net`](crates/overdesk-net) | QUIC transport over IPv4: mutual TLS 1.3 with device certificates, commit-reveal pairing, mDNS discovery |
 | [`overdeskd`](crates/overdeskd) | The daemon and controller: capture, network and injection wired to the Desk engine |
 | [`overdesk-platform`](crates/overdesk-platform) | OS adapters: Quartz on macOS, hooks and `SendInput` on Windows, X11 and Wayland portals on Linux and FreeBSD (X11 only on OpenBSD) |
-| [`overdesk-app`](crates/overdesk-app) | The desktop app (iced): nearby computers, pairing, the Desk map, tray icon. Its `Extension`, `ProUi` slots and `kit` widgets let another build add screens |
+| [`overdesk-app`](crates/overdesk-app) | The desktop app (iced): nearby devices, pairing, the Desk map, tray icon. Its `Extension`, `ProUi` slots and `kit` widgets let another build add screens |
 
 The full design is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 

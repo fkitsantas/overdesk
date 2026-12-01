@@ -120,6 +120,13 @@ pub trait Extension: Send + Sync {
     fn ui(&self) -> Option<&dyn ProUi> {
         None
     }
+
+    /// Design review only: the fixed window state and extension state to render for the preview
+    /// named `which`, or `None` to leave it to the app's own previews.
+    #[cfg(feature = "preview")]
+    fn preview(&self, _which: &str) -> Option<(AppState, Arc<dyn Any + Send + Sync>)> {
+        None
+    }
 }
 
 /// A message of an extension's own screens: it travels through the app untouched and comes back to
