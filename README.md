@@ -29,6 +29,8 @@ Slide the cursor off one screen and keep working on the next, with input that fe
 
 [**Website**](https://overdesk.org) ·
 [**Download**](https://overdesk.org/download) ·
+[**Wiki**](https://github.com/fkitsantas/overdesk/wiki) ·
+[**Roadmap**](https://github.com/users/fkitsantas/projects/2) ·
 [**Report a bug**](https://overdesk.org/support) ·
 [**Architecture**](docs/ARCHITECTURE.md)
 
@@ -46,8 +48,9 @@ Slide the cursor off one screen and keep working on the next, with input that fe
 > screens and the native Apple feel. Windows, Linux, FreeBSD, OpenBSD, Pro, Android TV and
 > Apple TV are built and tested in software, and the whole codebase has been through a full
 > code, performance, security and architecture review. Real-hardware tests follow the
-> [hand-test checklist](docs/HAND-TESTS.md). There are no public downloads yet: star or
-> watch the repository to follow along.
+> [hand-test checklist](docs/HAND-TESTS.md), and what's done, in testing and next is on the
+> [roadmap](https://github.com/users/fkitsantas/projects/2). There are no public downloads yet:
+> star or watch the repository to follow along.
 
 ## ✨ Why Overdesk
 
@@ -112,32 +115,6 @@ Builds from source update by rebuilding.
 <div align="center">
   <img src="docs/images/app-driving-dark.png" alt="Overdesk while the cursor is on another computer" width="520">
 </div>
-
-## 🗺️ Roadmap
-
-| | What | Status |
-|:-:|---|---|
-| 0 | Workspace, local checks on every OS, licence checks, CLA | ✅ Done |
-| 1 | Two-lane wire protocol and core logic: screen layout, edge switching, held keys, ⌘↔Ctrl | ✅ Done |
-| 2 | **macOS** capture and injection with native Magic Mouse, trackpad and keyboard feel | ✅ Hand-tested ([evidence](docs/tdd/macos-adapter.tdd.md)) |
-| 3 | QUIC lanes, 6-digit pairing, replicated Desk, latency benchmark | ✅ Tested over loopback |
-| 3b | `overdeskd` daemon: Desk engine, saved pairings, failsafe escape chord | ✅ Hand-tested ([evidence](docs/tdd/daemon.tdd.md)) |
-| 3c | Discovery over mDNS: nearby devices by name, no IP addresses; a device announces only a daily-changing id, and its name only while pairing is open | ✅ Hand-tested (daily id: test pending) |
-| 4 | **Windows**: low-level hooks, Raw Input, `SendInput` | 🧪 Built; real-PC test pending |
-| 5 | Desktop app in pure Rust ([iced](https://iced.rs)): Desk map, pairing, tray, light and dark | ✅ Hand-tested on a Mac |
-| 6 | **Linux**: X11 (XInput2, XTest) and Wayland via the desktop portals, picked at run time; .deb (Ubuntu, Debian, Mint), .rpm (Fedora, openSUSE, RHEL), pacman and the AUR (Arch, Manjaro), AppImage | 🧪 Built; real-desktop test pending ([Wayland notes](docs/WAYLAND.md)) |
-| 6b | **FreeBSD** (X11, and Wayland where the desktop portals exist; `pkg` and a ports Makefile) and **OpenBSD** (X11 only; source build and a ports skeleton). No self-update: pkg and ports update it ([packaging](docs/PACKAGING.md)) | 🧪 Built; FreeBSD cross-linted from a Mac; hand test pending ([BSD tests](docs/HAND-TESTS.md)) |
-| 7 | Self-contained per-user installers (nothing else to install: no runtimes, no admin rights), device keys in Keychain / DPAPI / Secret Service; the official downloads from overdesk.org update themselves | 🧪 Built; install-and-update test pending |
-| 7b | **Overdesk Pro**: 3+ computers, image and file clipboard, trackpad gestures, **Activate Pro** by signing in on overdesk.org (no key to type) | 🧪 Built; real-hardware test pending |
-| 8 | **Android TV** (Pro): pointer, clicks, scrolling and typing on a TV, driven by your computer | 🧪 Built; tested on the Android TV emulator |
-| 8b | Screens that don't line up: uneven multi-monitor layouts, drag-to-arrange on the Desk map (Pro), the system's pointer speed and double-click settings, password-manager copies kept private | 🧪 Built; real-hardware test pending |
-| 8c | Full code, performance and security review of every crate, with every finding fixed: lower input latency, hardened pairing and transfers, no stuck keys on disconnect | ✅ Done |
-| 8d | Architecture pass to a senior standard: typed errors and connection close reasons (a peer's text is never shown), one lock policy, every large file split by job, pairing and trust logic shared with Pro | ✅ Done |
-| 9 | **Apple TV** (Pro): a screen on the Desk; push the cursor onto it and your keyboard and mouse are its remote. The open core carries only the generic bits (`Store::save_secret` and the app's UI hook) | 🧪 Built; tested against a fake TV, real-TV test pending |
-| 9b | VPNs: discovery ignores VPN tunnels and prefers the shared local network, reconnects as soon as the network changes, and a hint when a VPN blocks the local network | 🧪 Built; hand test pending ([VPN tests](docs/HAND-TESTS.md)) |
-| 9c | Bug reports a non-technical person can make: an always-on log file, and tray items **Report a bug…** and **Save diagnostics file** that save a text file (versions, OS, displays, paired devices, the newest log lines; never keystrokes, clipboard, PINs, keys or emails) to Downloads and open the support page prefilled | 🧪 Built; hand test pending ([diagnostics tests](docs/HAND-TESTS.md)) |
-| 9d | IPv4 and IPv6 (**Pro**; the open app is IPv4): one dual-stack socket takes both (IPv4 only on OpenBSD), link-local IPv6 dials through the interface it was heard on, and an address can be typed as `[2001:db8::5]` | 🧪 Built; hand test pending ([test 8.8](docs/HAND-TESTS.md)) |
-| 10 | Keep connections on the local network card when a VPN routes the local network into its tunnel (binding the QUIC socket to the physical interface) | ❓ To be decided after the Windows corporate VPN test |
 
 ## 🩺 Reporting a bug
 
