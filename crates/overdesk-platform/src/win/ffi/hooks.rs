@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows_sys::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD,
-    RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK,
+    RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DefWindowProcW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSLLHOOKSTRUCT,
@@ -34,10 +34,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::display::{cursor_local, ensure_dpi_aware, primary_screen, virtual_screen};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
-use crate::input::{CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta_unless_own, scale_abs};
-use crate::win::events::{
-    Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, passes_unforwarded_key, raw_button_edges,
+use crate::input::{
+    CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, abs_delta_unless_own, passes_unforwarded, scale_abs,
 };
+use crate::win::events::{Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, raw_button_edges};
 use crate::win::keymap::scan_to_code;
 
 /// Raw Input `usFlags`: absolute pointing devices (pens, RDP, virtual machines) have positions, not deltas.
@@ -163,10 +163,9 @@ fn escape_locally() {
     let _ = CTX.try_with(|c| {
         if let Ok(c) = c.try_borrow()
             && let Some(ctx) = c.as_ref()
-            && ctx.swallow.swap(false, Ordering::Relaxed)
+            && ctx.tx.hand_back(&ctx.swallow)
         {
             wake_self();
-            send(ctx, Captured::Escape);
         }
     });
 }
@@ -206,6 +205,8 @@ fn edge(ctx: &mut HookCtx, held: Held, down: bool, captured: Captured) -> bool {
     if let Held::Key(code) = held
         && ctx.chord.key(code, down)
     {
+        // Always sent, even when not swallowing: on a driven PC it takes control back, and it clears
+        // a lost button release.
         ctx.swallow.store(false, Ordering::Relaxed);
         wake_self();
         send(ctx, Captured::Escape);
@@ -257,7 +258,7 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // never forward or track them.
     if is_fake_modifier_scan(k.scanCode) {
         let up = k.flags & LLKHF_UP != 0;
-        return if passes_unforwarded_key(!up, swallowing()) {
+        return if passes_unforwarded(up, swallowing()) {
             pass()
         } else {
             1
@@ -277,7 +278,7 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(code_) = scan_to_code(scan) else {
         // Not a key Overdesk knows: it must not leak to this PC while the peer is driven,
         // but its release always passes so it cannot stick.
-        return if passes_unforwarded_key(down, swallowing()) {
+        return if passes_unforwarded(!down, swallowing()) {
             pass()
         } else {
             1
@@ -428,95 +429,120 @@ unsafe extern "system" fn raw_input_window(hwnd: HWND, msg: u32, wparam: WPARAM,
 /// As for [`raw_input_window`].
 unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_INPUT {
-        // SAFETY: RAWINPUT is plain data for which all-zero bytes are valid.
-        let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
-        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
-        // SAFETY: lparam is the HRAWINPUT of this WM_INPUT; `raw` has `size` bytes.
-        let got = unsafe {
-            GetRawInputData(
-                lparam as HRAWINPUT,
-                RID_INPUT,
-                (&mut raw as *mut RAWINPUT).cast(),
-                &mut size,
-                std::mem::size_of::<RAWINPUTHEADER>() as u32,
-            )
-        };
-        // hDevice 0 means injected (SendInput): never ours to capture.
-        let physical = got != u32::MAX && !raw.header.hDevice.is_null();
-        if physical && raw.header.dwType == RIM_TYPEKEYBOARD {
-            KB_CLOCK.with(|c| c.raw.set(Some(Instant::now())));
-        }
-        if physical && raw.header.dwType == RIM_TYPEMOUSE {
-            MOUSE_CLOCK.with(|c| c.raw.set(Some(Instant::now())));
-            // SAFETY: dwType is RIM_TYPEMOUSE, so the mouse arm of the union is active.
-            let mouse = unsafe { raw.data.mouse };
-            let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
-            let (mut dx, mut dy) = (mouse.lLastX, mouse.lLastY);
-            // While swallowing the low-level hook reports the buttons; before it is installed
-            // (and after it is removed) they come from here, or a drag could cross an edge.
-            if !MOUSE_HOOK_ON.get() {
-                // SAFETY: the button arm of the union is the one Raw Input fills in.
-                let flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
-                CTX.with_borrow_mut(|c| {
-                    if let Some(ctx) = c {
-                        for (button, pressed) in raw_button_edges(flags) {
-                            send(ctx, Captured::Button { button, pressed });
-                            // Reaches local apps, as the hook's `edge` would record it.
-                            ctx.local.deliver_locally(Held::Button(button), pressed, false);
-                        }
-                    }
-                });
-            }
-            if absolute {
-                // A position (0..=65535 across the screen): the move is the change since the last one.
-                let screen = if mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0 {
-                    virtual_screen()
-                } else {
-                    primary_screen()
-                };
-                let now = (scale_abs(dx, screen.x, screen.w), scale_abs(dy, screen.y, screen.h));
-                // The raw report equal to the app's own last warp is that warp coming back.
-                let own = super::inject::LAST_WARP.load(Ordering::Relaxed)
-                    == (u64::from(dx as u16) << 16) | u64::from(dy as u16);
-                if own {
-                    super::inject::LAST_WARP.store(u64::MAX, Ordering::Relaxed);
-                }
-                (dx, dy) = CTX.with_borrow_mut(|c| {
-                    c.as_mut()
-                        .map_or((0, 0), |ctx| abs_delta_unless_own(&mut ctx.last_abs, now, own))
-                });
-            }
-            if (dx, dy) != (0, 0) {
-                CTX.with_borrow_mut(|c| {
-                    if let Some(ctx) = c {
-                        // Raw deltas skip the user's pointer settings; apply them so a peer
-                        // moves like the local cursor.
-                        let now = Instant::now();
-                        let dt_ms = now.duration_since(ctx.last_move).as_secs_f64() * 1000.0;
-                        ctx.last_move = now;
-                        // Absolute devices already report screen pixels: no pointer curve.
-                        let (dx, dy) = if absolute {
-                            (dx, dy)
-                        } else {
-                            ctx.ballistics.apply(dx, dy, dt_ms)
-                        };
-                        let swallowing = ctx.swallow.load(Ordering::Relaxed);
-                        // Mid-screen and short: no need to read the cursor at all.
-                        if ctx.tx.skips_move(dx, dy, swallowing) {
-                            return;
-                        }
-                        let (x, y) = cursor_local();
-                        // Far from every edge the engine has no use for a move: skip the send.
-                        if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
-                            send(ctx, Captured::Moved { dx, dy, x, y });
-                        }
-                    }
-                });
+        // SAFETY: lparam is the HRAWINPUT of this WM_INPUT.
+        if let Some(raw) = unsafe { physical_report(lparam) } {
+            // One clock read serves the whole report.
+            let now = Instant::now();
+            if raw.header.dwType == RIM_TYPEKEYBOARD {
+                KB_CLOCK.with(|c| c.raw.set(Some(now)));
+            } else if raw.header.dwType == RIM_TYPEMOUSE {
+                MOUSE_CLOCK.with(|c| c.raw.set(Some(now)));
+                // SAFETY: dwType is RIM_TYPEMOUSE, so the mouse arm of the union is active.
+                mouse_report(unsafe { raw.data.mouse }, now);
             }
         }
     }
     // SAFETY: default handling for everything else.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// The Raw Input report `lparam` (the `HRAWINPUT` of a `WM_INPUT`) names, unless it is unreadable
+/// or injected (device handle 0 means `SendInput`: never ours to capture).
+///
+/// # Safety
+///
+/// `lparam` must be the `HRAWINPUT` of the `WM_INPUT` being handled.
+unsafe fn physical_report(lparam: LPARAM) -> Option<RAWINPUT> {
+    // SAFETY: RAWINPUT is plain data for which all-zero bytes are valid.
+    let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    // SAFETY: lparam is a valid HRAWINPUT (caller); `raw` has `size` bytes.
+    let got = unsafe {
+        GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            (&mut raw as *mut RAWINPUT).cast(),
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    (got != u32::MAX && !raw.header.hDevice.is_null()).then_some(raw)
+}
+
+/// Handles one physical mouse report: button edges while the mouse hook is away, then motion.
+fn mouse_report(mouse: RAWMOUSE, now: Instant) {
+    let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
+    // SAFETY: the button arm of the union is the one Raw Input fills in.
+    let button_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    // While swallowing the low-level hook reports the buttons; before it is installed (and after
+    // it is removed) they come from here, or a drag could cross an edge.
+    if button_flags & 0x3FF != 0 && !MOUSE_HOOK_ON.get() {
+        CTX.with_borrow_mut(|c| {
+            if let Some(ctx) = c {
+                for (button, pressed) in raw_button_edges(button_flags) {
+                    send(ctx, Captured::Button { button, pressed });
+                    // Reaches local apps, as the hook's `edge` would record it.
+                    ctx.local.deliver_locally(Held::Button(button), pressed, false);
+                }
+            }
+        });
+    }
+    let (dx, dy) = if absolute {
+        absolute_move(&mouse)
+    } else {
+        (mouse.lLastX, mouse.lLastY)
+    };
+    if (dx, dy) != (0, 0) {
+        CTX.with_borrow_mut(|c| {
+            if let Some(ctx) = c {
+                send_motion(ctx, dx, dy, absolute, now);
+            }
+        });
+    }
+}
+
+/// The move an absolute device's report amounts to: a position (0..=65535 across the screen),
+/// so the change since the last one.
+fn absolute_move(mouse: &RAWMOUSE) -> (i32, i32) {
+    let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+    let screen = if mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0 {
+        virtual_screen()
+    } else {
+        primary_screen()
+    };
+    let now = (scale_abs(dx, screen.x, screen.w), scale_abs(dy, screen.y, screen.h));
+    // The raw report equal to the app's own last warp is that warp coming back.
+    let own = super::inject::LAST_WARP.load(Ordering::Relaxed) == (u64::from(dx as u16) << 16) | u64::from(dy as u16);
+    if own {
+        super::inject::LAST_WARP.store(u64::MAX, Ordering::Relaxed);
+    }
+    CTX.with_borrow_mut(|c| {
+        c.as_mut()
+            .map_or((0, 0), |ctx| abs_delta_unless_own(&mut ctx.last_abs, now, own))
+    })
+}
+
+/// Sends a move of `(dx, dy)` reported at `now`, with the user's pointer settings applied.
+fn send_motion(ctx: &mut HookCtx, dx: i32, dy: i32, absolute: bool, now: Instant) {
+    // Raw deltas skip the user's pointer settings; apply them so a peer moves like the local cursor.
+    let dt_ms = now.duration_since(ctx.last_move).as_secs_f64() * 1000.0;
+    ctx.last_move = now;
+    // Absolute devices already report screen pixels: no pointer curve.
+    let (dx, dy) = if absolute {
+        (dx, dy)
+    } else {
+        ctx.ballistics.apply(dx, dy, dt_ms)
+    };
+    let swallowing = ctx.swallow.load(Ordering::Relaxed);
+    // Mid-screen and short: no need to read the cursor at all.
+    if ctx.tx.skips_move(dx, dy, swallowing) {
+        return;
+    }
+    let (x, y) = cursor_local();
+    // Far from every edge the engine has no use for a move: skip the send.
+    if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
+        send(ctx, Captured::Moved { dx, dy, x, y });
+    }
 }
 
 /// A running capture thread. Dropping it unhooks and stops the thread.
@@ -527,6 +553,8 @@ pub struct Capture {
     thread_id: u32,
     /// The capture thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
+    /// Set before the quit message on drop, so a thread that ends any other way hands control back.
+    stop: Arc<AtomicBool>,
 }
 
 impl Capture {
@@ -540,17 +568,25 @@ impl Capture {
         }
         let (ready_tx, ready_rx) = channel();
         let swallow = Arc::new(AtomicBool::new(false));
-        let swallow_t = swallow.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (swallow_t, stop_t) = (swallow.clone(), stop.clone());
         let thread = std::thread::Builder::new()
             .name("overdesk-win-capture".into())
-            .spawn(move || run_capture(tx, swallow_t, ready_tx))
+            .spawn(move || run_capture(tx, swallow_t, stop_t, ready_tx))
             .map_err(|_| WinError::HookFailed)?;
         let thread_id = ready_rx.recv().map_err(|_| WinError::HookFailed)??;
         Ok(Self {
             swallow,
             thread_id,
             thread: Some(thread),
+            stop,
         })
+    }
+
+    /// Whether the capture thread still runs; one that ended (a failed message loop, a panic) is
+    /// dead for good and the caller builds a new capture.
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// While on, input is consumed instead of reaching local apps, and the cursor stays put.
@@ -570,6 +606,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             quit_thread(t, self.thread_id);
         }
@@ -632,11 +669,22 @@ impl Drop for HookGuard {
     }
 }
 
-/// Clears the capture thread's [`CTX`] and [`CAPS`] however the thread ends.
-struct CtxGuard;
+/// Clears the capture thread's [`CTX`] and [`CAPS`] however the thread ends, and hands control
+/// back to this PC when it ends without [`Capture`] asking (a failed message loop, a panic).
+struct CtxGuard {
+    /// Where the escape goes.
+    tx: Sink,
+    /// The swallow flag the hooks obey.
+    swallow: Arc<AtomicBool>,
+    /// Set by [`Capture`]'s drop: the end is wanted.
+    stop: Arc<AtomicBool>,
+}
 
 impl Drop for CtxGuard {
     fn drop(&mut self) {
+        if !self.stop.load(Ordering::Relaxed) {
+            self.tx.hand_back(&self.swallow);
+        }
         CAPS.store(-1, Ordering::Relaxed);
         let _ = CTX.try_with(|c| {
             if let Ok(mut c) = c.try_borrow_mut() {
@@ -715,6 +763,7 @@ fn forget_held() {
 
 /// Brings the mouse hook in line with `swallowing`: installed (or checked, and reinstalled if
 /// Windows removed it) while swallowing, removed otherwise, and [`MOUSE_HOOK_ON`] told which.
+/// Without the hook while swallowing, clicks would land on both machines: control goes back.
 /// Capture thread only. Moves and buttons that arrive before the install reach local apps: a
 /// short window when swallowing starts, which Raw Input still reports to the engine.
 fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
@@ -724,6 +773,9 @@ fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
         *mouse = None;
     }
     MOUSE_HOOK_ON.set(mouse.is_some());
+    if swallowing && mouse.is_none() {
+        escape_locally();
+    }
 }
 
 /// Body of the capture thread: installs [`CTX`], creates the Raw Input window,
@@ -732,8 +784,12 @@ fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
 /// failure) on `ready`, then pumps messages until `WM_QUIT`.
 /// Low-level hooks only run while their installing thread pumps messages. Whatever way it
 /// returns, the hooks are removed, the window destroyed and the context cleared.
-fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, WinError>>) {
-    let _ctx = CtxGuard;
+fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<u32, WinError>>) {
+    let _ctx = CtxGuard {
+        tx: tx.clone(),
+        swallow: swallow.clone(),
+        stop,
+    };
     let want_mouse_hook = swallow.clone();
     CTX.with_borrow_mut(|c| {
         *c = Some(HookCtx {
@@ -812,7 +868,12 @@ fn run_capture(tx: Sink, swallow: Arc<AtomicBool>, ready: Sender<Result<u32, Win
             CTX.with_borrow_mut(|c| c.iter_mut().for_each(|ctx| ctx.last_abs = None));
         }
         if check || changed {
-            sync_mouse_hook(&mut mouse, want_mouse_hook.load(Ordering::Relaxed));
+            let want = want_mouse_hook.load(Ordering::Relaxed);
+            if want && !MOUSE_HOOK_ON.get() {
+                // Swallowing starts: the user may have changed the pointer settings since capture began.
+                CTX.with_borrow_mut(|c| c.iter_mut().for_each(|ctx| ctx.ballistics = read_ballistics()));
+            }
+            sync_mouse_hook(&mut mouse, want);
         }
         check || changed
     });

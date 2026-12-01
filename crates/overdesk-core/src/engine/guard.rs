@@ -20,12 +20,17 @@ fn toggle(held: &mut Vec<Button>, button: Button, pressed: bool) {
 #[derive(Debug, Default)]
 pub struct Held {
     /// Keys held, by usage code.
-    pub keys: BTreeSet<u32>,
+    pub(super) keys: BTreeSet<u32>,
     /// Buttons held, in press order.
-    pub buttons: Vec<Button>,
+    pub(super) buttons: Vec<Button>,
 }
 
 impl Held {
+    /// Whether any button is held down there (a drag: no screen change mid-drag).
+    pub fn buttons_down(&self) -> bool {
+        !self.buttons.is_empty()
+    }
+
     /// A key edge: remembered while down.
     pub fn key(&mut self, code: u32, pressed: bool) {
         if pressed {
@@ -137,7 +142,7 @@ impl LocalGuard {
     }
 
     /// Whether a button is held and its last event is recent enough to be a live hold.
-    pub fn button_held(&self, now_ms: u64) -> bool {
+    fn button_held(&self, now_ms: u64) -> bool {
         self.buttons_down() && now_ms.saturating_sub(self.last_button_ms) < BUTTON_STALE_MS
     }
 

@@ -169,7 +169,7 @@ async fn motion_datagrams_arrive() {
         let m = Motion { seq: 42, x: 100, y: -5 };
         // Datagrams may drop; loopback practically never does, but retry to stay deterministic.
         let got = loop {
-            dtx.send_motion(&m).unwrap();
+            dtx.motion_sender().send(&m).unwrap();
             if let Ok(Ok(got)) = tokio::time::timeout(Duration::from_millis(200), lmotion.recv()).await {
                 break got;
             }
@@ -441,7 +441,7 @@ async fn split_halves_send_and_receive_concurrently() {
         let (a, b) = readers.await.unwrap();
         assert_eq!(a, Control::Key { code: 4, pressed: true });
         assert_eq!(b, Control::Key { code: 5, pressed: true });
-        dtx.send_motion(&Motion { seq: 1, x: 2, y: 3 }).unwrap();
+        dtx.motion_sender().send(&Motion { seq: 1, x: 2, y: 3 }).unwrap();
     })
     .await;
 }

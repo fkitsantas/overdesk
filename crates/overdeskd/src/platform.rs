@@ -85,6 +85,11 @@ pub trait Platform: Clipboard {
     /// `None` withdraws it: every move is sent. Called at the start of a session, on every cursor
     /// mode change and when the session ends. The default does nothing (everything is sent).
     fn set_move_filter(&self, _monitors: Option<&[Rect]>) {}
+    /// Tells the capture side which edges of this device's screen (left, right, top, bottom) have a
+    /// neighbouring screen on the Desk, so a platform that guards the edges (Wayland) leaves the
+    /// others free and bumping them never stalls the pointer. `None` (not known, and the default) guards
+    /// every edge. Called at the start of a session.
+    fn set_neighbours(&self, _edges: Option<[bool; 4]>) {}
     /// Local input for the next session. Platforms without capture (tests, headless)
     /// return a stream that ends immediately.
     fn capture(&self) -> UnboundedReceiver<Captured> {

@@ -7,7 +7,7 @@
 //! thread (its `ksni` backend), so no GTK main loop is needed next to iced. A desktop with
 //! no StatusNotifier host (stock GNOME without the AppIndicator extension) shows no icon;
 //! the window then still works, but closing it hides it with no way back, so see
-//! `Message::CloseRequested`, which quits when creating the tray failed.
+//! `HostMsg::CloseRequested`, which quits when creating the tray failed.
 
 use std::cell::RefCell;
 

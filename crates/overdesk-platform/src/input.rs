@@ -24,15 +24,15 @@ pub(crate) fn to_units(delta: i32, unit: ScrollUnit) -> i32 {
     }
 }
 
-/// The most a single injected wheel report may carry: 64 notches. A peer's delta is untrusted,
-/// and an unbounded one would scroll a whole document at once.
-#[cfg(any(windows, test))]
-pub(crate) const MAX_WHEEL_UNITS: i32 = 64 * UNITS_PER_NOTCH;
-
-/// [`to_units`] limited to [`MAX_WHEEL_UNITS`] either way.
-#[cfg(any(windows, test))]
-pub(crate) fn wheel_units(delta: i32, unit: ScrollUnit) -> i32 {
-    to_units(delta, unit).clamp(-MAX_WHEEL_UNITS, MAX_WHEEL_UNITS)
+/// A peer's scroll delta limited to 64 notches either way, in the terms of `unit`: it is untrusted,
+/// and an unbounded one would scroll a whole document at once. Every injector calls it first.
+pub fn cap_scroll(dx: i32, dy: i32, unit: ScrollUnit) -> (i32, i32) {
+    let max = 64
+        * match unit {
+            ScrollUnit::Pixel => PX_PER_NOTCH,
+            ScrollUnit::Notch120 => UNITS_PER_NOTCH,
+        };
+    (dx.clamp(-max, max), dy.clamp(-max, max))
 }
 
 /// A Raw Input absolute coordinate (0..=65535 across the screen) as a pixel of the `extent`
@@ -416,6 +416,10 @@ impl Warnings {
     }
 }
 
+/// Which edges of the desk (left, right, top, bottom) have a neighbouring screen; `None` when not
+/// known, which a backend treats as all of them.
+pub type Neighbours = Option<[bool; 4]>;
+
 /// Where a capture backend delivers events: called on the capture thread for every event, so
 /// a consumer can hand each straight to its own queue (a tokio channel's sync `send` works
 /// from any thread) with no bridging thread in between.
@@ -484,12 +488,45 @@ impl Sink {
         (self.deliver)(c)
     }
 
+    /// Hands control back to this PC when capture can no longer be trusted: stops swallowing and,
+    /// only if it was on, tells the engine as if the escape chord ran. Returns whether it was on.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn hand_back(&self, swallow: &AtomicBool) -> bool {
+        let was = swallow.swap(false, Ordering::Relaxed);
+        if was {
+            let _ = self.send(Captured::Escape);
+        }
+        was
+    }
+
     /// Sends `c`; if nobody listens any more (engine gone) clears `swallow`, so local input is
     /// never kept from the user. Returns whether it cleared a flag that was set.
     #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn send_or_unswallow(&self, swallow: &AtomicBool, c: Captured) -> bool {
         self.send(c).is_err() && swallow.swap(false, Ordering::Relaxed)
     }
+}
+
+/// The consumer-page twin of a keyboard-page media key a Mac sends (mute, volume up, volume down),
+/// which PC keymaps hold on the consumer page. For injection only: capture reports the consumer page.
+pub(crate) fn consumer_twin(code: u32) -> Option<u32> {
+    Some(
+        overdesk_proto::PAGE_CONSUMER
+            | (match code {
+                0x7F => 0xE2,
+                0x80 => 0xE9,
+                0x81 => 0xEA,
+                _ => return None,
+            }),
+    )
+}
+
+/// Whether an event the adapter does not forward (an unmapped key or button, a fake modifier)
+/// reaches local apps. Presses are consumed while swallowing; releases always pass, so a key
+/// pressed before swallowing began cannot stay stuck down.
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) fn passes_unforwarded(release: bool, swallowing: bool) -> bool {
+    release || !swallowing
 }
 
 /// A value read from the OS that is trusted for a short time, so a hot path does not query
@@ -507,13 +544,13 @@ impl<T: Clone> Stamped<T> {
     }
 
     /// The value, if it was read less than `ttl` before `now`.
-    pub fn get(&self, now: std::time::Instant, ttl: std::time::Duration) -> Option<T> {
+    fn get(&self, now: std::time::Instant, ttl: std::time::Duration) -> Option<T> {
         let (v, at) = self.value.as_ref()?;
         (now.saturating_duration_since(*at) < ttl).then(|| v.clone())
     }
 
     /// Remembers `v`, read at `now`.
-    pub fn set(&mut self, v: T, now: std::time::Instant) {
+    fn set(&mut self, v: T, now: std::time::Instant) {
         self.value = Some((v, now));
     }
 
@@ -552,12 +589,27 @@ const WHEEL_PER_MILLI: (i32, i32) = (120, 100);
 /// (wheel up). `None` for gestures with no public PC equivalent (rotate, smart zoom).
 pub fn pinch_wheel(gesture: Gesture) -> Option<i32> {
     match gesture {
-        Gesture::Magnify { milli } => Some(milli.saturating_mul(WHEEL_PER_MILLI.0) / WHEEL_PER_MILLI.1),
+        Gesture::Magnify { milli } => Some(
+            cap_scroll(
+                0,
+                milli.saturating_mul(WHEEL_PER_MILLI.0) / WHEEL_PER_MILLI.1,
+                ScrollUnit::Notch120,
+            )
+            .1,
+        ),
         // The neutral gestures are not pinches: the receiver maps them to an action (see `GestureAction`).
         Gesture::Rotate { .. } | Gesture::SmartZoom | Gesture::TwoFingerDoubleTap | Gesture::TwoFingerSwipe { .. } => {
             None
         }
     }
+}
+
+/// The whole notches a pinch `gesture` is due as Ctrl+wheel steps, summed in `pinch`; `None` when
+/// it is no pinch or no whole notch is due yet. Positive is wheel up.
+#[cfg(any(free_unix, test))]
+pub(crate) fn pinch_notches(pinch: &mut Notches, gesture: Gesture) -> Option<i32> {
+    let (_, n) = pinch.feed(0, pinch_wheel(gesture)?, ScrollUnit::Notch120);
+    (n != 0).then_some(n)
 }
 
 /// Which kind of computer acts on a Mac's gestures: each has its own shortcuts.
@@ -1020,12 +1072,12 @@ mod tests {
     use Desktop::{Gnome, Kde, Mac, Other, Windows};
 
     #[test]
-    fn a_peers_wheel_delta_is_limited_to_64_notches() {
-        assert_eq!(wheel_units(i32::MAX, ScrollUnit::Notch120), 64 * 120);
-        assert_eq!(wheel_units(i32::MIN, ScrollUnit::Notch120), -64 * 120);
-        assert_eq!(wheel_units(i32::MAX, ScrollUnit::Pixel), 64 * 120);
-        assert_eq!(wheel_units(-240, ScrollUnit::Notch120), -240);
-        assert_eq!(wheel_units(60, ScrollUnit::Pixel), 120);
+    fn a_peers_scroll_delta_is_limited_to_64_notches() {
+        assert_eq!(cap_scroll(i32::MAX, i32::MIN, ScrollUnit::Notch120), (7680, -7680));
+        assert_eq!(cap_scroll(i32::MAX, i32::MIN, ScrollUnit::Pixel), (3840, -3840));
+        assert_eq!(cap_scroll(-120, 17, ScrollUnit::Notch120), (-120, 17));
+        assert_eq!(cap_scroll(-3, 3840, ScrollUnit::Pixel), (-3, 3840));
+        assert_eq!(pinch_wheel(Gesture::Magnify { milli: i32::MAX }), Some(7680));
     }
 
     #[test]
@@ -1318,6 +1370,35 @@ mod tests {
         assert!(!at(&f, 1, 129, 400, false, 4));
         f.set(Some(&[rect(0, 0, 1000, 800)]));
         assert!(!at(&f, 1, 20, 400, false, 5), "republishing forgets the steps");
+    }
+
+    #[test]
+    fn a_pinch_is_due_as_whole_notches_only() {
+        let mut pinch = Notches::default();
+        assert_eq!(
+            pinch_notches(&mut pinch, Gesture::Magnify { milli: 50 }),
+            None,
+            "half a notch waits"
+        );
+        assert_eq!(pinch_notches(&mut pinch, Gesture::Magnify { milli: 50 }), Some(1));
+        assert_eq!(pinch_notches(&mut pinch, Gesture::Rotate { millideg: 9 }), None);
+        assert_eq!(
+            pinch_notches(&mut pinch, Gesture::Magnify { milli: i32::MAX }),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn mac_media_keys_have_a_consumer_twin() {
+        assert_eq!(consumer_twin(0x80), Some(overdesk_proto::PAGE_CONSUMER | 0xE9));
+        assert_eq!(consumer_twin(0x04), None);
+    }
+
+    #[test]
+    fn unforwarded_releases_always_pass() {
+        assert!(passes_unforwarded(true, true));
+        assert!(passes_unforwarded(false, false));
+        assert!(!passes_unforwarded(false, true));
     }
 
     #[test]

@@ -374,18 +374,24 @@ pub(super) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
     })
 }
 
+/// Opens (creating, private to the user) the lock file in `dir`, which is created the same way:
+/// a Pro start claims the instance before anything else, so this may be the store folder's first
+/// creation.
+fn open_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Err(e) = overdesk_proto::log::private_dirs(dir) {
+        overdesk_proto::log::warn(format_args!("single instance: no folder: {e}"));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(dir.join("overdesk.lock"))
+}
+
 /// [`single_instance`] with the folder given.
 fn lock_in(dir: &std::path::Path) -> bool {
     static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-    let dir = dir.to_path_buf();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        overdesk_proto::log::warn(format_args!("single instance: no folder: {e}"));
-    }
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("overdesk.lock"))
-    {
+    let file = match open_lock(dir) {
         Ok(file) => file,
         Err(e) => {
             overdesk_proto::log::warn(format_args!("single instance: no lock file: {e}"));
@@ -573,6 +579,17 @@ mod tests {
         let other = std::fs::File::open(dir.join("overdesk.lock")).unwrap();
         assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_run_creates_the_folder_and_lock_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::scratch("lock-mode").join("new");
+        open_lock(&dir).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&dir.join("overdesk.lock"))), (0o700, 0o600));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[cfg(unix)]

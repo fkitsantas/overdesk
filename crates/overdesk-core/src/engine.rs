@@ -205,6 +205,24 @@ pub struct Engine {
     mode_since_ms: u64,
 }
 
+/// The injection a peer's input message asks of the receiving device, or `None` for a message
+/// that is not plain input (or text that fails [`overdesk_proto::key_text_is_valid`]). Only the
+/// receiver remaps keys (`from_os` to `to_os`), so a key is translated exactly once. A button
+/// is only the click: the caller places the cursor first.
+pub fn inject_for(msg: Control, from_os: Os, to_os: Os) -> Option<Inject> {
+    match msg {
+        Control::Key { code, pressed } => Some(Inject::Key {
+            code: remap_key(code, from_os, to_os),
+            pressed,
+        }),
+        // The trust boundary: text goes straight into a focused field.
+        Control::KeyText { text, .. } if overdesk_proto::key_text_is_valid(&text) => Some(Inject::Text { text }),
+        Control::Button { button, pressed, .. } => Some(Inject::Button { button, pressed }),
+        Control::Scroll { dx, dy, unit, phase } => Some(Inject::Scroll { dx, dy, unit, phase }),
+        _ => None,
+    }
+}
+
 impl Engine {
     /// An engine for `me` and its `peer`, each with its OS, on the Desk's two screens.
     /// `monitors` are this device's real monitors (rectangles local to its screen) when they
@@ -418,8 +436,11 @@ impl Engine {
     /// Local motion while driving the peer: dead-reckons the cursor on the peer's screen and
     /// either sends the motion, or takes focus back when it crosses onto this screen.
     fn driving_move(&mut self, dx: i32, dy: i32, out: &mut Vec<Action>) {
+        if (dx, dy) == (0, 0) {
+            return; // nothing moved: no datagram, no sequence number
+        }
         // Local cursor is frozen while swallowed: dead-reckon on the peer's screen.
-        if !self.sent.buttons.is_empty() {
+        if self.sent.buttons_down() {
             // No screen changes mid-drag: a crossing axis is undone, the other one still moves.
             let step = |me: &mut Self, dx, dy| {
                 let before = me.switcher;
@@ -504,23 +525,14 @@ impl Engine {
                 }
                 // The peer moved focus elsewhere; this device is no longer the target.
                 Control::Focus { .. } => self.go_local(out),
-                Control::Key { code, pressed } => {
-                    // Only the receiver remaps, so a key is translated exactly once.
-                    out.push(Action::Inject(Inject::Key {
-                        code: remap_key(code, self.peer_os, self.my_os),
-                        pressed,
-                    }));
-                }
-                // The trust boundary: text goes straight into a focused field.
-                Control::KeyText { text, .. } if overdesk_proto::key_text_is_valid(&text) => {
-                    out.push(Action::Inject(Inject::Text { text }));
-                }
-                Control::Button { button, pressed, x, y } => {
-                    out.push(self.place(x, y));
-                    out.push(Action::Inject(Inject::Button { button, pressed }));
-                }
-                Control::Scroll { dx, dy, unit, phase } => {
-                    out.push(Action::Inject(Inject::Scroll { dx, dy, unit, phase }))
+                msg @ (Control::Key { .. }
+                | Control::KeyText { .. }
+                | Control::Button { .. }
+                | Control::Scroll { .. }) => {
+                    if let Control::Button { x, y, .. } = msg {
+                        out.push(self.place(x, y));
+                    }
+                    out.extend(inject_for(msg, self.peer_os, self.my_os).map(Action::Inject));
                 }
                 _ => {}
             },

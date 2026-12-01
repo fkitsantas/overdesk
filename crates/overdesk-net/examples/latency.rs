@@ -30,7 +30,7 @@ async fn main() {
     // Echo every datagram straight back.
     tokio::spawn(async move {
         while let Ok(m) = listener_rx.recv().await {
-            let _ = listener.send_motion(&m);
+            let _ = listener.motion_sender().send(&m);
         }
     });
 
@@ -38,7 +38,7 @@ async fn main() {
     let mut lost = 0;
     for seq in 0..SAMPLES as u32 {
         let start = Instant::now();
-        dialer.send_motion(&Motion { seq, x: 1, y: 1 }).unwrap();
+        dialer.motion_sender().send(&Motion { seq, x: 1, y: 1 }).unwrap();
         // A sample not back within 100 ms counts as lost, as does a late echo of an
         // earlier one.
         match tokio::time::timeout(Duration::from_millis(100), dialer_rx.recv()).await {

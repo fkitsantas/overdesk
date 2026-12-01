@@ -33,12 +33,10 @@ use super::keymap::{
 };
 use crate::input::EscapeChord;
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, pinch_wheel, tracked_injector, with_ctrl,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches, tracked_injector,
+    with_ctrl,
 };
 
-/// Most wheel clicks one scroll event may inject, so a runaway remote delta cannot flood
-/// the server.
-const MAX_CLICKS: i32 = 64;
 /// Command telling the capture thread to start grabbing local input.
 const CMD_GRAB: u32 = 1;
 /// Command telling the capture thread to release the grab.
@@ -60,29 +58,35 @@ pub(super) fn connect() -> Result<(RustConnection, xproto::Window), LinuxError> 
     }
     let (conn, screen) = RustConnection::connect(None).map_err(x11)?;
     let root = conn.setup().roots[screen].root;
-    static KEYCODES_READ: std::sync::Once = std::sync::Once::new();
-    KEYCODES_READ.call_once(|| set_xfree86_keycodes(keycodes_are_xfree86(&conn)));
+    // Set once XKB has answered; a failed read leaves it for the next connect.
+    static KEYCODES_READ: AtomicBool = AtomicBool::new(false);
+    if !KEYCODES_READ.load(Ordering::Relaxed)
+        && let Some(xfree86) = keycodes_are_xfree86(&conn)
+    {
+        set_xfree86_keycodes(xfree86);
+        KEYCODES_READ.store(true, Ordering::Relaxed);
+    }
     Ok((conn, root))
 }
 
 /// Whether the server's XKB keycodes name starts with `xfree86` (the kbd and wskbd drivers
-/// of FreeBSD and OpenBSD) rather than `evdev`. `false` when XKB or the name is unavailable.
-fn keycodes_are_xfree86(conn: &RustConnection) -> bool {
+/// of FreeBSD and OpenBSD) rather than `evdev`. `Some(false)` when the server answered that it has
+/// no XKB or no name; `None` when a request failed, so the caller asks again at the next connect.
+fn keycodes_are_xfree86(conn: &RustConnection) -> Option<bool> {
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
-    let name = || -> Option<String> {
-        if !xkb::use_extension(conn, 1, 0).ok()?.reply().ok()?.supported {
-            return None;
-        }
-        let names = conn
-            .xkb_get_names(xkb::ID::USE_CORE_KBD.into(), xkb::NameDetail::KEYCODES)
-            .ok()?
-            .reply()
-            .ok()?;
-        let atom = names.value_list.keycodes_name?;
-        let reply = conn.get_atom_name(atom).ok()?.reply().ok()?;
-        Some(String::from_utf8_lossy(&reply.name).into_owned())
+    if !xkb::use_extension(conn, 1, 0).ok()?.reply().ok()?.supported {
+        return Some(false);
+    }
+    let names = conn
+        .xkb_get_names(xkb::ID::USE_CORE_KBD.into(), xkb::NameDetail::KEYCODES)
+        .ok()?
+        .reply()
+        .ok()?;
+    let Some(atom) = names.value_list.keycodes_name else {
+        return Some(false);
     };
-    name().is_some_and(|n| n.starts_with("xfree86"))
+    let reply = conn.get_atom_name(atom).ok()?.reply().ok()?;
+    Some(reply.name.starts_with(b"xfree86"))
 }
 
 /// How long a [`layout`] reading is reused: callers ask from async workers, and each fresh
@@ -737,7 +741,7 @@ impl Injector {
 
     /// `count` press-release pairs of wheel button `n`, sent in one flush.
     fn wheel_clicks(&self, n: u8, count: i32) {
-        for _ in 0..count.abs().min(MAX_CLICKS) {
+        for _ in 0..count.abs() {
             self.queue_fake(xproto::BUTTON_PRESS_EVENT, n, 0, 0);
             self.queue_fake(xproto::BUTTON_RELEASE_EVENT, n, 0, 0);
         }
@@ -763,6 +767,7 @@ impl Injector {
     /// horizontal); trackpad pixels accumulate until a whole click is due. X11 has no
     /// scroll phases, so `_phase` is ignored.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, _phase: Phase) {
+        let (dx, dy) = cap_scroll(dx, dy, unit);
         let (cx, cy) = self.scroll.feed(dx, dy, unit);
         for (clicks, up, down) in [(cy, 4, 5), (cx, 7, 6)] {
             self.wheel_clicks(if clicks > 0 { up } else { down }, clicks);
@@ -772,11 +777,9 @@ impl Injector {
     /// Replays a pinch as Ctrl+wheel clicks (the zoom shortcut of browsers and editors);
     /// rotate and smart zoom have no public X11 equivalent and are ignored.
     pub fn gesture(&mut self, gesture: Gesture, _phase: Phase) {
-        let Some(wheel) = pinch_wheel(gesture) else { return };
-        let (_, clicks) = self.pinch.feed(0, wheel, ScrollUnit::Notch120);
-        if clicks == 0 {
+        let Some(clicks) = pinch_notches(&mut self.pinch, gesture) else {
             return;
-        }
+        };
         // Ctrl stays held only for these clicks, unless the remote user already holds it.
         let held = self.keys.contains(&CTRL_KEY);
         with_ctrl(self, held, Self::key, |s| {
@@ -877,7 +880,8 @@ fn is_answer(n: &xproto::SelectionNotifyEvent, win: xproto::Window, selection: u
 ///
 /// Failure policy: when the owner exists but does not answer in time (or refuses `TARGETS`)
 /// the copy cannot be proven harmless, so this returns `true` and the copy is skipped; the
-/// next copy event tries again. When the X server itself is unreachable it returns `false`:
+/// next copy event tries again. When the X server itself is unreachable (no connection can be
+/// made, even a fresh one) it returns `false`:
 /// the input adapter is dead then too, and failing closed would silently disable sharing
 /// forever. An X protocol error or a malformed reply is a live server's answer, so it counts as
 /// private.
@@ -885,25 +889,31 @@ pub fn clipboard_is_private() -> bool {
     /// The connection the check keeps between copy events, dropped when it fails.
     static CONN: Mutex<Option<Probe>> = Mutex::new(None);
     let mut slot = CONN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.is_none() {
-        match Probe::new() {
-            Ok(p) => *slot = Some(p),
-            Err(_) => return false, // no DISPLAY, or X unreachable
+    // Twice: a kept connection that died (the server restarted) is replaced and asked again.
+    for _ in 0..2 {
+        if slot.is_none() {
+            match Probe::new() {
+                Ok(p) => *slot = Some(p),
+                Err(_) => return false, // no DISPLAY, or X unreachable
+            }
+        }
+        let Some(probe) = slot.as_mut() else {
+            return false;
+        };
+        // Late answers to an earlier, timed-out question are not an answer to this one.
+        while matches!(probe.conn.poll_for_event(), Ok(Some(_))) {}
+        match probe.query() {
+            Ok(Some(private)) => return private,
+            Ok(None) => return true,
+            Err(e) => {
+                *slot = None;
+                if !connection_dead(&e) {
+                    return true;
+                }
+            }
         }
     }
-    let Some(probe) = slot.as_mut() else {
-        return false;
-    };
-    // Late answers to an earlier, timed-out question are not an answer to this one.
-    while matches!(probe.conn.poll_for_event(), Ok(Some(_))) {}
-    match probe.query() {
-        Ok(Some(private)) => private,
-        Ok(None) => true,
-        Err(e) => {
-            *slot = None; // reconnect on the next tick
-            !connection_dead(&e)
-        }
-    }
+    true // a fresh connection died as well: the copy cannot be proven harmless
 }
 
 /// Whether `e` means the X connection is gone. An X protocol error (`BadWindow`, `BadAtom`)

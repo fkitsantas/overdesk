@@ -141,6 +141,15 @@ impl Capture {
         dispatch!(self, set_swallow(on))
     }
 
+    /// Tells which edges of the desk have a neighbouring screen, so a backend that guards the edges
+    /// (Wayland) leaves the others free. X11 ignores it: it only watches the pointer.
+    pub fn set_neighbours(&self, edges: crate::input::Neighbours) {
+        match self {
+            Self::X11(_) => {}
+            Self::Wayland(b) => b.set_neighbours(edges),
+        }
+    }
+
     /// False once the backend has ended on its own (Wayland portal or EIS failure); build a new
     /// capture then.
     pub fn is_alive(&self) -> bool {

@@ -13,8 +13,8 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 use super::display::desktop_bounds;
 use super::{INJECTED_TAG, MacError, permissions};
-use crate::input::{Notches, Pressed, Rect, tracked_injector};
-use crate::mac::events::{ClickCounter, MoveKind, flags_for, move_kind, phase_to_cg};
+use crate::input::{Notches, Pressed, Rect, cap_scroll, tracked_injector};
+use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
 
 /// Fallback double-click interval when the system value is unreadable.
@@ -29,9 +29,6 @@ fn double_click_ms() -> u64 {
         DEFAULT_DOUBLE_CLICK_MS
     }
 }
-
-/// `kCGEventFlagMaskAlphaShift`: Caps Lock state, owned by the system, never by us.
-const FLAG_CAPS_LOCK: u64 = 0x0001_0000;
 
 /// Quartz button number: 0 left, 1 right, 2 middle, 3 back, 4 forward.
 fn button_number(b: Button) -> i64 {
@@ -140,7 +137,7 @@ impl Injector {
     /// Caps Lock state) and posts it at the HID level, where real hardware events enter.
     fn post(&self, ev: &CGEvent) {
         CGEvent::set_integer_value_field(Some(ev), CGEventField::EventSourceUserData, INJECTED_TAG);
-        let caps = CGEvent::flags(Some(ev)).0 & FLAG_CAPS_LOCK;
+        let caps = CGEvent::flags(Some(ev)).0 & FLAG_CAPS;
         CGEvent::set_flags(Some(ev), CGEventFlags(flags_for(self.keys.as_slice()) | caps));
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
     }
@@ -266,6 +263,7 @@ impl Injector {
     /// with inertia and rubber-banding looks native. Pixel deltas are marked continuous
     /// like trackpad input; notch deltas become line scrolls like a wheel mouse.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, phase: Phase) {
+        let (dx, dy) = cap_scroll(dx, dy, unit);
         let (cg_unit, dx, dy) = match unit {
             ScrollUnit::Pixel => (CGScrollEventUnit::Pixel, dx, dy),
             ScrollUnit::Notch120 => {

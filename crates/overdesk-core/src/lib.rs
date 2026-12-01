@@ -115,7 +115,8 @@ pub fn edge_landing(cur: &Rect, n: &Rect, edge: (i64, i64), target: (i64, i64), 
 ///
 /// The nearest pixel of any monitor to `(x, y)`: the point itself when it is on a monitor.
 /// Where the cursor enters from a peer is a point of the box, which may fall in a hole the
-/// OS would clamp somewhere arbitrary. `(x, y)` is returned unchanged without monitors.
+/// OS would clamp somewhere arbitrary. `(x, y)` is returned unchanged without monitors (unlike
+/// [`exit_push`], which then takes the whole box: an engine always passes at least the box).
 pub fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
     let p = (i64::from(x), i64::from(y));
     if monitors.iter().any(|m| m.contains(p)) {

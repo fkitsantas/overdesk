@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The small files in the store folder: which side each peer's screen is on, and each paired
-//! computer's name and OS.
+//! The one small file in the store folder that remembers each paired computer: its name, its OS
+//! and which side its screen is on.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use overdesk_proto::{Os, PeerId, log};
 
@@ -12,213 +13,159 @@ use overdesk_net::transport::NetError;
 
 use super::Side;
 
-/// The file in the store folder that remembers which side each peer's screen is on.
-pub(super) const SIDES_FILE: &str = "sides.txt";
-/// The file in the store folder that remembers each paired computer's name (hex id, tab, name).
-pub const NAMES_FILE: &str = "names.txt";
+/// The file in the store folder with one line per paired computer: hex id, name, OS id and side,
+/// separated by tabs. A field that is not known yet is empty.
+pub const PEERS_FILE: &str = "peers.txt";
 
-/// The file in the store folder that remembers each paired computer's OS (hex id, tab, OS id), as
-/// learned from its authenticated `Hello`. Older stores lack it, which only means no OS is known.
-pub const OSES_FILE: &str = "oses.txt";
+/// The files of older versions (names, OSes, sides), read once when [`PEERS_FILE`] is absent and
+/// deleted after it has been written.
+const LEGACY: [&str; 3] = ["names.txt", "oses.txt", "sides.txt"];
 
-/// The text of `path`, empty if it is missing. Callers that rewrite the file must not go on after
-/// any other error: that would erase what could not be read.
-fn read_existing(path: &std::path::Path) -> std::io::Result<String> {
+/// What is remembered of one paired computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    /// Its name from an authenticated `Hello`; empty if never heard.
+    pub name: String,
+    /// Its OS from an authenticated `Hello`.
+    pub os: Option<Os>,
+    /// Which side its screen is on.
+    pub side: Option<Side>,
+}
+
+/// The text of `path`, empty if it is missing; any other error is logged and read as empty.
+fn read_or_empty(path: &Path) -> String {
     match std::fs::read_to_string(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        text => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            log::warn(format_args!("could not read a store file: {e}"));
+            String::new()
+        }
+        Ok(text) => text,
     }
 }
 
-/// [`read_existing`], with any error logged and read as empty.
-fn read_or_empty(path: &std::path::Path) -> String {
-    read_existing(path).unwrap_or_else(|e| {
-        log::warn(format_args!("could not read a store file: {e}"));
-        String::new()
-    })
-}
-
-/// The saved side of `peer`'s screen, `Right` if none was saved or the file is unreadable.
-pub(super) fn load_side(dir: &std::path::Path, peer: &PeerId) -> Side {
-    let key = peer.to_hex();
-    let text = read_or_empty(&dir.join(SIDES_FILE));
-    let found = text
-        .lines()
-        .find_map(|l| l.strip_prefix(key.as_str())?.strip_prefix(' '));
-    found.and_then(|word| word.parse().ok()).unwrap_or(Side::Right)
-}
-
-/// Rewrites the sides file without `peer`'s line, and with `side` for it if given, via a temp file
-/// and rename, so a crash never leaves it half-written. A file that would not change is not written.
-fn rewrite_side(dir: &std::path::Path, peer: &PeerId, side: Option<Side>) -> Result<(), NetError> {
-    // One rewrite at a time: a Forget racing a session's start must not undo the other's line.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = peer.to_hex();
-    let path = dir.join(SIDES_FILE);
-    // Only a missing file is empty: rewriting after any other read error would erase the other peers' sides.
-    let old = read_existing(&path).map_err(|e| NetError::Io(e.to_string()))?;
-    let mut text: String = old
-        .lines()
-        .filter(|l| !l.starts_with(key.as_str()))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    if let Some(side) = side {
-        text += &format!("{key} {}\n", side.as_str());
-    }
-    if text == old {
-        return Ok(());
-    }
-    write_private(&path, text.as_bytes())
-}
-
-/// Remembers `side` for `peer`, leaving the other peers' sides as they are.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if it cannot be written; losing it only costs the default side.
-pub(super) fn save_side(dir: &std::path::Path, peer: &PeerId, side: Side) -> Result<(), NetError> {
-    rewrite_side(dir, peer, Some(side))
-}
-
-/// Forgets `peer`'s side, leaving the other peers' sides as they are.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if the file cannot be read or rewritten.
-pub(super) fn forget_side(dir: &std::path::Path, peer: &PeerId) -> Result<(), NetError> {
-    rewrite_side(dir, peer, None)
-}
-
-/// `name` as a peer's name is made safe to show (no control or invisible characters, bounded),
-/// without surrounding spaces.
-pub fn clean_name(name: &str) -> String {
-    sanitize_name(name)
-}
-
-/// Reads a tab file: one `hex-id<TAB>value` per line, `value` through `parse`; lines that are
-/// malformed or that `parse` refuses are skipped.
-fn parse_tab<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> BTreeMap<PeerId, T> {
+/// Reads [`PEERS_FILE`] text; malformed lines are skipped and names are made safe to show.
+fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
     text.lines()
         .filter_map(|l| {
-            let (id, value) = l.split_once('\t')?;
-            Some((PeerId::from_hex(id)?, parse(value)?))
+            let mut f = l.split('\t');
+            let id = PeerId::from_hex(f.next()?)?;
+            let name = sanitize_name(f.next().unwrap_or(""));
+            let os = f.next().and_then(|s| Os::from_id(s.trim()));
+            let side = f.next().and_then(|s| s.trim().parse().ok());
+            Some((id, Known { name, os, side }))
         })
         .collect()
 }
 
-/// The text of a tab file for `map`, each value through `show`.
-fn render_tab<T>(map: &BTreeMap<PeerId, T>, show: impl Fn(&T) -> String) -> String {
-    map.iter()
-        .map(|(id, v)| format!("{}\t{}\n", id.to_hex(), show(v)))
+/// The text of [`PEERS_FILE`] for `peers`; a peer with nothing known is left out.
+fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
+    peers
+        .iter()
+        .filter(|(_, k)| !k.name.is_empty() || k.os.is_some() || k.side.is_some())
+        .map(|(id, k)| {
+            let (os, side) = (k.os.map_or("", Os::id), k.side.map_or("", Side::as_str));
+            format!("{}\t{}\t{os}\t{side}\n", id.to_hex(), sanitize_name(&k.name))
+        })
         .collect()
 }
 
-/// Sets `id` to `value` in `map` and rewrites `file`, atomically. `Ok(true)` if that changed
-/// anything; `map` has the value all the same if the file could not be written.
-fn learn_tab<T: PartialEq>(
-    (dir, file): (&std::path::Path, &str),
-    map: &mut BTreeMap<PeerId, T>,
-    id: PeerId,
-    value: T,
-    show: impl Fn(&T) -> String,
-) -> Result<bool, NetError> {
-    let changed = map.get(&id) != Some(&value);
-    if changed {
-        map.insert(id, value);
-        write_private(&dir.join(file), render_tab(map, show).as_bytes())?;
+/// What is remembered, empty if nothing is or the file is unreadable. A store from an older version
+/// is read from its three files.
+pub fn load_peers(dir: &Path) -> BTreeMap<PeerId, Known> {
+    let path = dir.join(PEERS_FILE);
+    if path.exists() {
+        return parse_peers(&read_or_empty(&path));
     }
-    Ok(changed)
+    let mut peers = BTreeMap::<PeerId, Known>::new();
+    let [names, oses, sides] = LEGACY.map(|f| read_or_empty(&dir.join(f)));
+    for (id, name) in tab_pairs(&names) {
+        peers.entry(id).or_default().name = sanitize_name(name);
+    }
+    for (id, os) in tab_pairs(&oses) {
+        peers.entry(id).or_default().os = Os::from_id(os.trim());
+    }
+    for l in sides.lines() {
+        if let Some((id, side)) = l.split_once(' ')
+            && let (Some(id), Ok(side)) = (PeerId::from_hex(id), side.parse())
+        {
+            peers.entry(id).or_default().side = Some(side);
+        }
+    }
+    peers
 }
 
-/// Removes `id` from `map` and rewrites `file`; `map` has forgotten it even if that fails.
-fn forget_tab<T>(
-    (dir, file): (&std::path::Path, &str),
-    map: &mut BTreeMap<PeerId, T>,
-    id: PeerId,
-    show: impl Fn(&T) -> String,
-) -> Result<(), NetError> {
-    if map.remove(&id).is_some() {
-        write_private(&dir.join(file), render_tab(map, show).as_bytes())?;
+/// The `hex-id<TAB>value` lines of an older file; malformed ones are skipped.
+fn tab_pairs(text: &str) -> impl Iterator<Item = (PeerId, &str)> {
+    text.lines().filter_map(|l| {
+        let (id, v) = l.split_once('\t')?;
+        Some((PeerId::from_hex(id)?, v))
+    })
+}
+
+/// Saves `peers` in one atomic write, then deletes the files of older versions.
+///
+/// # Errors
+///
+/// [`NetError::Io`] if it cannot be written; the older files are then left as they were.
+pub fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result<(), NetError> {
+    write_private(&dir.join(PEERS_FILE), render_peers(peers).as_bytes())?;
+    for f in LEGACY {
+        let _ = std::fs::remove_file(dir.join(f));
     }
     Ok(())
 }
 
-/// Reads `names.txt` text: one `hex-id<TAB>name` per line; malformed lines are skipped.
-pub(super) fn parse_names(text: &str) -> BTreeMap<PeerId, String> {
-    parse_tab(text, |n| Some(clean_name(n)).filter(|n| !n.is_empty()))
+/// The saved side of `peer`'s screen, `Right` if none was saved or the file is unreadable.
+pub(super) fn load_side(dir: &Path, peer: &PeerId) -> Side {
+    load_peers(dir).get(peer).and_then(|k| k.side).unwrap_or(Side::Right)
 }
 
-/// The text of `names.txt` for `names`.
-pub fn render_names(names: &BTreeMap<PeerId, String>) -> String {
-    render_tab(names, |n| clean_name(n))
+/// The saved names, empty if nothing is saved or the file is unreadable. For Overdesk Pro.
+#[doc(hidden)]
+pub fn load_names(dir: &Path) -> BTreeMap<PeerId, String> {
+    load_peers(dir)
+        .into_iter()
+        .filter(|(_, k)| !k.name.is_empty())
+        .map(|(id, k)| (id, k.name))
+        .collect()
 }
 
-/// The saved names, empty if the file is missing or unreadable.
-pub fn load_names(dir: &std::path::Path) -> BTreeMap<PeerId, String> {
-    parse_names(&read_or_empty(&dir.join(NAMES_FILE)))
+/// The saved OSes, empty if nothing is saved or the file is unreadable. For Overdesk Pro.
+#[doc(hidden)]
+pub fn load_oses(dir: &Path) -> BTreeMap<PeerId, Os> {
+    load_peers(dir)
+        .into_iter()
+        .filter_map(|(id, k)| Some((id, k.os?)))
+        .collect()
 }
 
-/// Remembers `name` for `id` in `names` and in `names.txt` as heard from the peer itself over
-/// its authenticated link, replacing whatever was known. `Ok(true)` if that changed anything.
+/// Saves `names` and `oses` as the whole of what is known of each computer, keeping the sides
+/// already saved, and drops a computer in neither. For Overdesk Pro, which keeps its own maps.
 ///
 /// # Errors
 ///
-/// [`NetError::Io`] if the change could not be saved; `names` has it all the same.
-pub fn learn_name(
-    dir: &std::path::Path,
-    names: &mut BTreeMap<PeerId, String>,
-    id: PeerId,
-    name: &str,
-) -> Result<bool, NetError> {
-    let name = clean_name(name);
-    if name.is_empty() {
-        return Ok(false);
-    }
-    learn_tab((dir, NAMES_FILE), names, id, name, |n| clean_name(n))
-}
-
-/// Forgets the name of `id` in `names` and in `names.txt`.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if the change could not be saved; `names` has forgotten it all the same.
-pub fn forget_name(dir: &std::path::Path, names: &mut BTreeMap<PeerId, String>, id: PeerId) -> Result<(), NetError> {
-    forget_tab((dir, NAMES_FILE), names, id, |n| clean_name(n))
-}
-
-/// Reads `oses.txt` text: one `hex-id<TAB>os-id` per line; malformed lines are skipped.
-pub(super) fn parse_oses(text: &str) -> BTreeMap<PeerId, Os> {
-    parse_tab(text, |os| Os::from_id(os.trim()))
-}
-
-/// The text of `oses.txt` for `oses`.
-pub fn render_oses(oses: &BTreeMap<PeerId, Os>) -> String {
-    render_tab(oses, |os| os.id().to_owned())
-}
-
-/// The saved OSes, empty if the file is missing or unreadable.
-pub fn load_oses(dir: &std::path::Path) -> BTreeMap<PeerId, Os> {
-    parse_oses(&read_or_empty(&dir.join(OSES_FILE)))
-}
-
-/// Remembers `os` for `id` in `oses` and in `oses.txt` as heard from the peer itself over its
-/// authenticated link. `Ok(true)` if that changed anything.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if the change could not be saved; `oses` has it all the same.
-pub fn learn_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: PeerId, os: Os) -> Result<bool, NetError> {
-    learn_tab((dir, OSES_FILE), oses, id, os, |os| os.id().to_owned())
-}
-
-/// Forgets the OS of `id` in `oses` and in `oses.txt`.
-///
-/// # Errors
-///
-/// [`NetError::Io`] if the change could not be saved; `oses` has forgotten it all the same.
-pub fn forget_os(dir: &std::path::Path, oses: &mut BTreeMap<PeerId, Os>, id: PeerId) -> Result<(), NetError> {
-    forget_tab((dir, OSES_FILE), oses, id, |os| os.id().to_owned())
+/// [`NetError::Io`] if it cannot be written.
+#[doc(hidden)]
+pub fn write_names_oses(
+    dir: &Path,
+    names: &BTreeMap<PeerId, String>,
+    oses: &BTreeMap<PeerId, Os>,
+) -> Result<(), NetError> {
+    let old = load_peers(dir);
+    let peers = names
+        .keys()
+        .chain(oses.keys())
+        .map(|id| {
+            let known = Known {
+                name: names.get(id).cloned().unwrap_or_default(),
+                os: oses.get(id).copied(),
+                side: old.get(id).and_then(|k| k.side),
+            };
+            (*id, known)
+        })
+        .collect();
+    write_peers(dir, &peers)
 }
 
 #[cfg(test)]
@@ -228,100 +175,105 @@ mod tests {
     /// A fresh, empty folder for one test, named for it and this process.
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("overdesk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn names_round_trip_and_survive_hostile_input() {
-        let id = PeerId([0xab; 16]);
-        let names = BTreeMap::from([(id, "Office PC".to_owned()), (PeerId([1; 16]), "Zed".to_owned())]);
-        assert_eq!(parse_names(&render_names(&names)), names);
-        // Bad ids, short ids, empty names, no tab and control characters are dropped or stripped.
-        let key = id.to_hex();
-        let text = format!("zz\tx\n{}\tshort\n{key}\t\n{key}\ta\rb\x1bc \nno tab here\n", &key[2..]);
-        assert_eq!(parse_names(&text), BTreeMap::from([(id, "abc".to_owned())]));
+    fn peers_round_trip_and_survive_hostile_input() {
+        let (a, b) = (PeerId([0xab; 16]), PeerId([1; 16]));
+        let full = Known {
+            name: "Office PC".into(),
+            os: Some(Os::Windows),
+            side: Some(Side::Left),
+        };
+        let peers = BTreeMap::from([(a, full.clone()), (b, Known::default())]);
+        // A peer with nothing known is not written; the rest comes back as it was.
+        assert_eq!(parse_peers(&render_peers(&peers)), BTreeMap::from([(a, full)]));
+        let key = a.to_hex();
+        let text = format!(
+            "zz\tx\n{}\tshort\n{key}\ta\rb\x1bc \tbeos\tsideways\nno tab here\n",
+            &key[2..]
+        );
+        let got = parse_peers(&text);
+        assert_eq!(got.len(), 1);
         assert_eq!(
-            PeerId::from_hex("é".repeat(16).as_str()),
-            None,
-            "non-ASCII of the right byte length"
+            got[&a],
+            Known {
+                name: "abc".into(),
+                os: None,
+                side: None
+            }
         );
         assert_eq!(
-            PeerId::from_hex(&format!("+{}", &key[1..])),
-            None,
-            "a sign is not a digit"
-        );
-        assert_eq!(clean_name("  a\tb\nc  "), "abc");
-        assert_eq!(
-            clean_name("a\u{202e}b"),
+            sanitize_name("a\u{202e}b"),
             "ab",
             "direction overrides are invisible characters"
         );
     }
 
     #[test]
-    fn learned_names_are_saved_and_forgotten() {
-        let dir = scratch("learn");
-        let (id, mut names) = (PeerId([3; 16]), BTreeMap::new());
-        assert!(learn_name(&dir, &mut names, id, " Desk\n").unwrap());
-        assert!(!learn_name(&dir, &mut names, id, "Desk").unwrap(), "unchanged");
-        assert!(!learn_name(&dir, &mut names, id, "  ").unwrap(), "empty is ignored");
-        assert_eq!(load_names(&dir), BTreeMap::from([(id, "Desk".to_owned())]));
-        forget_name(&dir, &mut names, id).unwrap();
-        assert!(load_names(&dir).is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn oses_round_trip_skip_junk_and_are_learned_and_forgotten() {
+    fn one_write_replaces_the_files_of_older_versions() {
+        let dir = scratch("peers-migrate");
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-        let oses = BTreeMap::from([(a, Os::Windows), (b, Os::MacOs)]);
-        assert_eq!(parse_oses(&render_oses(&oses)), oses);
-        let text = format!("zz\twindows\n{}\tbeos\nno tab\n{}\tlinux\n", a.to_hex(), b.to_hex());
-        assert_eq!(parse_oses(&text), BTreeMap::from([(b, Os::Linux)]));
-        assert!(parse_oses("").is_empty(), "an older store has no file");
-
-        let dir = scratch("oses");
-        let mut known = BTreeMap::new();
-        assert!(learn_os(&dir, &mut known, a, Os::Windows).unwrap());
-        assert!(!learn_os(&dir, &mut known, a, Os::Windows).unwrap(), "unchanged");
-        assert!(
-            learn_os(&dir, &mut known, a, Os::Linux).unwrap(),
-            "the peer's word replaces"
+        std::fs::write(dir.join("names.txt"), format!("junk\n{}\tOffice\nzz\tx\n", a.to_hex())).unwrap();
+        std::fs::write(dir.join("oses.txt"), format!("{}\tlinux\n", a.to_hex())).unwrap();
+        std::fs::write(
+            dir.join("sides.txt"),
+            format!("garbage\n{} left\n{} sideways\n", a.to_hex(), b.to_hex()),
+        )
+        .unwrap();
+        let mut peers = load_peers(&dir);
+        assert_eq!(
+            peers[&a],
+            Known {
+                name: "Office".into(),
+                os: Some(Os::Linux),
+                side: Some(Side::Left)
+            }
         );
-        assert_eq!(load_oses(&dir), BTreeMap::from([(a, Os::Linux)]));
-        forget_os(&dir, &mut known, a).unwrap();
-        assert!(load_oses(&dir).is_empty());
+        assert_eq!(load_side(&dir, &b), Side::Right, "an unknown side reads as the default");
+        assert!(dir.join("names.txt").exists(), "reading leaves the old files");
+        peers.get_mut(&a).unwrap().name = "Desk".into();
+        write_peers(&dir, &peers).unwrap();
+        assert!(
+            LEGACY.iter().all(|f| !dir.join(f).exists()),
+            "deleted after a successful write"
+        );
+        assert_eq!(load_peers(&dir), peers);
+        assert_eq!(
+            (load_names(&dir)[&a].as_str(), load_oses(&dir)[&a]),
+            ("Desk", Os::Linux)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn sides_round_trip_per_peer() {
-        let dir = scratch("sides");
+    fn pro_writes_keep_the_sides_and_drop_the_forgotten() {
+        let dir = scratch("peers-pro");
         let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-        assert_eq!(load_side(&dir, &a), Side::Right);
-        save_side(&dir, &a, Side::Left).unwrap();
-        save_side(&dir, &b, Side::Right).unwrap();
-        save_side(&dir, &b, Side::Left).unwrap();
-        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Left));
-        forget_side(&dir, &a).unwrap();
-        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Right, Side::Left));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn malformed_lines_keep_the_valid_ones_and_load_without_error() {
-        let dir = scratch("junk");
-        let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-        let sides = format!("garbage\n{} left\n{} sideways\n\n", a.to_hex(), b.to_hex());
-        std::fs::write(dir.join(SIDES_FILE), sides).unwrap();
-        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Right));
-        // A later save still works on top of the junk.
-        save_side(&dir, &b, Side::Left).unwrap();
-        assert_eq!((load_side(&dir, &a), load_side(&dir, &b)), (Side::Left, Side::Left));
-        let names = format!("junk\n{}\tOffice\nzz\tx\n", a.to_hex());
-        std::fs::write(dir.join(NAMES_FILE), names).unwrap();
-        assert_eq!(load_names(&dir), BTreeMap::from([(a, "Office".to_owned())]));
+        let side = Known {
+            side: Some(Side::Left),
+            ..Known::default()
+        };
+        write_peers(&dir, &BTreeMap::from([(a, side.clone()), (b, side)])).unwrap();
+        write_names_oses(
+            &dir,
+            &BTreeMap::from([(a, "Desk".into())]),
+            &BTreeMap::from([(a, Os::MacOs)]),
+        )
+        .unwrap();
+        let peers = load_peers(&dir);
+        assert_eq!(peers.len(), 1, "a computer in neither map is gone");
+        assert_eq!(
+            peers[&a],
+            Known {
+                name: "Desk".into(),
+                os: Some(Os::MacOs),
+                side: Some(Side::Left)
+            }
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -329,17 +281,28 @@ mod tests {
     #[test]
     fn a_read_only_folder_fails_the_save_and_keeps_the_old_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("ro");
-        let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-        save_side(&dir, &a, Side::Left).unwrap();
-        assert!(learn_name(&dir, &mut BTreeMap::new(), a, "Old").unwrap());
+        let dir = scratch("peers-ro");
+        let a = PeerId([1; 16]);
+        let old = BTreeMap::from([(
+            a,
+            Known {
+                name: "Old".into(),
+                ..Known::default()
+            },
+        )]);
+        write_peers(&dir, &old).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         // Root ignores directory permissions, so only assert where the folder really is read-only.
         if std::fs::File::create(dir.join("probe")).is_err() {
-            assert!(matches!(save_side(&dir, &b, Side::Left), Err(NetError::Io(_))));
-            assert!(learn_name(&dir, &mut BTreeMap::new(), a, "New").is_err());
-            assert_eq!(load_side(&dir, &a), Side::Left);
-            assert_eq!(load_names(&dir), BTreeMap::from([(a, "Old".to_owned())]));
+            let new = BTreeMap::from([(
+                a,
+                Known {
+                    name: "New".into(),
+                    ..Known::default()
+                },
+            )]);
+            assert!(matches!(write_peers(&dir, &new), Err(NetError::Io(_))));
+            assert_eq!(load_peers(&dir), old);
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

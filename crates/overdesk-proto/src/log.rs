@@ -25,6 +25,8 @@ use crate::{PeerId, hex};
 pub const FILE: &str = "overdesk.log";
 /// The previous log file's name, replaced at every rotation.
 pub const OLD: &str = "overdesk.log.1";
+/// Longest message in characters; the rest is cut, so one huge line cannot fill the file and rotate away the log.
+const MAX_LINE_CHARS: usize = 512;
 /// Size at which the current file becomes the old one.
 const LIMIT: u64 = 1 << 20;
 
@@ -42,7 +44,7 @@ pub fn init(store: &Path) {
 
 /// Creates `dir` and its missing parents private to the user on Unix: on a first run this is the
 /// store folder's first creation, and it must not be left readable by others.
-fn private_dirs(dir: &Path) -> std::io::Result<()> {
+pub fn private_dirs(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -117,8 +119,9 @@ impl Collapse {
             return Vec::new();
         }
         let mut out: Vec<(String, String)> = self.take().into_iter().collect();
-        out.push((level.to_owned(), what.to_owned()));
-        self.last = Some((level.to_owned(), what.to_owned()));
+        let line = (level.to_owned(), what.to_owned());
+        self.last = Some(line.clone());
+        out.push(line);
         out
     }
 
@@ -187,6 +190,7 @@ pub fn now() -> u64 {
 fn format_line(secs: u64, level: &str, what: &str) -> String {
     let what: String = what
         .chars()
+        .take(MAX_LINE_CHARS)
         .map(|c| {
             if c.is_control() || crate::is_invisible(c) {
                 ' '
@@ -248,6 +252,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn one_huge_line_is_cut_on_a_char_boundary() {
+        let line = format_line(0, "INFO", &"é".repeat(10_000));
+        assert!(line.len() < 2 * MAX_LINE_CHARS + 40, "{}", line.len());
+        assert!(line.ends_with("é\n"));
     }
 
     #[cfg(unix)]

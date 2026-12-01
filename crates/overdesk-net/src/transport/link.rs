@@ -54,6 +54,14 @@ pub struct Link {
 }
 
 impl Link {
+    /// Resolves once the connection has closed (cancel-safe): lets a prompt end when the peer leaves.
+    pub(crate) fn gone(&self) -> impl Future<Output = ()> + Send + 'static {
+        let conn = self.conn.clone();
+        async move {
+            conn.closed().await;
+        }
+    }
+
     /// Opens (as the [`Role::Dialer`]) or accepts (as the [`Role::Listener`]) the control stream of
     /// an established connection and wraps it, reading the peer's fingerprint from the leaf
     /// certificate TLS verified the handshake signature with. The link starts untrusted; `transfers`
@@ -301,19 +309,16 @@ pub(super) async fn read_frame<T: DeserializeOwned>(
         return Err(FrameError::TooLarge(n).into());
     }
     // Small frames (the common case) get one allocation; large ones grow as bytes arrive.
-    let mut frame = Vec::with_capacity(if n <= 4096 { LEN_PREFIX + n } else { LEN_PREFIX });
-    frame.extend_from_slice(&len);
-    while frame.len() < LEN_PREFIX + n {
-        let want = LEN_PREFIX + n - frame.len();
-        let chunk = recv.read_chunk(want, true).await.map_err(|e| closed_on(conn, e))?;
+    let mut payload = Vec::with_capacity(n.min(4096));
+    while payload.len() < n {
+        let chunk = recv
+            .read_chunk(n - payload.len(), true)
+            .await
+            .map_err(|e| closed_on(conn, e))?;
         let chunk = chunk.ok_or_else(|| closed("stream ended mid-frame"))?;
-        frame.extend_from_slice(&chunk.bytes);
+        payload.extend_from_slice(&chunk.bytes);
     }
-    // The frame is complete by construction; `None` would be a bug, reported rather than a panic.
-    match overdesk_proto::decode_frame(&frame)? {
-        Some((msg, _)) => Ok(msg),
-        None => Err(FrameError::Malformed("frame incomplete after its length was read".into()).into()),
-    }
+    Ok(overdesk_proto::decode_payload(&payload)?)
 }
 
 #[cfg(test)]

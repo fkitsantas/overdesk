@@ -9,13 +9,6 @@ pub fn is_fake_modifier_scan(scan: u32) -> bool {
     matches!(scan, 0x21D | 0x22A | 0x236)
 }
 
-/// Whether a key event the adapter does not forward (an unmapped key, or a fake Ctrl or Shift)
-/// reaches local apps. Presses are swallowed while swallowing; releases always pass, so a key
-/// pressed before swallowing began cannot stay stuck down.
-pub fn passes_unforwarded_key(down: bool, swallowing: bool) -> bool {
-    !down || !swallowing
-}
-
 /// The button edges in a Raw Input mouse report's `usButtonFlags` (`RI_MOUSE_*_DOWN` and
 /// `_UP`: the bit pairs `0x1`/`0x2` left, `0x4`/`0x8` right, `0x10`/`0x20` middle, `0x40`/`0x80`
 /// button 4 (Back) and `0x100`/`0x200` button 5 (Forward)), as `(button, pressed)` in the order
@@ -202,13 +195,6 @@ mod tests {
         assert!(!hook_is_dead(t + ms(100), Some(t)), "raw older than the hook");
         assert!(!hook_is_dead(t, Some(t + ms(500))), "exactly the grace");
         assert!(hook_is_dead(t, Some(t + ms(501))), "raw well past the hook");
-    }
-
-    #[test]
-    fn unforwarded_releases_always_pass() {
-        assert!(passes_unforwarded_key(false, true));
-        assert!(passes_unforwarded_key(true, false));
-        assert!(!passes_unforwarded_key(true, true));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, OnceLock};
 
+use crate::host::HostMsg;
 use iced::theme::Mode as ThemeMode;
 use iced::widget::{
     Space, button, canvas, column, container, image, pick_list, row, scrollable, stack, text, text_input, toggler,
@@ -45,7 +46,7 @@ impl App {
             } => permissions_view(*input_monitoring, *accessibility, self.late_start),
             Screen::Starting => text("Starting…").style(muted).into(),
             Screen::Failed(e) => column![
-                title("Overdesk couldn't start"),
+                title("Something went wrong"),
                 text(e.as_str()).style(muted).align_x(Alignment::Center),
                 Space::new().height(12),
                 row![
@@ -192,7 +193,7 @@ impl App {
                 .size(56)
                 .font(bold()),
             Space::new().height(18),
-            if self.answered {
+            if self.answered == Some(code) {
                 // Cancel stays: the other person may never answer.
                 Element::from(
                     column![
@@ -378,7 +379,7 @@ impl App {
                 status = status.push(
                     small(label.as_str())
                         .style(style::secondary)
-                        .on_press_maybe((*enabled).then_some(Message::ExtensionButton)),
+                        .on_press_maybe((*enabled).then_some(Message::Host(HostMsg::ExtensionButton))),
                 );
             }
             page = page.push(Space::new().height(8)).push(status);
@@ -389,7 +390,7 @@ impl App {
                 .label("Open at login")
                 .text_size(13)
                 .size(16)
-                .on_toggle(|_| Message::ToggleLogin)
+                .on_toggle(|_| Message::Host(HostMsg::ToggleLogin))
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -612,7 +613,11 @@ impl App {
 
 /// "Report a bug…" and "Save diagnostics file": the tray's items, for desktops with no tray.
 fn help_buttons<'a>() -> Element<'a, Message> {
-    let action = |label: &'static str, a| small(label).style(style::secondary).on_press(Message::Tray(a));
+    let action = |label: &'static str, a| {
+        small(label)
+            .style(style::secondary)
+            .on_press(Message::Host(HostMsg::Tray(a)))
+    };
     row![
         action("Report a bug…", crate::tray::Action::Report),
         action("Save diagnostics file", crate::tray::Action::SaveDiagnostics),

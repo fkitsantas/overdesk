@@ -53,8 +53,8 @@ impl Identity {
 
     /// This device's certificate in DER form, as peers see it.
     ///
-    /// Not part of the stable API: Overdesk Pro sends it with a signature to prove which device
-    /// is asking.
+    /// Not part of the stable API: sent with a [`sign`](Self::sign) signature, it proves which
+    /// device holds the key.
     #[doc(hidden)]
     pub fn cert_der(&self) -> &[u8] {
         &self.cert
@@ -62,7 +62,7 @@ impl Identity {
 
     /// Signs `msg` with this device's key: ECDSA P-256 over SHA-256, as 64 bytes `r || s`.
     ///
-    /// Not part of the stable API: Overdesk Pro uses it to prove it holds this device's key.
+    /// Not part of the stable API: it proves that its caller holds this device's key.
     ///
     /// # Errors
     ///
@@ -230,7 +230,7 @@ mod tests {
             ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey,
         };
         let id = Identity::generate().unwrap();
-        let sig = id.sign(b"overdesk-lease-v1|key|n").unwrap();
+        let sig = id.sign(b"overdesk-test-message-1").unwrap();
         assert_eq!(sig.len(), 64, "r || s");
         let pair = EcdsaKeyPair::from_pkcs8(
             &ECDSA_P256_SHA256_FIXED_SIGNING,
@@ -239,8 +239,8 @@ mod tests {
         )
         .unwrap();
         let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pair.public_key().as_ref().to_vec());
-        assert!(public.verify(b"overdesk-lease-v1|key|n", &sig).is_ok());
-        assert!(public.verify(b"overdesk-lease-v1|key|m", &sig).is_err());
+        assert!(public.verify(b"overdesk-test-message-1", &sig).is_ok());
+        assert!(public.verify(b"overdesk-test-message-2", &sig).is_err());
         assert_eq!(crate::pairing::fingerprint(id.cert_der()), id.fingerprint());
     }
 }

@@ -950,3 +950,33 @@ fn a_drag_along_the_edge_facing_us_keeps_its_other_component() {
     // Only the crossing axis: nothing moves, nothing is sent.
     assert!(e.handle(mv(-5, 0, 0, 0), 3).is_empty());
 }
+
+#[test]
+fn a_zero_move_while_driving_sends_nothing_and_spends_no_sequence_number() {
+    let mut e = driving();
+    assert_eq!(e.handle(mv(0, 0, 0, 0), 5), vec![]);
+    let out = e.handle(mv(1, 0, 0, 0), 6);
+    assert!(matches!(&out[..], [Action::SendMotion(m)] if m.seq == 0), "{out:?}");
+}
+
+#[test]
+fn inject_for_remaps_keys_and_passes_only_valid_text() {
+    let key = Control::Key {
+        code: 0xE3,
+        pressed: true,
+    };
+    assert!(matches!(inject_for(key, Os::MacOs, Os::Windows), Some(Inject::Key { code, .. }) if code != 0xE3));
+    let text = |t: &str| Control::KeyText {
+        text: t.into(),
+        code: 0,
+    };
+    assert!(matches!(
+        inject_for(text("a"), Os::Linux, Os::Linux),
+        Some(Inject::Text { .. })
+    ));
+    assert_eq!(inject_for(text("\u{0}"), Os::Linux, Os::Linux), None);
+    assert_eq!(
+        inject_for(Control::Clipboard { text: "x".into() }, Os::Linux, Os::Linux),
+        None
+    );
+}

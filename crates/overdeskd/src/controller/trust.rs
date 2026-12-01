@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use overdesk_net::pairing::{Fingerprint, peer_id};
+use overdesk_net::pairing::{Fingerprint, PairError, peer_id};
 use overdesk_net::session::{SessionError, pair};
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
@@ -255,7 +255,17 @@ pub struct PairingWindow {
     /// Inbound links let in by [`PairingWindow::admit`], not yet [`PairingWindow::admitted`] and
     /// younger than [`ADMIT_TTL`]; at most [`ADMIT_MAX`].
     admitted: Mutex<Vec<(std::net::SocketAddr, Instant)>>,
+    /// Per address: exchanges that saw a code and never revealed, and when the last one ended.
+    /// At most [`DANGLE_MAX_IPS`] addresses; the oldest goes first.
+    dangling: Mutex<Vec<(std::net::IpAddr, u32, Instant)>>,
 }
+
+/// Exchanges that saw a code and never revealed which one address may cause before it is refused.
+const FREE_DANGLES: u32 = 3;
+/// How long an address stays refused after its last dangling exchange, and how long they count.
+const DANGLE_MEMORY: Duration = Duration::from_secs(600);
+/// How many addresses are remembered at once.
+const DANGLE_MAX_IPS: usize = 64;
 
 /// How long a link let in stays recognised.
 const ADMIT_TTL: Duration = Duration::from_secs(10);
@@ -278,7 +288,7 @@ impl PairingWindow {
     /// once the attempt is on screen (which makes the app close the window) does not turn away a
     /// link that already passed it. See [`PairingWindow::admitted`].
     pub fn admit(&self, at: std::net::SocketAddr) -> bool {
-        let ok = self.allowed();
+        let ok = self.allowed_from(at.ip());
         if ok {
             let now = Instant::now();
             let mut set = self.admitted.relock();
@@ -305,6 +315,17 @@ impl PairingWindow {
         let before = set.len();
         set.retain(|(a, _)| *a != at);
         set.len() < before
+    }
+
+    /// [`PairingWindow::allowed`], and the address `ip` has not used up its dangling exchanges.
+    pub fn allowed_from(&self, ip: std::net::IpAddr) -> bool {
+        let now = Instant::now();
+        let spent = self
+            .dangling
+            .relock()
+            .iter()
+            .any(|(a, n, t)| *a == ip && *n >= FREE_DANGLES && now.duration_since(*t) < DANGLE_MEMORY);
+        !spent && self.allowed()
     }
 
     /// Whether an unknown device dialing in may start pairing right now.
@@ -365,15 +386,30 @@ impl PairingWindow {
         }
     }
 
-    /// Records how an inbound pairing ended: a success clears the backoff, and every failure after
-    /// a code was `prompted` counts past the first five, whether it was declined or
+    /// Records how an inbound pairing from `from` ended: a success clears the backoff, and every
+    /// failure after a code was `prompted` counts past the first five, whether it was declined or
     /// the link was dropped. A failure before any code was shown costs the user nothing and a real
-    /// device can hit it too, so it leaves the backoff alone.
-    pub fn record(&self, result: &Result<Fingerprint, SessionError>, prompted: bool) {
+    /// device can hit it too, so it leaves the backoff alone. A peer that saw the code and never
+    /// revealed it (or revealed a wrong one) is charged to its own address only: a relay could
+    /// otherwise try codes without ever showing one here.
+    pub fn record(&self, from: std::net::IpAddr, result: &Result<Fingerprint, SessionError>, prompted: bool) {
+        let now = Instant::now();
+        if let Err(SessionError::Pairing(PairError::Dangling | PairError::BadReveal)) = result {
+            let mut seen = self.dangling.relock();
+            seen.retain(|(_, _, t)| now.duration_since(*t) < DANGLE_MEMORY);
+            if let Some(e) = seen.iter_mut().find(|e| e.0 == from) {
+                (e.1, e.2) = (e.1.saturating_add(1), now);
+            } else {
+                if seen.len() >= DANGLE_MAX_IPS {
+                    seen.remove(0); // kept in the order first seen: the oldest
+                }
+                seen.push((from, 1, now));
+            }
+        }
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
-            Err(_) if prompted => b.decline(Instant::now()),
+            Err(_) if prompted => b.decline(now),
             Err(_) => {}
         }
     }
@@ -420,7 +456,7 @@ pub async fn pair_with_user(
     on_paired: impl FnOnce(),
 ) -> Result<(), Unpaired> {
     let inbound = direction == Direction::Inbound;
-    if inbound && !window.admitted(link.remote_address()) && !window.allowed() {
+    if inbound && !window.admitted(link.remote_address()) && !window.allowed_from(link.remote_address().ip()) {
         // Deny by default: no prompt, nothing for a stranger to probe.
         link.close(window.refusal());
         return Err(Unpaired::Refused);
@@ -446,7 +482,7 @@ pub async fn pair_with_user(
     };
     let paired = pair(link, confirm).await;
     if inbound {
-        window.record(&paired, prompted.into_inner());
+        window.record(link.remote_address().ip(), &paired, prompted.into_inner());
     }
     log::info(format_args!(
         "pairing {}",
@@ -497,7 +533,8 @@ pub fn forgive_move(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overdesk_net::pairing::PairError;
+    /// A host on the network.
+    const LAN: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
 
     #[test]
     fn backoff_grows_and_caps() {
@@ -588,6 +625,48 @@ mod tests {
     }
 
     #[test]
+    fn dangling_exchanges_are_charged_to_their_own_address() {
+        let (w, other) = (PairingWindow::default(), "10.0.0.9".parse().unwrap());
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        let dangle = Err(SessionError::Pairing(PairError::Dangling));
+        for _ in 0..FREE_DANGLES - 1 {
+            w.record(LAN, &dangle, false);
+        }
+        assert!(w.allowed_from(LAN), "the first few are free");
+        w.record(LAN, &dangle, false);
+        assert!(!w.allowed_from(LAN), "then that address is refused");
+        assert!(!w.admit(std::net::SocketAddr::new(LAN, 5000)));
+        assert!(w.allowed_from(other) && w.allowed(), "nobody else is");
+        w.dangling.relock()[0].2 = Instant::now() - DANGLE_MEMORY - Duration::from_secs(1);
+        assert!(w.allowed_from(LAN), "and only for ten minutes");
+    }
+
+    #[test]
+    fn an_honest_pairing_and_a_decline_never_dangle() {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        for _ in 0..FREE_DANGLES * 2 {
+            w.record(LAN, &Ok([1; 32]), true);
+            w.record(LAN, &Err(SessionError::Declined), true);
+            w.record(LAN, &Err(SessionError::TimedOut), false);
+        }
+        assert!(w.dangling.relock().is_empty());
+    }
+
+    #[test]
+    fn the_dangling_list_stays_small() {
+        let w = PairingWindow::default();
+        for n in 0..=DANGLE_MAX_IPS as u32 + 5 {
+            w.record(
+                std::net::Ipv4Addr::from(n).into(),
+                &Err(SessionError::Pairing(PairError::Dangling)),
+                false,
+            );
+        }
+        assert_eq!(w.dangling.relock().len(), DANGLE_MAX_IPS);
+    }
+
+    #[test]
     fn the_window_is_closed_until_opened_and_backs_off() {
         let w = PairingWindow::default();
         assert!(!w.allowed());
@@ -601,7 +680,7 @@ mod tests {
         w.set(Some(deadline + Duration::from_secs(1)));
         assert!(!w.closes_at(deadline), "re-armed");
         for _ in 0..10 {
-            w.record(&Err(SessionError::Pairing(PairError::BadReveal)), false);
+            w.record(LAN, &Err(SessionError::Pairing(PairError::BadReveal)), false);
         }
         assert!(w.allowed(), "broken exchanges that showed no code never stall it");
         w.set(None);
@@ -670,7 +749,7 @@ mod tests {
             "open and free"
         );
         for _ in 0..=FREE_DECLINES {
-            w.record(&Err(SessionError::Declined), true);
+            w.record(LAN, &Err(SessionError::Declined), true);
         }
         let left = w.delay_left().expect("the sixth decline earns a delay");
         assert!(
@@ -696,7 +775,7 @@ mod tests {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..=FREE_DECLINES {
-            w.record(&Err(SessionError::Declined), true);
+            w.record(LAN, &Err(SessionError::Declined), true);
         }
         assert!(!w.allowed());
         w.set(Some(Instant::now() + Duration::from_secs(60)));
@@ -725,17 +804,18 @@ mod tests {
         let w = PairingWindow::default();
         w.set(Some(Instant::now() + Duration::from_secs(60)));
         for _ in 0..10 {
-            w.record(&Err(SessionError::TimedOut), false);
-            w.record(&Err(SessionError::Net(NetError::Closed("gone".into()))), false);
+            w.record(LAN, &Err(SessionError::TimedOut), false);
+            w.record(LAN, &Err(SessionError::Net(NetError::Closed("gone".into()))), false);
         }
         for _ in 0..FREE_DECLINES {
-            w.record(&Err(SessionError::Declined), true);
+            w.record(LAN, &Err(SessionError::Declined), true);
         }
         assert!(
             w.allowed(),
             "timeouts, dropped links and a few declines never lock the real device out"
         );
         w.record(
+            LAN,
             &Err(SessionError::Net(NetError::Closed("hung up after the code".into()))),
             true,
         );

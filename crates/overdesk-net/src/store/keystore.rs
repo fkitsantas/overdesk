@@ -842,16 +842,11 @@ mod imp {
     /// Stores the key and reads it back; `true` only if it came back identical.
     fn ss_set(dir: &Path, name: Option<&str>, key: &[u8]) -> bool {
         let a = attrs(dir, name);
+        let label = name.map_or_else(|| "Overdesk device key".to_owned(), |n| format!("Overdesk {n}"));
         let stored = with_collection(|c| {
-            c.create_item(
-                "Overdesk device key",
-                borrowed(&a),
-                key,
-                true,
-                "application/octet-stream",
-            )
-            .ok()
-            .map(|_| ())
+            c.create_item(&label, borrowed(&a), key, true, "application/octet-stream")
+                .ok()
+                .map(|_| ())
         });
         stored.is_some() && ss_get(dir, name).is_some_and(|k| k.is_some_and(|k| k.as_slice() == key))
     }
@@ -876,13 +871,18 @@ mod imp {
         name: Option<&str>,
         w: &mut Vec<StoreWarning>,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        let ss = ss_get(dir, name);
         if name.is_some() {
-            return match ss {
-                Some(Some(secret)) => Ok(Some(secret)),
-                _ => file::load(dir, name, w),
-            };
+            // A file means the secret was saved while the keyring was out of reach, so it is newer
+            // than any Secret Service copy: use it, and move it in (then drop it) once that works.
+            if let Some(secret) = file::load(dir, name, w)? {
+                if ss_set(dir, name, &secret) {
+                    let _ = file::delete(dir, name); // a file left behind is retried on the next load
+                }
+                return Ok(Some(secret));
+            }
+            return Ok(ss_get(dir, name).flatten());
         }
+        let ss = ss_get(dir, None);
         let file_key = file::load(dir, None, w)?;
         match plan(ss.as_ref().map(Option::is_some), file_key.is_some()) {
             Plan::UseSecretService => {

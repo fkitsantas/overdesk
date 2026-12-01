@@ -22,6 +22,7 @@ mod view;
 
 use ext::Request;
 use form::{Activation, AddressForm};
+use host::HostMsg;
 use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 
 use std::any::Any;
@@ -347,9 +348,9 @@ struct App {
     epoch: Instant,
     /// Whether the window is on screen. A hidden window animates nothing.
     visible: bool,
-    /// Whether the user has answered the pairing code and is waiting for the peer.
+    /// The pairing code the user has answered, while waiting for the peer; a new code is unanswered.
     /// Reset whenever the phase leaves [`Phase::Pairing`].
-    answered: bool,
+    answered: Option<u32>,
     /// Whether the "Paired devices" section is expanded.
     show_paired: bool,
     /// The controller was started by the permissions poll and failed: macOS often wants a relaunch
@@ -410,33 +411,14 @@ enum Message {
     ConfirmForget,
     /// Re-open the pairing window while it is still wanted (see [`App::pairing_wanted`]).
     KeepPairingOpen,
-    /// Create the tray icon, given whether the desktop has a tray to show it in (see
-    /// [`tray::probe`]). Queued from `boot` so it runs on the main thread inside the event
-    /// loop, which macOS requires.
-    CreateTray(bool),
-    /// The extension asked for something.
-    Host(Request),
+    /// The tray, the login item, closing the window and the extension's requests (host.rs).
+    Host(HostMsg),
     /// A message of the extension's own screens, for [`ProUi::update`].
     Ext(Arc<dyn ExtMsg>),
-    /// The user pressed the button of the extension's status line.
-    ExtensionButton,
     /// The user dismissed the app's own notice.
     DismissNotice,
-    /// The user flipped "Open at login", in the window or the tray menu.
-    ToggleLogin,
-    /// "Open at login" was changed, on the blocking pool: whether it is on now, or why not.
-    LoginDone {
-        /// Whether the tray menu asked, so a failure can bring the window forward.
-        from_tray: bool,
-        /// The login item's state after the change, or why it failed.
-        result: Result<bool, String>,
-    },
     /// The gesture choices were saved on the blocking pool: whether that worked.
     GesturesSaved(bool),
-    /// The user picked an item from the tray menu.
-    Tray(tray::Action),
-    /// The user closed the window: hide it instead of quitting.
-    CloseRequested(iced::window::Id),
     /// The window gained (`true`) or lost (`false`) focus.
     Focus(bool),
     /// Whether the window is minimised, asked when it loses the focus.
@@ -465,8 +447,6 @@ enum Message {
     Retry,
     /// Leave the app (from the failed screen, where there is no tray menu to use).
     Quit,
-    /// A diagnostics file was saved (or could not be) for a bug report or on request.
-    Diagnosed(Result<diag::Saved, String>),
     /// The preview screenshot is ready to save.
     #[cfg(feature = "preview")]
     Shot(iced::window::Screenshot),
@@ -482,7 +462,7 @@ impl App {
             phase: 0.0,
             epoch: Instant::now(),
             visible: !background(),
-            answered: false,
+            answered: None,
             show_paired: false,
             late_start: false,
             confirm_forget: None,
@@ -547,7 +527,10 @@ impl App {
             ..Self::new(screen, ThemeMode::Light)
         };
         let theme = iced::system::theme().map(Message::Theme);
-        let mut theme = Task::batch([theme, Task::perform(tray::probe(), Message::CreateTray)]);
+        let mut theme = Task::batch([
+            theme,
+            Task::perform(tray::probe(), |b| Message::Host(HostMsg::CreateTray(b))),
+        ]);
         if background() && wayland() {
             // `visible: false` is ignored there, so the window is minimised as it opens.
             theme = Task::batch([
@@ -680,7 +663,9 @@ impl App {
                 }
             }
             Message::Send(c) => {
-                self.answered |= matches!(c, Command::AnswerCode(_) | Command::Answer { .. });
+                if let Command::Answer { code, .. } = &c {
+                    self.answered = Some(*code);
+                }
                 self.send(c);
             }
             Message::Activate => {
@@ -705,21 +690,13 @@ impl App {
                         overdesk_proto::log::warn(format_args!("could not start a new copy: {e}"));
                         self.notice = Some("Couldn't restart Overdesk. Quit and open it again.".into());
                         // The notice is in the window, which may be hidden in the tray.
-                        return Task::done(Message::Tray(tray::Action::Show));
+                        return Task::done(host::show());
                     }
                 }
             }
             #[cfg(feature = "preview")]
             Message::Shot(shot) => preview::save(shot),
-            // The tray, the login item, closing and the extension (host.rs).
-            m @ (Message::CreateTray(_)
-            | Message::CloseRequested(_)
-            | Message::Tray(_)
-            | Message::Host(_)
-            | Message::ExtensionButton
-            | Message::Diagnosed(_)
-            | Message::LoginDone { .. }
-            | Message::ToggleLogin) => return self.apply_host(m),
+            Message::Host(m) => return self.apply_host(m),
         }
         Task::none()
     }
@@ -786,7 +763,7 @@ impl App {
     /// Drops what a new `phase` and list of `paired` devices made stale.
     fn drop_stale(&mut self, phase: &Phase, paired: &[PairedDevice]) {
         if !matches!(phase, Phase::Pairing { .. }) {
-            self.answered = false;
+            self.answered = None;
         }
         // A device that is gone (forgotten here or by the other side) has nothing left to confirm.
         if self.confirm_forget.is_some_and(|id| !paired.iter().any(|d| d.id == id)) {
@@ -828,10 +805,10 @@ impl App {
             return Subscription::none();
         }
         let mut subs = vec![
-            iced::window::close_requests().map(Message::CloseRequested),
-            Subscription::run(tray::actions).map(Message::Tray),
+            iced::window::close_requests().map(|id| Message::Host(HostMsg::CloseRequested(id))),
+            Subscription::run(tray::actions).map(|a| Message::Host(HostMsg::Tray(a))),
             // A second launch asks this copy to come forward, as the tray's "Open" does.
-            Subscription::run(sys::second_launches).map(|()| Message::Tray(tray::Action::Show)),
+            Subscription::run(sys::second_launches).map(|()| host::show()),
             iced::system::theme_changes().map(Message::Theme),
             iced::window::events().filter_map(|(_, e)| match e {
                 iced::window::Event::Focused => Some(Message::Focus(true)),
@@ -840,7 +817,7 @@ impl App {
             }),
         ];
         if self.ext.is_some() {
-            subs.push(Subscription::run(host_requests).map(Message::Host));
+            subs.push(Subscription::run(host_requests).map(|r| Message::Host(HostMsg::Request(r))));
         }
         // Granting a permission in System Settings sends no event, so poll while waiting.
         if matches!(self.screen, Screen::Permissions { .. }) {
@@ -873,7 +850,7 @@ impl App {
     }
 }
 
-/// Streams what the extension asks for as [`Message::Host`].
+/// Streams what the extension asks for as [`HostMsg::Request`].
 fn host_requests() -> impl iced::futures::Stream<Item = Request> {
     iced::stream::channel(16, async |mut out: iced::futures::channel::mpsc::Sender<Request>| {
         let taken = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner).take();

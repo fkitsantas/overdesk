@@ -64,6 +64,10 @@ pub enum PairError {
     /// The revealed nonce does not match the commitment.
     #[error("revealed nonce does not match the commitment")]
     BadReveal,
+    /// The dialer committed and was sent our nonce, so it knows the code, but never revealed.
+    /// An honest dialer reveals at once; a relay that only wants to see codes does not.
+    #[error("the peer saw the code and never revealed its nonce")]
+    Dangling,
 }
 
 /// The side that opened the connection, before the listener's nonce has arrived.

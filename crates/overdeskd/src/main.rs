@@ -4,7 +4,8 @@
 //!   overdeskd listen [ADDR] [--pair] [--headless] [--name NAME]
 //!   overdeskd connect ADDR  [--pair] [--headless] [--name NAME] [--left]
 //!
-//! `--pair` accepts an unknown device after both users confirm the 6-digit code.
+//! It drives the app's controller. `--pair` keeps pairing open for a listener; an unknown device is
+//! accepted after both users confirm the 6-digit code (answer `y` on stdin). `connect` offers pairing too.
 //! `--headless` prints what would be injected instead of touching input (for testing).
 //! `--exit-after SECS` quits unconditionally after SECS: a safety net while testing,
 //! since process exit always returns input to this device.
@@ -13,22 +14,13 @@
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
 
 use overdesk_core::engine::{Action, Inject};
-use overdesk_net::pairing::peer_id;
 use overdesk_net::session::Me;
-use overdesk_net::store::Store;
-use overdesk_net::transport::{CloseReason, Link, Node};
 use overdesk_proto::{Os, log};
-use overdeskd::controller::trust::{Direction, PairingWindow, PinBook, Unpaired, pair_with_user};
-use overdeskd::controller::{Phase, session_me};
-use overdeskd::{
-    Clipboard, Platform, Side, escape_chord, establish, load_identity, redact_action, run, this_os, try_store_dir,
-};
+use overdeskd::controller::{Command, Config, PAIRING_WINDOW, Phase, spawn};
+use overdeskd::{Clipboard, Platform, Side, escape_chord, redact_action, this_os, try_store_dir};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::time::Instant;
 
 /// The port `listen` binds to when no address is given.
 const DEFAULT_PORT: u16 = 24801;
@@ -112,175 +104,82 @@ impl Platform for Headless {
     }
 }
 
-/// The prompt waiting for the user's line: the window to answer and the code it shows.
-static PROMPT: Mutex<Option<(Arc<PairingWindow>, u32)>> = Mutex::new(None);
-
-/// Shows who is asking (`peer`) and the pairing code; the user's yes or no is read from stdin by one reader that lives as
-/// long as the process, so an unanswered prompt cannot swallow the answer to the next one.
-fn ask(window: &Arc<PairingWindow>, peer: &str, code: u32) {
-    static READER: Once = Once::new();
-    println!(
-        "Pairing request from {peer}. Code: {:03} {:03}. Does the other screen show the same? [y/N]",
-        code / 1000,
-        code % 1000
-    );
-    *PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((window.clone(), code));
-    READER.call_once(|| {
-        tokio::spawn(async move {
-            let mut stdin = BufReader::new(tokio::io::stdin());
-            loop {
-                let mut line = String::new();
-                // An unreadable or closed stdin is a "no", and the end of the reader.
-                let read = stdin.read_line(&mut line).await.unwrap_or(0);
-                // A line typed with no prompt open is dropped.
-                let prompt = PROMPT.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((window, code)) = prompt {
-                    window.answer(Some(code), line.trim().eq_ignore_ascii_case("y"));
-                }
-                if read == 0 {
-                    break;
-                }
-            }
-        });
-    });
-}
-
-/// What a session needs besides its link.
-struct Setup<'a, P> {
-    /// The command line.
-    args: &'a Args,
-    /// The pinned peers.
-    book: &'a PinBook,
-    /// Whether, and for how long, a stranger may pair.
-    window: &'a Arc<PairingWindow>,
-    /// This device, as announced to peers.
-    me: &'a Me,
-    /// The input adapter.
-    platform: P,
-}
-
-/// Pins or pairs, then runs one session to its end. An error says why it never started.
-async fn session<P: Platform + Sync>(mut link: Link, direction: Direction, setup: Setup<'_, P>) -> Result<(), String> {
-    let Setup {
-        args,
-        book,
-        window,
-        me,
-        platform,
-    } = setup;
-    if !book.load().0.contains(&link.peer_fingerprint()) {
-        if !args.pair {
-            link.close(CloseReason::NotPaired);
-            return Err("Unknown device; re-run with --pair to pair it.".into());
-        }
-        let show = |phase: Phase| {
-            if let Phase::Pairing { peer, code } = phase {
-                ask(window, &peer, code);
-            }
-        };
-        match pair_with_user(&mut link, direction, book, window, show, || ()).await {
-            Ok(()) => {
-                println!("Paired.");
-                // The window was opened for one pairing, not for as long as the process runs.
-                if direction == Direction::Inbound {
-                    window.set(None);
-                }
-            }
-            Err(Unpaired::Refused) => return Err("Pairing is not open right now.".into()),
-            Err(Unpaired::Failed(why)) => return Err(why),
-        }
-    }
-    let pins = book.load().0;
-    // The display may have changed since this process started.
-    let now = session_me(me, platform.display_size(), None);
-    match establish(link, |fp| pins.contains(fp), &now, args.side, None, platform.monitors()).await {
-        Ok(s) => {
-            println!("Connected to {}. Escape hatch: {}.", s.peer_name, escape_chord(me.os));
-            let local = platform.capture();
-            run(s, local, platform, |_| {}).await;
-            println!("Disconnected.");
-            Ok(())
-        }
-        Err(e) => Err(format!("Session failed: {e}")),
-    }
-}
-
-/// Opens the store, binds a node, then dials once or accepts sessions until stopped.
+/// Runs the app's controller on this command line and reports what it does on the terminal: a
+/// pairing code is answered with `y` or anything else on stdin; `connect` ends with its session.
 async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Result<(), String> {
-    let dir = try_store_dir().map_err(|e| e.to_string())?;
-    let store = Store::open(&dir).map_err(|e| e.to_string())?;
-    let id = load_identity(&store).map_err(|e| e.to_string())?;
-    let book = PinBook::new(dir, Arc::new(store));
-    let window = Arc::new(PairingWindow::default());
-    if args.pair {
-        // `--pair` is the user opening pairing for as long as this process runs.
-        window.set(Some(Instant::now() + Duration::from_secs(365 * 24 * 3600)));
+    let config = Config {
+        store_dir: try_store_dir().map_err(|e| e.to_string())?,
+        listen: args
+            .listen
+            .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        me,
+        // A dialer is not announced and finds nobody; a listener shows up under Nearby computers.
+        discovery: args.connect.is_none(),
+        admit: None,
+    };
+    let (commands, mut state) = spawn(config, platform).await.map_err(|e| e.to_string())?;
+    let send = |c| drop(commands.send(c));
+    if let Some(address) = args.connect {
+        send(Command::Connect {
+            address,
+            side: args.side,
+            expect: None,
+        });
     }
-    let bind = args
-        .listen
-        .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-    let node = Node::bind(&id, bind).map_err(|e| e.to_string())?;
-    let fp = overdesk_proto::hex::hex(&id.fingerprint()[..4]);
-    println!(
-        "Overdesk device {fp}… ({}x{}) on {}",
-        me.width,
-        me.height,
-        node.local_addr().map_err(|e| e.to_string())?
-    );
-    if let Some(addr) = args.connect {
-        let link = node.connect(addr).await.map_err(|e| e.to_string())?;
-        let setup = Setup {
-            args: &args,
-            book: &book,
-            window: &window,
-            me: &me,
-            platform,
-        };
-        return session(link, Direction::Outbound, setup).await;
-    }
-    // Announce this listener on the LAN so Overdesk apps list it under Nearby computers.
-    // Discovery is a convenience: if multicast is unavailable, listening still works.
-    let port = node.local_addr().map_err(|e| e.to_string())?.port();
-    let _advertiser = overdesk_net::discovery::Mdns::start()
-        .and_then(|mdns| {
-            overdesk_net::discovery::Advertiser::start(&mdns, peer_id(&id.fingerprint()), &me.name, me.os, port)
-        })
-        .map_err(|e| log::warn(format_args!("LAN discovery unavailable: {e}")))
-        .ok();
-    // One session at a time; other peers wait for the next accept.
-    // Handshakes run in their own tasks, so a host that opens a connection and never finishes
-    // cannot hold up a paired peer; finished links come back here one at a time.
-    let (ready, mut links) = tokio::sync::mpsc::channel(8);
+    // `--pair` is the user opening pairing for as long as this process runs.
+    let mut reopen = tokio::time::interval(PAIRING_WINDOW / 2);
+    let (mut stdin, mut shown, mut code) = (Some(BufReader::new(tokio::io::stdin()).lines()), Phase::Idle, None);
+    let mut started = false;
     loop {
-        let link = tokio::select! {
-            setup = node.accept() => match setup {
-                Some(setup) => {
-                    let ready = ready.clone();
-                    tokio::spawn(async move {
-                        match setup.await {
-                            Ok(link) => drop(ready.send(link).await),
-                            Err(e) => println!("Incoming connection failed: {e}"),
-                        }
-                    });
+        tokio::select! {
+            _ = reopen.tick(), if args.pair => send(Command::AllowPairing(true)),
+            changed = state.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                let (phase, notice) = {
+                    let s = state.borrow_and_update();
+                    (s.phase.clone(), s.notice.clone())
+                };
+                if let Some(text) = notice {
+                    println!("{text}");
+                    send(Command::DismissNotice);
+                }
+                if phase == shown {
                     continue;
                 }
-                None => break,
-            },
-            Some(link) = links.recv() => link,
-        };
-        // A listener keeps serving after one bad session.
-        let setup = Setup {
-            args: &args,
-            book: &book,
-            window: &window,
-            me: &me,
-            platform: platform.clone(),
-        };
-        if let Err(e) = session(link, Direction::Inbound, setup).await {
-            log::warn(&e);
+                match &phase {
+                    Phase::Pairing { peer, code: c } => {
+                        println!(
+                            "Pairing request from {peer}. Code: {:03} {:03}. Does the other screen show the same? [y/N]",
+                            c / 1000,
+                            c % 1000
+                        );
+                        code = Some(*c);
+                    }
+                    Phase::Connected { peer, .. } => println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os())),
+                    Phase::Error(e) => return Err(e.clone()),
+                    Phase::Lost { .. } | Phase::Idle if started && args.connect.is_some() => {
+                        println!("Disconnected.");
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                started |= !matches!(phase, Phase::Idle);
+                shown = phase;
+            }
+            line = async { stdin.as_mut()?.next_line().await.ok().flatten() }, if stdin.is_some() => {
+                // A line typed with no prompt open is dropped; a closed stdin is a "no", and the end of the reader.
+                let yes = line.as_deref().is_some_and(|l| l.trim().eq_ignore_ascii_case("y"));
+                if let Some(code) = code.take() {
+                    send(Command::Answer { code, matches: yes });
+                }
+                if line.is_none() {
+                    stdin = None;
+                }
+            }
         }
     }
-    Ok(())
 }
 
 /// Parses arguments, arms the optional exit timer, and serves on the chosen platform.

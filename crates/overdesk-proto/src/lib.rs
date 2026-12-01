@@ -324,6 +324,18 @@ pub const MAX_CLIP_ITEMS: usize = 1024;
 /// Most screens one [`Desk`] may hold.
 pub const MAX_DESK_SCREENS: usize = 64;
 
+/// Longest [`DeskScreen::name`] in bytes; names are 32-character hex ids in practice.
+pub const MAX_SCREEN_NAME_LEN: usize = 64;
+
+/// Serde hook: reads a screen name and refuses one over [`MAX_SCREEN_NAME_LEN`].
+fn screen_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.len() > MAX_SCREEN_NAME_LEN {
+        return Err(serde::de::Error::custom("screen name too long"));
+    }
+    Ok(s)
+}
+
 /// Serde hook: reads a list, stopping with an error at item `MAX + 1`, so a small frame cannot
 /// expand into a large allocation (the items are never all built before the count is known).
 fn capped<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(d: D) -> Result<Vec<T>, D::Error> {
@@ -473,7 +485,8 @@ pub struct ClipItem {
 pub struct DeskScreen {
     /// Device that owns and displays this screen.
     pub peer: PeerId,
-    /// Screen name, unique within the Desk.
+    /// Screen name, unique within the Desk; at most [`MAX_SCREEN_NAME_LEN`] bytes.
+    #[serde(deserialize_with = "screen_name")]
     pub name: String,
     /// Left edge in global logical coordinates.
     pub x: i32,
@@ -576,8 +589,16 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FrameError> {
     }
 }
 
+/// Decodes one message from a frame's payload (its length prefix already read and checked
+/// against [`MAX_FRAME_LEN`]); trailing bytes are [`FrameError::Malformed`].
+pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    exact(payload)
+}
+
 /// Decode one stream frame from the front of `buf`.
 /// `Ok(None)` means more bytes are needed; `Ok(Some((msg, consumed)))` otherwise.
+/// Production reads the length first and uses [`decode_payload`], so this is for tests.
+#[cfg(test)]
 pub fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, FrameError> {
     let Some(prefix) = buf.first_chunk::<LEN_PREFIX>() else {
         return Ok(None);
@@ -853,6 +874,26 @@ mod tests {
         assert!(matches!(back(&desk(MAX_DESK_SCREENS)), Ok(Some(_))));
         assert!(matches!(
             back(&desk(MAX_DESK_SCREENS + 1)),
+            Err(FrameError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_long_screen_name_is_refused_on_decode() {
+        let mut screen = DeskScreen {
+            peer: PeerId([1; 16]),
+            name: "a".repeat(MAX_SCREEN_NAME_LEN),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        let ok = encode_frame(&screen).unwrap();
+        assert_eq!(decode_payload::<DeskScreen>(&ok[LEN_PREFIX..]), Ok(screen.clone()));
+        screen.name.push('a');
+        let long = encode_frame(&screen).unwrap();
+        assert!(matches!(
+            decode_payload::<DeskScreen>(&long[LEN_PREFIX..]),
             Err(FrameError::Malformed(_))
         ));
     }

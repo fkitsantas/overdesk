@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::display::{cursor_local, virtual_screen};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
-use crate::input::{CTRL_KEY, Pressed, Rect, pinch_wheel, tracked_injector, wheel_units};
+use crate::input::{CTRL_KEY, Pressed, Rect, cap_scroll, pinch_wheel, to_units, tracked_injector};
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -77,7 +77,7 @@ fn wheel_inputs(dx: i32, dy: i32, unit: ScrollUnit) -> ([INPUT; 2], usize) {
     // `mouseData` is a DWORD, but Windows reads the wheel delta as signed.
     for (d, flag) in [(dy, MOUSEEVENTF_WHEEL), (dx, MOUSEEVENTF_HWHEEL)] {
         if d != 0 {
-            out[n] = mouse_input(0, 0, wheel_units(d, unit) as u32, flag);
+            out[n] = mouse_input(0, 0, to_units(d, unit) as u32, flag);
             n += 1;
         }
     }
@@ -182,6 +182,7 @@ impl Injector {
 
     /// Windows has no scroll phases; the Mac's momentum events already carry the inertia.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, _phase: Phase) {
+        let (dx, dy) = cap_scroll(dx, dy, unit);
         let (inputs, n) = wheel_inputs(dx, dy, unit);
         let _ = send_inputs(&inputs[..n]);
     }

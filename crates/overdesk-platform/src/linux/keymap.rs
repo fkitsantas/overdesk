@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use overdesk_proto::PAGE_CONSUMER;
 
+use crate::input::consumer_twin;
+
 /// X11 keycodes are evdev codes shifted up by 8 (the core protocol reserves 0..=7).
 const EVDEV_OFFSET: u32 = 8;
 
@@ -234,14 +236,6 @@ fn code_to_xfree86(code: u32, xfree86: bool) -> Option<u8> {
         .or_else(|| code_to_keycode(code).filter(|&k| u32::from(k) <= XFREE86_SHARED_MAX))
 }
 
-/// One-way, for injection only: keyboard-page media keys a Mac sends that have a
-/// consumer-page twin here (captured as consumer page).
-const INJECT_ALIASES: &[(u32, u16)] = &[
-    (0x7F, 113), // Mute
-    (0x80, 115), // Volume up
-    (0x81, 114), // Volume down
-];
-
 /// Translates an X11 keycode to its Overdesk code, or `None` for keys Overdesk does not map.
 pub(crate) fn keycode_to_code(keycode: u32) -> Option<u32> {
     let evdev = keycode.checked_sub(EVDEV_OFFSET)?;
@@ -249,13 +243,11 @@ pub(crate) fn keycode_to_code(keycode: u32) -> Option<u32> {
 }
 
 /// Translates an Overdesk code to the X11 keycode to inject, or `None` when Linux has no
-/// such key. Falls back to `INJECT_ALIASES` so Mac keyboard-page media keys still work.
+/// such key. Falls back to the consumer-page twin so Mac keyboard-page media keys still work
+/// (see `consumer_twin`).
 pub fn code_to_keycode(code: u32) -> Option<u8> {
-    let evdev = KEYS
-        .iter()
-        .find(|k| k.1 == code)
-        .map(|k| k.0)
-        .or_else(|| INJECT_ALIASES.iter().find(|a| a.0 == code).map(|a| a.1))?;
+    let find = |c| KEYS.iter().find(|k| k.1 == c).map(|k| k.0);
+    let evdev = find(code).or_else(|| find(consumer_twin(code)?))?;
     u8::try_from(u32::from(evdev) + EVDEV_OFFSET).ok()
 }
 

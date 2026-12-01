@@ -36,12 +36,12 @@ use tokio::sync::watch;
 use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
 use super::wayland_core::{
-    HOME, Input, MAX_STEPS, Machine, Out, Pointer, ScrollOut, Zone, desk_bounds, evdev_from_button, home_corner,
-    plan_barriers, portal_unavailable, scroll_out,
+    HOME, Input, Machine, Out, Pointer, ScrollOut, Zone, desk_bounds, evdev_from_button, home_corner, plan_barriers,
+    portal_unavailable, scroll_out,
 };
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, pinch_wheel, tracked_injector,
-    with_ctrl,
+    CTRL_KEY, Captured, Neighbours, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, cap_scroll,
+    pinch_notches, tracked_injector, with_ctrl,
 };
 
 /// The id Overdesk registers with the portal as an unsandboxed app (basename of its
@@ -135,6 +135,9 @@ where
     Err(unavailable("portal thread stopped"))
 }
 
+/// What the engine asks of the capture task: swallowing on or off, and the edges with a neighbour.
+type Cmds = (bool, Neighbours);
+
 /// What a portal task reports through: `Ok` once it is armed, `Err` if it failed before that.
 type Ready = Option<Sender<Result<(), String>>>;
 
@@ -209,14 +212,18 @@ fn save_token(dir: &Path, token: &str) -> std::io::Result<()> {
     // The app and the daemon may save at once: a name of its own each, so neither renames the other's file.
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
+    // No fsync: the token is single use and can be asked for again, so a lost write costs one dialog.
+    let saved = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(token.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(token.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    saved
 }
 
 /// Tells the engine to return to local input when the capture task ends for any reason
@@ -231,9 +238,9 @@ impl Drop for EscapeOnDrop {
 
 /// A running capture. Dropping it ends the portal session, which releases any capture.
 pub struct Capture {
-    /// Whether the engine wants swallowing on (only the latest value matters, so nothing
-    /// queues); dropping it ends the task.
-    cmds: Option<watch::Sender<bool>>,
+    /// Whether the engine wants swallowing on, and which edges have a neighbour (only the latest
+    /// values matter, so nothing queues); dropping it ends the task.
+    cmds: Option<watch::Sender<Cmds>>,
     /// Signalled when the task has closed its session.
     done: Mutex<Receiver<()>>,
 }
@@ -243,7 +250,7 @@ impl Capture {
     /// event to `tx` on the portal thread. Blocks until it is armed (the compositor may ask
     /// for consent first). Errors say the portal is unavailable and why X11 is not used instead.
     pub fn start_with(tx: Sink) -> Result<Self, LinuxError> {
-        let (cmds, cmd_rx) = watch::channel(false);
+        let (cmds, cmd_rx) = watch::channel((false, None));
         let warnings = tx.warnings().clone();
         let done = start_portal_task("capture", warnings, move |ready| {
             Box::pin(async move {
@@ -261,7 +268,16 @@ impl Capture {
     /// releases it. Asynchronous.
     pub fn set_swallow(&self, on: bool) {
         if let Some(c) = &self.cmds {
-            let _ = c.send(on);
+            c.send_modify(|v| v.0 = on);
+        }
+    }
+
+    /// Tells which edges of the desk (left, right, top, bottom) have a neighbouring screen, so
+    /// the others get no pointer barrier and bumping them never freezes the pointer. `None`
+    /// (the start) guards every edge. A change sets the barriers again.
+    pub fn set_neighbours(&self, edges: Neighbours) {
+        if let Some(c) = &self.cmds {
+            c.send_modify(|v| v.1 = edges);
         }
     }
 
@@ -285,7 +301,11 @@ impl Drop for Capture {
 }
 
 /// Reads the portal zones, sets barriers on the union's outer edges and enables capture.
-async fn arm(ic: &InputCapture, session: &ashpd::desktop::Session<InputCapture>) -> Result<Vec<Zone>, String> {
+async fn arm(
+    ic: &InputCapture,
+    session: &ashpd::desktop::Session<InputCapture>,
+    neighbours: Neighbours,
+) -> Result<Vec<Zone>, String> {
     let zones = ic
         .zones(session, Default::default())
         .await
@@ -303,7 +323,7 @@ async fn arm(ic: &InputCapture, session: &ashpd::desktop::Session<InputCapture>)
         })
         .collect();
     let primary = desk_bounds(&list).ok_or("the compositor reported no screens")?;
-    let barriers: Vec<Barrier> = plan_barriers(primary, &list)
+    let barriers: Vec<Barrier> = plan_barriers(primary, &list, neighbours)
         .into_iter()
         .filter_map(|b| {
             let id = std::num::NonZeroU32::new(b.id)?;
@@ -316,7 +336,7 @@ async fn arm(ic: &InputCapture, session: &ashpd::desktop::Session<InputCapture>)
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
-    if done.failed_barriers().len() >= barriers.len() {
+    if !barriers.is_empty() && done.failed_barriers().len() >= barriers.len() {
         return Err("the compositor denied every pointer barrier".into());
     }
     ic.enable(session, Default::default())
@@ -354,7 +374,7 @@ fn convert(event: EiEvent, context: &ei::Context) -> Option<Input> {
 
 /// The capture task: owns the session and the EIS stream and drives the state machine.
 /// Returns when the adapter is dropped, the engine is gone or the session fails.
-async fn capture(tx: &Sink, mut cmds: watch::Receiver<bool>, ready: &mut Ready) -> Result<(), String> {
+async fn capture(tx: &Sink, mut cmds: watch::Receiver<Cmds>, ready: &mut Ready) -> Result<(), String> {
     register().await;
     let ic = InputCapture::new().await.map_err(|e| e.to_string())?;
     let (session, _caps) = ic
@@ -372,7 +392,7 @@ async fn capture(tx: &Sink, mut cmds: watch::Receiver<bool>, ready: &mut Ready) 
 /// The body of [`capture`], split out so the session is always closed afterwards.
 async fn capture_session(
     tx: &Sink,
-    cmds: &mut watch::Receiver<bool>,
+    cmds: &mut watch::Receiver<Cmds>,
     ready: &mut Ready,
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
@@ -397,7 +417,8 @@ async fn capture_session(
     let mut zones_changed = pin!(ic.receive_zones_changed().await.map_err(|e| e.to_string())?);
 
     let mut machine = Machine::default();
-    machine.step_into(0, Input::Armed(arm(ic, session).await?), &mut Vec::new());
+    let mut neighbours = cmds.borrow().1;
+    machine.step_into(0, Input::Armed(arm(ic, session, neighbours).await?), &mut Vec::new());
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
     }
@@ -427,7 +448,18 @@ async fn capture_session(
                 Some(Input::ZonesChanged)
             }
             changed = cmds.changed() => match changed {
-                Ok(()) => Some(Input::Swallow(*cmds.borrow_and_update())),
+                Ok(()) => {
+                    let (on, edges) = *cmds.borrow_and_update();
+                    if edges == neighbours {
+                        Some(Input::Swallow(on))
+                    } else {
+                        // New barriers: set again like a zone change (a swallow asked in the same breath is
+                        // dropped; the engine sets neighbours before any crossing).
+                        neighbours = edges;
+                        let _ = ic.disable(session, Default::default()).await;
+                        Some(Input::ZonesChanged)
+                    }
+                }
                 Err(_) => return Ok(()),
             },
             () = async {
@@ -463,7 +495,7 @@ async fn capture_session(
                 }
                 Out::Rearm => {
                     // Arming again produces no output, only the new zones.
-                    machine.step_into(now, Input::Armed(arm(ic, session).await?), &mut Vec::new());
+                    machine.step_into(now, Input::Armed(arm(ic, session, neighbours).await?), &mut Vec::new());
                 }
             }
         }
@@ -647,6 +679,7 @@ impl Injector {
     /// Scrolls: trackpad pixels smoothly, wheel notches as whole discrete steps. The portal
     /// has no scroll phases, so `_phase` is ignored.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, _phase: Phase) {
+        let (dx, dy) = cap_scroll(dx, dy, unit);
         scroll_out(&mut self.scroll, dx, dy, unit, &mut self.scrolls);
         for out in self.scrolls.drain(..) {
             Self::post(
@@ -662,15 +695,13 @@ impl Injector {
     /// Replays a pinch as Ctrl+wheel steps (the zoom shortcut of browsers and editors);
     /// rotate and smart zoom have no public portal equivalent and are ignored.
     pub fn gesture(&mut self, gesture: Gesture, _phase: Phase) {
-        let Some(wheel) = pinch_wheel(gesture) else { return };
-        let (_, steps) = self.pinch.feed(0, wheel, ScrollUnit::Notch120);
-        if steps == 0 {
+        let Some(steps) = pinch_notches(&mut self.pinch, gesture) else {
             return;
-        }
+        };
         let held = self.keys.contains(&CTRL_KEY);
         // The portal's discrete axis is positive down; pinch-out (positive) is wheel up.
         with_ctrl(self, held, Self::key, |s| {
-            Self::post(&s.tx, Msg::Steps(false, (-steps).clamp(-MAX_STEPS, MAX_STEPS)));
+            Self::post(&s.tx, Msg::Steps(false, -steps));
         });
     }
 }

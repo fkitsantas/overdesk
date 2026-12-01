@@ -16,11 +16,12 @@ use overdesk_proto::log::{self, short_id};
 use tokio::time::Instant;
 
 use super::model::{DeskPair, PeerView, Phase, ScreenView, Side};
-use super::shared::Shared;
+use super::shared::{Shared, backoff};
 use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
 use crate::{DaemonError, Ended, Layout, Platform, Session, establish, run_with};
 
-/// How long to leave a paired device alone after an ordinary failed automatic dial.
+/// How long to leave a paired device alone after a failed automatic dial; each failure in a row
+/// doubles it (see `backoff`) up to [`RETRY_AFTER_UNEXPECTED`].
 pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long after an automatic dial reached the wrong device (stale or spoofed mDNS).
 pub const RETRY_AFTER_UNEXPECTED: Duration = Duration::from_secs(60);
@@ -64,7 +65,7 @@ fn friendly(e: &NetError) -> &'static str {
 /// the peer.
 fn turned_away(why: CloseReason) -> &'static str {
     match why {
-        CloseReason::NeedsPro => "A computer without Overdesk Pro tried to connect to this device.",
+        CloseReason::NeedsPro => "A computer without Overdesk Pro tried to connect to this computer.",
         _ => "A device was turned away.",
     }
 }
@@ -140,7 +141,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     }
 
     /// Reports a failed dial: an error screen, or for an automatic one a quiet retreat that
-    /// leaves the peer alone for `wait`.
+    /// leaves the peer alone for [`backoff`] (at least `wait`).
     fn fail(&self, msg: String, wait: Duration) {
         // An automatic retry every few seconds would fill the log; its raw error is logged once already.
         if self.auto.is_none() {
@@ -151,10 +152,22 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             Some(a) => {
                 // The address that worked last may be gone: fall back to what is announced.
                 self.shared.good.relock().remove(&a.peer);
-                if !a.stale {
-                    self.shared.retry_after.relock().insert(a.peer, Instant::now() + wait);
+                if a.stale {
+                    // The dial's own hold goes: the announced address is tried at once.
+                    self.shared.retry_after.relock().remove(&a.peer);
+                } else {
+                    let strikes = {
+                        let mut all = self.shared.strikes.relock();
+                        let n = all.entry(a.peer).or_insert(0);
+                        *n = n.saturating_add(1);
+                        *n
+                    };
+                    let until = Instant::now() + backoff(strikes, wait);
+                    self.shared.retry_after.relock().insert(a.peer, until);
                 }
                 self.set(a.restore.clone(), None);
+                // The phase may not have changed, so the loop is told to sleep until the backoff ends.
+                self.shared.backoff_set.notify_one();
             }
         }
     }
@@ -219,6 +232,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         };
         // This session starts, so a lost goodbye from before no longer stops reconnecting.
         shared.left.relock().remove(&session.peer);
+        shared.reset_backoff(Some(session.peer));
         if let (Direction::Outbound, SocketAddr::V4(at)) = (direction, from) {
             shared.good.relock().insert(session.peer, at);
         }
@@ -229,6 +243,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
     /// attempt is over (refused, declined or failed), with the screen already set.
     async fn pair(&self, link: &mut Link, direction: Direction) -> bool {
         let shared = &self.shared;
+        shared.declined_here.store(false, Ordering::SeqCst);
         let on_paired = || {
             // Close the window only if this pairing used it, not the user's own dial.
             if direction == Direction::Inbound {
@@ -250,6 +265,11 @@ impl<P: Platform + Clone + Sync> Dial<P> {
                 true
             }
             Err(Unpaired::Refused) => {
+                self.set(Phase::Idle, None);
+                false
+            }
+            // Cancelled here by the user: back to idle, nothing went wrong.
+            Err(Unpaired::Failed(_)) if shared.declined_here.swap(false, Ordering::SeqCst) => {
                 self.set(Phase::Idle, None);
                 false
             }

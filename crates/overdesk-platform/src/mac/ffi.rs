@@ -53,7 +53,7 @@ impl std::fmt::Display for MacError {
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     /// The keyboard type id of the keyboard in use.
-    fn LMGetKbdType() -> u8;
+    pub(crate) fn LMGetKbdType() -> u8;
     /// The layout family of a keyboard type id: `'ANSI'`, `'ISO '`, `'JIS '` or unknown.
     fn KBGetLayoutType(keyboard_type: i16) -> u32;
 }

@@ -142,30 +142,49 @@ pub fn nearby_list(found: &BTreeMap<PeerId, Nearby>, pins: &BTreeSet<Fingerprint
     list
 }
 
-/// The paired computers, sorted by name: each is named from `names`, else by
-/// the start of its id, is online when `nearby` lists it, and has the OS in `oses` (learned from
-/// its authenticated `Hello`), else the one it announced.
-pub fn paired_list(
+/// The paired computers, sorted by name: each is named by `name`, else "A paired computer"
+/// (with its OS when known, so two of them can be told apart), is online when `nearby` lists it, and has
+/// the OS `os` knows (learned from its authenticated `Hello`), else the one it announced.
+pub fn paired_list<'a>(
     pins: &BTreeSet<Fingerprint>,
     nearby: &[NearbyDevice],
-    names: &BTreeMap<PeerId, String>,
-    oses: &BTreeMap<PeerId, Os>,
+    name: impl Fn(&PeerId) -> Option<&'a str>,
+    os: impl Fn(&PeerId) -> Option<Os>,
 ) -> Vec<PairedDevice> {
     let ids: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
     let mut list: Vec<_> = ids
         .into_iter()
-        .map(|id| PairedDevice {
-            id,
-            name: names.get(&id).cloned().unwrap_or_else(|| id.to_hex()[..8].to_owned()),
-            online: nearby.iter().any(|d| d.id == id),
-            os: oses
-                .get(&id)
-                .copied()
-                .or_else(|| nearby.iter().find(|d| d.id == id).map(|d| d.os)),
+        .map(|id| {
+            let os = os(&id).or_else(|| nearby.iter().find(|d| d.id == id).map(|d| d.os));
+            let name = name(&id).map_or_else(
+                || {
+                    os.map_or_else(
+                        || "A paired computer".to_owned(),
+                        |os| format!("A paired {}", os_label(os)),
+                    )
+                },
+                str::to_owned,
+            );
+            PairedDevice {
+                id,
+                name,
+                online: nearby.iter().any(|d| d.id == id),
+                os,
+            }
         })
         .collect();
     list.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     list
+}
+
+/// How a person says `os` in a sentence.
+const fn os_label(os: Os) -> &'static str {
+    match os {
+        Os::MacOs => "Mac",
+        Os::Windows => "Windows computer",
+        Os::Linux => "Linux computer",
+        Os::Android => "Android device",
+    }
 }
 
 #[cfg(test)]
@@ -317,19 +336,21 @@ mod tests {
         let mut fp = [0u8; 32];
         fp[..16].fill(1);
         let pins = BTreeSet::from([fp]);
-        let (id, oses) = (PeerId([1; 16]), BTreeMap::from([(PeerId([1; 16]), Os::Linux)]));
-        let away = paired_list(&pins, &[], &BTreeMap::new(), &oses);
+        let id = PeerId([1; 16]);
+        let (no_name, linux, no_os) = (|_: &PeerId| None, |_: &PeerId| Some(Os::Linux), |_: &PeerId| None);
+        let away = paired_list(&pins, &[], no_name, linux);
         assert_eq!((away[0].online, away[0].os), (false, Some(Os::Linux)));
+        assert_eq!(
+            away[0].name, "A paired Linux computer",
+            "unnamed until heard, but not a hex string"
+        );
         let near = [dev(1, true)]; // announces Windows
-        assert_eq!(
-            paired_list(&pins, &near, &BTreeMap::new(), &oses)[0].os,
-            Some(Os::Linux)
-        );
-        assert_eq!(
-            paired_list(&pins, &near, &BTreeMap::new(), &BTreeMap::new())[0].os,
-            Some(Os::Windows)
-        );
-        assert_eq!(paired_list(&pins, &[], &BTreeMap::new(), &BTreeMap::new())[0].os, None);
+        assert_eq!(paired_list(&pins, &near, no_name, linux)[0].os, Some(Os::Linux));
+        assert_eq!(paired_list(&pins, &near, no_name, no_os)[0].os, Some(Os::Windows));
+        let unknown = paired_list(&pins, &[], no_name, no_os);
+        let named = paired_list(&pins, &[], |_| Some("Desk"), no_os);
+        assert_eq!(named[0].name, "Desk");
+        assert_eq!((unknown[0].os, unknown[0].name.as_str()), (None, "A paired computer"));
         assert_eq!(away[0].id, id);
     }
 

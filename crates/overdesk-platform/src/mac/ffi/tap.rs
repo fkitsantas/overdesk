@@ -23,7 +23,9 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 use super::display::desktop_bounds;
 use super::{Captured, INJECTED_TAG, MacError, permissions};
-use crate::input::{EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, to_local};
+use crate::input::{
+    EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, passes_unforwarded, to_local,
+};
 use crate::mac::events::{
     DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, forget_generic_downs, modifier_change, phase_from_cg,
 };
@@ -85,12 +87,10 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 /// [`Captured::Escape`] so the engine takes input back. Returns whether it did.
 fn end_swallow_if_secure(tx: &Sink, swallow: &AtomicBool, secure: bool) -> bool {
     // Swallowing while Secure Event Input hides the keys from the tap would land them in the local field.
-    if !(secure && swallow.load(Ordering::Relaxed)) {
+    if !(secure && tx.hand_back(swallow)) {
         return false;
     }
-    swallow.store(false, Ordering::Relaxed);
     tx.warnings().raise(Warning::SecureInputActive);
-    let _ = tx.send(Captured::Escape);
     true
 }
 
@@ -266,6 +266,13 @@ impl Capture {
     }
 }
 
+impl Capture {
+    /// Whether the tap thread still runs; a tap that died (its port went invalid) is dead for good.
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -281,11 +288,9 @@ impl Drop for Capture {
     }
 }
 
-/// Body of the tap thread: creates an active `kCGHIDEventTap` tap at the head of the
-/// queue for every mouse, key, modifier and scroll event, attaches it to this thread's
-/// run loop, reports the run loop (or the failure) on `ready`, then runs the loop until `stop`.
-fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<RunLoop, MacError>>) {
-    let mask = [
+/// The events the tap listens to, as a `CGEventMask` (bit n set: events of type n are delivered).
+const TAP_MASK: u64 = {
+    const TYPES: [CGEventType; 20] = [
         CGEventType::LeftMouseDown,
         CGEventType::LeftMouseUp,
         CGEventType::RightMouseDown,
@@ -316,11 +321,19 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         // NSEventTypeSystemDefined (14): media, volume and brightness keys, consumed while
         // swallowing so this Mac does not react to them (not forwarded: no Overdesk code).
         CGEventType(14),
-    ]
-    .iter()
-    // CGEventMask: bit n set means "deliver events of type n" (CGEventMaskBit).
-    .fold(0u64, |m, t| m | (1 << t.0));
+    ];
+    let (mut m, mut i) = (0u64, 0);
+    while i < TYPES.len() {
+        m |= 1 << TYPES[i].0;
+        i += 1;
+    }
+    m
+};
 
+/// Body of the tap thread: creates an active `kCGHIDEventTap` tap at the head of the
+/// queue for every mouse, key, modifier and scroll event, attaches it to this thread's
+/// run loop, reports the run loop (or the failure) on `ready`, then runs the loop until `stop`.
+fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<RunLoop, MacError>>) {
     // Lives until this thread ends; only this thread's run loop touches it.
     let ctx = Box::new(TapCtx {
         tx,
@@ -346,7 +359,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
             CGEventTapLocation::HIDEventTap,
             CGEventTapPlacement::HeadInsertEventTap,
             CGEventTapOptions::Default,
-            mask,
+            TAP_MASK,
             callback,
             ctx_ptr,
         )
@@ -414,7 +427,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         }
     }
     if !stop.load(Ordering::Relaxed) {
-        let _ = ctx.tx.send(Captured::Escape);
+        ctx.tx.hand_back(&ctx.swallow);
     }
 }
 
@@ -439,8 +452,7 @@ unsafe extern "C-unwind" fn tap_callback(
     // A panic must never unwind into WindowServer code. The event then passes locally, so give
     // input back to this Mac and tell the engine, or swallowed keys would also land here.
     catch_unwind(AssertUnwindSafe(|| handle(ctx, ty, raw))).unwrap_or_else(|_| {
-        ctx.swallow.store(false, Ordering::Relaxed);
-        let _ = ctx.tx.send(Captured::Escape);
+        ctx.tx.hand_back(&ctx.swallow);
         overdesk_proto::log::warn("macOS capture: the event tap callback panicked; input handed back");
         raw
     })
@@ -462,9 +474,7 @@ fn recover_after_disable(ctx: &TapCtx) {
     *ctx.chord.borrow_mut() = EscapeChord::default();
     ctx.dock.borrow_mut().reset();
     forget_generic_downs();
-    if ctx.swallow.swap(false, Ordering::Relaxed) {
-        let _ = ctx.tx.send(Captured::Escape);
-    }
+    ctx.tx.hand_back(&ctx.swallow);
     // No event may arrive to do it, and a hidden cursor would stay hidden.
     ctx.cursor.set(false);
 }
@@ -476,13 +486,6 @@ fn is_media_key(ev: &CGEvent) -> bool {
         NSEvent::eventWithCGEvent(ev)
             .is_some_and(|ns| ns.r#type() == NSEventType::SystemDefined && ns.subtype() == NSEventSubtype(8))
     })
-}
-
-/// Whether an event with no Overdesk key or button (an unmapped key, a fifth mouse button)
-/// reaches local apps. Releases always pass: its press may have come before swallowing began,
-/// and eating the release would leave it stuck down.
-fn passes_unmapped(ty: CGEventType, swallowing: bool) -> bool {
-    !swallowing || matches!(ty, CGEventType::KeyUp | CGEventType::OtherMouseUp)
 }
 
 /// Body of [`tap_callback`]: re-enables a disabled tap, skips our own injected
@@ -528,7 +531,10 @@ fn handle(ctx: &TapCtx, ty: CGEventType, raw: *mut CGEvent) -> *mut CGEvent {
     ctx.cursor.set(swallowing);
     let deliver = match edge {
         Some((held, down)) => ctx.local.borrow_mut().deliver_locally(held, down, swallowing),
-        None => passes_unmapped(ty, swallowing) || (ty.0 == 14 && !is_media_key(ev)),
+        None => {
+            passes_unforwarded(matches!(ty, CGEventType::KeyUp | CGEventType::OtherMouseUp), swallowing)
+                || (ty.0 == 14 && !is_media_key(ev))
+        }
     };
     if !deliver && swallowing && is_dock_swipe(ty, ev) && field(ev, DOCK_PHASE) == 4 {
         // shortcut: on macOS 27 the Dock needs a swipe's end to close its gesture state (as the
@@ -610,7 +616,8 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
     let key = |code, pressed| {
         if ctx.chord.borrow_mut().key(code, pressed) {
             // Failsafe: give input back to this Mac before anything else can go wrong. The Esc
-            // that completes the chord is not forwarded: the peer never sees it.
+            // that completes the chord is not forwarded: the peer never sees it. Always sent, even when
+            // not swallowing: on a driven Mac it takes control back, and it clears a lost button release.
             ctx.swallow.store(false, Ordering::Relaxed);
             let _ = ctx.tx.send(Captured::Escape);
         } else {
@@ -823,14 +830,5 @@ mod tests {
         let (ctx, rx) = self::ctx(false);
         recover_after_disable(&ctx);
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn unmapped_releases_always_pass_but_presses_do_not_while_swallowing() {
-        assert!(passes_unmapped(CGEventType::KeyUp, true));
-        assert!(passes_unmapped(CGEventType::OtherMouseUp, true));
-        assert!(!passes_unmapped(CGEventType::KeyDown, true));
-        assert!(!passes_unmapped(CGEventType::MouseMoved, true));
-        assert!(passes_unmapped(CGEventType::KeyDown, false));
     }
 }

@@ -8,7 +8,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use overdesk_proto::{Control, Motion, decode_frame, decode_motion, encode_frame, encode_motion};
+use overdesk_proto::{Control, Motion, decode_motion, decode_payload, encode_frame, encode_motion};
 
 /// Prints the mean time of `op` over `iters` runs, after a warm-up of a tenth as many.
 fn bench<T>(name: &str, iters: u32, mut op: impl FnMut() -> T) {
@@ -44,8 +44,8 @@ fn main() {
     bench("encode_motion", 5_000_000, || encode_motion(black_box(&motion)));
     bench("decode_motion", 5_000_000, || decode_motion(black_box(&datagram)));
     bench("encode_frame(Key)", 5_000_000, || encode_frame(black_box(&key)));
-    bench("decode_frame(Key)", 5_000_000, || {
-        decode_frame::<Control>(black_box(&frame))
+    bench("decode_payload(Key)", 5_000_000, || {
+        decode_payload::<Control>(black_box(&frame[4..]))
     });
     bench("encode_frame(Clipboard 4K)", 200_000, || encode_frame(black_box(&text)));
     bench("encode_frame(Clipboard 1M)", 500, || encode_frame(black_box(&big)));

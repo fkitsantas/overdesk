@@ -109,8 +109,8 @@ async fn pair_connect_and_lose_a_peer() {
     // The dialer remembers where the peer's screen sits, for automatic reconnects.
     // (`store()` would wipe the folder, so rebuild its path by hand.)
     let dir = id_dir("mac");
-    let sides = std::fs::read_to_string(dir.join("sides.txt")).unwrap();
-    assert!(sides.trim_end().ends_with(" right"), "saved side: {sides:?}");
+    let saved = std::fs::read_to_string(dir.join("peers.txt")).unwrap();
+    assert!(saved.trim_end().ends_with("\tright"), "saved side: {saved:?}");
 
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
@@ -157,6 +157,35 @@ async fn declined_pairing_returns_to_idle_with_a_reason() {
     b_cmd.send(Command::AnswerCode(false)).unwrap();
     wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
     wait(&mut b, "B back to idle", |p| matches!(p, Phase::Idle | Phase::Error(_))).await;
+}
+
+#[tokio::test]
+async fn cancelling_a_pairing_here_returns_to_idle_without_an_error() {
+    let (a_cmd, mut a) = spawn(config("cancel-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("cancel-b", Os::Windows, 1920, 1080), Silent)
+        .await
+        .unwrap();
+    let b_addr = b.borrow().address.unwrap();
+    b_cmd.send(Command::AllowPairing(true)).unwrap();
+    a_cmd
+        .send(Command::Connect {
+            address: b_addr,
+            side: Side::Right,
+            expect: None,
+        })
+        .unwrap();
+    let Phase::Pairing { code, .. } = wait(&mut a, "A code", |p| matches!(p, Phase::Pairing { .. }))
+        .await
+        .phase
+    else {
+        unreachable!()
+    };
+    a_cmd.send(Command::Answer { code, matches: false }).unwrap();
+    wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
+    wait(&mut b, "B idle or error", |p| {
+        matches!(p, Phase::Idle | Phase::Error(_))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -327,6 +356,8 @@ async fn forgetting_a_computer_ends_the_session_and_removes_its_pin() {
     assert!(sb.paired.is_empty(), "B no longer lists A as paired");
     let b_dir = id_dir("fg-b");
     assert!(Store::open(&b_dir).unwrap().pins().unwrap().is_empty());
+    // The files follow the command without holding the controller, which lists A as unpaired last.
+    a.wait_for(|s| s.paired.is_empty()).await.unwrap();
     assert!(Store::open(&dir).unwrap().pins().unwrap().is_empty());
     let nearby_paired = a.borrow().nearby.iter().any(|d| d.paired);
     assert!(!nearby_paired);
@@ -357,6 +388,7 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
         Phase::Idle,
         "a forgotten device never connects or errors"
     );
+    a.wait_for(|s| s.paired.is_empty()).await.unwrap();
     assert!(Store::open(id_dir("fd-a")).unwrap().pins().unwrap().is_empty());
 }
 
@@ -612,13 +644,13 @@ async fn a_paired_device_that_is_not_nearby_is_listed_and_can_be_forgotten() {
     let listed = a.borrow().paired.clone();
     assert_eq!(listed.len(), 1);
     assert_eq!((listed[0].id, listed[0].online), (id, false));
-    assert_eq!(listed[0].name.len(), 8, "named by the start of its id until heard");
+    assert_eq!(listed[0].name, "A paired computer", "unnamed until heard");
     drop(cmd);
     // A saved name (control characters stripped on the way in) names it at the next start.
     let dir = id_dir("pl-a");
     std::fs::write(
-        dir.join("names.txt"),
-        format!("{}\tOffice\u{7} PC\nnot a line\n", id.to_hex()),
+        dir.join("peers.txt"),
+        format!("{}\tOffice\u{7} PC\t\t\nnot a line\n", id.to_hex()),
     )
     .unwrap();
     let (cmd, mut a) = spawn(again("pl-a"), Silent).await.unwrap();
@@ -628,7 +660,7 @@ async fn a_paired_device_that_is_not_nearby_is_listed_and_can_be_forgotten() {
         .await
         .expect("forgotten in time")
         .unwrap();
-    let saved = std::fs::read_to_string(dir.join("names.txt")).unwrap();
+    let saved = std::fs::read_to_string(dir.join("peers.txt")).unwrap_or_default();
     assert!(!saved.contains("Office"), "its name is deleted with it: {saved:?}");
 }
 

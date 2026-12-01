@@ -5,6 +5,8 @@
 
 use overdesk_proto::PAGE_CONSUMER;
 
+use crate::input::consumer_twin;
+
 /// `(scan code, overdesk code)`, bijective.
 const KEYS: &[(u16, u32)] = &[
     (0x001E, 0x04), // A
@@ -144,14 +146,6 @@ const KEYS: &[(u16, u32)] = &[
     (0xE02E, PAGE_CONSUMER | 0xEA), // Volume down
 ];
 
-/// One-way, for injection only: keyboard-page media keys a Mac sends that share a
-/// Windows scan code with their consumer-page twin (captured as consumer page).
-const INJECT_ALIASES: &[(u32, u16)] = &[
-    (0x7F, 0xE020), // Mute
-    (0x80, 0xE030), // Volume up
-    (0x81, 0xE02E), // Volume down
-];
-
 /// Translates a Set 1 scan code (with `0xE0` in the high byte for extended keys, as
 /// reported by the `WH_KEYBOARD_LL` hook) to its Overdesk code, or `None` for keys
 /// Overdesk does not map.
@@ -160,13 +154,11 @@ pub fn scan_to_code(scan: u16) -> Option<u32> {
 }
 
 /// Translates an Overdesk code to the Set 1 scan code `SendInput` injects for it, or
-/// `None` when Windows has no such key. Falls back to `INJECT_ALIASES` so Mac
-/// keyboard-page media keys still work.
+/// `None` when Windows has no such key. Falls back to the consumer-page twin so Mac
+/// keyboard-page media keys still work (see `consumer_twin`).
 pub fn code_to_scan(code: u32) -> Option<u16> {
-    KEYS.iter()
-        .find(|k| k.1 == code)
-        .map(|k| k.0)
-        .or_else(|| INJECT_ALIASES.iter().find(|a| a.0 == code).map(|a| a.1))
+    let find = |c| KEYS.iter().find(|k| k.1 == c).map(|k| k.0);
+    find(code).or_else(|| find(consumer_twin(code)?))
 }
 
 #[cfg(test)]

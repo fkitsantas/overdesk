@@ -42,16 +42,6 @@ impl Closer {
     }
 }
 
-/// Sends one motion sample as an unreliable QUIC datagram: lost or late samples are never
-/// retransmitted, because a newer one supersedes them.
-///
-/// # Errors
-///
-/// Returns [`NetError::Closed`] if the datagram cannot be sent.
-fn send_dgram(conn: &Connection, m: &Motion) -> Result<(), NetError> {
-    conn.send_datagram(encode_motion(m).into()).map_err(closed)
-}
-
 /// Waits for the next motion datagram on `conn`.
 ///
 /// # Errors
@@ -94,10 +84,8 @@ impl AsyncWrite for TransferWriter {
         };
         let r = AsyncWrite::poll_shutdown(Pin::new(s), cx);
         if matches!(r, Poll::Ready(Ok(()))) {
-            // Finished: disarm the reset-on-drop.
-            if let Some(mut done) = this.send.take() {
-                let _ = done.finish();
-            }
+            // The shutdown above finished the stream: disarm the reset-on-drop.
+            this.send = None;
         }
         r
     }
@@ -194,15 +182,6 @@ impl LinkTx {
         write_frame_timeout(&mut self.send, &self.conn, msg, limit).await
     }
 
-    /// Sends one motion sample as an unreliable QUIC datagram.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NetError::Closed`] if the datagram cannot be sent.
-    pub fn send_motion(&self, m: &Motion) -> Result<(), NetError> {
-        send_dgram(&self.conn, m)
-    }
-
     /// A handle that can close this link from another task.
     pub fn closer(&self) -> Closer {
         Closer(self.conn.clone())
@@ -227,13 +206,14 @@ impl LinkTx {
 pub struct MotionSender(Connection);
 
 impl MotionSender {
-    /// Like [`LinkTx::send_motion`].
+    /// Sends one motion sample as an unreliable QUIC datagram: lost or late samples are never
+    /// retransmitted, because a newer one supersedes them.
     ///
     /// # Errors
     ///
     /// Returns [`NetError::Closed`] if the datagram cannot be sent.
     pub fn send(&self, m: &Motion) -> Result<(), NetError> {
-        send_dgram(&self.0, m)
+        self.0.send_datagram(encode_motion(m).into()).map_err(closed)
     }
 }
 

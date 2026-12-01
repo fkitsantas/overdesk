@@ -11,13 +11,47 @@ use super::{
     tray, wayland,
 };
 
+/// The messages about the app's place in the system: the tray, the login item, closing the window and
+/// the extension's requests.
+#[derive(Debug, Clone)]
+pub(super) enum HostMsg {
+    /// Create the tray icon, given whether the desktop has a tray to show it in (see
+    /// [`tray::probe`]). Queued from `boot` so it runs on the main thread inside the event
+    /// loop, which macOS requires.
+    CreateTray(bool),
+    /// The extension asked for something.
+    Request(Request),
+    /// The user pressed the button of the extension's status line.
+    ExtensionButton,
+    /// "Open at login" was flipped in the window (the tray's own item is a [`tray::Action`]).
+    ToggleLogin,
+    /// "Open at login" was changed, on the blocking pool: whether it is on now, or why not.
+    LoginDone {
+        /// Whether the tray menu asked, so a failure can bring the window forward.
+        from_tray: bool,
+        /// The login item's state after the change, or why it failed.
+        result: Result<bool, String>,
+    },
+    /// A diagnostics file was saved (or could not be) for a bug report or on request.
+    Diagnosed(Result<diag::Saved, String>),
+    /// The user picked an item from the tray menu.
+    Tray(tray::Action),
+    /// The user closed the window: hide it instead of quitting.
+    CloseRequested(iced::window::Id),
+}
+
+/// The message that brings the window forward.
+pub(super) fn show() -> Message {
+    Message::Host(HostMsg::Tray(tray::Action::Show))
+}
+
 impl App {
     /// Applies the messages about the app's place in the system: the tray, the login item,
     /// closing the window and the extension's requests; any other message does nothing.
-    pub(super) fn apply_host(&mut self, message: Message) -> Task<Message> {
+    pub(super) fn apply_host(&mut self, message: HostMsg) -> Task<Message> {
         match message {
-            Message::CreateTray(host) => self.create_tray(host),
-            Message::CloseRequested(id) => {
+            HostMsg::CreateTray(host) => self.create_tray(host),
+            HostMsg::CloseRequested(id) => {
                 // With no tray there would be no way back, so closing must quit then.
                 if self.tray.is_some() {
                     self.visible = false;
@@ -31,7 +65,7 @@ impl App {
                     iced::exit()
                 }
             }
-            Message::Tray(tray::Action::Show) => {
+            HostMsg::Tray(tray::Action::Show) => {
                 self.visible = true;
                 iced::window::oldest().and_then(|id| {
                     Task::batch([
@@ -41,25 +75,25 @@ impl App {
                     ])
                 })
             }
-            Message::Tray(tray::Action::Menu(id)) => {
+            HostMsg::Tray(tray::Action::Menu(id)) => {
                 if let Some(ext) = &self.ext {
                     ext.on_menu(&id);
                 }
                 Task::none()
             }
-            Message::ExtensionButton => {
+            HostMsg::ExtensionButton => {
                 if let Some(ext) = &self.ext {
                     ext.on_button();
                 }
                 Task::none()
             }
-            Message::Host(request) => self.host_request(request),
-            Message::Tray(tray::Action::Report) => self.diagnose(true),
-            Message::Tray(tray::Action::SaveDiagnostics) => self.diagnose(false),
-            Message::Diagnosed(result) => {
+            HostMsg::Request(request) => self.host_request(request),
+            HostMsg::Tray(tray::Action::Report) => self.diagnose(true),
+            HostMsg::Tray(tray::Action::SaveDiagnostics) => self.diagnose(false),
+            HostMsg::Diagnosed(result) => {
                 // What opened (the browser, the file manager) has the user's eyes; the window
                 // comes forward only when something needs saying that they have not seen.
-                let show = !matches!(&result, Ok(saved) if saved.opened);
+                let forward = !matches!(&result, Ok(saved) if saved.opened);
                 self.notice = Some(match result {
                     Ok(saved) => saved.notice(),
                     Err(e) => {
@@ -68,42 +102,36 @@ impl App {
                     }
                 });
                 // The notice is in the window, which may be hidden in the tray.
-                if show {
-                    Task::done(Message::Tray(tray::Action::Show))
-                } else {
-                    Task::none()
-                }
+                if forward { Task::done(show()) } else { Task::none() }
             }
-            Message::ToggleLogin | Message::Tray(tray::Action::ToggleLogin) => {
-                self.toggle_login(matches!(message, Message::Tray(_)))
+            HostMsg::ToggleLogin | HostMsg::Tray(tray::Action::ToggleLogin) => {
+                self.toggle_login(matches!(message, HostMsg::Tray(_)))
             }
-            Message::LoginDone { from_tray, result } => {
+            HostMsg::LoginDone { from_tray, result } => {
                 self.finish_login(result);
                 // The error is in the window, which may be hidden in the tray.
                 if from_tray && self.login_error.is_some() && !self.visible {
-                    Task::done(Message::Tray(tray::Action::Show))
+                    Task::done(show())
                 } else {
                     Task::none()
                 }
             }
-            Message::Tray(tray::Action::Disconnect) => {
+            HostMsg::Tray(tray::Action::Disconnect) => {
                 self.send(Command::Disconnect);
                 Task::none()
             }
-            Message::Tray(tray::Action::Quit) => {
+            HostMsg::Tray(tray::Action::Quit) => {
                 self.send(Command::Disconnect);
                 // Give the controller a moment to release input before the process ends.
                 Task::perform(tokio::time::sleep(SHUTDOWN_GRACE), |()| ())
                     .discard()
                     .chain(iced::exit())
             }
-            // `App::apply` sends here only what it matches above.
-            _ => Task::none(),
         }
     }
 
     /// Saves the diagnostics file off the UI thread, then opens the support page (`report`) or the
-    /// file manager, and reports back as [`Message::Diagnosed`].
+    /// file manager, and reports back as [`HostMsg::Diagnosed`].
     fn diagnose(&self, report: bool) -> Task<Message> {
         let (state, links) = match &self.screen {
             Screen::Running { state, .. } => (Some(state), usize::from(matches!(state.phase, Phase::Connected { .. }))),
@@ -119,7 +147,7 @@ impl App {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
             },
-            Message::Diagnosed,
+            |r| Message::Host(HostMsg::Diagnosed(r)),
         )
     }
 
@@ -170,7 +198,7 @@ impl App {
                 overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
                 // Started hidden with no tray to bring it back: show it, or the app is invisible.
                 if background() {
-                    return Task::done(Message::Tray(tray::Action::Show));
+                    return Task::done(show());
                 }
             }
         }
@@ -183,7 +211,7 @@ impl App {
             Request::Status(line) => self.status = line,
             Request::Notice(text) => self.notice = Some(text),
             Request::State(Opaque(state)) => self.ext_state = Some(state),
-            Request::ShowWindow => return Task::done(Message::Tray(tray::Action::Show)),
+            Request::ShowWindow => return Task::done(show()),
             Request::Restart => {
                 self.send(Command::Disconnect);
                 // Let the controller send its goodbye before the process is replaced.
@@ -194,7 +222,7 @@ impl App {
     }
 
     /// Starts flipping "Open at login" on the blocking pool (it reads and writes the OS's login
-    /// items); [`Message::LoginDone`] says what really happened.
+    /// items); [`HostMsg::LoginDone`] says what really happened.
     fn toggle_login(&self, from_tray: bool) -> Task<Message> {
         let on = !self.login;
         Task::perform(
@@ -203,7 +231,7 @@ impl App {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
             },
-            move |result| Message::LoginDone { from_tray, result },
+            move |result| Message::Host(HostMsg::LoginDone { from_tray, result }),
         )
     }
 
@@ -262,7 +290,7 @@ mod tests {
     #[test]
     fn a_menu_click_reaches_the_extension() {
         let (mut app, fake) = app();
-        let _ = app.apply(Message::Tray(tray::Action::Menu("x".into())));
+        let _ = app.apply(Message::Host(HostMsg::Tray(tray::Action::Menu("x".into()))));
         assert_eq!(*fake.0.lock().unwrap(), ["menu:x"]);
     }
 
@@ -273,18 +301,18 @@ mod tests {
             text: "Ready".into(),
             button: Some(("Go".into(), true)),
         };
-        let _ = app.apply(Message::Host(Request::Status(Some(line.clone()))));
+        let _ = app.apply(Message::Host(HostMsg::Request(Request::Status(Some(line.clone())))));
         assert_eq!(app.status, Some(line));
-        let _ = app.apply(Message::ExtensionButton);
+        let _ = app.apply(Message::Host(HostMsg::ExtensionButton));
         assert_eq!(*fake.0.lock().unwrap(), ["button"]);
-        let _ = app.apply(Message::Host(Request::Status(None)));
+        let _ = app.apply(Message::Host(HostMsg::Request(Request::Status(None))));
         assert_eq!(app.status, None);
     }
 
     #[test]
     fn a_notice_from_the_extension_is_shown() {
         let (mut app, _) = app();
-        let _ = app.apply(Message::Host(Request::Notice("Hello".into())));
+        let _ = app.apply(Message::Host(HostMsg::Request(Request::Notice("Hello".into()))));
         assert_eq!(app.notice.as_deref(), Some("Hello"));
     }
 
@@ -298,9 +326,11 @@ mod tests {
             opened: true,
             url: None,
         };
-        let _ = app.apply(Message::Diagnosed(Ok(saved)));
+        let _ = app.apply(Message::Host(HostMsg::Diagnosed(Ok(saved))));
         assert_eq!(app.notice.as_deref(), Some("Saved d.txt to Downloads."));
-        let _ = app.apply(Message::Diagnosed(Err("os error 13 at /secret/path".into())));
+        let _ = app.apply(Message::Host(HostMsg::Diagnosed(Err(
+            "os error 13 at /secret/path".into()
+        ))));
         assert!(
             app.notice
                 .as_deref()
@@ -318,7 +348,7 @@ mod tests {
             url: None,
         };
         let (mut app, _) = app();
-        let units = |app: &mut App, r| app.apply(Message::Diagnosed(r)).units();
+        let units = |app: &mut App, r| app.apply(Message::Host(HostMsg::Diagnosed(r))).units();
         assert_eq!(
             units(&mut app, Ok(saved(true))),
             0,
@@ -412,7 +442,7 @@ mod tests {
     fn the_extension_state_is_kept_for_its_views() {
         let (mut app, _) = app();
         assert!(app.ext_state.is_none());
-        let _ = app.apply(Message::Host(Request::State(Opaque(Arc::new(5_u8)))));
+        let _ = app.apply(Message::Host(HostMsg::Request(Request::State(Opaque(Arc::new(5_u8))))));
         let kept = app.ext_state.as_deref().and_then(|s| s.downcast_ref::<u8>());
         assert_eq!(kept, Some(&5));
     }

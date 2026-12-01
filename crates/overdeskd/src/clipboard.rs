@@ -33,6 +33,11 @@ pub fn poll_interval<P: Clipboard + ?Sized>(p: &P) -> Duration {
 /// through the portal or data-control, so it is slower.
 pub const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
 
+/// How often a blind poll (no change counter, no notifications) reads once a read found the
+/// clipboard unchanged: reading and hashing the whole text every second for nothing is wasteful. The
+/// next read that differs brings the faster poll back.
+const CLIPBOARD_POLL_IDLE: Duration = Duration::from_secs(5);
+
 /// Longest the session start waits for the baseline clipboard read; a clipboard owner that
 /// never answers then counts as an unknown clipboard instead of hanging the session.
 const BASELINE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -324,6 +329,8 @@ async fn watch_clipboard<P: Clipboard + Sync>(
     readings.put(baseline);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let blind = watch.is_none() && last.is_none();
+    let mut period = every;
     loop {
         if watch.is_some() {
             wake.notified().await; // one read covers a burst of notifications
@@ -337,9 +344,16 @@ async fn watch_clipboard<P: Clipboard + Sync>(
             .await
             .unwrap_or(Reading::Text(None));
         // Where nothing moves the session is not woken for an unchanged clipboard.
-        if published != Some(key(&reading)) {
+        let changed = published != Some(key(&reading));
+        if changed {
             published = Some(key(&reading));
             readings.put(reading);
+        }
+        let want = if changed { every } else { CLIPBOARD_POLL_IDLE };
+        if blind && want != period {
+            period = want;
+            tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         }
     }
 }
@@ -384,7 +398,9 @@ impl<W: Send + 'static> ClipboardWriter<W> {
             Condvar::new(),
         ));
         let slot = shared.clone();
-        // Its own thread: a write blocked by another app must not pin one of the blocking pool's.
+        // Its own thread: a write blocked by another app must not pin one of the blocking pool's. A
+        // write that never returns keeps this thread (and its payload) past the session; the OS call
+        // is the only thing that can end it, and it holds nothing else, so it is left to finish.
         drop(std::thread::spawn(move || {
             let (lock, wake) = &*slot;
             loop {

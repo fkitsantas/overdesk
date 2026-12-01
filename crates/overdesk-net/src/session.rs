@@ -3,6 +3,8 @@
 //! An untrusted link only ever decodes `Pairing`, never `Control`.
 
 use overdesk_proto::{Control, MAX_SCREEN_SIDE, Os, PROTOCOL_VERSION, Pairing, PeerId};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, peer_id};
@@ -69,6 +71,13 @@ pub(crate) const PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// Only the user's confirmation after it gets the long limit.
 pub(crate) const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a user who declined waits for the peer's answer, so the pairing slot frees quickly.
+const DECLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Pause before a listener answers a stranger's commitment with its nonce, so a relay that only
+/// wants to see codes cannot try many in a second.
+const NONCE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// 32 bytes from the operating system's CSPRNG, for one pairing attempt.
 ///
 /// # Errors
@@ -94,7 +103,8 @@ fn fresh_nonce() -> Result<Nonce, SessionError> {
 /// # Errors
 ///
 /// Returns [`SessionError::Declined`] if either user rejects the code,
-/// [`SessionError::Pairing`] if the peer breaks the protocol,
+/// [`SessionError::Pairing`] if the peer breaks the protocol (`Dangling` when a dialer saw the
+/// code and never revealed),
 /// `SessionError::TimedOut` after `PAIRING_TIMEOUT` overall or `EXCHANGE_TIMEOUT` for the
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
@@ -139,14 +149,31 @@ async fn pair_inner(
 ) -> Result<Fingerprint, SessionError> {
     let peer_fp = link.peer_fingerprint();
     let nonce = fresh_nonce()?;
-    let code = tokio::time::timeout(exchange, exchange_code(link, nonce))
+    let sent_nonce = AtomicBool::new(false);
+    let code = match tokio::time::timeout(exchange, exchange_code(link, nonce, &sent_nonce))
         .await
-        .unwrap_or(Err(SessionError::TimedOut))?;
-    let ok = confirm(code).await;
+        .unwrap_or(Err(SessionError::TimedOut))
+    {
+        // The dialer has seen the code: ending here without a valid reveal is a probe, not a fault.
+        Err(e) if sent_nonce.load(Relaxed) && !matches!(e, SessionError::Pairing(_)) => {
+            return Err(PairError::Dangling.into());
+        }
+        r => r?,
+    };
+    // A peer that declines hangs up soon after: the prompt here ends then instead of waiting for this user.
+    let ok = tokio::select! {
+        ok = confirm(code) => ok,
+        () = link.gone() => return Err(SessionError::Declined),
+    };
     link.send_pairing(&if ok { Pairing::Confirm } else { Pairing::Reject })
         .await?;
+    if !ok {
+        // Only long enough for our `Reject` to be sent; the peer's user may take their time.
+        let _ = tokio::time::timeout(DECLINE_WAIT, link.recv_pairing()).await;
+        return Err(SessionError::Declined);
+    }
     let theirs = link.recv_pairing().await?;
-    if ok && theirs == Pairing::Confirm {
+    if theirs == Pairing::Confirm {
         Ok(peer_fp)
     } else {
         Err(SessionError::Declined)
@@ -158,7 +185,8 @@ async fn pair_inner(
 /// # Errors
 ///
 /// [`SessionError::Pairing`] for a broken protocol, [`SessionError::Net`] if the link fails.
-async fn exchange_code(link: &mut Link, nonce: Nonce) -> Result<u32, SessionError> {
+/// `sent_nonce` is set once a listener's nonce (and so the code) has gone out.
+async fn exchange_code(link: &mut Link, nonce: Nonce, sent_nonce: &AtomicBool) -> Result<u32, SessionError> {
     let (my_fp, peer_fp) = (link.local_fingerprint(), link.peer_fingerprint());
     Ok(match link.role() {
         Role::Dialer => {
@@ -171,7 +199,9 @@ async fn exchange_code(link: &mut Link, nonce: Nonce) -> Result<u32, SessionErro
         Role::Listener => {
             // The fingerprints are passed in role order, so both sides hash the same input.
             let (l, reply) = Listener::new(nonce, peer_fp, my_fp).on_commit(&link.recv_pairing().await?)?;
+            tokio::time::sleep(NONCE_DELAY).await;
             link.send_pairing(&reply).await?;
+            sent_nonce.store(true, Relaxed);
             l.on_reveal(&link.recv_pairing().await?)?
         }
     })
@@ -309,4 +339,45 @@ async fn hello_inner(link: &mut Link, me: &Me) -> Result<PeerHello, SessionError
         height,
         features,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{Identity, Node};
+
+    /// A bound loopback node with a fresh identity.
+    fn node() -> (Identity, Node) {
+        let id = Identity::generate().unwrap();
+        let node = Node::bind(&id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        (id, node)
+    }
+
+    #[tokio::test]
+    async fn a_dialer_that_sees_the_nonce_and_never_reveals_is_dangling() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (_, client) = node();
+        let (d, l) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+        let (mut d, mut l) = (d.unwrap(), l.unwrap());
+        let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
+            d.send_pairing(&Pairing::Commit { digest: [7; 32] }).await.unwrap();
+            assert!(matches!(d.recv_pairing().await, Ok(Pairing::Nonce { .. })));
+            d.close(CloseReason::PairingFailed);
+        });
+        assert!(matches!(r, Err(SessionError::Pairing(PairError::Dangling))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dialer_that_drops_before_the_nonce_is_not_dangling() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (_, client) = node();
+        let (d, l) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+        let (d, mut l) = (d.unwrap(), l.unwrap());
+        let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
+            d.close(CloseReason::PairingFailed);
+        });
+        assert!(!matches!(r, Err(SessionError::Pairing(PairError::Dangling))), "{r:?}");
+    }
 }

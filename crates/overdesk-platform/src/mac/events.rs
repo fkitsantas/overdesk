@@ -8,14 +8,17 @@ use super::keymap::vk_to_code;
 use crate::input::CAPS_CODE;
 
 // Generic CGEventFlags.
+/// `kCGEventFlagMaskAlphaShift`: Caps Lock state, owned by the system, never by us.
+#[cfg(target_os = "macos")]
+pub(crate) const FLAG_CAPS: u64 = 0x0001_0000;
 /// `kCGEventFlagMaskShift`: set while either Shift key is down.
-const FLAG_SHIFT: u64 = 0x0002_0000;
+pub(crate) const FLAG_SHIFT: u64 = 0x0002_0000;
 /// `kCGEventFlagMaskControl`: set while either Control key is down.
-const FLAG_CONTROL: u64 = 0x0004_0000;
+pub(crate) const FLAG_CONTROL: u64 = 0x0004_0000;
 /// `kCGEventFlagMaskAlternate`: set while either Option key is down.
-const FLAG_OPTION: u64 = 0x0008_0000;
+pub(crate) const FLAG_OPTION: u64 = 0x0008_0000;
 /// `kCGEventFlagMaskCommand`: set while either Command key is down.
-const FLAG_COMMAND: u64 = 0x0010_0000;
+pub(crate) const FLAG_COMMAND: u64 = 0x0010_0000;
 /// `kCGEventFlagMaskSecondaryFn`: set while the Fn/Globe key is down.
 const FLAG_FN: u64 = 0x0080_0000;
 // Device-dependent bits (NX_DEVICE*KEYMASK): tell left from right.
@@ -32,7 +35,7 @@ const DEV_RCMD: u64 = 0x0010;
 /// `NX_DEVICELALTKEYMASK`: the left Option key is down.
 const DEV_LALT: u64 = 0x0020;
 /// `NX_DEVICERALTKEYMASK`: the right Option key is down.
-const DEV_RALT: u64 = 0x0040;
+pub(crate) const DEV_RALT: u64 = 0x0040;
 /// `NX_DEVICERCTLKEYMASK`: the right Control key is down.
 const DEV_RCTL: u64 = 0x2000;
 

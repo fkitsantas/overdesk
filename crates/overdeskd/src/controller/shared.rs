@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::Me;
 use overdesk_net::sync::Relock;
+use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::{Closer, NetError};
 use overdesk_proto::log;
 use overdesk_proto::{Os, PeerId};
@@ -19,7 +21,7 @@ use tokio::time::Instant;
 use super::Side;
 use super::model::{AppState, DeskPair, Phase};
 use super::nearby::{apply_capped, drop_at, nearby_list, paired_list};
-use super::persist::{forget_name, forget_os, forget_side, learn_name, learn_os, save_side};
+use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
 
@@ -38,26 +40,29 @@ fn add_notice(slot: &mut Option<String>, text: String) -> bool {
     true
 }
 
-/// Runs `learn` (which saves a file, syncing it) on a copy of `map`, so the lock that async paths
-/// take is never held across the disk, then puts `id`'s entry back if `learn` changed anything.
-fn learn_outside_lock<V: Clone>(
-    map: &Mutex<BTreeMap<PeerId, V>>,
-    id: PeerId,
-    learn: impl FnOnce(&mut BTreeMap<PeerId, V>) -> Result<bool, NetError>,
-) -> Result<bool, NetError> {
-    let mut copy = map.relock().clone();
-    let learned = learn(&mut copy);
-    if !matches!(learned, Ok(false))
-        && let Some(v) = copy.remove(&id)
-    {
-        map.relock().insert(id, v);
+/// The wait after the `strikes`-th failed automatic dial in a row to one peer: 5, 10, 20, 40, then
+/// 60 s, and never less than `floor`.
+pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
+    (super::RETRY_AFTER * 2u32.saturating_pow(strikes.saturating_sub(1)))
+        .min(super::RETRY_AFTER_UNEXPECTED)
+        .max(floor)
+}
+
+/// The pinned peers of `book`, re-read only when `pins.txt` changed. An unreadable file counts as
+/// no pins (nobody is trusted) and `tell` is handed what to tell the user, once, rather than failing silently.
+#[doc(hidden)]
+pub fn pins_or_warn(book: &PinBook, tell: impl FnOnce(String)) -> BTreeSet<Fingerprint> {
+    let (pins, unreadable) = book.load();
+    if let Some(e) = unreadable {
+        log::warn(format_args!("pinned devices unreadable: {e}"));
+        tell("Couldn't read the list of paired computers, so none can connect.".into());
     }
-    learned
+    pins
 }
 
 /// Everything a session task needs from the controller.
 pub(super) struct Shared<P> {
-    /// The store folder, which also holds [`SIDES_FILE`](super::persist::SIDES_FILE).
+    /// The store folder, which also holds [`PEERS_FILE`](super::persist::PEERS_FILE).
     pub(super) dir: PathBuf,
     /// Closes the running session's connection with a deliberate "bye".
     pub(super) closer: Mutex<Option<Closer>>,
@@ -69,6 +74,10 @@ pub(super) struct Shared<P> {
     pub(super) good: Mutex<BTreeMap<PeerId, std::net::SocketAddrV4>>,
     /// Earliest time an automatic dial to a peer may be retried after a failure.
     pub(super) retry_after: Mutex<BTreeMap<PeerId, Instant>>,
+    /// How many automatic dials to a peer failed in a row, which sets how long [`backoff`] waits.
+    pub(super) strikes: Mutex<BTreeMap<PeerId, u32>>,
+    /// Woken when a backoff was set without the phase changing, so the loop sleeps until it ends.
+    pub(super) backoff_set: Notify,
     /// When a peer last skipped its backoff by moving (see [`super::trust::forgive_move`]).
     pub(super) forgiven: Mutex<BTreeMap<PeerId, Instant>>,
     /// Woken when this computer's network addresses changed, to redial at once.
@@ -77,14 +86,14 @@ pub(super) struct Shared<P> {
     pub(super) state: watch::Sender<AppState>,
     /// The pinned peers, and the trust generation.
     pub(super) book: PinBook,
-    /// The name of each paired device, kept in [`NAMES_FILE`](super::persist::NAMES_FILE) so it survives a restart. Only
-    /// the name from an authenticated `Hello` is kept: a name heard on the network is never trusted.
-    pub(super) names: Mutex<BTreeMap<PeerId, String>>,
-    /// The OS of each paired device as it said over an authenticated `Hello`, kept in
-    /// [`OSES_FILE`](super::persist::OSES_FILE), so a device that is away still has one.
-    pub(super) oses: Mutex<BTreeMap<PeerId, Os>>,
-    /// Held while a peer's name, OS and side are written or forgotten, so a Forget cannot slip
-    /// between a learner's trust check and its writes.
+    /// What is known of each paired device, kept in [`PEERS_FILE`](super::persist::PEERS_FILE) so it
+    /// survives a restart. Only a name and OS from an authenticated `Hello` are kept: what is heard on
+    /// the network is never trusted.
+    pub(super) peers: Mutex<BTreeMap<PeerId, Known>>,
+    /// Peers whose Forget is still writing files: untrusted from the moment the command is read.
+    forgetting: Mutex<BTreeSet<PeerId>>,
+    /// Held while the peers file is written, so a Forget cannot slip between a learner's trust
+    /// check and its write. The only writers of `peers`.
     files: Mutex<()>,
     /// When unknown devices may pair, and the answer to the code on screen.
     pub(super) window: PairingWindow,
@@ -97,6 +106,9 @@ pub(super) struct Shared<P> {
     pub(super) me: Me,
     /// The embedder's hook that vets each peer, if any.
     pub(super) admit: Option<Arc<dyn Admit>>,
+    /// Set when the user answered "no" to a pairing code, so the pairing that ends because of it
+    /// returns to idle instead of showing an error for something the user chose.
+    pub(super) declined_here: AtomicBool,
     /// Whether the user was already told that a small file could not be saved.
     pub(super) save_warned: AtomicBool,
     /// Whether the user was already told about a VPN since a session last connected.
@@ -114,7 +126,7 @@ impl<P> Shared<P> {
         dir: PathBuf,
         state: watch::Sender<AppState>,
         book: PinBook,
-        (names, oses): (BTreeMap<PeerId, String>, BTreeMap<PeerId, Os>),
+        peers: BTreeMap<PeerId, Known>,
         me: Me,
         admit: Option<Arc<dyn Admit>>,
         platform: P,
@@ -125,18 +137,21 @@ impl<P> Shared<P> {
             left: Mutex::default(),
             good: Mutex::default(),
             retry_after: Mutex::default(),
+            strikes: Mutex::default(),
+            backoff_set: Notify::new(),
             forgiven: Mutex::default(),
             network: Notify::new(),
             state,
             book,
-            names: Mutex::new(names),
-            oses: Mutex::new(oses),
+            peers: Mutex::new(peers),
+            forgetting: Mutex::default(),
             files: Mutex::new(()),
             window: PairingWindow::default(),
             generation: AtomicU64::new(0),
             found: Mutex::default(),
             me,
             admit,
+            declined_here: AtomicBool::new(false),
             save_warned: AtomicBool::new(false),
             vpn_warned: AtomicBool::new(false),
             vpn: overdesk_net::discovery::vpn_active,
@@ -154,54 +169,59 @@ impl<P> Shared<P> {
         });
     }
 
-    /// The pinned peers, re-read only when `pins.txt` changed. An unreadable file counts as
-    /// no pins (nobody is trusted) and tells the user once, rather than failing silently.
+    /// The pinned peers (see [`pins_or_warn`]), except those being forgotten, whose pin may still be
+    /// on its way out of the file.
     pub(super) fn pins(&self) -> BTreeSet<Fingerprint> {
-        let (pins, unreadable) = self.book.load();
-        if let Some(e) = unreadable {
-            log::warn(format_args!("pinned devices unreadable: {e}"));
-            self.notify("Couldn't read the list of paired computers, so none can connect.".into());
+        let mut pins = pins_or_warn(&self.book, |text| self.notify(text));
+        let forgetting = self.forgetting.relock();
+        if !forgetting.is_empty() {
+            pins.retain(|fp| !forgetting.contains(&peer_id(fp)));
         }
         pins
     }
 
-    /// Remembers `name` for `id` as heard from the peer itself over its authenticated link,
-    /// replacing whatever was known, and keeps it across restarts.
-    pub(super) fn learn_name(&self, id: PeerId, name: &str) {
-        let learned = learn_outside_lock(&self.names, id, |names| learn_name(&self.dir, names, id, name));
-        self.learned(learned);
-    }
-
-    /// Remembers `os` for `id` as heard from the peer itself over its authenticated link, and
-    /// keeps it across restarts.
-    pub(super) fn learn_os(&self, id: PeerId, os: Os) {
-        let learned = learn_outside_lock(&self.oses, id, |oses| learn_os(&self.dir, oses, id, os));
-        self.learned(learned);
+    /// Drops the dial backoff of `id`, or of every peer with `None`: what failed before says
+    /// nothing about now.
+    pub(super) fn reset_backoff(&self, id: Option<PeerId>) {
+        let (mut retry, mut strikes) = (self.retry_after.relock(), self.strikes.relock());
+        match id {
+            Some(id) => {
+                retry.remove(&id);
+                strikes.remove(&id);
+            }
+            None => {
+                retry.clear();
+                strikes.clear();
+            }
+        }
     }
 
     /// Keeps what an authenticated peer said of itself (and the side its screen is on), unless it
-    /// was forgotten meanwhile (its pin is gone): the check and the writes share a lock
-    /// with [`forget_files`](Self::forget_files). Blocks on the files.
+    /// was forgotten meanwhile (its pin is gone): the check and the write share a lock
+    /// with [`forget_files`](Self::forget_files). Blocks on the file.
     pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), side: Option<Side>) {
         let _files = self.files.relock();
         if !self.book.load().0.contains(fp) {
             return;
         }
-        self.learn_name(id, name);
-        self.learn_os(id, os);
-        if let Some(side) = side {
-            self.saved(save_side(&self.dir, &id, side));
+        // The lock is only held to copy and to swap, never across the disk.
+        let mut peers = self.peers.relock().clone();
+        let old = peers.entry(id).or_default().clone();
+        let name = sanitize_name(name);
+        let known = Known {
+            name: if name.is_empty() { old.name.clone() } else { name },
+            os: Some(os),
+            side: side.or(old.side),
+        };
+        if known == old {
+            return;
         }
-    }
-
-    /// Reports the result of learning a name or OS and republishes the lists if it changed
-    /// anything. A value that could not be saved is still known for this run.
-    fn learned(&self, learned: Result<bool, NetError>) {
-        let changed = learned.as_ref().map_or(true, |changed| *changed);
-        self.saved(learned.map(drop));
-        if changed {
-            self.refresh_nearby();
-        }
+        peers.insert(id, known);
+        // A value that could not be saved is still known for this run.
+        let saved = write_peers(&self.dir, &peers);
+        *self.peers.relock() = peers;
+        self.saved(saved);
+        self.refresh_nearby();
     }
 
     /// Folds in one change heard on the network and republishes the lists. A paired device that
@@ -220,21 +240,25 @@ impl<P> Shared<P> {
                 Phase::Connected { peer, .. } => Some(peer.id),
                 _ => None,
             };
+            // Back after being gone (or never seen) counts as a move: whatever failed before is old news.
+            let back = before.is_none() && matches!(change, Change::Found(_));
             let moved = apply_capped(&mut found, change, &pins, connected);
-            (moved, found.get(&id) != before.as_ref())
+            (moved.or(back.then_some(id)), found.get(&id) != before.as_ref())
         };
         // Only a paired device earns a forgiven entry; a stranger's changing address must not.
-        if let Some(id) = moved.filter(|id| pins.iter().any(|fp| peer_id(fp) == *id)) {
-            super::trust::forgive_move(
+        if let Some(id) = moved.filter(|id| pins.iter().any(|fp| peer_id(fp) == *id))
+            && super::trust::forgive_move(
                 &mut self.retry_after.relock(),
                 &mut self.forgiven.relock(),
                 id,
                 Instant::now(),
-            );
+            )
+        {
+            self.strikes.relock().remove(&id);
         }
         // A re-announcement of what is already known changes nothing, so the lists are not rebuilt.
         if changed {
-            self.refresh_nearby();
+            self.refresh_with(&pins);
         }
     }
 
@@ -267,9 +291,15 @@ impl<P> Shared<P> {
 
     /// Recomputes the published `nearby` list from what was heard and what is pinned.
     pub(super) fn refresh_nearby(&self) {
-        let pins = self.pins();
-        let list = nearby_list(&self.found.relock(), &pins);
-        let paired = { paired_list(&pins, &list, &self.names.relock(), &self.oses.relock()) };
+        self.refresh_with(&self.pins());
+    }
+
+    /// [`refresh_nearby`](Self::refresh_nearby) for `pins` already read.
+    fn refresh_with(&self, pins: &BTreeSet<Fingerprint>) {
+        let list = nearby_list(&self.found.relock(), pins);
+        let peers = self.peers.relock();
+        let name = |id: &PeerId| peers.get(id).map(|k| k.name.as_str()).filter(|n| !n.is_empty());
+        let paired = paired_list(pins, &list, name, |id| peers.get(id).and_then(|k| k.os));
         self.state.send_if_modified(|s| {
             let changed = s.nearby != list || s.paired != paired;
             (s.nearby, s.paired) = (list, paired);
@@ -315,46 +345,54 @@ impl<P: Send + Sync + 'static> Shared<P> {
     /// up with it stale, so it cannot finish connecting with the old trust.
     pub(super) async fn unpair(self: &Arc<Self>, peer: PeerId) {
         self.book.revoke();
-        let this = self.clone();
-        // The pin file is rewritten and synced, and three more files: not on an async worker.
-        if let Err(e) = tokio::task::spawn_blocking(move || this.forget_files(peer)).await {
+        if let Err(e) = self.forget_blocking(peer).await {
             log::warn(format_args!("could not forget a computer: {e}"));
         }
     }
 
-    /// The blocking half of [`unpair`](Self::unpair): the files, then the lists.
+    /// Unpairs `peer` for the user without making the caller wait: it is untrusted at once (in
+    /// memory), and its pin and saved details follow on the blocking pool. The caller revokes first.
+    pub(super) fn unpair_later(self: &Arc<Self>, peer: PeerId) {
+        self.forgetting.relock().insert(peer);
+        drop(self.forget_blocking(peer));
+    }
+
+    /// Runs [`forget_files`](Self::forget_files) on the blocking pool: the pin file and the peers
+    /// file are rewritten and synced, which must not stall an async worker.
+    fn forget_blocking(self: &Arc<Self>, peer: PeerId) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.forget_files(peer))
+    }
+
+    /// The blocking half of [`unpair`](Self::unpair): the pin, the peers file, then the lists.
     fn forget_files(&self, peer: PeerId) {
         let _files = self.files.relock();
         self.book.unpin_peer(peer, |e| {
             log::warn(format_args!("could not forget a computer: {e}"));
             self.notify("Couldn't forget that computer. Try again.".into());
         });
-        self.saved(forget_name(&self.dir, &mut self.names.relock(), peer));
-        self.saved(forget_os(&self.dir, &mut self.oses.relock(), peer));
-        self.saved(forget_side(&self.dir, &peer));
+        let mut peers = self.peers.relock().clone();
+        if peers.remove(&peer).is_some() {
+            // Forgotten in memory even if the file could not be written.
+            let saved = write_peers(&self.dir, &peers);
+            *self.peers.relock() = peers;
+            self.saved(saved);
+        }
+        self.forgetting.relock().remove(&peer);
         self.refresh_nearby();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{add_notice, learn_outside_lock};
-    use overdesk_proto::PeerId;
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use super::{add_notice, backoff};
+    use std::time::Duration;
 
     #[test]
-    fn learning_does_not_hold_the_lock_while_saving() {
-        let map = Mutex::new(BTreeMap::new());
-        let id = PeerId([1; 16]);
-        let learned = learn_outside_lock(&map, id, |m| {
-            assert!(map.try_lock().is_ok(), "free while the file is written");
-            m.insert(id, 7);
-            Ok(true)
-        });
-        assert!(learned.unwrap());
-        assert_eq!(map.lock().unwrap()[&id], 7);
-        assert!(!learn_outside_lock(&map, id, |_| Ok(false)).unwrap());
+    fn a_failing_peer_is_left_alone_longer_each_time_up_to_a_minute() {
+        let secs = |n, floor| backoff(n, Duration::from_secs(floor)).as_secs();
+        assert_eq!([1, 2, 3, 4, 5, 6, 99].map(|n| secs(n, 0)), [5, 10, 20, 40, 60, 60, 60]);
+        assert_eq!(secs(1, 60), 60, "a wrong device is left alone for a minute at once");
     }
 
     #[test]

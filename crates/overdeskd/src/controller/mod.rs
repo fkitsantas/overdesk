@@ -10,6 +10,7 @@ mod shared;
 pub mod trust;
 
 use std::net::SocketAddrV4;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,8 +30,9 @@ use crate::Platform;
 use crate::task::AbortOnDrop;
 use dial::{Auto, Dial};
 use nearby::pick;
-use persist::{load_names, load_oses, load_side};
+use persist::{load_peers, load_side};
 use shared::Shared;
+pub use shared::pins_or_warn;
 use trust::{Direction, PinBook};
 
 pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, session_me};
@@ -48,6 +50,10 @@ const HIGHER_DIALS_AFTER: Duration = Duration::from_secs(30);
 /// open controller does not poll: it looks when something changes and when a backoff ends.
 pub const AUTO_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long an automatic dial that has started holds off another to the same peer, until it fails
+/// (which sets the real backoff) or the session starts (which clears it).
+const DIAL_HOLD: Duration = Duration::from_secs(15);
+
 /// How many inbound links that passed setup may wait for the controller to claim them.
 const CLAIMS_QUEUED: usize = 8;
 
@@ -58,10 +64,10 @@ pub async fn spawn<P: Platform + Clone + Sync>(
 ) -> Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), StartError> {
     // The identity may sit in the OS keychain, which can block: keep it off the async threads.
     let dir = config.store_dir.clone();
-    let (store, identity) = tokio::task::spawn_blocking(move || {
+    let (store, identity, peers) = tokio::task::spawn_blocking(move || {
         let store = Store::open(&dir).map_err(|e| StartError::Store(e.to_string()))?;
         let identity = crate::load_identity(&store).map_err(|e| StartError::Store(e.to_string()))?;
-        Ok::<_, StartError>((store, identity))
+        Ok::<_, StartError>((store, identity, load_peers(&dir)))
     })
     .await
     .map_err(|e| StartError::Store(e.to_string()))??;
@@ -79,7 +85,7 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         config.store_dir.clone(),
         state,
         PinBook::new(config.store_dir.clone(), Arc::new(store)),
-        (load_names(&config.store_dir), load_oses(&config.store_dir)),
+        peers,
         config.me,
         config.admit,
         platform,
@@ -215,6 +221,10 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             .map(|t| (t, state.phase.clone()))
         };
         if let Some((t, restore)) = picked {
+            self.shared
+                .retry_after
+                .relock()
+                .insert(t.id, Instant::now() + DIAL_HOLD);
             let good = self.shared.good.relock().get(&t.id).copied();
             let address = good.unwrap_or(t.address);
             self.aimed = Some(t.id);
@@ -239,7 +249,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     /// forget the backoff and look for a device to dial now. A live session is left alone
     /// (`auto_dial` does nothing while connected or busy).
     fn network_changed(&mut self, my_id: PeerId) {
-        self.shared.retry_after.relock().clear();
+        self.shared.reset_backoff(None);
         self.auto_dial(my_id);
     }
 
@@ -250,6 +260,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             Command::Connect { address, side, expect } if !self.busy() || self.displaceable() => {
                 self.suppressed = false;
                 shared.left.relock().clear();
+                shared.reset_backoff(expect);
                 self.aimed = expect;
                 self.stranger = false;
                 self.active = Some(AbortOnDrop(dial(&self.node, shared, address, Some(side), expect, None)));
@@ -262,6 +273,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             }
             Command::Answer { code, matches } => {
                 // Only the code the user saw: a click on an old prompt is ignored.
+                shared.declined_here.store(!matches, Ordering::SeqCst);
                 shared.window.answer(Some(code), matches);
             }
             Command::AllowPairing(open) => {
@@ -284,22 +296,27 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
             }
             Command::Disconnect => {
                 log::info("disconnect requested by the user");
+                let was = self.suppressed;
+                let pairing = matches!(shared.state.borrow().phase, Phase::Pairing { .. });
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
+                // Cancelling a pairing is not "leave me alone" for the computers already paired.
+                if pairing {
+                    self.suppressed = was;
+                }
             }
             Command::Forget(peer) => {
                 log::info(format_args!("forgetting {}", log::short_id(&peer)));
                 let ends = forgetting_ends(&shared.state.borrow().phase, self.busy(), self.aimed, peer);
                 // First, so every session that has not published yet is stale, even one mid-handshake.
                 shared.book.revoke();
+                // Untrusted from here on, in memory; the files follow without holding this loop.
+                shared.unpair_later(peer);
                 if ends {
                     // Forgetting is not "leave me alone": the other paired computers keep reconnecting.
                     let was = self.suppressed;
                     disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Forget);
                     self.suppressed = was;
                 }
-                // Last: the files are slow, and this loop starts nothing new until they are done. Not
-                // spawned: until the pin is gone the forgotten computer could still dial in and be let in.
-                shared.unpair(peer).await;
             }
         }
     }
@@ -309,24 +326,25 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
         let peer = peer_id(&link.peer_fingerprint());
         // Both dialed at once: the lower id gives up its own attempt for the higher one's, so one
         // session results instead of two refusals.
+        let pinned = self.shared.pins().contains(&link.peer_fingerprint());
+        // An automatic dial shows no phase until it has connected, hence Idle and Lost count too.
         let crossed = my_id < peer
             && self.aimed == Some(peer)
-            && matches!(self.shared.state.borrow().phase, Phase::Connecting { .. })
-            && self.shared.pins().contains(&link.peer_fingerprint());
+            && !matches!(
+                self.shared.state.borrow().phase,
+                Phase::Connected { .. } | Phase::Pairing { .. }
+            )
+            && pinned;
         // A pinned peer redialing while still shown as connected lost its old link without a close.
-        let redial = matches!(&self.shared.state.borrow().phase, Phase::Connected { peer: p, .. } if p.id == peer)
-            && self.shared.pins().contains(&link.peer_fingerprint());
-        if self.busy()
-            && !crossed
-            && !redial
-            && !(self.displaceable() && self.shared.pins().contains(&link.peer_fingerprint()))
-        {
+        let redial =
+            matches!(&self.shared.state.borrow().phase, Phase::Connected { peer: p, .. } if p.id == peer) && pinned;
+        if self.busy() && !crossed && !redial && !(self.displaceable() && pinned) {
             link.close(CloseReason::Busy);
             return;
         }
         // Show the attempt right away, so a stalled inbound setup is not invisible.
         self.aimed = None;
-        self.stranger = !self.shared.pins().contains(&link.peer_fingerprint());
+        self.stranger = !pinned;
         log::info(format_args!("incoming connection from {}", link.remote_address().ip()));
         let generation = self.shared.begin(Phase::Connecting {
             host: link.remote_address().ip().to_string(),
@@ -409,6 +427,7 @@ async fn control<P: Platform + Clone + Sync>(
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {}
             Ok(()) = phase.changed() => {}
             () = ctl.shared.network.notified() => ctl.network_changed(my_id),
+            () = ctl.shared.backoff_set.notified() => {}
             cmd = commands.recv() => match cmd {
                 None => break,
                 Some(cmd) => ctl.command(cmd).await,
@@ -537,8 +556,12 @@ fn dial<P: Platform + Clone + Sync>(
         "dialing {address} ({})",
         if auto.is_some() { "automatic" } else { "manual" }
     ));
-    let generation = shared.begin(Phase::Connecting {
-        host: address.ip().to_string(),
+    let host = address.ip().to_string();
+    // An automatic dial shows nothing until it reaches the peer, so an unreachable one never flickers
+    // the window.
+    let generation = shared.begin(match &auto {
+        Some(a) => a.restore.clone(),
+        None => Phase::Connecting { host: host.clone() },
     });
     // Before connecting: a Forget during the connect must make this attempt stale.
     let trust = shared.book.generation();
@@ -556,6 +579,9 @@ fn dial<P: Platform + Clone + Sync>(
             (None, None) => Side::Right,
         };
         let link = node.connect(address).await;
+        if auto.is_some() && link.is_ok() {
+            task_shared.set(generation, Phase::Connecting { host }, None);
+        }
         Dial::new(task_shared, generation, trust, auto)
             .run(link, side, Direction::Outbound, expect)
             .await;
@@ -920,6 +946,12 @@ mod tests {
             })
         };
         shared.hear(announce(OTHER, 9));
+        // Heard again after being gone counts as a move too; at most once a minute, like any other.
+        shared.forgiven.relock().clear();
+        shared
+            .retry_after
+            .relock()
+            .insert(OTHER, Instant::now() + Duration::from_secs(3600));
         shared.hear(announce(OTHER, 9));
         assert!(
             shared.retry_after.relock().contains_key(&OTHER),
@@ -937,9 +969,15 @@ mod tests {
         sup.auto_dial(ME);
         assert!(!sup.busy(), "still backing off");
         sup.network_changed(ME);
-        assert!(sup.shared.retry_after.relock().is_empty());
         assert!(sup.busy(), "dialing without waiting for the tick");
-        assert!(matches!(rx.borrow().phase, Phase::Connecting { .. }));
+        assert_eq!(sup.aimed, Some(OTHER));
+        // Only the hold of the dial that just started is left, and nothing is shown until it connects.
+        assert!(sup.shared.retry_after.relock()[&OTHER] <= Instant::now() + DIAL_HOLD);
+        assert_eq!(
+            rx.borrow().phase,
+            Phase::Idle,
+            "an unreachable computer never flickers the window"
+        );
     }
 
     #[tokio::test]
@@ -949,10 +987,44 @@ mod tests {
         sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending())));
         assert!(sup.busy());
         sup.auto_dial(ME);
-        assert!(
-            matches!(rx.borrow().phase, Phase::Connecting { .. }),
-            "the wake is not lost"
+        assert_eq!(sup.aimed, Some(OTHER), "the wake is not lost");
+        assert_eq!(rx.borrow().phase, Phase::Idle);
+    }
+
+    #[tokio::test]
+    async fn each_failed_automatic_dial_waits_longer_until_something_resets_it() {
+        let (sh, rx) = shared("backoff");
+        let sh = Arc::new(sh);
+        for secs in [5, 10, 20, 40, 60, 60] {
+            failed_dial(&sh, true).await;
+            let left = sh.retry_after.relock()[&OTHER].saturating_duration_since(Instant::now());
+            assert!(
+                left <= Duration::from_secs(secs) && left > Duration::from_secs(secs - 2),
+                "{secs}: {left:?}"
+            );
+            assert_eq!(rx.borrow().phase, Phase::Idle, "silent");
+        }
+        sh.reset_backoff(Some(OTHER));
+        failed_dial(&sh, true).await;
+        assert_eq!(
+            sh.strikes.relock()[&OTHER],
+            1,
+            "a session, network change or manual Connect starts over"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pairing_does_not_turn_off_reconnecting() {
+        let pairing = Phase::Pairing {
+            peer: "x".into(),
+            code: 1,
+        };
+        let (mut sup, _rx) = backing_off("cancel-pairing", pairing);
+        sup.command(Command::Disconnect).await;
+        assert!(!sup.suppressed);
+        sup.shared.begin(connected_to(OTHER));
+        sup.command(Command::Disconnect).await;
+        assert!(sup.suppressed, "leaving a live session still means leave me alone");
     }
 
     #[tokio::test]

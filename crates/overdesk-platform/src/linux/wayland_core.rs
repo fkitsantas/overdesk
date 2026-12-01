@@ -12,8 +12,6 @@ use crate::input::{Captured, EscapeChord, Notches, Rect, Subpixel, bounding_box}
 /// `set_swallow(true)` at once; no answer means it ignored the crossing (no neighbour on that
 /// edge, or a local button is held), so capture is handed back.
 pub(crate) const ARBITRATION_MS: u64 = 400;
-/// Most discrete scroll steps one event may inject.
-pub const MAX_STEPS: i32 = 64;
 /// Relative motion that surely reaches the homing corner (see [`home_corner`]), used to find the pointer when its
 /// position is unknown.
 pub const HOME: f64 = 32768.0;
@@ -198,11 +196,17 @@ pub struct Barrier {
 /// Barriers on the outer edges of the bounding box `desk`, only where a zone's own edge lies
 /// on it (the portal denies barriers elsewhere). Zones touching the same box edge are merged
 /// into runs, one barrier per run. Edges between neighbouring zones are never on the box edge.
-pub fn plan_barriers(desk: Zone, zones: &[Zone]) -> Vec<Barrier> {
+/// `neighbours` says which box edges (left, right, top, bottom) have a neighbouring screen: a
+/// barrier on any other would only freeze the pointer while the engine ignores the crossing.
+/// `None` (not known) guards every edge.
+pub fn plan_barriers(desk: Zone, zones: &[Zone], neighbours: Option<[bool; 4]>) -> Vec<Barrier> {
     let (x, y) = (i64::from(desk.x), i64::from(desk.y));
     let (r, b) = (desk.right(), desk.bottom());
     let mut out = Vec::new();
-    for edge in EDGES {
+    for (edge, wanted) in EDGES.into_iter().zip(neighbours.unwrap_or([true; 4])) {
+        if !wanted {
+            continue;
+        }
         // (start, end) of each zone's span along this edge, for zones lying on it.
         let mut runs: Vec<(i64, i64)> = zones
             .iter()
@@ -661,10 +665,7 @@ pub fn scroll_out(notches: &mut Notches, dx: i32, dy: i32, unit: ScrollUnit, out
                 [(true, cx), (false, -cy)]
                     .into_iter()
                     .filter(|(_, s)| *s != 0)
-                    .map(|(horizontal, s)| ScrollOut::Steps {
-                        horizontal,
-                        steps: s.clamp(-MAX_STEPS, MAX_STEPS),
-                    }),
+                    .map(|(horizontal, s)| ScrollOut::Steps { horizontal, steps: s }),
             );
         }
     }
@@ -769,7 +770,7 @@ mod tests {
             w: 1280,
             h: 1024,
         };
-        let b = plan_barriers(desk_bounds(&[Z, right]).unwrap(), &[Z, right]);
+        let b = plan_barriers(desk_bounds(&[Z, right]).unwrap(), &[Z, right], None);
         let find = |e: Edge| b.iter().filter(|b| b.edge == e).collect::<Vec<_>>();
         // The shared edge is interior; the top runs of both zones merge into one barrier.
         assert_eq!(find(Edge::Top).len(), 1);
@@ -780,7 +781,10 @@ mod tests {
         // The bottom box edge (1080) lies only on the left zone.
         let bt = find(Edge::Bottom)[0];
         assert_eq!((bt.x1, bt.y1, bt.x2, bt.y2), (0, 1080, 1919, 1080));
-        assert_eq!(plan_barriers(Z, &[Z]).len(), 4);
+        assert_eq!(plan_barriers(Z, &[Z], None).len(), 4);
+        let only_right = plan_barriers(Z, &[Z], Some([false, true, false, false]));
+        assert_eq!(only_right.iter().map(|b| b.edge).collect::<Vec<_>>(), [Edge::Right]);
+        assert!(plan_barriers(Z, &[Z], Some([false; 4])).is_empty());
     }
 
     #[test]
@@ -805,7 +809,7 @@ mod tests {
             h: 400,
         };
         let zones = [left, top_r, low_r];
-        let b = plan_barriers(desk_bounds(&zones).unwrap(), &zones);
+        let b = plan_barriers(desk_bounds(&zones).unwrap(), &zones, None);
         let right: Vec<_> = b.iter().filter(|b| b.edge == Edge::Right).collect();
         assert_eq!(right.len(), 2, "two runs on the right edge");
         assert_eq!((right[0].y1, right[0].y2, right[0].id), (0, 399, 2));

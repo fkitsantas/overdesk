@@ -123,11 +123,11 @@ fn tunnel_adapter(if_type: u32, description: &str) -> bool {
     matches!(if_type, IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL) || KEYWORDS.iter().any(|k| d.contains(k))
 }
 
-/// Whether the Windows adapter with interface `index` is a tunnel by its type or description,
-/// which the user cannot rename the way the friendly name can be; `false` if it cannot be read.
+/// The interface indices of the Windows adapters that are tunnels by their type or description,
+/// which the user cannot rename the way the friendly name can be; empty if the list cannot be read.
 #[cfg(windows)]
 #[allow(unsafe_code)] // one IP Helper call and a walk of the list it fills; invariants stated below
-fn windows_tunnel(index: u32) -> bool {
+fn windows_tunnels() -> std::collections::BTreeSet<u32> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
@@ -147,41 +147,58 @@ fn windows_tunnel(index: u32) -> bool {
             continue; // `bytes` now holds the size needed
         }
         if rc != ERROR_SUCCESS {
-            return false;
+            break;
         }
+        let mut tunnels = std::collections::BTreeSet::new();
         let mut next = head.cast_const();
         while !next.is_null() {
             // SAFETY: on success the buffer holds a valid list: each `Next` is null or points inside it,
             // and each `Description` is a NUL-terminated UTF-16 string inside it.
             let a = unsafe { &*next };
-            // SAFETY: both members of this union are plain integers laid over the same bytes, so
-            // reading `IfIndex` is valid whichever the API wrote.
-            if unsafe { a.Anonymous1.Anonymous.IfIndex } == index {
-                let mut len = 0;
-                // SAFETY: as above; the string ends at its NUL.
-                while !a.Description.is_null() && unsafe { *a.Description.add(len) } != 0 {
-                    len += 1;
-                }
-                let text = if a.Description.is_null() {
-                    String::new()
-                } else {
-                    // SAFETY: `len` units were just read from this string.
-                    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(a.Description, len) })
-                };
-                return tunnel_adapter(a.IfType, &text);
+            let mut len = 0;
+            // SAFETY: as above; the string ends at its NUL.
+            while !a.Description.is_null() && unsafe { *a.Description.add(len) } != 0 {
+                len += 1;
+            }
+            let text = if a.Description.is_null() {
+                String::new()
+            } else {
+                // SAFETY: `len` units were just read from this string.
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(a.Description, len) })
+            };
+            if tunnel_adapter(a.IfType, &text) {
+                // SAFETY: both members of this union are plain integers laid over the same bytes, so
+                // reading `IfIndex` is valid whichever the API wrote.
+                tunnels.insert(unsafe { a.Anonymous1.Anonymous.IfIndex });
             }
             next = a.Next.cast_const();
         }
-        return false;
+        return tunnels;
     }
-    false
+    Default::default()
+}
+
+/// [`windows_tunnels`], read at most once a second: the engine asks about every interface in turn,
+/// and each ask would otherwise list every adapter again.
+#[cfg(windows)]
+fn windows_tunnel(index: u32) -> bool {
+    use std::time::{Duration, Instant};
+    static SEEN: std::sync::Mutex<Option<(Instant, std::collections::BTreeSet<u32>)>> = std::sync::Mutex::new(None);
+    let mut seen = crate::sync::Relock::relock(&SEEN);
+    let now = Instant::now();
+    if seen
+        .as_ref()
+        .is_none_or(|(t, _)| now.duration_since(*t) > Duration::from_secs(1))
+    {
+        *seen = Some((now, windows_tunnels()));
+    }
+    seen.as_ref().is_some_and(|(_, set)| set.contains(&index))
 }
 
 /// Whether `i` is a tunnel: the OS says point-to-point (macOS/Linux flag, Windows PPP and tunnel
 /// types), else by name, and on Windows by the adapter's type and description too.
 ///
-/// shortcut: on Windows each interface asks the IP Helper API afresh (a few milliseconds, only
-/// when interfaces are listed); upgrade to a cache if profiling shows it. Linux and macOS have
+/// On Windows the adapter list is read once a second at most, however many interfaces ask. Linux and macOS have
 /// only the name and the point-to-point flag, so a renamed WireGuard or Tailscale interface
 /// there is missed (the same-subnet rule in [`on_our_lan`] still avoids dialing it).
 ///
@@ -203,12 +220,17 @@ pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
 pub struct Mdns(Arc<Engine>);
 
 /// The daemon, shut down on drop, and whether a [`Browser`] is live on it.
-struct Engine(ServiceDaemon, std::sync::atomic::AtomicBool);
+struct Engine {
+    /// The daemon thread's handle.
+    daemon: ServiceDaemon,
+    /// Whether a browser is live.
+    browsing: std::sync::atomic::AtomicBool,
+}
 
 impl Drop for Engine {
     /// Stops the daemon thread, which closes every event stream.
     fn drop(&mut self) {
-        let _ = self.0.shutdown();
+        let _ = self.daemon.shutdown();
     }
 }
 
@@ -224,12 +246,15 @@ impl Mdns {
         if let Some(engine) = live.upgrade() {
             return Ok(Self(engine));
         }
-        let engine = Engine(ServiceDaemon::new()?, Default::default());
+        let engine = Engine {
+            daemon: ServiceDaemon::new()?,
+            browsing: Default::default(),
+        };
         engine
-            .0
+            .daemon
             .disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
         // IPv6 stays off (no multicast join, no AAAA announced): the open core is IPv4 only.
-        engine.0.disable_interface(IfKind::IPv6)?;
+        engine.daemon.disable_interface(IfKind::IPv6)?;
         let engine = Arc::new(engine);
         *live = Arc::downgrade(&engine);
         Ok(Self(engine))
@@ -237,7 +262,7 @@ impl Mdns {
 
     /// The daemon, for browsing or registering a service of its own.
     pub fn daemon(&self) -> &ServiceDaemon {
-        &self.0.0
+        &self.0.daemon
     }
 }
 
@@ -472,17 +497,19 @@ impl Browser {
     /// [`DiscoveryError::BrowserRunning`] if another `Browser` is live on `mdns` (one at a time);
     /// [`DiscoveryError::Mdns`] if the daemon refuses.
     pub fn start(mdns: &Mdns, own_id: PeerId) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
-        if mdns.0.1.swap(true, SeqCst) {
+        if mdns.0.browsing.swap(true, SeqCst) {
             return Err(DiscoveryError::BrowserRunning);
         }
         let daemon = mdns.daemon();
-        let events = daemon.browse(SERVICE).inspect_err(|_| mdns.0.1.store(false, SeqCst))?;
+        let events = daemon
+            .browse(SERVICE)
+            .inspect_err(|_| mdns.0.browsing.store(false, SeqCst))?;
         // Bounded: a flood of announcements must not grow memory while the UI is slow.
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         if let Err(e) = watch_network(daemon, tx.clone(), || Change::NetworkChanged, stop.clone()) {
             let _ = daemon.stop_browse(SERVICE);
-            mdns.0.1.store(false, SeqCst);
+            mdns.0.browsing.store(false, SeqCst);
             return Err(e.into());
         }
         std::thread::spawn(move || {
@@ -583,7 +610,7 @@ impl Drop for Browser {
     fn drop(&mut self) {
         self.stop.store(true, SeqCst);
         let _ = self.mdns.daemon().stop_browse(SERVICE);
-        self.mdns.0.1.store(false, SeqCst);
+        self.mdns.0.browsing.store(false, SeqCst);
     }
 }
 

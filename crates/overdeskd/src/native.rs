@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use overdesk_core::Rect;
 use overdesk_core::engine::Inject;
 use overdesk_net::sync::Relock;
-use overdesk_platform::input::{Captured, MoveFilter, PX_PER_NOTCH, Sink, Warnings};
+#[cfg(free_unix)]
+use overdesk_platform::input::Neighbours;
+use overdesk_platform::input::{Captured, MoveFilter, Sink, Warnings};
 #[cfg(free_unix)]
 pub use overdesk_platform::linux::ffi::{Capture, Injector, main_display_size, monitors};
 #[cfg(target_os = "macos")]
@@ -20,7 +22,6 @@ pub use overdesk_platform::mac::ffi::{
 use overdesk_platform::text::{KeyChar, Typist};
 #[cfg(windows)]
 pub use overdesk_platform::win::ffi::{Capture, Injector, main_display_size, monitors};
-use overdesk_proto::ScrollUnit;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{Clipboard, Platform};
@@ -118,10 +119,8 @@ pub struct NativePlatform {
     /// `sink` when a Wayland portal failure ended it (see [`Capture::is_alive`]).
     capture: Arc<Mutex<Capture>>,
     /// Where captured input goes, kept to build the capture again.
-    #[cfg(free_unix)]
     sink: Sink,
     /// Bookkeeping for building the capture again off the caller's thread.
-    #[cfg(free_unix)]
     rebuild: Arc<Rebuild>,
     /// Sends actions to the injector thread.
     inject: InjectQueue,
@@ -186,12 +185,10 @@ fn coalesce_moves(batch: &mut Vec<Inject>) -> impl Iterator<Item = Inject> + '_ 
     })
 }
 
-/// Least time between two attempts to build a dead injector again.
-#[cfg(free_unix)]
+/// Least time between two attempts to build a dead injector or capture again.
 const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// State of rebuilding a dead capture on its own thread, shared by every clone.
-#[cfg(free_unix)]
 #[derive(Default)]
 struct Rebuild {
     /// A rebuild thread is running.
@@ -200,6 +197,9 @@ struct Rebuild {
     wanted: std::sync::atomic::AtomicBool,
     /// When a rebuild was last started, so a refusing portal is asked at most every [`REBUILD_EVERY`].
     last: Mutex<Option<std::time::Instant>>,
+    /// The edges with a neighbour last told to the capture, applied again to a rebuilt one.
+    #[cfg(free_unix)]
+    neighbours: Mutex<Neighbours>,
 }
 
 /// The injector thread: builds the injector, reports it ready on `ready_tx`, then performs `actions`
@@ -273,7 +273,6 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
                     injector.key(code, pressed);
                 }
                 Inject::Scroll { dx, dy, unit, phase } => {
-                    let (dx, dy) = clamp_scroll(dx, dy, unit);
                     injector.scroll(dx, dy, unit, phase);
                 }
                 Inject::Gesture { gesture, phase } => {
@@ -292,20 +291,10 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
     }
 }
 
-/// A peer's scroll delta limited to 64 notches either way, in the terms of `unit`: it is untrusted,
-/// and an unbounded one would scroll a whole document at once.
-fn clamp_scroll(dx: i32, dy: i32, unit: ScrollUnit) -> (i32, i32) {
-    let max = match unit {
-        ScrollUnit::Pixel => 64 * PX_PER_NOTCH,
-        ScrollUnit::Notch120 => 64 * 120,
-    };
-    (dx.clamp(-max, max), dy.clamp(-max, max))
-}
-
 impl NativePlatform {
-    /// Builds the capture anew when a Wayland portal failure ended it, on its own thread (the
-    /// portal may wait on a dialog) and at most every [`REBUILD_EVERY`].
-    #[cfg(free_unix)]
+    /// Builds the capture anew when it ended on its own (a Wayland portal failure, a lost Windows
+    /// hook thread, a dead macOS tap), on its own thread (the portal may wait on a dialog) and at most
+    /// every [`REBUILD_EVERY`].
     fn revive_capture(&self) {
         use std::sync::atomic::Ordering::SeqCst;
         let r = &self.rebuild;
@@ -328,6 +317,8 @@ impl NativePlatform {
                             let mut c = capture.relock();
                             let old = std::mem::replace(&mut *c, fresh);
                             c.set_swallow(r.wanted.load(SeqCst));
+                            #[cfg(free_unix)]
+                            c.set_neighbours(*r.neighbours.relock());
                             old
                         };
                         drop(old); // its Drop may wait; never under the lock
@@ -383,9 +374,7 @@ impl NativePlatform {
         ready.recv().map_err(|e| StartError::Thread(e.to_string()))??;
         Ok(Self {
             capture: Arc::new(Mutex::new(capture)),
-            #[cfg(free_unix)]
             sink,
-            #[cfg(free_unix)]
             rebuild: Arc::default(),
             inject,
             slot,
@@ -475,16 +464,17 @@ impl Platform for NativePlatform {
     }
 
     fn swallow(&self, on: bool) {
-        #[cfg(free_unix)]
-        {
-            self.rebuild.wanted.store(on, std::sync::atomic::Ordering::SeqCst);
-            self.capture.relock().set_swallow(on);
-            // A dead capture can never deliver the edge push that turns swallowing on, so leaving
-            // (`on` false) and the next session (`capture`) try to revive it as well.
-            self.revive_capture();
-        }
-        #[cfg(not(free_unix))]
+        self.rebuild.wanted.store(on, Ordering::SeqCst);
         self.capture.relock().set_swallow(on);
+        // A dead capture can never deliver the edge push that turns swallowing on, so leaving
+        // (`on` false) and the next session (`capture`) try to revive it as well.
+        self.revive_capture();
+    }
+
+    #[cfg(free_unix)]
+    fn set_neighbours(&self, edges: Neighbours) {
+        *self.rebuild.neighbours.relock() = edges;
+        self.capture.relock().set_neighbours(edges);
     }
 
     fn inject(&self, action: Inject) {
@@ -513,7 +503,6 @@ impl Platform for NativePlatform {
         *slot = Some(tx);
         self.moves.set_idle(false); // under the lock, so a dead send cannot undo it
         drop(slot);
-        #[cfg(free_unix)]
         self.revive_capture();
         rx
     }
@@ -542,14 +531,6 @@ mod tests {
                 .is_some_and(|t| t.contains("Secure Keyboard Entry"))
         );
         assert!(user_text(&Warning::RestoreTokenNotSaved("x".into())).is_none());
-    }
-
-    #[test]
-    fn a_peers_scroll_is_limited_to_64_notches_in_its_own_unit() {
-        assert_eq!(clamp_scroll(i32::MAX, i32::MIN, ScrollUnit::Notch120), (7680, -7680));
-        assert_eq!(clamp_scroll(i32::MAX, i32::MIN, ScrollUnit::Pixel), (3840, -3840));
-        assert_eq!(clamp_scroll(-120, 17, ScrollUnit::Notch120), (-120, 17));
-        assert_eq!(clamp_scroll(-3, 3840, ScrollUnit::Pixel), (-3, 3840));
     }
 
     #[test]

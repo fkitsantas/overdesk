@@ -20,6 +20,8 @@ use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNotificationCenter, CFNotificationSuspensionBehavior, CFRetained, CFString, CFType,
 };
 
+use super::events::{DEV_RALT, FLAG_CAPS, FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
+use super::ffi::LMGetKbdType;
 use super::keymap::code_to_vk;
 use crate::text::{Layout, Mods, OsMods, Raw};
 
@@ -37,7 +39,6 @@ unsafe extern "C" {
         properties: *const c_void,
         include_all_installed: u8,
     ) -> Option<NonNull<CFArray<CFType>>>;
-    fn LMGetKbdType() -> u8;
     fn UCKeyTranslate(
         layout: *const u8,
         virtual_key: u16,
@@ -273,30 +274,16 @@ unsafe extern "C" {
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
 }
 
-/// `CGEventFlags` bits: Caps Lock, Shift, Control, Option, Command; and the device-dependent
-/// bit for the right Option key.
-const F_CAPS: u64 = 0x1_0000;
-/// Shift.
-const F_SHIFT: u64 = 0x2_0000;
-/// Control.
-const F_CTRL: u64 = 0x4_0000;
-/// Option.
-const F_OPTION: u64 = 0x8_0000;
-/// Command.
-const F_CMD: u64 = 0x10_0000;
-/// `NX_DEVICERALTKEYMASK`: the right Option key.
-const F_RIGHT_OPTION: u64 = 0x40;
-
 /// [`OsMods`] from `CGEventFlags`.
 pub(crate) fn mods_from_flags(flags: u64) -> OsMods {
-    let option = flags & F_OPTION != 0;
+    let option = flags & FLAG_OPTION != 0;
     OsMods {
-        shift: flags & F_SHIFT != 0,
-        ctrl: flags & F_CTRL != 0,
-        alt: option && flags & F_RIGHT_OPTION == 0,
-        alt_gr: option && flags & F_RIGHT_OPTION != 0,
-        gui: flags & F_CMD != 0,
-        caps: flags & F_CAPS != 0,
+        shift: flags & FLAG_SHIFT != 0,
+        ctrl: flags & FLAG_CONTROL != 0,
+        alt: option && flags & DEV_RALT == 0,
+        alt_gr: option && flags & DEV_RALT != 0,
+        gui: flags & FLAG_COMMAND != 0,
+        caps: flags & FLAG_CAPS != 0,
     }
 }
 
@@ -416,12 +403,12 @@ mod tests {
     #[test]
     fn os_flags_become_modifiers() {
         assert_eq!(mods_from_flags(0), OsMods::default());
-        let m = mods_from_flags(F_CAPS | F_SHIFT | F_CTRL | F_CMD);
+        let m = mods_from_flags(FLAG_CAPS | FLAG_SHIFT | FLAG_CONTROL | FLAG_COMMAND);
         assert!(m.caps && m.shift && m.ctrl && m.gui && !m.alt && !m.alt_gr);
-        assert!(mods_from_flags(F_OPTION).alt && !mods_from_flags(F_OPTION).alt_gr);
-        assert!(mods_from_flags(F_OPTION | F_RIGHT_OPTION).alt_gr);
+        assert!(mods_from_flags(FLAG_OPTION).alt && !mods_from_flags(FLAG_OPTION).alt_gr);
+        assert!(mods_from_flags(FLAG_OPTION | DEV_RALT).alt_gr);
         assert_eq!(
-            mods_from_flags(F_RIGHT_OPTION),
+            mods_from_flags(DEV_RALT),
             OsMods::default(),
             "a device bit alone is nothing"
         );

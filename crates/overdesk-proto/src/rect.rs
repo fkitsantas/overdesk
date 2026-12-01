@@ -22,7 +22,7 @@ impl Rect {
     }
 
     /// Exclusive right edge (`x + w`) in global logical coordinates.
-    // i64 so x + w cannot overflow; Layout::new guarantees results fit i32.
+    // i64 so x + w cannot overflow; check_rect guarantees results fit i32.
     pub fn right(&self) -> i64 {
         self.x as i64 + self.w as i64
     }

@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use overdesk_core::Rect;
 use overdesk_core::engine::{Action, Engine, Event, Inject, Local, Mode};
+use overdesk_core::{Rect, desk_pair, touches};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, NetError};
 use overdesk_platform::input::Captured;
 use overdesk_proto::Control;
@@ -272,7 +272,7 @@ async fn perform<P: Platform + Sync>(
             }
             Action::SendMotion(motion) => {
                 // Motion travels as datagrams and is best-effort: the next sample supersedes a lost one.
-                let _ = tx.send_motion(&motion);
+                let _ = tx.motion_sender().send(&motion);
             }
             // Not a send, so `route` runs it now rather than queueing it again.
             other => route(std::iter::once(other), actions, platform),
@@ -419,11 +419,16 @@ pub async fn run_with(
     mut hear_mode: impl FnMut(Mode) + Send,
     mut on_notice: impl FnMut(String) + Send,
 ) -> Ended {
+    // The screen edges that have the peer's screen across them; an edge without one needs no guard.
+    let neighbours = desk_pair(&session.desk, session.me, session.peer)
+        .ok()
+        .map(|(mine, theirs)| [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(sx, sy)| touches(&mine, &theirs, sx, sy)));
     let Session {
         mut engine, mut tx, rx, ..
     } = session;
     let platform = Arc::new(platform);
     let _cleanup = Cleanup(platform.clone());
+    platform.set_neighbours(neighbours);
     platform.set_move_filter(Some(engine.monitors()));
     // Plain moves matter to the engine only while it is `Local` (see `Platform::set_move_filter`);
     // in `Driven` a local move is the takeover, and `Driving` swallows. So every mode change

@@ -68,6 +68,12 @@ pub enum StoreWarning {
         .0.display()
     )]
     PinsOpenToOthers(PathBuf),
+    /// The store folder or `pins.txt` belongs to another user, so permissions cannot fix it: none
+    /// are loaded. The user needs a settings folder of their own.
+    #[error(
+        "Overdesk's settings folder belongs to another user, so paired devices aren't trusted. Use your own settings folder."
+    )]
+    PinsOwnedByOther(PathBuf),
 }
 
 /// The effective user id of this process.
@@ -240,11 +246,7 @@ impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, NetError> {
         let given = dir.into();
         let existed = given.is_dir();
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700); // private from creation, no open window
-        builder.create(&given).map_err(io)?;
+        overdesk_proto::log::private_dirs(&given).map_err(io)?; // private from creation, no open window
         let dir = std::fs::canonicalize(&given).map_err(io)?;
         #[cfg(unix)]
         {
@@ -444,9 +446,8 @@ impl Store {
     /// skipped (an unreadable pin is simply not trusted), so one bad line never blocks
     /// [`Store::pin`] and [`Store::unpin`].
     pub fn pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
-        if self.open_to_others() {
+        if let Some(warning) = self.pins_refusal() {
             let mut w = self.warnings.relock();
-            let warning = StoreWarning::PinsOpenToOthers(self.dir.clone());
             let text = warning.to_string();
             if !w.contains(&warning) {
                 w.push(warning);
@@ -456,18 +457,27 @@ impl Store {
         self.read_pins()
     }
 
-    /// Whether another user could add a pin: the folder or `pins.txt` is writable by group or others.
+    /// Why the pins are not trusted, if another user could add one: the folder or `pins.txt` belongs
+    /// to someone else (who can always change it), or is writable by group or others.
     #[cfg(unix)]
-    fn open_to_others(&self) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        let loose = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o022 != 0);
-        loose(&self.dir) || loose(&self.dir.join("pins.txt"))
+    fn pins_refusal(&self) -> Option<StoreWarning> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = effective_uid();
+        let paths = [self.dir.clone(), self.dir.join("pins.txt")];
+        let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
+        if metas.iter().any(|m| m.uid() != me) {
+            Some(StoreWarning::PinsOwnedByOther(self.dir.clone()))
+        } else if metas.iter().any(|m| m.permissions().mode() & 0o022 != 0) {
+            Some(StoreWarning::PinsOpenToOthers(self.dir.clone()))
+        } else {
+            None
+        }
     }
 
-    /// Whether another user could add a pin; the Windows profile folder is already per-user.
+    /// Why the pins are not trusted; never on Windows, whose profile folder is already per-user.
     #[cfg(not(unix))]
-    fn open_to_others(&self) -> bool {
-        false
+    fn pins_refusal(&self) -> Option<StoreWarning> {
+        None
     }
 
     /// Reads `pins.txt` whatever its permissions.
@@ -512,8 +522,8 @@ impl Store {
     /// The pins to change: an error, never an empty set, when they are not loaded, so a rewrite
     /// cannot drop the ones that are there.
     fn writable_pins(&self) -> Result<BTreeSet<Fingerprint>, NetError> {
-        if self.open_to_others() {
-            return Err(io(StoreWarning::PinsOpenToOthers(self.dir.clone()).to_string()));
+        if let Some(warning) = self.pins_refusal() {
+            return Err(io(warning.to_string()));
         }
         self.read_pins()
     }
