@@ -779,8 +779,10 @@ pub fn forward_browse<T: Send + 'static>(
                     return; // receiver dropped
                 }
             }
-            // A replaced stream is read to its end first.
-            if holds.ask(now)
+            // A replaced stream is read to its end first, and only then may another browse replace the
+            // current one (a pending ask waits), so no stream is dropped with events still in it.
+            if stale.is_none()
+                && holds.ask(now)
                 && let Some(next) = gate.rebrowse(&daemon)
             {
                 stale = Some(std::mem::replace(&mut events, next));
