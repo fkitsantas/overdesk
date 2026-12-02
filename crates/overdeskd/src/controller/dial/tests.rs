@@ -410,6 +410,8 @@ struct Rig {
     capture: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<overdesk_platform::input::Captured>>>>,
     /// The clipboard's text.
     text: Arc<std::sync::Mutex<Option<String>>>,
+    /// How many times the clipboard's text was read.
+    reads: Arc<std::sync::atomic::AtomicUsize>,
     /// The clipboard's change counter.
     count: Arc<std::sync::atomic::AtomicI64>,
     /// How many times the move filter was withdrawn.
@@ -424,6 +426,16 @@ struct Rig {
 
 impl Rig {
     /// Copies `text`.
+    /// Waits until the clipboard was read more than `before` times.
+    async fn read_after(&self, before: usize) {
+        for _ in 0..1000 {
+            if self.reads.load(Ordering::SeqCst) > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the clipboard was not read again");
+    }
     fn copy(&self, text: &str) {
         *self.text.lock().unwrap() = Some(text.into());
         self.count.fetch_add(1, Ordering::SeqCst);
@@ -432,6 +444,7 @@ impl Rig {
 
 impl crate::Clipboard for Rig {
     fn clipboard_text(&self) -> Option<String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.text.lock().unwrap().clone()
     }
     fn clipboard_change_count(&self) -> Option<i64> {
@@ -585,7 +598,7 @@ async fn a_session_tells_of_a_copy_too_big_to_share_but_not_after_the_user_has_l
     let driver = async {
         until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
         // Let the baseline reading go by before the copies.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.read_after(0).await;
         rig.copy(&big('a'));
         until(&mut rx, "the notice", |s| s.notice.is_some()).await;
         assert_eq!(
@@ -595,8 +608,12 @@ async fn a_session_tells_of_a_copy_too_big_to_share_but_not_after_the_user_has_l
         // The user disconnects; a later copy is nobody's news.
         shared.begin(Phase::Idle);
         shared.state.send_modify(|s| s.notice = None);
+        // A later copy is read after the first one was handled, so two more reads mean "b" was handled.
+        let reads = rig.reads.load(Ordering::SeqCst);
         rig.copy(&big('b'));
-        tokio::time::sleep(CLIPBOARD_POLL_WAIT).await;
+        rig.read_after(reads).await;
+        rig.copy("c");
+        rig.read_after(reads + 1).await;
         assert_eq!(rx.borrow().notice, None);
     };
     tokio::select! {
@@ -604,9 +621,6 @@ async fn a_session_tells_of_a_copy_too_big_to_share_but_not_after_the_user_has_l
         () = driver => {}
     }
 }
-
-/// Two polls of a clipboard with a change counter.
-const CLIPBOARD_POLL_WAIT: Duration = Duration::from_millis(1200);
 
 #[tokio::test]
 async fn a_mode_change_after_the_user_has_left_does_not_touch_the_screen() {

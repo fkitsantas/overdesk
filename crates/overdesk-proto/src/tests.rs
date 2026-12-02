@@ -692,3 +692,12 @@ fn a_desk_screen_converts_to_its_rect() {
         }
     );
 }
+
+#[test]
+fn an_os_id_reads_back_to_the_same_os_and_nothing_else_does() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Android] {
+        assert_eq!(Os::from_id(os.id()), Some(os));
+    }
+    assert_eq!(Os::Linux.id(), "linux");
+    assert_eq!(Os::from_id("MacOS"), None, "ids are exact");
+}

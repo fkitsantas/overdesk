@@ -114,7 +114,13 @@ async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinne
         let (setup, peer) = tokio::join!(spawn_next_setup(&server), stalled_peer(addr));
         strangers.push((setup, peer));
     }
-    tokio::time::sleep(Duration::from_millis(200)).await; // their handshakes end on our side too
+    // Their handshakes end on our side too: wait for the slots to be released, up to a loaded machine's pace.
+    for _ in 0..500 {
+        if server.admission.in_flight.relock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         server.admission.in_flight.relock().is_empty(),
         "no handshake slot is held"

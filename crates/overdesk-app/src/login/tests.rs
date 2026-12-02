@@ -161,11 +161,12 @@ fn open_at_login_reads_whether_the_launch_agent_file_exists() {
 
 #[test]
 fn a_development_build_never_registers_itself_at_login() {
-    // The test binary runs from a `target` folder: not an install.
-    let store = crate::scratch("login-dev");
-    apply_default(&store);
-    assert!(!store.join(MARKER).exists());
-    let _ = std::fs::remove_dir_all(&store);
+    // The test binary runs from a `target` folder: not an install. Only the judgement is checked, with the
+    // inputs `apply_default` reads: calling it for real would register a login item if the judgement erred.
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let exe = std::env::current_exe().unwrap();
+    assert!(!is_packaged(&exe, local.as_deref(), appimage.as_deref()), "{exe:?}");
 }
 
 #[cfg(not(free_unix))]

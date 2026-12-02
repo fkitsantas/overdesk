@@ -10,6 +10,8 @@ struct Held {
     written: Mutex<Vec<String>>,
     /// Open while writes may proceed.
     open: (Mutex<bool>, Condvar),
+    /// How many writes have begun (and may be waiting for `open`).
+    entered: std::sync::atomic::AtomicUsize,
     /// How many texts `clipboard_text` returned.
     reads: std::sync::atomic::AtomicUsize,
     /// What `clipboard_text` returns.
@@ -17,6 +19,7 @@ struct Held {
 }
 impl Clipboard for Held {
     fn set_clipboard_text(&self, text: &str) {
+        self.entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (m, c) = &self.open;
         drop(c.wait_while(m.lock().unwrap(), |open| !*open).unwrap());
         self.written.lock().unwrap().push(text.into());
@@ -30,6 +33,7 @@ fn held(text: String) -> Arc<Held> {
     Arc::new(Held {
         written: Mutex::default(),
         open: (Mutex::new(false), Condvar::new()),
+        entered: 0.into(),
         reads: 0.into(),
         text,
     })
@@ -173,7 +177,10 @@ fn writing_over_a_pending_text_reports_the_one_replaced() {
     let p = held(String::new());
     let writer = ClipboardWriter::spawn(p.clone());
     assert_eq!(writer.write("a".into()), None);
-    std::thread::sleep(Duration::from_millis(100));
+    // Until the thread has taken "a", "b" would replace it in the queue instead of waiting behind it.
+    while p.entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(writer.write("b".into()), None);
     assert_eq!(writer.write("c".into()).as_deref(), Some("b"));
     *p.open.0.lock().unwrap() = true;

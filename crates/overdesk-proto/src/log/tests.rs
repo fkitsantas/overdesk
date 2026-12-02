@@ -134,3 +134,22 @@ fn a_store_that_cannot_hold_a_logs_folder_changes_nothing() {
     init(&file);
     assert!(!file.join("logs").exists());
 }
+
+#[test]
+fn after_init_lines_land_in_the_logs_folder_and_a_repeat_is_counted_at_flush() {
+    let store = temp("init");
+    init(&store);
+    // The folder is process-wide: the first init wins, so read wherever it went.
+    let dir = dir().expect("a folder that can be made is used").to_path_buf();
+    warn("disk nearly full");
+    info("tick");
+    info("tick");
+    flush();
+    let text: String = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap_or_default())
+        .collect();
+    assert!(text.contains("WARN disk nearly full"), "{text}");
+    assert!(text.contains("INFO tick"), "{text}");
+    assert!(text.contains("repeated"), "the second tick is told at flush: {text}");
+}
