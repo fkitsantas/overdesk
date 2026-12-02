@@ -6,6 +6,9 @@
 //!   cargo run -p overdesk-platform --example mac_probe -- inject-gesture   # pinch in, pinch out, rotate (hover over Preview/Safari/Maps)
 //!   cargo run -p overdesk-platform --example mac_probe -- jump     # inject a jump, then print your next real moves
 
+#[cfg(target_os = "macos")]
+mod common;
+
 /// Checks both permissions, then runs the subcommand named by the first argument.
 #[cfg(target_os = "macos")]
 fn main() {
@@ -25,39 +28,11 @@ fn main() {
         Some("listen") => {
             let (sink, rx) = Sink::channel();
             let _capture = Capture::start_with(sink).expect("tap");
-            let secs: u64 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10);
-            let end = Instant::now() + Duration::from_secs(secs);
-            println!("Listening for {secs} s (input still reaches apps)...");
-            while let Some(left) = end.checked_duration_since(Instant::now()) {
-                if let Ok(ev) = rx.recv_timeout(left) {
-                    println!("{ev:?}");
-                }
-            }
+            crate::common::listen(&rx);
         }
         Some("inject") => {
             let mut inj = Injector::new().expect("injector");
-            let corners = [
-                (400.0, 400.0),
-                (500.0, 400.0),
-                (500.0, 500.0),
-                (400.0, 500.0),
-                (400.0, 400.0),
-            ];
-            for w in corners.windows(2) {
-                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
-                for i in 0..=50 {
-                    let t = i as f64 / 50.0;
-                    inj.pointer(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
-                    std::thread::sleep(Duration::from_millis(4));
-                }
-                std::thread::sleep(Duration::from_millis(30));
-                let (cx, cy) = Injector::cursor();
-                let ok = (cx - x1).abs() < 1.0 && (cy - y1).abs() < 1.0;
-                println!(
-                    "corner ({x1}, {y1}) -> cursor at ({cx:.0}, {cy:.0}) {}",
-                    if ok { "OK" } else { "MISMATCH" }
-                );
-            }
+            crate::common::square(|x, y| inj.pointer(x, y), Injector::cursor);
             let phases = [
                 Phase::Began,
                 Phase::Changed,

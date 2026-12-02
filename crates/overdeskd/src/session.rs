@@ -164,6 +164,7 @@ async fn establish_inner(
     }
     // An Android TV is not shared a Desk with in this edition.
     if peer.os == Os::Android {
+        link.close(CloseReason::NeedsPro);
         return Err(DaemonError::NeedsPro);
     }
     let mine = peer_id(&link.local_fingerprint());

@@ -2,6 +2,23 @@ use super::*;
 
 const PEER: PeerId = PeerId([7; 16]);
 
+/// Decode one stream frame from the front of `buf`.
+/// `Ok(None)` means more bytes are needed; `Ok(Some((msg, consumed)))` otherwise.
+/// Production reads the length first and uses [`decode_payload`], so this is for tests.
+fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, FrameError> {
+    let Some(prefix) = buf.first_chunk::<LEN_PREFIX>() else {
+        return Ok(None);
+    };
+    let len = u32::from_be_bytes(*prefix) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(FrameError::TooLarge(len));
+    }
+    let Some(payload) = buf.get(LEN_PREFIX..LEN_PREFIX + len) else {
+        return Ok(None);
+    };
+    Ok(Some((decode_payload(payload)?, LEN_PREFIX + len)))
+}
+
 fn all_controls() -> Vec<Control> {
     vec![
         Control::Hello {

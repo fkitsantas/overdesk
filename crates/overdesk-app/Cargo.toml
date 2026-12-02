@@ -55,6 +55,8 @@ workspace = true
 # Tests keep keys in files, never in the real Keychain; dev-dependencies only, so release builds do not get it.
 overdesk-net = { path = "../overdesk-net", features = ["test-keystore"] }
 iced_test = "0.14.0"
+# The daemon's test helpers (scratch folders), as the daemon's own tests use them.
+overdeskd = { path = "../overdeskd", features = ["testing"] }
 
 # .rpm for Fedora, openSUSE and the RHEL family: `cargo generate-rpm -p overdesk-app` (run by scripts/package.sh).
 # Paths are relative to the workspace root. The window-system libraries are dlopen()ed, so they are

@@ -188,7 +188,10 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
                     }
                     Phase::Connected { peer, .. } => {
                         connected = true;
-                        println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os()));
+                        // A mode change is a new phase value too; the line is for the connection.
+                        if !matches!(shown, Phase::Connected { .. }) {
+                            println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os()));
+                        }
                     }
                     Phase::Error(e) if args.connect.is_some() => return Err(e.clone()),
                     // A listener outlives a failed inbound attempt: say so and clear the screen.

@@ -139,16 +139,73 @@ pub struct NativePlatform {
 /// How many droppable actions ([`droppable`]) may wait for the injector thread; more are dropped.
 const INJECT_QUEUE: usize = 1024;
 
+/// How many pressed keys and buttons [`Held`] tracks; a press past it is dropped.
+const HELD_MAX: usize = 256;
+
+/// What the queue has let through and not yet seen ended: the keys and buttons pressed, and whether
+/// a scroll or a gesture is open. Only an end that matches an entry is queued, so a peer sending
+/// releases and ends of nothing cannot grow the backlog, and what is held is always let go.
+#[derive(Default)]
+struct Held {
+    /// Key codes pressed.
+    keys: std::collections::HashSet<u32>,
+    /// Buttons pressed.
+    buttons: std::collections::HashSet<overdesk_proto::Button>,
+    /// A scroll has begun (or momentum, or a touch) and not ended.
+    scroll: bool,
+    /// A gesture has begun and not ended.
+    gesture: bool,
+}
+
+/// Notes `v` pressed in `set`; false when `set` is full and `v` is new.
+fn press<T: std::hash::Hash + Eq>(set: &mut std::collections::HashSet<T>, v: T) -> bool {
+    set.contains(&v) || (set.len() < HELD_MAX && set.insert(v))
+}
+
+impl Held {
+    /// Whether `action` is queued, noting what it presses or ends. A release or end of what is not
+    /// held is dropped (a no-op on the OS), and so is a press once [`HELD_MAX`] are held.
+    fn admit(&mut self, action: &Inject) -> bool {
+        use overdesk_proto::Phase;
+        let open = |phase| matches!(phase, Phase::Began | Phase::MayBegin | Phase::MomentumBegan);
+        let end = |phase| matches!(phase, Phase::Ended | Phase::Cancelled | Phase::MomentumEnded);
+        match action {
+            Inject::Key { code, pressed: true } => press(&mut self.keys, *code),
+            Inject::Key { code, pressed: false } => self.keys.remove(code),
+            Inject::Button { button, pressed: true } => press(&mut self.buttons, *button),
+            Inject::Button { button, pressed: false } => self.buttons.remove(button),
+            Inject::Scroll { phase, .. } if open(*phase) => {
+                self.scroll = true;
+                true
+            }
+            Inject::Scroll { phase, .. } if end(*phase) => std::mem::take(&mut self.scroll),
+            Inject::Gesture { phase, .. } if open(*phase) => {
+                self.gesture = true;
+                true
+            }
+            Inject::Gesture { phase, .. } if end(*phase) => std::mem::take(&mut self.gesture),
+            Inject::ReleaseAll => {
+                *self = Self::default();
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
 /// The injector thread's queue. Never blocks the caller (the session loop, which must stay free to
 /// hand control back). What [`droppable`] names is capped: a peer can send it faster than the OS takes
 /// it, and past a thousand waiting actions none is wanted (a takeover's release would wait behind
-/// them). A release or a scroll's begin or end is never dropped, so nothing is left held.
+/// them). A release or end is queued only for what is [`Held`], so it is never dropped when it
+/// matters and never grows the backlog when it does not; `ReleaseAll` is never dropped.
 #[derive(Clone)]
 struct InjectQueue {
     /// The channel to the injector thread.
     tx: Sender<Inject>,
     /// Droppable actions sent and not yet taken by the injector thread.
     moves: Arc<AtomicUsize>,
+    /// What has been pressed or begun; locked across the send, so the order matches the channel's.
+    held: Arc<Mutex<Held>>,
 }
 
 impl InjectQueue {
@@ -159,6 +216,7 @@ impl InjectQueue {
             Self {
                 tx,
                 moves: Arc::default(),
+                held: Arc::default(),
             },
             rx,
         )
@@ -166,15 +224,15 @@ impl InjectQueue {
 }
 
 /// Whether `action` counts against [`INJECT_QUEUE`] and may be dropped past it: a move, a press,
-/// typed text, or a scroll or gesture step in the middle of one. Releases and scroll or gesture ends
-/// are kept, so nothing is left held or half-done (a release of a dropped press is harmless).
+/// typed text, or a scroll or gesture step or begin. Releases and ends are not counted: [`Held`]
+/// bounds them, and a release of a dropped press is a no-op.
 fn droppable(action: &Inject) -> bool {
     use overdesk_proto::Phase;
     match action {
         Inject::Move { .. } | Inject::Text { .. } => true,
         Inject::Key { pressed, .. } | Inject::Button { pressed, .. } => *pressed,
         Inject::Scroll { phase, .. } | Inject::Gesture { phase, .. } => {
-            matches!(phase, Phase::None | Phase::Changed | Phase::Momentum)
+            !matches!(phase, Phase::Ended | Phase::Cancelled | Phase::MomentumEnded)
         }
         _ => false,
     }
@@ -182,8 +240,16 @@ fn droppable(action: &Inject) -> bool {
 
 /// Queues `action` for the injector thread; false when that thread has ended.
 fn queue_inject(q: &InjectQueue, action: Inject) -> bool {
-    if droppable(&action) && q.moves.fetch_add(1, Ordering::AcqRel) >= INJECT_QUEUE {
+    let counted = droppable(&action);
+    if counted && q.moves.fetch_add(1, Ordering::AcqRel) >= INJECT_QUEUE {
         q.moves.fetch_sub(1, Ordering::AcqRel);
+        return true;
+    }
+    let mut held = q.held.relock();
+    if !held.admit(&action) {
+        if counted {
+            q.moves.fetch_sub(1, Ordering::AcqRel);
+        }
         return true;
     }
     q.tx.send(action).is_ok()

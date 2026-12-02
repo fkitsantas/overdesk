@@ -305,7 +305,7 @@ impl App {
             Space::new().height(6),
             row![
                 column![
-                    named(Some(peer.os), text(name).font(bold())),
+                    named_quiet(Some(peer.os), text(name).font(bold())),
                     row![
                         dot::<Message>(),
                         text(format!("{}, connected", os_word(peer.os))).style(muted)

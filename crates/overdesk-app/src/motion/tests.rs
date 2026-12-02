@@ -389,8 +389,9 @@ fn enter_and_space_press_a_focused_control_and_only_then() {
         let (_, captured) = rig.send(key(named, false));
         assert_eq!(rig.msgs, [7], "{named:?}");
         assert!(captured, "the press is taken");
-        rig.send(key(named, true));
+        let (_, captured) = rig.send(key(named, true));
         assert_eq!(rig.msgs, [7], "a held key does not repeat the press");
+        assert!(captured, "but its repeats are taken, or Space would scroll the page");
         rig.send(key(keyboard::key::Named::Escape, false));
         assert_eq!(rig.msgs, [7], "other keys do nothing");
     }

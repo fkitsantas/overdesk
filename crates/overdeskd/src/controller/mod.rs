@@ -114,19 +114,7 @@ async fn spawn_dyn(
             let mdns = Mdns::start()?;
             let advertiser = Advertiser::start(&mdns, &fp, &shared.me.name, shared.me.os, port)?;
             let (browser, changes) = Browser::start(&mdns)?;
-            // The name is announced only while pairing is open; the task ends when the state is dropped.
-            let pairable = advertiser.pairable();
-            shared.book.announce_to(pairable.clone());
-            let mut open = shared.state.subscribe();
-            tokio::spawn(async move {
-                let mut was = false;
-                while open.changed().await.is_ok() {
-                    let now = open.borrow_and_update().pairing_open;
-                    if std::mem::replace(&mut was, now) != now {
-                        pairable.set(now);
-                    }
-                }
-            });
+            announce_while_pairing(&advertiser, &shared.book, shared.state.subscribe());
             let shared = shared.clone();
             // Ends when the browser drops with the controller and closes the channel.
             std::thread::spawn(move || {
@@ -180,6 +168,22 @@ pub async fn forward_notices(mut deliver: impl FnMut(Option<&'static str>) -> bo
     }
     #[cfg(not(any(target_os = "macos", windows, free_unix)))]
     let _ = &mut deliver;
+}
+
+/// Announces this device's name to the paired devices only while pairing is open: `open` is the
+/// controller's state, and the watching task ends when that state is dropped.
+pub fn announce_while_pairing(advertiser: &Advertiser, book: &PinBook, mut open: watch::Receiver<AppState>) {
+    let pairable = advertiser.pairable();
+    book.announce_to(pairable.clone());
+    tokio::spawn(async move {
+        let mut was = false;
+        while open.changed().await.is_ok() {
+            let now = open.borrow_and_update().pairing_open;
+            if std::mem::replace(&mut was, now) != now {
+                pairable.set(now);
+            }
+        }
+    });
 }
 
 /// The controller's main loop state: at most one session task runs at a time.

@@ -1023,7 +1023,7 @@ fn first_screen((listen, post): (bool, bool)) -> Screen {
 
 /// A key pressed where no field or focused control took it: Tab (or Shift+Tab) moves the keyboard
 /// focus; PageUp, PageDown, Home, End and Space (Shift+Space back) scroll the page, so text below
-/// the fold can be reached without a mouse. A focused control takes Space itself, so it only scrolls
+/// the fold can be reached without a mouse. A focused control takes Space itself (repeats too), so it only scrolls
 /// when nothing is focused.
 fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
     use iced::keyboard::key::Named;
@@ -1129,14 +1129,9 @@ pub use overdeskd::store_dir;
 #[doc(hidden)]
 pub use sys::device_name;
 
-/// A fresh, empty folder for one test, named for it and this process.
+/// A fresh, empty folder for one test: the daemon's own helper.
 #[cfg(test)]
-pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("overdesk-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+pub(crate) use overdeskd::testing::scratch;
 
 #[cfg(test)]
 pub(crate) mod testing;

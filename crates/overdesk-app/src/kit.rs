@@ -168,6 +168,11 @@ pub fn named_quiet<'a, M: 'a>(os: Option<Os>, name: text::Text<'a>) -> Element<'
     mark_row(Icon::of(os), os.map_or("", os_word), name, false)
 }
 
+/// [`marked`] for a row that also writes `what` in words beside it: a screen reader reads those, not the mark.
+pub fn marked_quiet<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>) -> Element<'a, M> {
+    mark_row(icon, what, name, false)
+}
+
 /// A name with `icon` before it and `what` in the tooltip of the mark; with no icon the mark's space stays.
 pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>) -> Element<'a, M> {
     mark_row(icon, what, name, true)

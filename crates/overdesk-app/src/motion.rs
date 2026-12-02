@@ -424,11 +424,14 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
-                repeat: false,
+                repeat,
                 ..
             }) if st.focused => {
                 if let Some(message) = &self.activate {
-                    shell.publish(message());
+                    // A held key repeats: it is taken too (or Space would scroll the page), but presses once.
+                    if !repeat {
+                        shell.publish(message());
+                    }
                     shell.capture_event();
                 }
             }

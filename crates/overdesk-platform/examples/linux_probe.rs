@@ -7,6 +7,9 @@
 //!       (needs OVERDESK_X11_CAPTURE_XTEST=1: capture ignores XTest input otherwise)
 //!   cargo run -p overdesk-platform --example linux_probe -- swallow   # grab for 3 s, then release
 
+#[cfg(free_unix)]
+mod common;
+
 /// Runs the subcommand named by the first argument.
 #[cfg(free_unix)]
 fn main() {
@@ -34,28 +37,7 @@ fn main() {
 
     /// Draws the square, a click, a scroll and a Shift tap with `inj`.
     fn demo(inj: &mut Injector) {
-        let corners = [
-            (400.0, 400.0),
-            (500.0, 400.0),
-            (500.0, 500.0),
-            (400.0, 500.0),
-            (400.0, 400.0),
-        ];
-        for w in corners.windows(2) {
-            let ((x0, y0), (x1, y1)) = (w[0], w[1]);
-            for i in 0..=50 {
-                let t = f64::from(i) / 50.0;
-                inj.pointer(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
-                std::thread::sleep(Duration::from_millis(4));
-            }
-            std::thread::sleep(Duration::from_millis(30));
-            let (cx, cy) = Injector::cursor();
-            let ok = (cx - x1).abs() < 1.0 && (cy - y1).abs() < 1.0;
-            println!(
-                "corner ({x1}, {y1}) -> cursor at ({cx:.0}, {cy:.0}) {}",
-                if ok { "OK" } else { "MISMATCH" }
-            );
-        }
+        crate::common::square(|x, y| inj.pointer(x, y), Injector::cursor);
         inj.button(Button::Left, true);
         inj.button(Button::Left, false);
         inj.scroll(0, -120, ScrollUnit::Pixel, Phase::Changed);
@@ -70,14 +52,7 @@ fn main() {
         Some("listen") => {
             let (sink, rx) = Sink::channel();
             let _capture = Capture::start_with(sink).expect("capture");
-            let secs: u64 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10);
-            let end = Instant::now() + Duration::from_secs(secs);
-            println!("Listening for {secs} s (input still reaches apps)...");
-            while let Some(left) = end.checked_duration_since(Instant::now()) {
-                if let Ok(ev) = rx.recv_timeout(left) {
-                    println!("{ev:?}");
-                }
-            }
+            crate::common::listen(&rx);
         }
         Some("inject") => {
             demo(&mut Injector::new(&dir(), Warnings::default()).expect("injector"));

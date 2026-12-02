@@ -65,26 +65,86 @@ async fn warnings_that_explain_missing_input_reach_every_window_and_others_only_
 }
 
 #[test]
-fn a_full_injector_queue_drops_moves_and_presses_but_never_a_release_and_never_blocks() {
+fn a_full_injector_queue_drops_moves_and_presses_but_a_held_keys_release_never_and_never_blocks() {
     let (q, rx) = InjectQueue::new();
+    let key = |pressed| Inject::Key { code: 4, pressed };
+    assert!(queue_inject(&q, key(true)));
     for x in 0..INJECT_QUEUE as i32 + 5 {
         assert!(queue_inject(&q, mv(x)), "a dropped move is not an error");
     }
-    let press = Inject::Key { code: 4, pressed: true };
-    assert!(queue_inject(&q, press), "a dropped press is not an error");
-    let key = Inject::Key {
-        code: 4,
-        pressed: false,
-    };
     assert!(
-        queue_inject(&q, key.clone()),
-        "a release is queued at once, never waits"
+        queue_inject(&q, Inject::Key { code: 5, pressed: true }),
+        "a dropped press is not an error"
     );
+    assert!(queue_inject(&q, key(false)), "a release is queued at once, never waits");
+    assert!(queue_inject(
+        &q,
+        Inject::Key {
+            code: 5,
+            pressed: false
+        }
+    ));
     let got: Vec<Inject> = rx.try_iter().collect();
-    assert_eq!(got.len(), INJECT_QUEUE + 1);
-    assert_eq!(got.last(), Some(&key));
+    assert_eq!(
+        got.len(),
+        INJECT_QUEUE + 1,
+        "the press, the moves up to the cap, no more"
+    );
+    assert!(got.contains(&key(false)), "the held key's release got through");
+    assert!(
+        !got.contains(&Inject::Key {
+            code: 5,
+            pressed: false
+        }),
+        "the release of the dropped press did not"
+    );
     drop(rx);
     assert!(!queue_inject(&q, Inject::ReleaseAll));
+}
+
+#[test]
+fn releases_and_ends_of_what_is_not_held_are_dropped_so_a_peer_cannot_grow_the_queue() {
+    use overdesk_proto::{Button, Phase};
+    let (q, rx) = InjectQueue::new();
+    let scroll = |phase| Inject::Scroll {
+        dx: 0,
+        dy: 1,
+        unit: overdesk_proto::ScrollUnit::Pixel,
+        phase,
+    };
+    for i in 0..10_000 {
+        queue_inject(
+            &q,
+            Inject::Key {
+                code: i,
+                pressed: false,
+            },
+        );
+        queue_inject(
+            &q,
+            Inject::Button {
+                button: Button::Left,
+                pressed: false,
+            },
+        );
+        queue_inject(&q, scroll(Phase::Ended));
+        queue_inject(&q, scroll(Phase::MomentumEnded));
+    }
+    assert_eq!(rx.try_iter().count(), 0);
+    // Presses past the held cap are dropped; ReleaseAll always goes through and forgets them all.
+    for code in 0..HELD_MAX as u32 + 10 {
+        queue_inject(&q, Inject::Key { code, pressed: true });
+    }
+    assert_eq!(rx.try_iter().count(), HELD_MAX);
+    assert!(queue_inject(&q, Inject::ReleaseAll));
+    assert!(queue_inject(
+        &q,
+        Inject::Key {
+            code: 1,
+            pressed: false
+        }
+    ));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Inject::ReleaseAll]);
 }
 
 fn mv(x: i32) -> Inject {
@@ -113,7 +173,7 @@ fn only_a_missing_permission_is_a_denial() {
 }
 
 #[test]
-fn a_flood_of_scroll_steps_is_capped_but_a_scrolls_begin_and_end_always_get_through() {
+fn a_flood_of_scroll_steps_is_capped_but_a_scrolls_end_always_gets_through() {
     let (q, rx) = InjectQueue::new();
     let scroll = |phase| Inject::Scroll {
         dx: 0,
@@ -132,8 +192,8 @@ fn a_flood_of_scroll_steps_is_capped_but_a_scrolls_begin_and_end_always_get_thro
     let got: Vec<Inject> = rx.try_iter().collect();
     assert_eq!(
         got.len(),
-        INJECT_QUEUE + 2,
-        "steps past the cap are dropped; begin and end are not"
+        INJECT_QUEUE + 1,
+        "steps past the cap are dropped; the end of the open scroll is not"
     );
     assert_eq!(got.last(), Some(&scroll(overdesk_proto::Phase::Ended)));
 }
