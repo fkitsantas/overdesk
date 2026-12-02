@@ -123,7 +123,7 @@ async fn a_peer_that_leaves_mid_frame_ends_the_read_with_its_reason() {
     // The prefix promises 1000 bytes; three arrive, then the peer goes.
     dialer.send.write_all(&[0, 0, 3, 232, 1, 2, 3]).await.unwrap();
     let reading = tokio::spawn(async move { rx.recv_control().await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await; // the reader runs until it waits on the stream (one thread)
     CloseReason::Leave.close(&dialer.conn);
     let got = tokio::time::timeout(Duration::from_secs(2), reading)
         .await
@@ -149,7 +149,7 @@ async fn a_link_lost_while_a_transfer_id_is_awaited_ends_the_accept() {
     let mut half = dtx.conn.open_uni().await.unwrap();
     half.write_all(&[1, 2, 3]).await.unwrap();
     let accepting = tokio::spawn(async move { incoming.accept().await.err() });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await; // the accept runs until it waits on the stream (one thread)
     CloseReason::Leave.close(&dtx.conn);
     let ended = tokio::time::timeout(Duration::from_secs(2), accepting)
         .await
@@ -305,9 +305,10 @@ async fn a_frame_cut_short_by_the_end_of_the_stream_or_split_and_unreadable_is_a
     // Four bytes promised and arriving in two pieces, neither a message: split, then refused.
     dialer.send.write_all(&[0, 0, 0, 4, 0xFF, 0xFF]).await.unwrap();
     let late = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A turn for the reader to take the first piece (were they to coalesce, the verdict is the same).
+        tokio::task::yield_now().await;
         dialer.send.write_all(&[0xFF, 0xFF]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
         // Then a prefix promising 1000 bytes, three bytes, and the end of the stream.
         dialer.send.write_all(&[0, 0, 3, 232, 1, 2, 3]).await.unwrap();
         dialer.send.finish().unwrap();

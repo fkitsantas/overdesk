@@ -408,7 +408,11 @@ async fn the_escape_chord_closes_a_link_whose_peer_stopped_reading() {
     }
     let fake = Recording::default();
     let (local, capture) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(run(a, capture, fake.clone(), |_| {}));
+    let driving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = driving.clone();
+    let task = tokio::spawn(run(a, capture, fake.clone(), move |m| {
+        seen.store(m == Mode::Driving, std::sync::atomic::Ordering::SeqCst)
+    }));
     // Cross the right edge: the `Focus` message cannot leave, so the send stalls.
     local
         .send(Captured::Moved {
@@ -418,7 +422,8 @@ async fn the_escape_chord_closes_a_link_whose_peer_stopped_reading() {
             y: 450,
         })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Once the crossing is taken in, the stalled send is what the session waits on.
+    wait_for("the crossing", || driving.load(std::sync::atomic::Ordering::SeqCst)).await;
     assert!(!task.is_finished(), "the stalled send is still pending");
     let start = std::time::Instant::now();
     local.send(Captured::Escape).unwrap();
@@ -476,8 +481,10 @@ async fn a_display_change_ends_the_session_as_its_own_ending_not_a_loss() {
     let (a, _b) = pair_sessions().await;
     let width = Arc::new(std::sync::atomic::AtomicU32::new(1440));
     let (_local, capture) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(run(a, capture, Resizing(width.clone()), |_| {}));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let platform = Resizing(width.clone());
+    // The starting layout is read here, before the width changes, not whenever the task first runs.
+    let layout = Layout::read_now(&platform);
+    let task = tokio::spawn(run_with(a, capture, platform, layout, |_| {}, |_| {}));
     width.store(1000, std::sync::atomic::Ordering::SeqCst);
     // Two readings in a row, two seconds apart.
     let ended = tokio::time::timeout(Duration::from_secs(10), task)

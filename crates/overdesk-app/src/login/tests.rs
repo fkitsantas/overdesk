@@ -129,10 +129,34 @@ fn the_login_item_starts_this_program_hidden_in_the_tray() {
 #[cfg(target_os = "macos")]
 #[test]
 fn open_at_login_reads_whether_the_launch_agent_file_exists() {
-    let plist = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/LaunchAgents")
-        .join(format!("{NAME}.plist"));
-    assert_eq!(is_enabled(), plist.exists());
+    // The crate finds `~/Library/LaunchAgents` through `$HOME`, which cannot change under parallel
+    // tests, so the test runs itself in a child process whose home is a scratch folder.
+    const HOME: &str = "OVERDESK_LOGIN_TEST_HOME";
+    let Some(home) = std::env::var_os(HOME) else {
+        let home = crate::scratch("login-home");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "login::tests::open_at_login_reads_whether_the_launch_agent_file_exists",
+            ])
+            .env(HOME, &home)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}"); // a name that matched nothing passes too
+        return;
+    };
+    assert_eq!(std::env::var_os("HOME"), Some(home.clone()), "never the real home");
+    let agents = PathBuf::from(home).join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let plist = agents.join(format!("{NAME}.plist"));
+    assert!(!is_enabled());
+    std::fs::write(&plist, b"x").unwrap();
+    assert!(is_enabled());
+    std::fs::remove_file(&plist).unwrap();
+    assert!(!is_enabled());
 }
 
 #[test]

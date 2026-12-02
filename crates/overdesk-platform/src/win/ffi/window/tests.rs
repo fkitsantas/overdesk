@@ -36,9 +36,30 @@ fn a_message_window_is_created_and_a_pump_ends_when_its_thread_is_told_to_quit()
 
 #[test]
 fn quitting_a_thread_that_already_ended_only_joins_it() {
-    let thread = std::thread::spawn(|| {});
-    while !thread.is_finished() {
+    // A bystander with a live message loop stands for the thread that may have been given the
+    // ended thread's id.
+    let (tx, rx) = channel();
+    let (saw_tx, saw_rx) = channel();
+    let bystander = std::thread::spawn(move || {
+        let _window = message_window("OverdeskBystanderTest", proc_); // gives the thread its queue
+        // SAFETY: a plain query.
+        tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+        let mut got_app = false;
+        pump(|m| {
+            got_app |= m.message == WM_APP;
+            true
+        });
+        saw_tx.send(got_app).unwrap();
+    });
+    let bystander_id = rx.recv().unwrap();
+    let ended = std::thread::spawn(|| {});
+    while !ended.is_finished() {
         std::thread::yield_now();
     }
-    quit_thread(thread, 0);
+    quit_thread(ended, bystander_id); // must not post WM_QUIT to the bystander
+    // The queue is in order: a stray WM_QUIT would end the pump before it saw this message.
+    // SAFETY: posting to one of our own threads, which has a queue.
+    unsafe { PostThreadMessageW(bystander_id, WM_APP, 0, 0) };
+    quit_thread(bystander, bystander_id);
+    assert!(saw_rx.recv().unwrap(), "the ended thread's quit reached a live thread");
 }

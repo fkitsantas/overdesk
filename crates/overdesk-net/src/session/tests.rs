@@ -58,8 +58,9 @@ async fn a_listener_that_cannot_answer_a_commitment_ends_the_pairing() {
     let (mut d, mut l) = links().await;
     let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
         d.send_pairing(&Pairing::Commit { digest: [7; 32] }).await.unwrap();
-        // Long enough for the commitment to arrive, short of the listener's pause before it answers.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Part-way through the listener's pause before it answers (and the listener ends in
+        // `Net` even if load makes the pause pass first, so the test never flakes).
+        tokio::time::sleep(super::NONCE_DELAY / 2).await;
         d.close(CloseReason::Leave);
     });
     assert!(matches!(r, Err(SessionError::Net(_))), "{r:?}");

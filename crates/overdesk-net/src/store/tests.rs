@@ -534,12 +534,30 @@ fn the_sweep_leaves_everything_while_another_process_holds_the_folder_lock() {
 #[test]
 fn a_folder_that_cannot_be_listed_is_not_swept_and_does_not_stop_the_open() {
     use std::os::unix::fs::PermissionsExt;
+    if effective_uid() == 0 {
+        return; // root lists any folder
+    }
     let dir = temp_dir("sweep-unlistable");
     let s = Store::open(&dir).unwrap();
     s.pin([1; 32]).unwrap();
+    let leftover = dir.join("key.der.123.4.tmp");
+    std::fs::write(&leftover, b"k").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&leftover)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-    s.sweep_temp_files();
+    let opened = Store::open(&dir).map(drop);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    opened.unwrap();
+    assert!(leftover.exists(), "an unlistable folder is left alone");
+    Store::open(&dir).unwrap();
+    assert!(
+        !leftover.exists(),
+        "the leftover is old enough, so a listable folder sweeps it"
+    );
     cleanup(dir);
 }
 

@@ -212,8 +212,12 @@ async fn declined_pairings_never_lock_the_open_window() {
 struct Slow {
     /// Set once the blocking call has been taken by whichever thread got there first.
     taken: Arc<AtomicBool>,
-    /// Set while that call is blocked.
+    /// Set when that call began.
     stalled: Arc<AtomicBool>,
+    /// Set by the test to let that call return.
+    go: Arc<AtomicBool>,
+    /// Set once the cleanup that was blocked has finished.
+    released: Arc<AtomicBool>,
 }
 
 impl Clipboard for Slow {}
@@ -222,10 +226,18 @@ impl Platform for Slow {
     fn swallow(&self, on: bool) {
         if !on && !self.taken.swap(true, Ordering::SeqCst) {
             self.stalled.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(100));
+            let began = std::time::Instant::now();
+            while !self.go.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
-    fn inject(&self, _action: Inject) {}
+    fn inject(&self, action: Inject) {
+        // The cleanup's last step: the session is about to report how it ended.
+        if action == Inject::ReleaseAll && self.stalled.load(Ordering::SeqCst) {
+            self.released.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Opens pairing on `b`, has `a` dial it and waits until both show the pairing code; returns the code
@@ -439,7 +451,7 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
 
 #[tokio::test]
 async fn probes_and_half_open_dials_leave_the_target_idle() {
-    let (_cmd, mut t) = spawn(config("probe-target", Os::Linux, 1280, 720), Silent)
+    let (_cmd, t) = spawn(config("probe-target", Os::Linux, 1280, 720), Silent)
         .await
         .unwrap();
     let addr: SocketAddrV4 = t.borrow().address.unwrap();
@@ -462,16 +474,29 @@ async fn probes_and_half_open_dials_leave_the_target_idle() {
         h.abort();
         drop(n);
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A real stranger dials after the junk and is refused (pairing is closed): once that refusal
+    // reached it, the junk before it has been dealt with too.
+    let (d_cmd, mut d) = spawn(config("probe-dialer", Os::Windows, 1920, 1080), Silent)
+        .await
+        .unwrap();
+    d_cmd
+        .send(Command::Connect {
+            address: addr,
+            side: Some(Side::Right),
+            expect: None,
+        })
+        .unwrap();
+    wait(&mut d, "the marker dial refused", |p| matches!(p, Phase::Error(_))).await;
     assert_eq!(t.borrow().phase, Phase::Idle, "inbound setup failures stay silent");
-    let _ = wait(&mut t, "still idle", |p| *p == Phase::Idle).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dying_session_cannot_overwrite_idle_after_disconnect() {
+async fn a_dying_session_cannot_overwrite_a_newer_attempt() {
     let slow = Slow {
         taken: Arc::new(AtomicBool::new(false)),
         stalled: Arc::new(AtomicBool::new(false)),
+        go: Arc::new(AtomicBool::new(false)),
+        released: Arc::new(AtomicBool::new(false)),
     };
     let (a_cmd, mut a) = spawn(config("gen-a", Os::MacOs, 1440, 900), slow.clone())
         .await
@@ -488,8 +513,23 @@ async fn a_dying_session_cannot_overwrite_idle_after_disconnect() {
     }
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(a.borrow().phase, Phase::Idle, "the old session's end is ignored");
+    // A newer attempt, while the old session is still stuck in its cleanup.
+    let (c_cmd, mut c) = spawn(config("gen-c", Os::Linux, 1280, 720), Silent).await.unwrap();
+    start_pairing(&a_cmd, &mut a, &c_cmd, &mut c).await;
+    // The cleanup returns, the old session reports its end, and a command sent after that is
+    // answered: the end has been handled by then.
+    slow.go.store(true, Ordering::SeqCst);
+    while !slow.released.load(Ordering::SeqCst) {
+        assert!(began.elapsed() < Duration::from_secs(10), "the cleanup never returned");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    a_cmd.send(Command::AllowPairing(true)).unwrap();
+    a.wait_for(|s| s.pairing_open).await.unwrap();
+    let phase = a.borrow().phase.clone();
+    assert!(
+        matches!(phase, Phase::Pairing { .. }),
+        "the old session's end is ignored: {phase:?}"
+    );
 }
 
 #[tokio::test]
@@ -516,8 +556,10 @@ async fn connect_while_connected_leaves_the_session_alone() {
             expect: None,
         })
         .unwrap();
-    // The live session's screen must survive a stray Connect.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The live session's screen must survive a stray Connect. Commands are handled in order, so
+    // once the one sent after it has taken effect, the Connect has been dealt with.
+    a_cmd.send(Command::AllowPairing(true)).unwrap();
+    a.wait_for(|s| s.pairing_open).await.unwrap();
     assert!(
         matches!(a.borrow().phase, Phase::Connected { .. }),
         "{:?}",
@@ -616,12 +658,7 @@ async fn an_answer_to_an_old_code_is_ignored() {
             matches: false,
         })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        matches!(a.borrow().phase, Phase::Pairing { .. }),
-        "{:?}",
-        a.borrow().phase
-    );
+    // Were it taken for the answer, the pairing would end here and the real answers below fail.
     a_cmd.send(Command::Answer { code, matches: true }).unwrap();
     b_cmd.send(Command::Answer { code, matches: true }).unwrap();
     wait(&mut a, "A connected", |p| matches!(p, Phase::Connected { .. })).await;
@@ -985,5 +1022,4 @@ async fn without_discovery_the_user_is_told_and_with_it_the_browser_is_freed_at_
     }
     assert!(freed.is_some(), "the browser is free again once the controller ended");
     drop(freed);
-    tokio::time::sleep(Duration::from_millis(300)).await; // the listener thread sees its channel close
 }

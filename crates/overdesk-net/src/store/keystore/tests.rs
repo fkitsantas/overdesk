@@ -229,10 +229,9 @@ fn a_peer_that_is_no_socket_is_refused_before_anything_is_read() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_peer_that_leaves_before_its_request_is_complete_gets_no_answer() {
-    use std::time::Duration;
+    // Gone before or after the server starts reading: either way it gets no answer.
     let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let served = std::thread::spawn(move || super::imp::serve_on(theirs));
-    std::thread::sleep(Duration::from_millis(200));
     drop(mine);
     assert!(!served.join().unwrap());
 }

@@ -200,20 +200,31 @@ fn texts_from_several_peers_close_together_are_all_recognised_as_echoes() {
     assert_eq!(c.local_changed(some("5")), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_peers_text_is_written_at_most_once_per_interval_and_the_newest_wins() {
-    let p = held(String::new());
-    *p.open.0.lock().unwrap() = true;
-    let writer = ClipboardWriter::spawn(p.clone());
+#[test]
+fn the_peers_text_is_written_at_most_once_per_interval_and_the_newest_wins() {
+    use std::sync::mpsc::{channel, sync_channel};
+    use std::time::Instant;
+    let (started, begun) = channel();
+    let (release, gate) = sync_channel::<()>(1);
+    let writer = ClipboardWriter::with(move |t: String| {
+        let first = t == "a";
+        started.send((t, Instant::now())).unwrap();
+        if first {
+            gate.recv().unwrap(); // the OS holds the first write while the others arrive
+        }
+        true
+    });
+    let wait = Duration::from_secs(10);
     writer.write("a".into());
-    tokio::time::sleep(WRITE_EVERY / 5).await;
+    assert_eq!(begun.recv_timeout(wait).unwrap().0, "a");
     for t in ["b", "c", "d"] {
         writer.write(t.into());
     }
-    tokio::time::sleep(WRITE_EVERY / 5).await;
-    assert_eq!(*p.written.lock().unwrap(), ["a"], "too soon after the last write");
-    tokio::time::sleep(WRITE_EVERY).await;
-    assert_eq!(*p.written.lock().unwrap(), ["a", "d"]);
+    let released = Instant::now();
+    release.send(()).unwrap();
+    let (text, at) = begun.recv_timeout(wait).unwrap();
+    assert_eq!(text, "d", "the newest replaced the rest");
+    assert!(at - released >= WRITE_EVERY, "too soon after the last write");
 }
 
 #[test]

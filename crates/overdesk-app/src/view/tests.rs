@@ -793,12 +793,21 @@ fn the_light_and_dark_lockups_have_their_own_sizes() {
     assert_eq!(lockup(ThemeMode::Dark).1, (424, 60));
 }
 
-/// Draws `app` in both themes: the colours that text styles compute from the theme are only read while drawing.
+/// Draws `app` in both themes: the colours that text styles compute from the theme are only read while
+/// drawing, and the two pictures must differ (a page that ignored the theme would draw the same twice).
 fn draws_in_both_themes(app: &App) {
-    for mode in [iced::theme::Mode::Light, iced::theme::Mode::Dark] {
-        let snapshot = page(app).snapshot(&style::theme(mode));
-        assert!(snapshot.is_ok(), "{mode:?}: {:?}", snapshot.err());
-    }
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "overdesk-draw-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let snap = |mode| page(app).snapshot(&style::theme(mode)).unwrap();
+    // The first comparison saves the picture's hash and the second checks against it.
+    assert!(snap(iced::theme::Mode::Light).matches_hash(dir.join("page")).unwrap());
+    let same = snap(iced::theme::Mode::Dark).matches_hash(dir.join("page")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!same, "light and dark drew the same picture");
 }
 
 #[test]
