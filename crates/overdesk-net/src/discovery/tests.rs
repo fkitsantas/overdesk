@@ -510,65 +510,95 @@ fn the_network_watch_ends_once_it_is_told_to_stop() {
     );
 }
 
+/// A made-up id.
+fn id(i: u16) -> PeerId {
+    let mut id = [0u8; 16];
+    id[..2].copy_from_slice(&i.to_be_bytes());
+    PeerId(id)
+}
+
 #[test]
-fn a_goodbye_is_held_until_its_grace_and_dropped_when_the_device_answers() {
-    let (a, b, now) = (PeerId([1; 16]), PeerId([2; 16]), Instant::now());
+fn every_goodbye_is_held_until_its_grace_and_dropped_when_the_device_announces() {
+    let (a, b, now) = (id(1), id(2), Instant::now());
     let mut holds = Holds::default();
     assert_eq!(holds.next(), None, "nothing held, nothing to wake for");
-    assert_eq!(
-        holds.hold(a, now),
-        Held::Unknown,
-        "never heard present: reported at once"
-    );
-    holds.present(a);
-    holds.present(b);
-    assert_eq!(holds.hold(a, now), Held::New);
+    assert_eq!(holds.hold(a, now), Held::New, "an id never heard is held too");
     assert_eq!(
         holds.hold(a, now + GOODBYE_GRACE / 2),
         Held::Again,
         "a repeat is not held again"
     );
     assert_eq!(holds.hold(b, now), Held::New);
-    assert_eq!(holds.next(), Some(now + GOODBYE_GRACE), "a repeat did not postpone it");
-    holds.present(b);
+    holds.present(&b);
     assert!(holds.due(now + GOODBYE_GRACE - Duration::from_millis(1)).is_empty());
     assert_eq!(
         holds.due(now + GOODBYE_GRACE),
         vec![a],
         "only the unanswered one is reported"
     );
-    assert_eq!(
-        (holds.due(now + GOODBYE_GRACE * 9), holds.next()),
-        (vec![], None),
-        "reported once"
-    );
-    assert_eq!(holds.hold(a, now), Held::Unknown, "a gone device is no longer held for");
+    assert!(holds.due(now + GOODBYE_GRACE * 9).is_empty(), "reported once");
 }
 
 #[test]
-fn a_flood_of_goodbyes_for_unknown_ids_cannot_evict_or_bypass_a_held_device() {
-    let (real, now, mut holds) = (PeerId([0xaa; 16]), Instant::now(), Holds::default());
-    holds.present(real);
+fn a_full_set_of_holds_ignores_a_further_goodbye_and_made_up_announcements_cancel_nothing() {
+    let (real, now, mut holds) = (id(0xffff), Instant::now(), Holds::default());
     assert_eq!(holds.hold(real, now), Held::New);
-    for i in 0..1000u16 {
-        let mut id = [0u8; 16];
-        id[..2].copy_from_slice(&i.to_be_bytes());
-        assert_eq!(holds.hold(PeerId(id), now), Held::Unknown);
+    for i in 0..MAX_HELD as u16 - 1 {
+        assert_eq!(holds.hold(id(i), now), Held::New);
     }
-    assert_eq!(holds.hold(real, now), Held::Again, "still held, and not reported early");
-    assert!(holds.due(now).is_empty() && holds.held.len() == 1);
+    assert_eq!(holds.hold(id(5000), now), Held::Full);
+    assert_eq!(holds.held.len(), MAX_HELD, "ignored: neither held nor reported");
+    for i in 6000..7000 {
+        holds.present(&id(i)); // a flood of resolved made-up ids
+    }
+    assert!(
+        holds.due(now + GOODBYE_GRACE - Duration::from_millis(1)).is_empty(),
+        "nothing early"
+    );
+    assert_eq!(holds.held.len(), MAX_HELD);
+    assert!(holds.due(now + GOODBYE_GRACE).contains(&real));
 }
 
 #[test]
-fn the_devices_remembered_as_present_are_bounded_oldest_first() {
+fn the_devices_are_asked_again_once_per_interval_however_many_goodbyes_come() {
     let (now, mut holds) = (Instant::now(), Holds::default());
-    let id = |i: usize| PeerId([(i + 1) as u8; 16]);
-    for i in 0..=MAX_SEEN {
-        holds.present(id(i));
-    }
-    assert_eq!(holds.seen.len(), MAX_SEEN);
-    assert_eq!(holds.hold(id(0), now), Held::Unknown, "the oldest was forgotten");
-    assert_eq!(holds.hold(id(MAX_SEEN), now), Held::New);
+    assert!(!holds.ask(now), "nothing held, nothing to ask");
+    holds.hold(id(1), now);
+    assert_eq!(holds.next(), Some(now), "asks at once the first time");
+    assert!(holds.ask(now));
+    assert!(!holds.ask(now), "once");
+    // More goodbyes inside the interval share one later query, which comes after each of them.
+    let soon = now + ASK_GAP / 4;
+    holds.hold(id(2), soon);
+    holds.hold(id(3), soon + ASK_GAP / 4);
+    assert_eq!(holds.ask_at, Some(now + ASK_GAP));
+    assert!(!holds.ask(now + ASK_GAP / 2));
+    assert!(holds.ask(now + ASK_GAP));
+    assert!(!holds.ask(now + ASK_GAP * 5), "nothing more is pending");
+    // A goodbye long after the last query asks at once.
+    holds.hold(id(4), now + ASK_GAP * 9);
+    assert!(holds.ask(now + ASK_GAP * 9));
+    // Nothing left held: a pending query is dropped.
+    holds.hold(id(5), now + ASK_GAP * 9);
+    holds.present(&id(5));
+    holds.present(&id(4));
+    holds.present(&id(1));
+    holds.present(&id(2));
+    holds.present(&id(3));
+    assert!(!holds.ask(now + ASK_GAP * 20) && holds.next().is_none());
+}
+
+#[test]
+fn a_browser_that_dropped_never_browses_again() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    let gate = BrowseGate::default();
+    assert!(gate.rebrowse(mdns.daemon()).is_some(), "a live browser may ask again");
+    gate.close(mdns.daemon());
+    // The old thread cannot take the querier from whoever browses next: it is refused after the close,
+    // and close and browse never interleave (one lock), so there is no window between them.
+    assert!(gate.rebrowse(mdns.daemon()).is_none());
+    assert!(gate.flag().load(SeqCst));
 }
 
 /// An unsigned goodbye (a TTL-0 PTR) for `hex`, as any host on the LAN could send it.

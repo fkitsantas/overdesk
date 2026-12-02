@@ -631,59 +631,60 @@ impl Drop for Advertiser {
     }
 }
 
-/// How long a goodbye is held while the device is asked again; a real departure is reported this late.
+/// How long a goodbye is held while the devices are asked again; a real departure is reported this late.
 const GOODBYE_GRACE: Duration = Duration::from_secs(3);
-/// Most devices remembered as present, oldest forgotten first. Only these can be held, so this also
-/// bounds the held goodbyes: a flood of goodbyes for made-up ids holds nothing and evicts nothing.
-const MAX_SEEN: usize = 128;
+/// Most goodbyes held at once. A further one is ignored (neither held nor reported): under a flood a
+/// gone device may linger until a later removal or announcement, but a present one is never hidden.
+const MAX_HELD: usize = 32;
+/// Least time between two browse queries; one query asks every device, so a flood of goodbyes costs
+/// one per interval, not one each.
+const ASK_GAP: Duration = Duration::from_secs(1);
 
 /// What [`Holds::hold`] made of a goodbye.
 #[derive(Debug, PartialEq, Eq)]
 enum Held {
-    /// Never seen present: it removes nothing real, so report it at once.
-    Unknown,
-    /// Newly held: ask the device again.
+    /// Newly held.
     New,
     /// Already held; the earlier deadline stands.
     Again,
+    /// Too many held already: ignored.
+    Full,
 }
 
-/// The devices heard present, and the goodbyes for them waiting out [`GOODBYE_GRACE`].
+/// Goodbyes waiting out [`GOODBYE_GRACE`], and when the devices are to be asked again.
 #[derive(Default)]
 struct Holds {
-    /// Ids of devices that announced, oldest first, at most [`MAX_SEEN`].
-    seen: std::collections::VecDeque<PeerId>,
-    /// Held goodbyes by id, each with the time it falls due.
+    /// Held goodbyes by id, each with the time it falls due, at most [`MAX_HELD`].
     held: BTreeMap<PeerId, Instant>,
+    /// When the last browse query went out.
+    asked: Option<Instant>,
+    /// When the next one is due, set by a goodbye that arrived after the last query was sent (the
+    /// device's answer to that one would have been suppressed by what we had cached).
+    ask_at: Option<Instant>,
 }
 
 impl Holds {
-    /// Notes that `id` announced: it is present, so a goodbye held for it was not its own.
-    fn present(&mut self, id: PeerId) {
-        self.held.remove(&id);
-        self.seen.retain(|s| *s != id);
-        if self.seen.len() == MAX_SEEN {
-            self.seen.pop_front();
-        }
-        self.seen.push_back(id);
-    }
-
-    /// Holds a goodbye for `id` heard at `now`, if the device was seen present (repeating it does not
-    /// postpone the report).
+    /// Holds a goodbye for `id` heard at `now`, and schedules a query if none is due yet (never sooner
+    /// than [`ASK_GAP`] after the last), so the device can answer it.
     fn hold(&mut self, id: PeerId, now: Instant) -> Held {
-        if !self.seen.contains(&id) {
-            return Held::Unknown;
+        if self.held.contains_key(&id) {
+            return Held::Again;
         }
-        match self.held.entry(id) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(now + GOODBYE_GRACE);
-                Held::New
-            }
-            std::collections::btree_map::Entry::Occupied(_) => Held::Again,
+        if self.held.len() >= MAX_HELD {
+            return Held::Full;
         }
+        self.held.insert(id, now + GOODBYE_GRACE);
+        let at = self.asked.map_or(now, |last| now.max(last + ASK_GAP));
+        self.ask_at.get_or_insert(at);
+        Held::New
     }
 
-    /// Takes the goodbyes due at `now`: nobody answered, so these devices are gone (and no longer seen).
+    /// Notes that `id` announced: it is present, so a goodbye held for it was not its own.
+    fn present(&mut self, id: &PeerId) {
+        self.held.remove(id);
+    }
+
+    /// Takes the goodbyes due at `now`: nobody answered, so these devices are gone.
     fn due(&mut self, now: Instant) -> Vec<PeerId> {
         let gone: Vec<PeerId> = self
             .held
@@ -693,30 +694,76 @@ impl Holds {
             .collect();
         for id in &gone {
             self.held.remove(id);
-            self.seen.retain(|s| s != id);
         }
         gone
     }
 
-    /// When the earliest held goodbye falls due; `None` with nothing held.
+    /// Whether the devices are to be asked now; if so, notes that they were.
+    fn ask(&mut self, now: Instant) -> bool {
+        let due = self.ask_at.is_some_and(|at| at <= now) && !self.held.is_empty();
+        if due {
+            (self.asked, self.ask_at) = (Some(now), None);
+        } else if self.held.is_empty() {
+            self.ask_at = None;
+        }
+        due
+    }
+
+    /// When something next needs doing (a goodbye falls due, or a query is to go out); `None` with
+    /// nothing held.
     fn next(&self) -> Option<Instant> {
-        self.held.values().min().copied()
+        self.held.values().chain(self.ask_at.iter()).min().copied()
+    }
+}
+
+/// Serialises starting a new browse with stopping one. mdns-sd keeps one querier per service type, so a
+/// browse started by an old browser's thread after the browser dropped (and a new one began) would take
+/// the new one's events: the thread browses, and the drop stops, only while holding the lock.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BrowseGate {
+    /// Set once the browser dropped; also ends the network watch.
+    stop: Arc<AtomicBool>,
+    /// Held across the check of `stop` and the browse, and across setting it and stopping the browse.
+    lock: Mutex<()>,
+}
+
+impl BrowseGate {
+    /// The flag [`watch_network`] ends on.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// Browses for [`SERVICE`] again, unless the browser dropped (or the daemon refuses).
+    fn rebrowse(&self, daemon: &ServiceDaemon) -> Option<mdns_sd::Receiver<ServiceEvent>> {
+        let _held = self.lock.relock();
+        if self.stop.load(SeqCst) {
+            None
+        } else {
+            daemon.browse(SERVICE).ok()
+        }
+    }
+
+    /// Marks the browser dropped and stops the browse; no later [`Self::rebrowse`] starts one.
+    pub fn close(&self, daemon: &ServiceDaemon) {
+        let _held = self.lock.relock();
+        self.stop.store(true, SeqCst);
+        let _ = daemon.stop_browse(SERVICE);
     }
 }
 
 /// Runs the thread that turns the browse `events` into changes on `tx`, shared with the Pro browser.
 /// `map` turns an event other than a removal into a change with whether a full queue may drop it;
 /// `is_own` says which ids are this process's own announcements; `lost` makes the change for a gone
-/// device. A goodbye is unsigned and the id public, so any host could forge one: for a device that was
-/// heard present it is held and the daemon browses again (its record is already dropped, and a present
-/// device answers), and the removal is reported only if nobody answers within [`GOODBYE_GRACE`]. One
-/// for a device never heard is reported at once. `quit` says the browser dropped, so no new browse
-/// is started. The thread ends when the stream closes or the receiver drops, and sleeps without
-/// wakeups while nothing is held.
+/// device. A goodbye is unsigned and the id public, so any host could forge one: every goodbye is held
+/// for [`GOODBYE_GRACE`] while the daemon browses again (the record is already dropped, and a present
+/// device answers), and reported only if the device did not announce meanwhile. At most
+/// [`MAX_HELD`] are held; more are ignored. `gate` is the browser's, to end it safely. The thread ends
+/// when the stream closes or the receiver drops, and sleeps without wakeups while nothing is held.
 #[doc(hidden)]
 pub fn forward_browse<T: Send + 'static>(
     daemon: ServiceDaemon,
-    quit: Arc<AtomicBool>,
+    gate: Arc<BrowseGate>,
     events: mdns_sd::Receiver<ServiceEvent>,
     tx: mpsc::SyncSender<T>,
     is_own: impl Fn(&PeerId) -> bool + Send + 'static,
@@ -726,13 +773,20 @@ pub fn forward_browse<T: Send + 'static>(
     std::thread::spawn(move || {
         let (mut events, mut stale, mut holds) = (events, None::<mdns_sd::Receiver<ServiceEvent>>, Holds::default());
         loop {
-            for id in holds.due(Instant::now()) {
+            let now = Instant::now();
+            for id in holds.due(now) {
                 if !forward_with(&tx, lost(id), false) {
                     return; // receiver dropped
                 }
             }
+            // A replaced stream is read to its end first.
+            if holds.ask(now)
+                && let Some(next) = gate.rebrowse(&daemon)
+            {
+                stale = Some(std::mem::replace(&mut events, next));
+            }
             // What the replaced stream still holds comes first; then wait for the next event, or for
-            // the next held removal to fall due (nothing held: a plain blocking wait, no wakeups).
+            // the next deadline (nothing held: a plain blocking wait, no wakeups).
             let event = match stale.as_ref().map(|s| s.try_recv()) {
                 Some(Ok(event)) => event,
                 _ => {
@@ -751,20 +805,13 @@ pub fn forward_browse<T: Send + 'static>(
             let change = match event {
                 // The instance name is the hex id, so removal needs no cached state.
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    let id = fullname
+                    if let Some(id) = fullname
                         .split('.')
                         .next()
                         .and_then(PeerId::from_hex)
-                        .filter(|id| !is_own(id));
-                    match id.map(|id| (id, holds.hold(id, Instant::now()))) {
-                        Some((id, Held::Unknown)) if !forward_with(&tx, lost(id), false) => break,
-                        // A replaced stream is read to its end first. Not after the browser dropped.
-                        Some((_, Held::New)) if !quit.load(SeqCst) => {
-                            if let Ok(next) = daemon.browse(SERVICE) {
-                                stale = Some(std::mem::replace(&mut events, next));
-                            }
-                        }
-                        _ => {}
+                        .filter(|id| !is_own(id))
+                    {
+                        holds.hold(id, Instant::now());
                     }
                     None
                 }
@@ -780,7 +827,7 @@ pub fn forward_browse<T: Send + 'static>(
                     match heard {
                         Some(id) if is_own(&id) => None, // dropped before any further work
                         Some(id) => {
-                            holds.present(id);
+                            holds.present(&id);
                             map(event)
                         }
                         None => map(event),
@@ -798,8 +845,8 @@ pub fn forward_browse<T: Send + 'static>(
 pub struct Browser {
     /// The shared mDNS engine; ending the browse ends the event thread.
     mdns: Mdns,
-    /// Set on drop so the network watch thread ends too.
-    stop: Arc<AtomicBool>,
+    /// Ends the browse and the network watch thread on drop.
+    gate: Arc<BrowseGate>,
 }
 
 impl Browser {
@@ -824,8 +871,8 @@ impl Browser {
             .inspect_err(|_| mdns.0.browsing.store(false, SeqCst))?;
         // Bounded: a flood of announcements must not grow memory while the UI is slow.
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
-        let stop = Arc::new(AtomicBool::new(false));
-        if let Err(e) = watch_network(daemon, tx.clone(), || Change::NetworkChanged, stop.clone()) {
+        let gate = Arc::new(BrowseGate::default());
+        if let Err(e) = watch_network(daemon, tx.clone(), || Change::NetworkChanged, gate.flag()) {
             let _ = daemon.stop_browse(SERVICE);
             mdns.0.browsing.store(false, SeqCst);
             return Err(e.into());
@@ -834,7 +881,7 @@ impl Browser {
         let mut subnets = (None::<Instant>, Vec::new());
         forward_browse(
             daemon.clone(),
-            stop.clone(),
+            gate.clone(),
             events,
             tx,
             move |id| own.relock().contains(id),
@@ -855,7 +902,7 @@ impl Browser {
         Ok((
             Self {
                 mdns: mdns.clone(),
-                stop,
+                gate,
             },
             rx,
         ))
@@ -913,8 +960,7 @@ impl Drop for Browser {
     /// Stops the browse, which closes the event stream and ends the event thread, and the network
     /// watch; the shared engine keeps running for the others.
     fn drop(&mut self) {
-        self.stop.store(true, SeqCst);
-        let _ = self.mdns.daemon().stop_browse(SERVICE);
+        self.gate.close(self.mdns.daemon());
         self.mdns.0.browsing.store(false, SeqCst);
     }
 }
