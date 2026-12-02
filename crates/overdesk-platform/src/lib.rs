@@ -37,7 +37,12 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardWatch
         let _ = on_change;
         None
     };
-    stop.map(|_guard| ClipboardWatch { _guard })
+    watching(stop)
+}
+
+/// The watcher that owns `guard`, if the platform started one.
+fn watching(guard: Option<Box<dyn Send>>) -> Option<ClipboardWatch> {
+    guard.map(|_guard| ClipboardWatch { _guard })
 }
 
 /// A counter that changes whenever the clipboard's contents do (macOS `changeCount`, Windows

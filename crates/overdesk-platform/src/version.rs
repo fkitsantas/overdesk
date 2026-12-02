@@ -5,7 +5,12 @@
 /// pretty name on Linux, `FreeBSD 14.1-RELEASE` on the BSDs. Never fails: when the system will
 /// not say, it is the bare OS name (`std::env::consts::OS`). May block briefly (a file read or a process).
 pub fn os_version() -> String {
-    read().unwrap_or_else(|| std::env::consts::OS.to_owned())
+    or_os_name(read())
+}
+
+/// `version`, or the bare OS name when the system would not say.
+fn or_os_name(version: Option<String>) -> String {
+    version.unwrap_or_else(|| std::env::consts::OS.to_owned())
 }
 
 /// The version the system reports, if it does.
@@ -80,7 +85,14 @@ fn mac() -> Option<String> {
             0,
         )
     };
-    let text = std::str::from_utf8(buf.get(..len)?).ok()?.trim_end_matches('\0');
+    mac_name(rc, buf.get(..len)?)
+}
+
+/// `macOS <text>` for the `sysctl` status `rc` and the bytes it wrote: `None` for a failure, an
+/// empty answer or text that is not UTF-8.
+#[cfg(any(target_os = "macos", test))]
+fn mac_name(rc: i32, written: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(written).ok()?.trim_end_matches('\0');
     (rc == 0 && !text.is_empty()).then(|| format!("macOS {text}"))
 }
 

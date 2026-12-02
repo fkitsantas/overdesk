@@ -1,4 +1,5 @@
 use super::*;
+use crate::Platform;
 use overdesk_proto::Os;
 
 #[tokio::test]
@@ -96,10 +97,7 @@ async fn linked() -> (Link, Link) {
 }
 
 /// A [`Shared`] on a fresh folder, and a receiver of what it publishes.
-fn shared<P: Platform + Clone + Sync>(
-    name: &str,
-    platform: P,
-) -> (Arc<Shared<P>>, watch::Receiver<AppState>, std::path::PathBuf) {
+fn shared(name: &str, platform: impl Platform + Sync) -> (Arc<Shared>, watch::Receiver<AppState>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("overdesk-dial-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = Store::open(&dir).unwrap();
@@ -112,9 +110,23 @@ fn shared<P: Platform + Clone + Sync>(
         features: 0,
     };
     let book = super::super::trust::PinBook::new(dir.clone(), Arc::new(store));
-    let mut shared = Shared::new(dir.clone(), state, book, Ok(Default::default()), me, None, platform);
+    let mut shared = Shared::new(
+        dir.clone(),
+        state,
+        book,
+        Ok(Default::default()),
+        me,
+        None,
+        Arc::new(platform),
+    );
     shared.vpn = || false;
     (Arc::new(shared), rx, dir)
+}
+
+/// [`shared`] before it is wrapped, for a test that sets a field first.
+fn shared_raw(name: &str) -> (Shared, watch::Receiver<AppState>, std::path::PathBuf) {
+    let (shared, rx, dir) = shared(name, Silent);
+    (Arc::into_inner(shared).expect("nobody else holds it yet"), rx, dir)
 }
 
 /// What the other end of a dialed link does.
@@ -181,20 +193,20 @@ async fn dummy_link() -> Link {
 }
 
 /// [`attempt_on`] with a platform that does nothing.
-async fn attempt(name: &str, direction: Direction, auto: Option<Auto>, peer: Peer) -> (AppState, Arc<Shared<Silent>>) {
+async fn attempt(name: &str, direction: Direction, auto: Option<Auto>, peer: Peer) -> (AppState, Arc<Shared>) {
     let (state, shared, _) = attempt_on(name, Silent, direction, auto, peer).await;
     (state, shared)
 }
 
 /// Runs one attempt on `platform` over a link whose far end is pinned and does as `peer` says;
 /// returns the state it ended with, the shared state and the `Hello` the far end heard, if it was asked to.
-async fn attempt_on<P: Platform + Clone + Sync>(
+async fn attempt_on(
     name: &str,
-    platform: P,
+    platform: impl Platform + Sync,
     direction: Direction,
     auto: Option<Auto>,
     peer: Peer,
-) -> (AppState, Arc<Shared<P>>, Option<Control>) {
+) -> (AppState, Arc<Shared>, Option<Control>) {
     let (shared, rx, dir) = shared(name, platform);
     let (link, far) = linked().await;
     let their_fp = link.peer_fingerprint();
@@ -385,5 +397,481 @@ async fn a_display_that_cannot_be_read_in_time_announces_the_starting_size() {
             })
         ),
         "{heard:?}"
+    );
+}
+
+/// What a test has run at a moment of its choosing.
+type Hook = Box<dyn Fn() + Send>;
+
+/// A platform a test steers: what it reads, what its input does and when its name is asked for.
+#[derive(Clone, Default)]
+struct Rig {
+    /// Local input for the next session.
+    capture: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<overdesk_platform::input::Captured>>>>,
+    /// The clipboard's text.
+    text: Arc<std::sync::Mutex<Option<String>>>,
+    /// The clipboard's change counter.
+    count: Arc<std::sync::atomic::AtomicI64>,
+    /// How many times the move filter was withdrawn.
+    withdrawn: Arc<std::sync::atomic::AtomicUsize>,
+    /// Run when the device name is asked for, which is while a session is being set up.
+    on_name: Arc<std::sync::Mutex<Option<Hook>>>,
+    /// The display's width; 0 reads as the platform default.
+    width: Arc<std::sync::atomic::AtomicU32>,
+    /// Whether asking for the device name panics.
+    name_panics: bool,
+}
+
+impl Rig {
+    /// Copies `text`.
+    fn copy(&self, text: &str) {
+        *self.text.lock().unwrap() = Some(text.into());
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl crate::Clipboard for Rig {
+    fn clipboard_text(&self) -> Option<String> {
+        self.text.lock().unwrap().clone()
+    }
+    fn clipboard_change_count(&self) -> Option<i64> {
+        Some(self.count.load(Ordering::SeqCst))
+    }
+}
+
+impl Platform for Rig {
+    fn swallow(&self, _on: bool) {}
+    fn inject(&self, _action: overdesk_core::engine::Inject) {}
+    fn set_move_filter(&self, monitors: Option<&[overdesk_core::Rect]>) {
+        if monitors.is_none() {
+            self.withdrawn.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fn capture(&self) -> tokio::sync::mpsc::UnboundedReceiver<overdesk_platform::input::Captured> {
+        self.capture
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1)
+    }
+    fn display_size(&self) -> Option<(u32, u32)> {
+        Some((self.width.load(Ordering::SeqCst), 800)).filter(|(w, _)| *w > 0)
+    }
+    fn device_name(&self) -> Option<String> {
+        assert!(!self.name_panics, "the OS call blew up");
+        if let Some(hook) = &*self.on_name.lock().unwrap() {
+            hook();
+        }
+        None
+    }
+}
+
+/// The far end of a session named `name` that sets it up and keeps it until `release` is sent
+/// (for good if it is only dropped).
+async fn hold(far: Link, name: &str, release: tokio::sync::oneshot::Receiver<()>) {
+    let fp = far.peer_fingerprint();
+    let me = Me {
+        name: name.into(),
+        os: Os::Windows,
+        width: 100,
+        height: 100,
+        features: 0,
+    };
+    let _session = establish(far, move |f| *f == fp, &me, Side::Left, None, vec![]).await;
+    if release.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// An attempt on `rig` against a far end that keeps its session: the shared state, what it
+/// publishes, and a future that finishes when the attempt does.
+async fn held_session(name: &str, rig: Rig) -> (Arc<Shared>, watch::Receiver<AppState>, impl Future<Output = ()>) {
+    let (shared, rx, ended, _release) = held_session_as(name, rig, "far").await;
+    (shared, rx, ended)
+}
+
+/// [`held_session`] with the far end named `far_name`, and a sender that makes it let the session go.
+async fn held_session_as(
+    name: &str,
+    rig: Rig,
+    far_name: &str,
+) -> (
+    Arc<Shared>,
+    watch::Receiver<AppState>,
+    impl Future<Output = ()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (shared, rx, _dir) = shared(name, rig);
+    let (release, released) = tokio::sync::oneshot::channel();
+    let far_name = far_name.to_owned();
+    let (link, far) = linked().await;
+    shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
+    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
+    let ended = async move {
+        let mut run = std::pin::pin!(dial.run(Ok(link), Side::Right, Direction::Outbound, None));
+        tokio::select! {
+            () = &mut run => {}
+            // The far end let the session go; the attempt still has to see it end.
+            () = hold(far, &far_name, released) => run.await,
+        }
+    };
+    (shared, rx, ended, release)
+}
+
+/// Waits up to ten seconds for `ok` of the published state.
+async fn until(rx: &mut watch::Receiver<AppState>, what: &str, ok: impl FnMut(&AppState) -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(ok))
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_device_name_that_cannot_be_read_announces_the_starting_name() {
+    let rig = Rig {
+        name_panics: true,
+        ..Rig::default()
+    };
+    let (_, _, heard) = attempt_on("name-panics", rig, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
+    assert!(
+        matches!(&heard, Some(Control::Hello { name, .. }) if name == "me"),
+        "{heard:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_the_user_has_left_before_it_starts_publishes_nothing() {
+    let rig = Rig::default();
+    let (shared, rx, ended) = held_session("left-early", rig.clone()).await;
+    // While the session is being set up the user disconnects: the attempt is stale.
+    let again = shared.clone();
+    *rig.on_name.lock().unwrap() = Some(Box::new(move || {
+        let _ = again.begin(Phase::Idle);
+    }));
+    tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .expect("the attempt ends");
+    // `hold` never ends, so the attempt ended by itself: with no screen and no closer left behind.
+    let state = rx.borrow().clone();
+    assert_eq!((state.phase, state.desk, state.notice), (Phase::Idle, None, None));
+    assert!(shared.closer.relock().is_none());
+}
+
+#[tokio::test]
+async fn a_display_that_changes_ends_the_session_quietly_so_it_is_agreed_again() {
+    let rig = Rig::default();
+    rig.width.store(1000, Ordering::SeqCst);
+    let (_, mut rx, ended) = held_session("display", rig.clone()).await;
+    let driver = async {
+        until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
+        rig.width.store(2000, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        ended = tokio::time::timeout(Duration::from_secs(10), ended) => ended.expect("the session ends"),
+        () = driver => unreachable!(),
+    }
+    let state = rx.borrow().clone();
+    assert_eq!((state.phase, state.notice), (Phase::Idle, None), "no error, no loss");
+}
+
+#[tokio::test]
+async fn a_session_tells_of_a_copy_too_big_to_share_but_not_after_the_user_has_left() {
+    let rig = Rig::default();
+    rig.copy("small");
+    let (shared, mut rx, ended) = held_session("notice", rig.clone()).await;
+    let big = |c: char| c.to_string().repeat(overdesk_proto::MAX_FRAME_LEN);
+    let driver = async {
+        until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
+        // Let the baseline reading go by before the copies.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.copy(&big('a'));
+        until(&mut rx, "the notice", |s| s.notice.is_some()).await;
+        assert_eq!(
+            rx.borrow().notice.as_deref(),
+            Some("That copy is too big to share (over 1 MB), so it stayed on this computer.")
+        );
+        // The user disconnects; a later copy is nobody's news.
+        shared.begin(Phase::Idle);
+        shared.state.send_modify(|s| s.notice = None);
+        rig.copy(&big('b'));
+        tokio::time::sleep(CLIPBOARD_POLL_WAIT).await;
+        assert_eq!(rx.borrow().notice, None);
+    };
+    tokio::select! {
+        () = ended => unreachable!("the session was still up"),
+        () = driver => {}
+    }
+}
+
+/// Two polls of a clipboard with a change counter.
+const CLIPBOARD_POLL_WAIT: Duration = Duration::from_millis(1200);
+
+#[tokio::test]
+async fn a_mode_change_after_the_user_has_left_does_not_touch_the_screen() {
+    let rig = Rig::default();
+    rig.width.store(1000, Ordering::SeqCst);
+    let (local, capture) = tokio::sync::mpsc::unbounded_channel();
+    *rig.capture.lock().unwrap() = Some(capture);
+    let (shared, mut rx, ended) = held_session("mode", rig.clone()).await;
+    let driver = async {
+        until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
+        shared.begin(Phase::Idle);
+        // Push past the right edge: the engine starts driving the peer.
+        local
+            .send(overdesk_platform::input::Captured::Moved {
+                dx: 5,
+                dy: 0,
+                x: 999,
+                y: 400,
+            })
+            .unwrap();
+        let before = rig.withdrawn.load(Ordering::SeqCst);
+        for _ in 0..200 {
+            if rig.withdrawn.load(Ordering::SeqCst) > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            rig.withdrawn.load(Ordering::SeqCst) > before,
+            "the engine did change mode"
+        );
+        assert_eq!(rx.borrow().phase, Phase::Idle, "and the screen did not hear of it");
+    };
+    tokio::select! {
+        () = ended => unreachable!("the session was still up"),
+        () = driver => {}
+    }
+}
+
+/// Two dials over one link, the way a controller starts them: A dials, B was dialed. Both pair after
+/// their users agree on the code and reach `Connected`.
+struct Connected {
+    a: Arc<Shared>,
+    a_rx: watch::Receiver<AppState>,
+    a_task: tokio::task::JoinHandle<()>,
+    b: Arc<Shared>,
+    b_rx: watch::Receiver<AppState>,
+}
+
+async fn connected_dials(name: &str) -> Connected {
+    let (a, mut a_rx, _) = shared(&format!("{name}-a"), Silent);
+    let (b, mut b_rx, _) = shared(&format!("{name}-b"), Silent);
+    b.set_pairing(Some(Instant::now() + super::super::model::PAIRING_WINDOW));
+    let (a_link, b_link) = linked().await;
+    let start = |s: &Arc<Shared>| {
+        let generation = s.begin(Phase::Connecting { host: "x".into() });
+        Dial::new(s.clone(), generation, s.book.generation(), None)
+    };
+    let a_task = tokio::spawn(start(&a).run(Ok(a_link), Side::Right, Direction::Outbound, None));
+    drop(tokio::spawn(start(&b).run(
+        Ok(b_link),
+        Side::Right,
+        Direction::Inbound,
+        None,
+    )));
+    let pairing = |s: &AppState| matches!(s.phase, Phase::Pairing { .. });
+    until(&mut a_rx, "A pairing", pairing).await;
+    until(&mut b_rx, "B pairing", pairing).await;
+    let code = match a_rx.borrow().phase {
+        Phase::Pairing { code, .. } => code,
+        _ => unreachable!(),
+    };
+    assert!(
+        matches!(b_rx.borrow().phase, Phase::Pairing { code: c, .. } if c == code),
+        "the same code"
+    );
+    assert!(a.window.answer(Some(code), true) && b.window.answer(Some(code), true));
+    let connected = |s: &AppState| matches!(s.phase, Phase::Connected { .. });
+    until(&mut a_rx, "A connected", connected).await;
+    until(&mut b_rx, "B connected", connected).await;
+    Connected {
+        a,
+        a_rx,
+        a_task,
+        b,
+        b_rx,
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_leaves_on_purpose_is_not_redialed_and_says_goodbye_in_words() {
+    let mut s = connected_dials("leave").await;
+    let closer = s.a.closer.relock().take().expect("the session holds its closer");
+    closer.leave();
+    until(&mut s.b_rx, "B idle", |s| s.phase == Phase::Idle).await;
+    assert_eq!(s.b_rx.borrow().notice.as_deref(), Some("me disconnected."));
+    assert!(s.b.left.relock().len() == 1, "not dialed again until it reappears");
+}
+
+#[tokio::test]
+async fn a_peer_that_forgot_us_is_forgotten_in_turn() {
+    let mut s = connected_dials("forgot").await;
+    let closer = s.a.closer.relock().take().unwrap();
+    closer.forget();
+    until(&mut s.b_rx, "B idle", |s| s.phase == Phase::Idle).await;
+    assert_eq!(
+        s.b_rx.borrow().notice.as_deref(),
+        Some("me forgot this computer. Pair again to reconnect.")
+    );
+    assert!(s.b.pins().is_empty(), "B no longer trusts A");
+}
+
+#[tokio::test]
+async fn a_link_that_drops_without_a_goodbye_shows_the_peer_as_lost() {
+    let mut s = connected_dials("lost").await;
+    s.a_task.abort(); // the session ends under its closer: the link closes with no reason
+    until(&mut s.b_rx, "B lost", |s| matches!(s.phase, Phase::Lost { .. })).await;
+    assert!(
+        s.a_rx.borrow().phase != Phase::Idle || s.b.left.relock().is_empty(),
+        "a loss is worth redialing"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_that_gave_no_name_is_shown_as_the_other_computer() {
+    let (_, mut rx, ended, _release) = held_session_as("blank", Rig::default(), "  ").await;
+    let shown = async {
+        until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
+        match &rx.borrow().phase {
+            Phase::Connected { peer, .. } => peer.name.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    tokio::select! {
+        () = ended => unreachable!("the session is held"),
+        name = shown => assert_eq!(name, "the other computer"),
+    }
+}
+
+#[tokio::test]
+async fn pushing_past_the_edge_shows_the_new_mode_and_a_session_that_ends_after_the_user_left_changes_nothing() {
+    let rig = Rig::default();
+    rig.width.store(1000, Ordering::SeqCst);
+    let (local, capture) = tokio::sync::mpsc::unbounded_channel();
+    *rig.capture.lock().unwrap() = Some(capture);
+    let (shared, mut rx, ended, release) = held_session_as("driving", rig, "far").await;
+    let mut ended = std::pin::pin!(ended);
+    let driver = async {
+        until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
+        local
+            .send(overdesk_platform::input::Captured::Moved {
+                dx: 5,
+                dy: 0,
+                x: 999,
+                y: 400,
+            })
+            .unwrap();
+        until(&mut rx, "Driving", |s| {
+            matches!(
+                s.phase,
+                Phase::Connected {
+                    mode: overdesk_core::engine::Mode::Driving,
+                    ..
+                }
+            )
+        })
+        .await;
+        // The user leaves, then the peer's side lets the session go: nothing more is written.
+        shared.begin(Phase::Idle);
+        let _ = release.send(());
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        () = &mut ended => {}
+        () = driver => unreachable!(),
+    }
+    assert_eq!(rx.borrow().phase, Phase::Idle);
+    assert!(
+        shared.closer.relock().is_some(),
+        "a session that is no longer current leaves what the current one holds alone"
+    );
+}
+
+#[tokio::test]
+async fn pairing_turned_down_here_is_idle_and_turned_down_by_the_peer_is_an_error() {
+    let (a, mut a_rx, _) = shared("decline-a", Silent);
+    let (b, mut b_rx, _) = shared("decline-b", Silent);
+    b.set_pairing(Some(Instant::now() + super::super::model::PAIRING_WINDOW));
+    let (a_link, b_link) = linked().await;
+    let start = |s: &Arc<Shared>| {
+        let generation = s.begin(Phase::Connecting { host: "x".into() });
+        Dial::new(s.clone(), generation, s.book.generation(), None)
+    };
+    drop(tokio::spawn(start(&a).run(
+        Ok(a_link),
+        Side::Right,
+        Direction::Outbound,
+        None,
+    )));
+    drop(tokio::spawn(start(&b).run(
+        Ok(b_link),
+        Side::Right,
+        Direction::Inbound,
+        None,
+    )));
+    let pairing = |s: &AppState| matches!(s.phase, Phase::Pairing { .. });
+    until(&mut a_rx, "A pairing", pairing).await;
+    until(&mut b_rx, "B pairing", pairing).await;
+    let Phase::Pairing { code, .. } = a_rx.borrow().phase.clone() else {
+        unreachable!()
+    };
+    // What the Answer command does: say it was this device that declined, then answer.
+    a.declined_here.store(true, Ordering::SeqCst);
+    assert!(a.window.answer(Some(code), false));
+    until(&mut a_rx, "A idle", |s| s.phase == Phase::Idle).await;
+    until(&mut b_rx, "B error", |s| matches!(s.phase, Phase::Error(_))).await;
+    assert_eq!(
+        b_rx.borrow().phase,
+        Phase::Error("Pairing was cancelled on one of the devices.".into())
+    );
+}
+
+#[tokio::test]
+async fn a_manual_dial_that_reaches_a_device_it_did_not_expect_says_so() {
+    let (shared, rx, _) = shared("unexpected", Silent);
+    let (link, _far) = linked().await;
+    shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
+    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
+    dial.run(Ok(link), Side::Right, Direction::Outbound, Some(PeerId([9; 16])))
+        .await;
+    assert!(matches!(&rx.borrow().phase, Phase::Error(_)));
+}
+
+#[tokio::test]
+async fn a_manual_dial_to_a_tv_is_an_error_and_a_peer_the_admit_hook_refuses_is_turned_away_with_a_notice() {
+    let (state, _) = attempt("tv-manual", Direction::Outbound, None, Peer::Hello(Os::Android)).await;
+    assert_eq!(state.phase, Phase::Error(DaemonError::NeedsPro.to_string()));
+    // The hook of an embedder says no: nothing on screen but why.
+    struct Refuse;
+    impl crate::Admit for Refuse {
+        fn admit<'a>(
+            &'a self,
+            _: &'a mut Link,
+            _: &'a crate::Introduced,
+            _: &'a Fingerprint,
+        ) -> crate::AdmitFuture<'a> {
+            Box::pin(async { Err(CloseReason::NeedsPro) })
+        }
+    }
+    let (mut shared, rx, _) = shared_raw("refused");
+    shared.admit = Some(Arc::new(Refuse));
+    let shared = Arc::new(shared);
+    let (link, far) = linked().await;
+    shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
+    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
+    tokio::join!(
+        dial.run(Ok(link), Side::Right, Direction::Outbound, None),
+        far_end(far, Peer::Hello(Os::Windows))
+    );
+    let state = rx.borrow().clone();
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("A computer without Overdesk Pro tried to connect to this computer.")
     );
 }

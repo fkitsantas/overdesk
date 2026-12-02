@@ -76,20 +76,20 @@ fn linux_installs_and_appimage() {
 fn the_first_packaged_run_turns_login_on_once_and_remembers_it() {
     let store = crate::scratch("login-default").join("new");
     let calls = std::cell::RefCell::new(Vec::new());
-    let set = |on| {
+    let mut set = |on| {
         calls.borrow_mut().push(on);
         Ok(())
     };
-    apply_default_with(&store, false, set);
+    apply_default_with(&store, false, &mut set);
     assert!(calls.borrow().is_empty(), "a development build never registers");
     assert!(!store.join(MARKER).exists());
-    apply_default_with(&store, true, set);
+    apply_default_with(&store, true, &mut set);
     assert_eq!(*calls.borrow(), [true]);
     assert!(
         store.join(MARKER).exists(),
         "the store is made and the default remembered"
     );
-    apply_default_with(&store, true, set);
+    apply_default_with(&store, true, &mut set);
     assert_eq!(calls.borrow().len(), 1, "turned off later, it stays off");
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
 }
@@ -97,13 +97,13 @@ fn the_first_packaged_run_turns_login_on_once_and_remembers_it() {
 #[test]
 fn a_failed_registration_is_retried_on_the_next_start() {
     let store = crate::scratch("login-fail");
-    apply_default_with(&store, true, |_| Err("denied".into()));
+    apply_default_with(&store, true, &mut |_| Err("denied".into()));
     assert!(!store.join(MARKER).exists());
     // A store that cannot be written costs only the marker: the item stays registered.
     let blocked = store.join("file");
     std::fs::write(&blocked, b"x").unwrap();
     let mut registered = false;
-    apply_default_with(&blocked.join("inner"), true, |on| {
+    apply_default_with(&blocked.join("inner"), true, &mut |on| {
         registered = on;
         Ok(())
     });
@@ -142,4 +142,14 @@ fn a_development_build_never_registers_itself_at_login() {
     apply_default(&store);
     assert!(!store.join(MARKER).exists());
     let _ = std::fs::remove_dir_all(&store);
+}
+
+#[cfg(not(free_unix))]
+#[test]
+fn a_failure_shows_as_its_own_sentence() {
+    assert_eq!(text(std::io::Error::other("no such program")), "no such program");
+    // An item the builder cannot make says why.
+    let unnamed = AutoLaunchBuilder::new().build().unwrap_err();
+    assert_eq!(text(&unnamed), unnamed.to_string());
+    assert!(!text(unnamed).is_empty());
 }

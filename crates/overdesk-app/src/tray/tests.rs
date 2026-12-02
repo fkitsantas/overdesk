@@ -151,6 +151,6 @@ fn the_embedded_icon_decodes_and_a_broken_one_is_an_error() {
 
 #[test]
 fn without_a_tray_host_there_is_no_icon_and_nothing_is_touched() {
-    let e = Tray::new(false, None, false, &[]).err();
+    let e = open(false, None, false, &[]).err();
     assert_eq!(e.as_deref(), Some("no StatusNotifier host on the session bus"));
 }

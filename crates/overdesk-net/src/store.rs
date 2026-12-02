@@ -496,8 +496,13 @@ impl Store {
     /// to someone else (who can always change it), or is writable by group or others.
     #[cfg(unix)]
     fn pins_refusal(&self) -> Option<StoreWarning> {
+        self.pins_refusal_for(effective_uid())
+    }
+
+    /// [`Self::pins_refusal`] for the user `me`.
+    #[cfg(unix)]
+    fn pins_refusal_for(&self, me: u32) -> Option<StoreWarning> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let me = effective_uid();
         let paths = [self.dir.clone(), self.dir.join("pins.txt")];
         let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
         if metas.iter().any(|m| m.uid() != me) {

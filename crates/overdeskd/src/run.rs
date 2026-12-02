@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 use tokio::sync::oneshot;
 
 use crate::clipboard::{ClipboardPump, Reading};
+use crate::platform::DynPlatform;
 use crate::redact::{redact_action, redact_event};
 use crate::task::AbortOnDrop;
 use crate::{Platform, Session};
@@ -38,9 +39,9 @@ pub enum Ended {
 
 /// Leaves the platform safe when a session ends however it ends: a normal return, a panic
 /// or the future being dropped by an abort. Not swallowing, nothing held.
-struct Cleanup<P: Platform + Sync>(Arc<P>);
+struct Cleanup(DynPlatform);
 
-impl<P: Platform + Sync> Drop for Cleanup<P> {
+impl Drop for Cleanup {
     fn drop(&mut self) {
         self.0.set_move_filter(None);
         self.0.swallow(false);
@@ -54,24 +55,20 @@ impl<P: Platform + Sync> Drop for Cleanup<P> {
 /// the session does not end. A stall ends the link only through [`SEND_TIMEOUT`] (the peer does
 /// the same on its side), so two peers stuck on each other cannot wait for ever.
 async fn read_control(mut rx: LinkRx, events: Sender<Event>, why: oneshot::Sender<Ended>) {
-    let mut why = Some(why);
-    loop {
-        let event = match rx.recv_control().await {
-            Ok(msg) => Event::Peer(msg),
-            Err(e) => {
-                if let Some(why) = why.take() {
-                    log::info(format_args!("link ended: {e}"));
-                    let _ = why.send(ended_by(&e));
+    let e = loop {
+        match rx.recv_control().await {
+            Ok(msg) => {
+                if events.send(Event::Peer(msg)).await.is_err() {
+                    return;
                 }
-                Event::PeerLost
             }
-        };
-        // After a loss there is nothing more to read; the engine needs `PeerLost` only once.
-        let lost = event == Event::PeerLost;
-        if events.send(event).await.is_err() || lost {
-            break;
+            Err(e) => break e,
         }
-    }
+    };
+    log::info(format_args!("link ended: {e}"));
+    let _ = why.send(ended_by(&e));
+    // After a loss there is nothing more to read; the engine needs `PeerLost` only once.
+    let _ = events.send(Event::PeerLost).await;
 }
 
 /// How a session whose link failed with `e` ended.
@@ -98,7 +95,7 @@ pub struct Layout {
 impl Layout {
     /// The layout as the platform reports it now. May block (X11 holds a lock across a connect):
     /// off the async workers use [`Layout::read`].
-    pub fn read_now(platform: &impl Platform) -> Self {
+    pub fn read_now(platform: &(impl Platform + ?Sized)) -> Self {
         Self {
             size: platform.display_size(),
             monitors: platform.monitors(),
@@ -106,9 +103,13 @@ impl Layout {
     }
 
     /// [`Layout::read_now`] on the blocking pool.
-    pub async fn read(platform: &(impl Platform + Clone + Send + 'static)) -> Self {
-        let platform = platform.clone();
-        tokio::task::spawn_blocking(move || Self::read_now(&platform))
+    pub async fn read(platform: &(impl Platform + Clone + Sync)) -> Self {
+        Self::read_dyn(Arc::new(platform.clone())).await
+    }
+
+    /// [`Layout::read`] of a platform already held as the controller holds it.
+    pub(crate) async fn read_dyn(platform: DynPlatform) -> Self {
+        tokio::task::spawn_blocking(move || Self::read_now(&*platform))
             .await
             .unwrap_or(Self {
                 size: None,
@@ -201,7 +202,7 @@ struct Feed<'a> {
 /// Sorts what the engine made while a send is pending: sends join the `queue` in order, and
 /// everything else (Swallow, Inject) runs now, so a stalled send never delays handing input
 /// back to this device or taking it.
-fn route<P: Platform + Sync>(made: impl Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &P) {
+fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &(dyn Platform + Sync)) {
     for action in made {
         match action {
             Action::Send(_) | Action::SendMotion(_) => queue.push_back(action),
@@ -222,10 +223,10 @@ fn route<P: Platform + Sync>(made: impl Iterator<Item = Action>, queue: &mut Vec
 /// the engine leaves `Driving` (the escape chord, the cursor back across the edge) the link is
 /// closed at once: this device must not wait for a dead peer to hand input back. Dropping the
 /// pending write leaves the stream mid-frame, so that link is closed and never used again.
-async fn perform<P: Platform + Sync>(
+async fn perform(
     actions: &mut VecDeque<Action>,
     tx: &mut LinkTx,
-    platform: &P,
+    platform: &(dyn Platform + Sync),
     feed: &mut Feed<'_>,
 ) -> Option<Ended> {
     let mut link_down = None;
@@ -243,7 +244,7 @@ async fn perform<P: Platform + Sync>(
                             let now = feed.epoch.elapsed().as_millis() as u64;
                             feed.scratch.clear();
                             feed.engine.handle_into(event, now, feed.scratch);
-                            route(feed.scratch.drain(..), actions, platform);
+                            route(&mut feed.scratch.drain(..), actions, platform);
                             let after = feed.engine.mode();
                             if after != before {
                                 (feed.on_mode)(after);
@@ -272,7 +273,7 @@ async fn perform<P: Platform + Sync>(
                 let _ = feed.motion.send(&motion);
             }
             // Not a send, so `route` runs it now rather than queueing it again.
-            other => route(std::iter::once(other), actions, platform),
+            other => route(&mut std::iter::once(other), actions, platform),
         }
     }
     link_down
@@ -310,11 +311,7 @@ enum Step {
 
 /// Compares the display layout with `layout` every [`DISPLAY_EVERY`] and fires `changed` on a
 /// lasting difference. Its own task: a slow display server (X11) stalls only this, never input.
-async fn watch_display<P: Platform + Send + Sync + 'static>(
-    platform: Arc<P>,
-    mut layout: Layout,
-    changed: oneshot::Sender<()>,
-) {
+async fn watch_display(platform: DynPlatform, mut layout: Layout, changed: oneshot::Sender<()>) {
     let mut seen = None;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + DISPLAY_EVERY, DISPLAY_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -418,6 +415,27 @@ pub async fn run_with(
     mut hear_mode: impl FnMut(Mode) + Send,
     mut on_notice: impl FnMut(String) + Send,
 ) -> Ended {
+    run_session(
+        session,
+        local,
+        Arc::new(platform),
+        layout,
+        &mut hear_mode,
+        &mut on_notice,
+    )
+    .await
+}
+
+/// [`run_with`] on the one platform type and the one pair of listeners the controller uses, so the loop
+/// is compiled once instead of once per caller.
+pub(crate) async fn run_session(
+    session: Session,
+    local: UnboundedReceiver<Captured>,
+    platform: DynPlatform,
+    layout: Layout,
+    hear_mode: &mut (dyn FnMut(Mode) + Send),
+    on_notice: &mut (dyn FnMut(String) + Send),
+) -> Ended {
     // The screen edges that have the peer's screen across them; an edge without one needs no guard.
     let neighbours = desk_pair(&session.desk, session.me, session.peer)
         .ok()
@@ -425,7 +443,6 @@ pub async fn run_with(
     let Session {
         mut engine, mut tx, rx, ..
     } = session;
-    let platform = Arc::new(platform);
     let _cleanup = Cleanup(platform.clone());
     platform.set_neighbours(neighbours);
     platform.set_move_filter(Some(engine.monitors()));
@@ -494,7 +511,7 @@ pub async fn run_with(
         let event = match sources.next(&mut clip).await {
             Step::Event(event) => event,
             Step::Reading(now) => {
-                if let Some(text) = clip.on_reading(now, &mut on_notice) {
+                if let Some(text) = clip.on_reading(now, on_notice) {
                     actions.push_back(Action::Send(Control::Clipboard { text }));
                     // A failed send means the link is going down; the reader reports the loss.
                     if let Some(e) = flush!() {

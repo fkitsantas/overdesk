@@ -131,7 +131,7 @@ fn a_helper_that_is_missing_or_silent_never_yields_a_secret() {
         account: "/overdesk-no-such-account".into(),
         secret: Zeroizing::new(Vec::new()),
     };
-    let run = |exe: &str| via_child(std::path::Path::new(exe), &req);
+    let run = |exe: &str| via_child(std::path::Path::new(exe), &req, super::imp::TIMEOUT);
     // Gone, or exiting at once without a word (as a replaced executable does): the caller may fall back.
     assert!(matches!(run("/nonexistent/overdesk"), Err(ChildError::Unavailable(_))));
     assert!(matches!(run("/usr/bin/false"), Err(ChildError::Unavailable(_))));
@@ -142,7 +142,7 @@ fn a_helper_that_is_missing_or_silent_never_yields_a_secret() {
         account: req.account.clone(),
         secret: Zeroizing::new(vec![7; super::helper::MAX]),
     };
-    let gone = via_child(std::path::Path::new("/usr/bin/false"), &big);
+    let gone = via_child(std::path::Path::new("/usr/bin/false"), &big, super::imp::TIMEOUT);
     assert!(matches!(gone, Err(ChildError::Unavailable(_))));
 }
 
@@ -180,4 +180,83 @@ fn a_failed_reply_is_an_error_with_its_text_and_a_missing_item_is_not() {
     assert!(unit((OK, Zeroizing::new(Vec::new()))).is_ok());
     assert!(unit((NOT_FOUND, Zeroizing::new(Vec::new()))).is_ok());
     assert!(matches!(unit((FAILED, Zeroizing::new(b"boom".to_vec()))), Err(super::NetError::Io(m)) if m == "boom"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_keychain_error_is_a_failed_reply_with_its_text_and_a_missing_item_is_not() {
+    use super::helper::{FAILED, NOT_FOUND, OK};
+    use super::imp::status;
+    use security_framework::base::Error;
+    assert_eq!(
+        status(Ok(Zeroizing::new(b"s".to_vec()))),
+        (OK, Zeroizing::new(b"s".to_vec()))
+    );
+    assert_eq!(
+        status(Err(Error::from_code(-25300))),
+        (NOT_FOUND, Zeroizing::new(vec![]))
+    );
+    let (code, text) = status(Err(Error::from_code(-25293)));
+    assert_eq!(code, FAILED);
+    assert!(
+        text.starts_with(b"io: keychain: "),
+        "{}",
+        String::from_utf8_lossy(&text)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_loaded_reply_is_the_secret_nothing_or_an_error() {
+    use super::helper::{FAILED, NOT_FOUND, OK};
+    use super::imp::secret;
+    let reply = |s, p: &[u8]| (s, Zeroizing::new(p.to_vec()));
+    assert_eq!(secret(reply(OK, b"k")).unwrap().unwrap().as_slice(), b"k");
+    assert!(secret(reply(NOT_FOUND, b"")).unwrap().is_none());
+    assert!(matches!(secret(reply(FAILED, b"boom")), Err(super::NetError::Io(m)) if m == "boom"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_peer_that_is_no_socket_is_refused_before_anything_is_read() {
+    use std::os::fd::OwnedFd;
+    let file = std::fs::File::open("/dev/null").unwrap();
+    assert!(!super::imp::serve_on(std::os::unix::net::UnixStream::from(
+        OwnedFd::from(file)
+    )));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_peer_that_leaves_before_its_request_is_complete_gets_no_answer() {
+    use std::time::Duration;
+    let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(mine);
+    assert!(!served.join().unwrap());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_that_answers_nonsense_or_never_is_a_failure_and_not_a_fallback() {
+    use super::helper::{Op, Request};
+    use super::imp::{ChildError, TIMEOUT, answer, via_child};
+    use std::{path::Path, time::Duration};
+    let req = Request {
+        op: Op::Load,
+        service: super::SERVICE.into(),
+        account: "/overdesk-no-such-account".into(),
+        secret: Zeroizing::new(Vec::new()),
+    };
+    // echo exits cleanly after writing a line that is no reply.
+    let nonsense = via_child(Path::new("/bin/echo"), &req, TIMEOUT);
+    assert!(matches!(nonsense, Err(ChildError::Failed(m)) if m.starts_with("keychain helper:")));
+    assert!(matches!(
+        answer(Some(Path::new("/bin/echo")), &req),
+        Err(super::NetError::Io(_))
+    ));
+    // cat echoes the request and then waits for more, so it never closes its end.
+    let silent = via_child(Path::new("/bin/cat"), &req, Duration::from_millis(300));
+    assert!(matches!(silent, Err(ChildError::Failed(m)) if m.contains("timed out")));
 }

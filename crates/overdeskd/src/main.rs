@@ -13,6 +13,7 @@
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -106,11 +107,22 @@ impl Platform for Headless {
     }
 }
 
+/// This device as the peer first hears of it: `args`' name, with `os` and its screen size.
+fn me_of(args: &Args, os: Os, (width, height): (u32, u32)) -> Me {
+    Me {
+        name: args.name.clone(),
+        os,
+        width,
+        height,
+        features: 0,
+    }
+}
+
 /// Runs the app's controller on this command line and reports what it does on the terminal: a
 /// pairing code is answered with `y` or anything else on stdin; `connect` ends with its session.
-async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Result<(), String> {
+async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store_dir: PathBuf) -> Result<(), String> {
     let config = Config {
-        store_dir: try_store_dir().map_err(|e| e.to_string())?,
+        store_dir,
         listen: args
             .listen
             .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
@@ -214,13 +226,14 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     overdesk_net::store::keychain_helper_main(); // first: a Keychain helper child does one call and exits
-    match try_store_dir() {
-        Ok(dir) => log::init(&dir),
+    let dir = match try_store_dir() {
+        Ok(dir) => dir,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
-    }
+    };
+    log::init(&dir);
     let name = std::env::var("HOSTNAME").unwrap_or_else(|_| "overdesk".into());
     let args = match parse(std::env::args().skip(1), name) {
         Ok(a) => a,
@@ -230,16 +243,10 @@ async fn main() -> ExitCode {
         }
     };
     let result = if args.headless {
-        let me = Me {
-            name: args.name.clone(),
-            os: Os::Linux,
-            width: 1920,
-            height: 1080,
-            features: 0,
-        };
-        serve(args, Headless, me).await
+        let me = me_of(&args, Os::Linux, (1920, 1080));
+        serve(args, Headless, me, dir).await
     } else {
-        start_native(args).await
+        start_native(args, dir).await
     };
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -254,29 +261,21 @@ async fn main() -> ExitCode {
 
 /// Starts the real input adapter and serves with this device's display size.
 #[cfg(any(target_os = "macos", windows, free_unix))]
-async fn start_native(args: Args) -> Result<(), String> {
+async fn start_native(args: Args, dir: PathBuf) -> Result<(), String> {
     // Before the first display query: Windows refuses the change once a window exists.
     #[cfg(windows)]
     if let Some(w) = overdesk_platform::win::ffi::ensure_dpi_aware() {
         log::warn(w);
     }
-    let (width, height) = overdeskd::native::main_display_size();
-    let os = this_os();
-    let me = Me {
-        name: args.name.clone(),
-        os,
-        width,
-        height,
-        features: 0,
-    };
+    let me = me_of(&args, this_os(), overdeskd::native::main_display_size());
     let platform = overdeskd::native::NativePlatform::start()
         .map_err(|e| format!("Couldn't start keyboard and mouse sharing: {e}"))?;
-    serve(args, platform, me).await
+    serve(args, platform, me, dir).await
 }
 
 /// Fails on operating systems without an input adapter.
 #[cfg(not(any(target_os = "macos", windows, free_unix)))]
-async fn start_native(_args: Args) -> Result<(), String> {
+async fn start_native(_args: Args, _dir: PathBuf) -> Result<(), String> {
     Err("no input adapter for this OS yet; use --headless".into())
 }
 

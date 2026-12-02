@@ -20,7 +20,7 @@ fn swallow_and_inject_run_at_once_and_only_sends_queue_in_order() {
     let mut queue = VecDeque::new();
     let send = |t: &str| Action::Send(Control::Clipboard { text: t.into() });
     route(
-        [
+        &mut [
             send("a"),
             Action::Swallow(true),
             send("b"),
@@ -190,4 +190,97 @@ async fn a_move_that_turns_back_is_not_merged_into_the_run() {
     // The carried turn-back then absorbs the move behind it, which goes the same way.
     assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(-15, 3, 1424, 8)));
     assert_eq!(next_local(&mut rx, &mut carry).await, None);
+}
+
+#[test]
+fn every_captured_input_but_the_escape_chord_becomes_local_input() {
+    let gesture = overdesk_proto::Gesture::Magnify { milli: 40 };
+    assert_eq!(
+        to_local(Captured::Gesture {
+            gesture,
+            phase: overdesk_proto::Phase::Began
+        }),
+        Some(Local::Gesture {
+            gesture,
+            phase: overdesk_proto::Phase::Began
+        })
+    );
+    assert_eq!(to_local(Captured::Escape), None);
+}
+
+/// A platform whose first display read panics; later ones say the width in `.0`.
+struct Flaky(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicBool);
+impl crate::Clipboard for Flaky {}
+impl Platform for Flaky {
+    fn swallow(&self, _: bool) {}
+    fn inject(&self, _: Inject) {}
+    fn display_size(&self) -> Option<(u32, u32)> {
+        assert!(
+            self.1.swap(true, std::sync::atomic::Ordering::SeqCst),
+            "the OS call blew up"
+        );
+        Some((self.0.load(std::sync::atomic::Ordering::SeqCst), 1080))
+    }
+}
+
+#[tokio::test]
+async fn a_display_read_that_panics_does_not_end_the_watching() {
+    let platform = Arc::new(Flaky(1920.into(), false.into()));
+    let base = Layout {
+        size: Some((1920, 1080)),
+        monitors: Vec::new(),
+    };
+    let (tx, rx) = oneshot::channel();
+    let _watch = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), base, tx)));
+    // The first read panics; the watcher goes on to the next, which now differs from the start.
+    platform.0.store(2560, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("still watching")
+        .expect("reported");
+}
+
+/// A platform with a 1280x800 screen made of one monitor.
+#[derive(Clone)]
+struct Screen;
+impl crate::Clipboard for Screen {}
+impl Platform for Screen {
+    fn swallow(&self, _: bool) {}
+    fn inject(&self, _: Inject) {}
+    fn display_size(&self) -> Option<(u32, u32)> {
+        Some((1280, 800))
+    }
+}
+
+#[tokio::test]
+async fn the_layout_is_read_off_the_async_threads_as_the_platform_reports_it() {
+    let layout = Layout::read(&Screen).await;
+    assert_eq!((layout.size, layout.monitors.len()), (Some((1280, 800)), 0));
+}
+
+#[tokio::test]
+async fn reading_stops_when_nobody_is_left_to_hear_the_peer() {
+    use overdesk_net::transport::{Identity, Node};
+    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = b_node.local_addr().unwrap();
+    let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    a.trust(|_| true).unwrap();
+    b.trust(|_| true).unwrap();
+    let (mut b_tx, _b_rx) = b.split().unwrap();
+    let (_a_tx, a_rx) = a.split().unwrap();
+    let (events, queue) = channel::<Event>(2);
+    let (why, ended) = oneshot::channel();
+    drop(queue); // the session loop is gone
+    let reader = tokio::spawn(read_control(a_rx, events, why));
+    b_tx.send_control(&Control::Clipboard { text: "x".into() })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("the reader ends")
+        .unwrap();
+    assert!(ended.await.is_err(), "no loss was reported: the peer is still there");
 }

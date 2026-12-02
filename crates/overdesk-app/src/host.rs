@@ -6,10 +6,7 @@ use iced::Task;
 use overdeskd::controller::{Command, Phase};
 
 use super::ext::{Opaque, Request};
-use super::{
-    App, EDITION, EditionReport, Message, SHUTDOWN_GRACE, Screen, background, diag, free_report, login, store_dir,
-    tray, wayland,
-};
+use super::{App, EditionReport, Message, SHUTDOWN_GRACE, Screen, diag, free_report, login, store_dir, tray, wayland};
 
 /// The messages about the app's place in the system: the tray, the login item, closing the window and
 /// the extension's requests.
@@ -76,7 +73,7 @@ impl App {
     /// closing the window and the extension's requests.
     pub(super) fn apply_host(&mut self, message: HostMsg) -> Task<Message> {
         match message {
-            HostMsg::CreateTray(host) => self.create_tray(host),
+            HostMsg::CreateTray(host) => self.create_tray(host, tray::open),
             HostMsg::LoginKnown(on) => {
                 self.login = on;
                 if let Some(tray) = &self.tray {
@@ -87,7 +84,7 @@ impl App {
             HostMsg::CloseRequested(id) => {
                 // With no tray there would be no way back, so closing must quit then.
                 if self.tray.is_some() {
-                    self.hide(id)
+                    self.hide(id, wayland())
                 } else {
                     iced::exit()
                 }
@@ -156,7 +153,7 @@ impl App {
             }
             HostMsg::Tray(tray::Action::Answer(matches)) => {
                 // The code the menu showed: the controller ignores it if a newer pairing has replaced it.
-                match self.tray.as_ref().and_then(tray::Tray::shown_code) {
+                match self.tray.as_ref().and_then(|t| t.shown_code()) {
                     Some(code) => Task::done(Message::Send(Command::Answer { code, matches })),
                     None => Task::none(),
                 }
@@ -172,10 +169,10 @@ impl App {
     }
 
     /// Hides the window (the tray brings it back); pairing only stays open while the window is in use.
-    fn hide(&mut self, id: iced::window::Id) -> Task<Message> {
+    fn hide(&mut self, id: iced::window::Id, wayland: bool) -> Task<Message> {
         self.visible = false;
         self.focused = false;
-        if wayland() {
+        if wayland {
             iced::window::minimize(id, true)
         } else {
             iced::window::set_mode(id, iced::window::Mode::Hidden)
@@ -233,16 +230,18 @@ impl App {
 
     /// What the build says about its edition now, `links` computers being linked.
     fn edition_report(&self, links: usize) -> EditionReport {
-        EDITION.get().map_or_else(|| free_report(links), |e| (e.report)(links))
+        self.edition
+            .as_ref()
+            .map_or_else(|| free_report(links), |e| (e.report)(links))
     }
 
-    /// Creates the tray icon, or copes without it.
-    fn create_tray(&mut self, host: bool) -> Task<Message> {
+    /// Creates the tray icon through `open` ([`tray::open`]), or copes without it.
+    fn create_tray(&mut self, host: bool, open: tray::Opener) -> Task<Message> {
         let state = match &self.screen {
             Screen::Running { state, .. } => Some(state),
             _ => None,
         };
-        match tray::Tray::new(
+        match open(
             host,
             state,
             self.login,
@@ -253,7 +252,7 @@ impl App {
             Err(e) => {
                 overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
                 // Started hidden with no tray to bring it back: show it, or the app is invisible.
-                if background() {
+                if !self.visible {
                     return Task::done(show());
                 }
             }

@@ -359,3 +359,8 @@ fn gesture_roundtrip() {
         }
     }
 }
+
+#[test]
+fn without_accessibility_permission_there_is_no_injector() {
+    assert_eq!(Injector::with_permission(false).err(), Some(MacError::NoPostPermission));
+}

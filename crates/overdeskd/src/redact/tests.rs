@@ -112,3 +112,28 @@ fn pointer_and_focus_messages_stay_readable() {
     };
     assert!(format!("{:?}", redact_action(&Action::Send(focus))).contains("Focus"));
 }
+
+#[test]
+fn a_hidden_value_keeps_only_its_variant_name() {
+    assert_eq!(variant_of("Clipboard { text: \"x\" }"), "Clipboard");
+    assert_eq!(variant_of("Tuple(1)"), "Tuple");
+    assert_eq!(
+        variant_of("Unit"),
+        "Unit",
+        "a unit variant has no punctuation to cut at"
+    );
+    assert_eq!(variant_of(""), "");
+}
+
+#[test]
+fn pointer_actions_and_swallowing_are_printed_as_they_are() {
+    assert_eq!(format!("{:?}", redact_action(&Action::Swallow(true))), "Swallow(true)");
+    assert_eq!(
+        format!("{:?}", redact_action(&Action::Inject(Inject::Move { x: 3, y: 4 }))),
+        "Inject(Move { x: 3, y: 4 })"
+    );
+    assert_eq!(
+        format!("{:?}", redact_action(&Action::Inject(Inject::ReleaseAll))),
+        "Inject(ReleaseAll)"
+    );
+}

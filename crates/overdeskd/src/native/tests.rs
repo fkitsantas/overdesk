@@ -31,6 +31,44 @@ async fn warnings_that_explain_missing_input_reach_every_window_and_others_only_
             "Another app is holding the keyboard or mouse, so they stay on this computer."
         )]
     );
+    // A running controller shows it to its user, and stops listening once it has ended.
+    let dir = std::env::temp_dir().join(format!("overdesk-native-notice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (commands, mut state) = crate::controller::spawn(
+        crate::controller::Config {
+            store_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            discovery: false,
+            admit: None,
+            me: crate::Me {
+                name: "notice".into(),
+                os: overdesk_proto::Os::Linux,
+                width: 1,
+                height: 1,
+                features: 0,
+            },
+        },
+        crate::testing::Silent,
+    )
+    .await
+    .unwrap();
+    tokio::task::yield_now().await; // let it subscribe before the warning
+    warnings().raise(Warning::GrabRefused);
+    let shown = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.wait_for(|s| s.notice.is_some()),
+    )
+    .await
+    .expect("the window hears it")
+    .unwrap()
+    .notice
+    .clone();
+    assert_eq!(
+        shown.as_deref(),
+        Some("Another app is holding the keyboard or mouse, so they stay on this computer.")
+    );
+    drop((commands, state));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

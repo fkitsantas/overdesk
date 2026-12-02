@@ -188,29 +188,42 @@ const MAIN_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Runs `work` once on the main queue. Returns at once; if the main queue is never serviced
 /// it never runs.
-fn run_on_main(work: impl FnOnce() + Send + 'static) {
-    extern "C" fn trampoline(context: *mut c_void) {
-        // SAFETY: `context` is the `Box<Box<dyn FnOnce() + Send>>` leaked below, run exactly once.
-        let work = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
-        work();
-    }
-    let context = Box::into_raw(Box::new(Box::new(work) as Box<dyn FnOnce() + Send>));
-    // SAFETY: the main queue lives for the whole process and `trampoline` takes ownership of `context`.
-    unsafe { dispatch_async_f(&raw const _dispatch_main_q, context.cast(), trampoline) };
+fn run_on_main(work: Box<dyn FnOnce() + Send>) {
+    // SAFETY: the main queue lives for the whole process and `run_context` takes ownership of the context.
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, into_context(work), run_context) };
+}
+
+/// The `context` argument of a dispatched call that runs `work`.
+fn into_context(work: Box<dyn FnOnce() + Send>) -> *mut c_void {
+    Box::into_raw(Box::new(work)).cast()
+}
+
+/// Runs the work of [`into_context`] and frees it.
+extern "C" fn run_context(context: *mut c_void) {
+    // SAFETY: `context` is the `Box<Box<dyn FnOnce() + Send>>` leaked by `into_context`, run exactly once.
+    let work = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
+    work();
 }
 
 /// Reads the named layout on the main thread, from any thread: directly when already there,
 /// else by dispatching to the main queue and waiting up to [`MAIN_QUEUE_WAIT`].
 fn read_named_on_main(id: &str) -> Option<Uchr> {
     // SAFETY: a plain libSystem query with no arguments.
-    if unsafe { pthread_main_np() } == 1 {
+    let on_main = unsafe { pthread_main_np() } == 1;
+    read_named_with(id, on_main, run_on_main)
+}
+
+/// [`read_named_on_main`] where `on_main` says whether this is the main thread and `run` hands
+/// work to it.
+fn read_named_with(id: &str, on_main: bool, run: impl FnOnce(Box<dyn FnOnce() + Send>)) -> Option<Uchr> {
+    if on_main {
         return read_named(id);
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let id = id.to_owned();
-    run_on_main(move || {
+    run(Box::new(move || {
         let _ = tx.send(read_named(&id));
-    });
+    }));
     rx.recv_timeout(MAIN_QUEUE_WAIT).ok().flatten()
 }
 

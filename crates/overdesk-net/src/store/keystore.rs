@@ -317,7 +317,7 @@ mod imp {
     const NOT_FOUND_CODE: i32 = -25300;
 
     /// How long the helper may take; an unlock prompt left unanswered ends this way.
-    const TIMEOUT: Duration = Duration::from_secs(120);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 
     /// The Keychain service and account: the device key's are the store's directory path,
     /// a named secret's add `#name` under its own service.
@@ -338,9 +338,16 @@ mod imp {
             Op::Save => set_generic_password(&req.service, &req.account, &req.secret).map(|()| empty()),
             Op::Delete => delete_generic_password(&req.service, &req.account).map(|()| empty()),
         };
+        status(done)
+    }
+
+    /// The reply for the Keychain's answer: a missing item is [`NOT_FOUND`], any other error [`FAILED`] with its text.
+    pub(super) fn status(
+        done: Result<Zeroizing<Vec<u8>>, security_framework::base::Error>,
+    ) -> (u8, Zeroizing<Vec<u8>>) {
         match done {
             Ok(payload) => (OK, payload),
-            Err(e) if e.code() == NOT_FOUND_CODE => (NOT_FOUND, empty()),
+            Err(e) if e.code() == NOT_FOUND_CODE => (NOT_FOUND, Zeroizing::new(Vec::new())),
             Err(e) => (FAILED, Zeroizing::new(format!("io: keychain: {e}").into_bytes())),
         }
     }
@@ -493,8 +500,12 @@ mod imp {
         Failed(String),
     }
 
-    /// Runs one request in a child of `exe` (this executable) and returns its reply.
-    pub(super) fn via_child(exe: &Path, req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
+    /// Runs one request in a child of `exe` (this executable) and returns its reply; a child silent for `timeout` fails.
+    pub(super) fn via_child(
+        exe: &Path,
+        req: &helper::Request,
+        timeout: Duration,
+    ) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
         let unavailable = |e: &dyn std::fmt::Display| ChildError::Unavailable(e.to_string());
         // This process holds the other end and writes the request: that is what the helper authenticates.
         let (mut mine, theirs) = UnixStream::pair().map_err(|e| unavailable(&e))?;
@@ -512,7 +523,7 @@ mod imp {
             e
         };
         let frame = helper::encode_request(req.op, &req.service, &req.account, &req.secret);
-        let _ = mine.set_write_timeout(Some(TIMEOUT));
+        let _ = mine.set_write_timeout(Some(timeout));
         if mine.write_all(&frame).is_err() {
             // A helper that refused has already gone, so the write fails.
             return Err(end(&mut child, unavailable(&"request not delivered")));
@@ -524,7 +535,7 @@ mod imp {
             let r = mine.take(helper::MAX as u64 + 16).read_to_end(&mut buf);
             let _ = tx.send(r.map(|_| buf));
         });
-        let bytes = match rx.recv_timeout(TIMEOUT) {
+        let bytes = match rx.recv_timeout(timeout) {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => return Err(end(&mut child, ChildError::Failed(format!("keychain helper: {e}")))),
             Err(_) => return Err(end(&mut child, ChildError::Failed("keychain helper: timed out".into()))),
@@ -553,7 +564,7 @@ mod imp {
     /// Answers `req` in a child of `exe` if there is one, in-process if there is none or it cannot start.
     pub(super) fn answer(exe: Option<&Path>, req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), NetError> {
         if let Some(exe) = exe {
-            match via_child(exe, req) {
+            match via_child(exe, req, TIMEOUT) {
                 Ok(reply) => return Ok(reply),
                 Err(ChildError::Failed(m)) => return Err(NetError::Io(m)),
                 Err(ChildError::Unavailable(m)) => {
@@ -583,10 +594,15 @@ mod imp {
         name: Option<&str>,
         _w: &mut Vec<StoreWarning>,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        match run(Op::Load, dir, name, &[])? {
-            (OK, k) => Ok(Some(k)),
-            (NOT_FOUND, _) => Ok(None),
-            (_, m) => Err(NetError::Io(String::from_utf8_lossy(&m).into_owned())),
+        secret(run(Op::Load, dir, name, &[])?)
+    }
+
+    /// Maps a [`Op::Load`] reply to the secret, `None` when there is none.
+    pub(super) fn secret((status, payload): (u8, Zeroizing<Vec<u8>>)) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
+        match status {
+            OK => Ok(Some(payload)),
+            NOT_FOUND => Ok(None),
+            _ => Err(NetError::Io(String::from_utf8_lossy(&payload).into_owned())),
         }
     }
 

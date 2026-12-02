@@ -125,3 +125,12 @@ fn a_missing_folder_is_an_error_not_a_panic() {
 fn a_peer_id_is_shortened_to_eight_hex_digits() {
     assert_eq!(short_id(&PeerId([0xab; 16])), "abababab");
 }
+
+#[test]
+fn a_store_that_cannot_hold_a_logs_folder_changes_nothing() {
+    let dir = temp("init-refused");
+    let file = dir.join("not-a-folder");
+    std::fs::write(&file, b"x").unwrap();
+    init(&file);
+    assert!(!file.join("logs").exists());
+}

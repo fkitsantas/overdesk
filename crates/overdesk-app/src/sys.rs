@@ -133,7 +133,7 @@ fn raw_device_name() -> String {
     if let Some(name) = command_output("hostname", &[]) {
         return name;
     }
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| FALLBACK_NAME.into())
+    std::env::var("COMPUTERNAME").unwrap_or(FALLBACK_NAME.into())
 }
 
 /// Whether Input Monitoring and Accessibility are granted.
@@ -409,11 +409,11 @@ fn relaunch_exe(appimage: Option<std::ffi::OsString>) -> std::io::Result<std::pa
         .map_or_else(std::env::current_exe, Ok)
 }
 
-/// The command that starts `exe` again, hidden in the tray when `background`. Inside a macOS `.app`
-/// bundle it is `open -n` on the bundle.
-fn relaunch_command(exe: &std::path::Path, background: bool) -> std::process::Command {
+/// The command that starts `exe` again, hidden in the tray when `background`. On a Mac (`mac`), inside a
+/// `.app` bundle it is `open -n` on the bundle.
+fn relaunch_command(exe: &std::path::Path, background: bool, mac: bool) -> std::process::Command {
     let path = exe.to_string_lossy();
-    let bundle = if cfg!(target_os = "macos") {
+    let bundle = if mac {
         path.split_once(".app/Contents/MacOS/")
             .map(|(prefix, _)| format!("{prefix}.app"))
     } else {
@@ -451,7 +451,12 @@ pub(super) fn parse_address(s: &str) -> Option<SocketAddrV4> {
 pub(super) fn lan_ip() -> Option<Ipv4Addr> {
     let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?; // TEST-NET-1: never routed, so nothing leaves
-    match socket.local_addr().ok()? {
+    routable(socket.local_addr().ok()?)
+}
+
+/// The IPv4 address of a socket's local end, if it has a real one (not IPv6, not `0.0.0.0`).
+fn routable(local: std::net::SocketAddr) -> Option<Ipv4Addr> {
+    match local {
         std::net::SocketAddr::V4(a) => Some(*a.ip()).filter(|ip| !ip.is_unspecified()),
         std::net::SocketAddr::V6(_) => None,
     }

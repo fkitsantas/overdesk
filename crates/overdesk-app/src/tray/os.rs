@@ -11,7 +11,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use super::{
     Action, CODES_CANCEL, CODES_MATCH, CONNECT, CONNECT_AT, DIAGNOSTICS, DISCONNECT, EXT, ICON, LOGIN, PAIR, QUIT,
-    REPORT, SHOW, Shown, action_for, decode, shown_of,
+    REPORT, SHOW, Shown, TrayMenu, action_for, decode, shown_of,
 };
 use crate::ext::MenuItemSpec;
 use overdeskd::controller::AppState;
@@ -19,7 +19,7 @@ use overdeskd::controller::AppState;
 /// The live tray icon and the menu items that change with the controller's state.
 ///
 /// Not `Send` on macOS: create and use it on the main thread only.
-pub struct Tray {
+struct Tray {
     /// The icon itself; dropping it removes it from the menu bar.
     icon: TrayIcon,
     /// The menu, shared with the icon, to add and take away the Connect items.
@@ -38,10 +38,20 @@ pub struct Tray {
     shown: RefCell<Option<Shown>>,
 }
 
+/// Creates the icon and its menu, showing `state`. Must run on the main thread once
+/// the event loop is up (macOS requirement).
+pub fn open(
+    host: bool,
+    state: Option<&AppState>,
+    login: bool,
+    extra: &[MenuItemSpec],
+) -> Result<Box<dyn TrayMenu>, String> {
+    Tray::new(host, state, login, extra).map(|t| Box::new(t) as Box<dyn TrayMenu>)
+}
+
 impl Tray {
-    /// Creates the icon and its menu, showing `state`. Must run on the main thread once
-    /// the event loop is up (macOS requirement).
-    pub fn new(host: bool, state: Option<&AppState>, login: bool, extra: &[MenuItemSpec]) -> Result<Self, String> {
+    /// Creates the icon and its menu, showing `state`.
+    fn new(host: bool, state: Option<&AppState>, login: bool, extra: &[MenuItemSpec]) -> Result<Self, String> {
         if !host {
             return Err("no StatusNotifier host on the session bus".into());
         }
@@ -105,20 +115,18 @@ impl Tray {
         }
         Ok(tray)
     }
+}
 
-    /// Ticks or clears "Open at login" to match the real setting.
-    pub fn set_login(&self, on: bool) {
+impl TrayMenu for Tray {
+    fn set_login(&self, on: bool) {
         self.login.set_checked(on);
     }
 
-    /// The pairing code the menu shows now, if any: a "Codes match" pick answers this one, so a
-    /// pick made before a newer pairing reached the menu cannot confirm it.
-    pub fn shown_code(&self) -> Option<u32> {
+    fn shown_code(&self) -> Option<u32> {
         self.shown.borrow().as_ref().and_then(|s| s.2)
     }
 
-    /// Reflects the controller's state in the status line, tooltip and Disconnect item.
-    pub fn sync(&self, state: &AppState) {
+    fn sync(&self, state: &AppState) {
         let now = shown_of(state);
         let mut shown = self.shown.borrow_mut();
         if shown.as_ref() == Some(&now) {

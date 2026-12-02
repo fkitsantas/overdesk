@@ -309,11 +309,11 @@ const CLIPBOARD_TOO_LARGE: &str = "That copy is too big to share (over 1 MB), so
 /// clean (private, changing, failed), as opposed to `Some(Reading::Text(None))` for a clean read
 /// of no text. An oversize text is dropped here, right after the read. A text whose key is `last` is
 /// returned without the second read, since the caller will not publish it again.
-async fn read_clean<P: Clipboard + Sync>(p: Arc<P>, last: Option<Key>) -> Option<Reading> {
+async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
     tokio::task::spawn_blocking(move || {
         read_checked_unless(
             &*p,
-            |q: &P| q.clipboard_text(),
+            |q: &(dyn Clipboard + Sync)| q.clipboard_text(),
             |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
             |t| last == Some((0, t.as_deref().map(digest))),
         )
@@ -333,8 +333,8 @@ async fn read_clean<P: Clipboard + Sync>(p: Arc<P>, last: Option<Key>) -> Option
 /// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly); later
 /// ones follow whenever it may have changed: on the watcher's notification (`watch` is held here so
 /// it stops with the task), else by polling.
-async fn watch_clipboard<P: Clipboard + Sync>(
-    platform: Arc<P>,
+async fn watch_clipboard(
+    platform: Arc<dyn Clipboard + Sync>,
     watch: Option<Box<dyn Send>>,
     wake: Arc<Notify>,
     readings: Arc<Readings>,
@@ -440,7 +440,7 @@ pub struct ClipboardWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
 impl ClipboardWriter<String> {
     /// Starts a writer of texts for `platform`.
-    fn spawn<P: Clipboard + Sync>(platform: Arc<P>) -> Self {
+    fn spawn(platform: Arc<dyn Clipboard + Sync>) -> Self {
         Self::with(move |text: String| {
             platform.set_clipboard_text(&text);
             true
@@ -522,7 +522,7 @@ pub(crate) struct ClipboardPump {
 impl ClipboardPump {
     /// Starts watching the clipboard of `platform`. Its first reading, taken in the watcher so
     /// the session does not wait for it, is the baseline (never sent).
-    pub(crate) fn start<P: Clipboard + Sync>(platform: Arc<P>) -> Self {
+    pub(crate) fn start(platform: Arc<dyn Clipboard + Sync>) -> Self {
         // Watch before the baseline read, so a copy landing between the two is not missed.
         let wake = Arc::new(Notify::new());
         let notify = wake.clone();
@@ -560,7 +560,7 @@ impl ClipboardPump {
 
     /// Feeds one reading. Returns the text to send to the peer if it is a new, sendable copy;
     /// `on_notice` hears when a copy is too large to share.
-    pub(crate) fn on_reading(&mut self, now: Reading, on_notice: &mut impl FnMut(String)) -> Option<String> {
+    pub(crate) fn on_reading(&mut self, now: Reading, on_notice: &mut dyn FnMut(String)) -> Option<String> {
         if std::mem::take(&mut self.baseline) {
             self.sync = match now {
                 Reading::Unreadable => ClipboardSync::unknown(),

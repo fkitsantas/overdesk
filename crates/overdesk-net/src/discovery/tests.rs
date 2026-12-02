@@ -174,6 +174,8 @@ fn advertised_name_is_clamped_on_a_char_boundary() {
     let c = clamp_name(&euros);
     assert!(c.len() <= MAX_ADVERTISED_NAME_BYTES && c.len() + 3 > MAX_ADVERTISED_NAME_BYTES);
     assert!(c.chars().all(|ch| ch == '€'));
+    let shifted = format!("a{euros}"); // the limit now falls one byte into a character
+    assert_eq!(clamp_name(&shifted).len(), 1 + 79 * 3);
 }
 
 #[test]
@@ -442,4 +444,60 @@ fn windows_adapters_are_tunnels_by_type_or_description() {
     ] {
         assert!(!tunnel_adapter(t, d), "{t} {d}");
     }
+}
+
+#[test]
+fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    mdns.daemon()
+        .shutdown()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let mut live = Live {
+        ann: Announcement {
+            fp: [1; 32],
+            name: "n".into(),
+            os: Os::Linux,
+            port: 4433,
+        },
+        mdns: mdns.clone(),
+        keys: BTreeSet::from([PairKey::from_bytes([9; 32])]),
+        pairing: random_id(),
+        up: BTreeMap::new(),
+    };
+    live.sync();
+    assert!(live.up.is_empty());
+    assert!(
+        mdns.0.own.relock().is_empty(),
+        "a failed announcement is not listed as ours"
+    );
+}
+
+#[test]
+fn a_browser_cannot_start_on_a_daemon_that_is_shut_down_and_frees_its_slot() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    mdns.daemon()
+        .shutdown()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(Browser::start(&mdns), Err(DiscoveryError::Mdns(_))));
+    assert!(!mdns.0.browsing.load(SeqCst), "the refusal frees the browser slot");
+}
+
+#[test]
+fn the_network_watch_ends_once_it_is_told_to_stop() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    watch_network(mdns.daemon(), tx, || (), Arc::new(AtomicBool::new(true))).unwrap();
+    // Any daemon event wakes the watch, which sees the flag and ends, dropping its sender.
+    announce(&mdns, PeerId([0x7d; 16]), "Wake", V4);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }

@@ -19,9 +19,8 @@ impl std::fmt::Debug for Shown {
 /// The variant name at the start of `debug` output: what is safe to print about a hidden value.
 fn variant_of(debug: &str) -> &str {
     debug
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or_default()
+        .split_once(|c: char| !c.is_alphanumeric() && c != '_')
+        .map_or(debug, |(name, _)| name)
 }
 
 /// `value` hidden, except the name of its variant.

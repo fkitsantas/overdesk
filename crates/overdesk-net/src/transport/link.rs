@@ -59,8 +59,12 @@ pub struct Link {
 ///
 /// [`NetError::Tls`] if it presented none.
 pub(super) fn peer_fingerprint(conn: &Connection) -> Result<Fingerprint, NetError> {
-    let certs = conn
-        .peer_identity()
+    leaf_fingerprint(conn.peer_identity())
+}
+
+/// The fingerprint of the leaf of the certificate chain a connection reports as its peer identity.
+fn leaf_fingerprint(identity: Option<Box<dyn std::any::Any>>) -> Result<Fingerprint, NetError> {
+    let certs = identity
         .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
         .ok_or_else(|| tls("peer presented no certificate"))?;
     let leaf = certs.first().ok_or_else(|| tls("empty certificate chain"))?;

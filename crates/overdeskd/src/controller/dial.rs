@@ -18,7 +18,8 @@ use tokio::time::Instant;
 use super::model::{DeskPair, PeerView, Phase, ScreenView, Side};
 use super::shared::{Shared, backoff};
 use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
-use crate::{DaemonError, Ended, Layout, Platform, Session, establish, run_with};
+use crate::run::run_session;
+use crate::{DaemonError, Ended, Layout, Session, establish};
 
 /// How long to leave a paired device alone after a failed automatic dial; each failure in a row
 /// doubles it (see `backoff`) up to [`RETRY_AFTER_UNEXPECTED`].
@@ -90,9 +91,9 @@ pub fn dial_failed(e: &NetError) -> String {
 /// Closes the session's connection when dropped (the session ended, panicked or was aborted), and
 /// clears the shared closer unless a newer session owns it by then. It holds its own closer, so a
 /// Disconnect that raced the session's start and found none cannot leave the link open.
-struct CloseOnDrop<'a, P>(&'a Shared<P>, u64, Closer);
+struct CloseOnDrop<'a>(&'a Shared, u64, Closer);
 
-impl<P> Drop for CloseOnDrop<'_, P> {
+impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
         if self.0.generation.load(Ordering::SeqCst) == self.1 {
             *self.0.closer.relock() = None;
@@ -114,9 +115,9 @@ fn desk_text(desk: &overdesk_proto::Desk) -> String {
 
 /// One connection attempt, from a link to the end of its session. All state writes are
 /// dropped once `generation` is stale.
-pub(super) struct Dial<P> {
+pub(super) struct Dial {
     /// State shared with the controller.
-    shared: Arc<Shared<P>>,
+    shared: Arc<Shared>,
     /// The generation this attempt may publish under.
     generation: u64,
     /// `Some` for an automatic reconnect, whose failures are silent.
@@ -125,9 +126,9 @@ pub(super) struct Dial<P> {
     trust: u64,
 }
 
-impl<P: Platform + Clone + Sync> Dial<P> {
+impl Dial {
     /// An attempt under `generation`, begun when the trust generation was `trust`.
-    pub(super) fn new(shared: Arc<Shared<P>>, generation: u64, trust: u64, auto: Option<Auto>) -> Self {
+    pub(super) fn new(shared: Arc<Shared>, generation: u64, trust: u64, auto: Option<Auto>) -> Self {
         Self {
             shared,
             generation,
@@ -334,7 +335,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
         // A platform call that hangs must not stall dialing for good: fall back to the start-up values
         // (an empty layout is never a baseline, so the session adopts the first real reading).
         let (layout, me) = tokio::time::timeout(SETUP_TIMEOUT, async {
-            let layout = Layout::read(&shared.platform).await;
+            let layout = Layout::read_dyn(shared.platform.clone()).await;
             let (base, size) = (shared.me.clone(), layout.size);
             let platform = shared.platform.clone();
             let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
@@ -463,7 +464,7 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             desk_view(&s, &shared.me.name),
         );
         let watcher = shared.clone();
-        let on_mode = move |mode: Mode| {
+        let mut on_mode = move |mode: Mode| {
             watcher.state.send_if_modified(|st| {
                 if watcher.generation.load(Ordering::SeqCst) != generation {
                     return false;
@@ -476,18 +477,18 @@ impl<P: Platform + Clone + Sync> Dial<P> {
             });
         };
         let noticer = shared.clone();
-        let on_notice = move |text: String| {
+        let mut on_notice = move |text: String| {
             if noticer.generation.load(Ordering::SeqCst) == generation {
                 noticer.notify(text);
             }
         };
-        let ended = run_with(
+        let ended = run_session(
             s,
             shared.platform.capture(),
             shared.platform.clone(),
             layout,
-            on_mode,
-            on_notice,
+            &mut on_mode,
+            &mut on_notice,
         )
         .await;
         // The link is gone: a later Disconnect must not "leave" a dead connection, or a newer one.

@@ -45,7 +45,7 @@ fn forgetting_ends_only_what_may_involve_that_peer() {
 }
 
 /// A [`Shared`] on a fresh folder, and a receiver of what it publishes.
-fn shared(name: &str) -> (Shared<Silent>, watch::Receiver<AppState>) {
+fn shared(name: &str) -> (Shared, watch::Receiver<AppState>) {
     let dir = std::env::temp_dir().join(format!("overdesk-ctl-unit-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = Store::open(&dir).expect("store");
@@ -63,7 +63,7 @@ fn shared(name: &str) -> (Shared<Silent>, watch::Receiver<AppState>) {
             features: 0,
         },
         None,
-        Silent,
+        Arc::new(Silent),
     );
     shared.vpn = || false;
     (shared, rx)
@@ -122,7 +122,7 @@ async fn disconnecting_means_leave_me_alone_only_for_a_live_attempt() {
 
 /// A supervisor with a paired, nearby `OTHER` (the higher id, so this device dials) that is
 /// backing off for an hour, in `phase`; `name` keeps parallel tests' folders apart.
-fn backing_off(name: &str, phase: Phase) -> (Supervisor<Silent>, watch::Receiver<AppState>) {
+fn backing_off(name: &str, phase: Phase) -> (Supervisor, watch::Receiver<AppState>) {
     let (shared, rx) = shared(name);
     let peer = NearbyDevice {
         name: "peer".into(),
@@ -235,7 +235,7 @@ async fn an_invisible_automatic_dial_yields_unless_aimed_at_the_caller_and_a_str
     sup.node = Arc::new(my_node);
     let their_node = Node::bind(&them, "127.0.0.1:0".parse().unwrap()).unwrap();
     let mut keep = Vec::new();
-    let running = |sup: &mut Supervisor<Silent>| {
+    let running = |sup: &mut Supervisor| {
         sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
         sup.active.as_ref().map(|t| t.0.abort_handle()).unwrap()
     };
@@ -348,7 +348,7 @@ async fn an_automatic_dial_that_meets_busy_leaves_no_notice_and_no_error() {
 async fn only_a_first_contact_attempt_can_be_displaced() {
     let (mut sup, _rx) = backing_off("displace", Phase::Idle);
     sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
-    let set = |sup: &Supervisor<Silent>, phase| sup.shared.state.send_modify(|s| s.phase = phase);
+    let set = |sup: &Supervisor, phase| sup.shared.state.send_modify(|s| s.phase = phase);
     set(
         &sup,
         Phase::Connecting {
@@ -493,12 +493,12 @@ async fn a_network_change_does_not_override_a_manual_disconnect() {
 }
 
 /// A failed dial to `OTHER`, automatic or manual, with a VPN up or not.
-async fn failed_dial(shared: &Arc<Shared<Silent>>, auto: bool) {
+async fn failed_dial(shared: &Arc<Shared>, auto: bool) {
     failed_dial_stale(shared, auto, false).await;
 }
 
 /// [`failed_dial`], where an automatic one dialed a remembered address, if `stale`.
-async fn failed_dial_stale(shared: &Arc<Shared<Silent>>, auto: bool, stale: bool) {
+async fn failed_dial_stale(shared: &Arc<Shared>, auto: bool, stale: bool) {
     let auto = auto.then_some(Auto {
         peer: OTHER,
         restore: Phase::Idle,
@@ -577,4 +577,200 @@ async fn a_failed_save_tells_the_user_once() {
     shared.state.send_modify(|s| s.notice = None);
     shared.saved(failure());
     assert_eq!(rx.borrow().notice, None, "not again after the user dismissed it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_pairing_window_closes_itself_when_its_time_is_up() {
+    let (mut sup, rx) = backing_off("window-expiry", Phase::Idle);
+    sup.command(Command::AllowPairing(true));
+    assert!(rx.borrow().pairing_open && sup.shared.window.allowed());
+    tokio::time::advance(PAIRING_WINDOW - Duration::from_secs(1)).await;
+    assert!(rx.borrow().pairing_open, "not before its time");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(!rx.borrow().pairing_open);
+    assert!(!sup.shared.window.allowed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_reopened_before_its_old_timer_ran_out_is_left_open() {
+    let (mut sup, rx) = backing_off("window-reopen", Phase::Idle);
+    sup.command(Command::AllowPairing(true));
+    tokio::time::advance(PAIRING_WINDOW / 2).await;
+    sup.command(Command::AllowPairing(true));
+    tokio::time::advance(PAIRING_WINDOW - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        rx.borrow().pairing_open,
+        "the first timer's deadline passed; the second's has not"
+    );
+}
+
+#[tokio::test]
+async fn another_computers_automatic_dial_is_not_aborted_for_a_new_target() {
+    let (mut sup, _rx) = backing_off("keeps-dial", Phase::Idle);
+    let third = PeerId([3; 16]);
+    sup.shared.state.send_modify(|s| {
+        s.nearby.push(NearbyDevice {
+            name: "third".into(),
+            os: Os::Linux,
+            address: "127.0.0.1:10".parse().unwrap(),
+            id: third,
+            paired: true,
+        });
+    });
+    // OTHER is backing off; the third computer is due, while a dial aimed at OTHER runs.
+    sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+    let running = sup.active.as_ref().map(|t| t.0.abort_handle()).unwrap();
+    sup.aimed = Some(OTHER);
+    sup.auto_dial(ME);
+    tokio::task::yield_now().await;
+    assert!(!running.is_finished(), "left to finish");
+    assert_eq!(sup.aimed, Some(OTHER));
+    assert!(
+        !sup.shared.retry_after.relock().contains_key(&third),
+        "no second dial was started"
+    );
+}
+
+#[tokio::test]
+async fn an_automatic_dial_shows_nothing_until_it_reaches_the_computer() {
+    use overdesk_net::transport::Identity;
+    let (mut sup, rx) = backing_off("auto-reaches", Phase::Idle);
+    let them = Identity::generate().unwrap();
+    let their_node = Node::bind(&them, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let their_id = peer_id(&them.fingerprint());
+    sup.shared.book.pin_blocking(them.fingerprint(), None).await.unwrap();
+    sup.shared.state.send_modify(|s| {
+        s.nearby = vec![NearbyDevice {
+            name: "peer".into(),
+            os: Os::Linux,
+            address: their_node.local_addr().unwrap(),
+            id: their_id,
+            paired: true,
+        }];
+    });
+    sup.shared.retry_after.relock().clear();
+    // Only the lower id dials, and it has to be this one.
+    sup.auto_dial(PeerId([0; 16]));
+    assert!(sup.busy());
+    assert_eq!(
+        rx.borrow().phase,
+        Phase::Idle,
+        "an unreachable computer never flickers the window"
+    );
+    let _their_link = their_node.accept().await.unwrap().await;
+    let mut rx = rx;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| matches!(s.phase, Phase::Connecting { .. })),
+    )
+    .await
+    .expect("shown once the computer answered")
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loop_sleeps_until_a_backoff_ends_and_then_redials() {
+    let (sup, _rx) = backing_off("loop-wake", Phase::Idle);
+    let (commands, rx) = mpsc::unbounded_channel();
+    let shared = sup.shared.clone();
+    let before = shared.retry_after.relock()[&OTHER];
+    let task = tokio::spawn(control(sup.node.clone(), shared.clone(), rx, ME));
+    tokio::time::advance(Duration::from_secs(3601)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let after = shared.retry_after.relock()[&OTHER];
+    assert!(
+        after > before && after > Instant::now(),
+        "dialed again once the hour was up"
+    );
+    drop(commands);
+    task.await.expect("the loop ends when the UI is gone");
+}
+
+#[tokio::test]
+async fn a_stranger_turned_away_for_a_delay_makes_the_owner_hear_why() {
+    use overdesk_net::pairing::PairError;
+    use overdesk_net::session::SessionError;
+    use overdesk_net::transport::Identity;
+    let (sup, rx) = backing_off("delay-notice", Phase::Idle);
+    let shared = sup.shared.clone();
+    let addr = sup.node.local_addr().unwrap();
+    shared.set_pairing(Some(Instant::now() + PAIRING_WINDOW));
+    // This address has abandoned the code too often: the window is open for others, not for it.
+    let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
+    for _ in 0..4 {
+        shared.window.record(Ipv4Addr::LOCALHOST.into(), &dangle, false);
+    }
+    sup.node.set_gate(|_| true);
+    let (commands, cmd_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(control(sup.node.clone(), shared.clone(), cmd_rx, ME));
+    let stranger = Node::bind(&Identity::generate().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let _link = stranger.connect(addr).await; // held: dropping it would fail the setup instead
+    let mut rx = rx;
+    let told = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| s.notice.is_some()))
+        .await
+        .expect("the owner is told")
+        .unwrap()
+        .notice
+        .clone()
+        .unwrap();
+    assert!(
+        told.starts_with("Someone on your network keeps trying to pair with this computer."),
+        "{told}"
+    );
+    drop(commands);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_timer_never_closes_a_window_opened_after_it() {
+    let (mut sup, rx) = backing_off("window-old-timer", Phase::Idle);
+    sup.command(Command::AllowPairing(true));
+    // A pairing succeeded and closed the window; the timer is still running. Then it opens again.
+    sup.shared.set_pairing(None);
+    let later = tokio::time::Instant::now() + PAIRING_WINDOW * 2;
+    sup.shared.set_pairing(Some(later));
+    tokio::time::advance(PAIRING_WINDOW + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        rx.borrow().pairing_open && sup.shared.window.allowed(),
+        "the first timer's deadline passed, the second window's has not"
+    );
+}
+
+#[tokio::test]
+async fn ending_a_live_session_tells_the_peer_why() {
+    use overdesk_net::transport::Identity;
+    for (farewell, heard) in [
+        (Farewell::Leave, NetError::PeerLeft),
+        (Farewell::Forget, NetError::Forgotten),
+    ] {
+        let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = b_node.local_addr().unwrap();
+        let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        a.trust(|_| true).unwrap();
+        b.trust(|_| true).unwrap();
+        let ((a_tx, _a_rx), (_b_tx, mut b_rx)) = (a.split().unwrap(), b.split().unwrap());
+        let (shared, rx) = shared("farewell");
+        *shared.closer.relock() = Some(a_tx.closer());
+        shared.begin(connected_to(ME));
+        let mut active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+        let mut suppressed = false;
+        disconnect(&shared, &mut active, &mut suppressed, farewell);
+        assert!(suppressed && active.is_none());
+        assert_eq!(rx.borrow().phase, Phase::Idle);
+        assert!(shared.closer.relock().is_none(), "the link is not closed twice");
+        let err = b_rx.recv_control().await.unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&heard),
+            "{farewell:?}: {err}"
+        );
+    }
 }

@@ -185,3 +185,40 @@ fn without_a_layout_a_key_is_nothing_and_a_pending_dead_key_is_forgotten() {
 fn the_modifiers_the_os_holds_are_readable() {
     assert_eq!(MacLayout::default().os_mods(), Some(os_mods()));
 }
+
+#[test]
+fn dispatched_work_runs_once_and_is_freed() {
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ran.clone();
+    let context = into_context(Box::new(move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    assert_eq!(
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing runs until dispatched"
+    );
+    run_context(context);
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        std::sync::Arc::strong_count(&ran),
+        1,
+        "the work and what it captured are freed"
+    );
+}
+
+#[test]
+fn a_named_layout_is_read_here_on_the_main_thread_and_through_the_main_queue_elsewhere() {
+    const US: &str = "com.apple.keylayout.US";
+    let _tis = TIS.lock().unwrap();
+    assert!(read_named_with(US, true, |_| panic!("on the main thread nothing is dispatched")).is_some());
+    assert!(
+        read_named_with(US, false, |work| work()).is_some(),
+        "the main queue ran the work"
+    );
+    assert!(read_named_with("com.apple.keylayout.NoSuchLayout", false, |work| work()).is_none());
+    // A main queue that drops the work (or never runs it) gives no layout, without waiting the full time.
+    let started = std::time::Instant::now();
+    assert!(read_named_with(US, false, drop).is_none());
+    assert!(started.elapsed() < MAIN_QUEUE_WAIT);
+}

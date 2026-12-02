@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use overdesk_core::engine::{Inject, Mode};
+use overdesk_net::discovery::{Browser, Mdns};
 use overdesk_net::pairing::Fingerprint;
 use overdesk_net::pairing::peer_id;
 use overdesk_net::session::Me;
@@ -17,7 +18,7 @@ use overdesk_net::transport::{Identity, Node};
 use overdesk_platform::input::Captured;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
-use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, spawn};
+use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, StartError, spawn};
 use overdeskd::testing::Silent;
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side};
 use tokio::sync::watch;
@@ -73,7 +74,7 @@ async fn pair_connect_and_lose_a_peer() {
         sa.phase,
         Phase::Connected {
             peer: PeerView {
-                id: id_of("pc"),
+                id: id_of("pc").await,
                 name: "pc".into(),
                 os: Os::Windows,
                 features: overdeskd::native::input_features(), // both peers announce what this host has
@@ -94,8 +95,16 @@ async fn pair_connect_and_lose_a_peer() {
 
     // The dialer remembers where the peer's screen sits, for automatic reconnects.
     // (`store()` would wipe the folder, so rebuild its path by hand.)
-    let dir = id_dir("mac");
-    let saved = std::fs::read_to_string(dir.join("peers.txt")).unwrap();
+    // The file is written on the blocking pool, after Connected is published.
+    let peers = id_dir("mac").join("peers.txt");
+    let mut saved = String::new();
+    for _ in 0..200 {
+        saved = std::fs::read_to_string(&peers).unwrap_or_default();
+        if saved.trim_end().ends_with("\tright") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(saved.trim_end().ends_with("\tright"), "saved side: {saved:?}");
 
     a_cmd.send(Command::Disconnect).unwrap();
@@ -254,10 +263,14 @@ fn id_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()))
 }
 
-/// The id a device announces and is pinned under, read from its store folder.
-fn id_of(name: &str) -> PeerId {
+/// The id a device announces and is pinned under, read from its store folder. On the blocking pool:
+/// opening a store can take seconds (the keychain), and these tests run both controllers on one thread, so
+/// holding it past the link's idle timeout would drop the very links being tested.
+async fn id_of(name: &str) -> PeerId {
     let dir = id_dir(name);
-    peer_id(&Store::open(&dir).unwrap().identity().unwrap().fingerprint())
+    tokio::task::spawn_blocking(move || peer_id(&Store::open(&dir).unwrap().identity().unwrap().fingerprint()))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -297,7 +310,7 @@ async fn expecting_the_pinned_device_reconnects() {
         .send(Command::Connect {
             address: b.borrow().address.unwrap(),
             side: Some(Side::Right),
-            expect: Some(id_of("rec-b")),
+            expect: Some(id_of("rec-b").await),
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
@@ -337,7 +350,7 @@ async fn forgetting_a_computer_ends_the_session_and_removes_its_pin() {
     assert_eq!(pins, 1);
     // A stranger is a stale click: the session carries on and the pin stays.
     a_cmd.send(Command::Forget(PeerId([9; 16]))).unwrap();
-    a_cmd.send(Command::Forget(id_of("fg-b"))).unwrap();
+    a_cmd.send(Command::Forget(id_of("fg-b").await)).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
     // B is told it was forgotten: it unpins A and says so, instead of showing a lost link.
     let sb = wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
@@ -367,10 +380,10 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
         .send(Command::Connect {
             address: addr,
             side: Some(Side::Right),
-            expect: Some(id_of("fd-b")),
+            expect: Some(id_of("fd-b").await),
         })
         .unwrap();
-    a_cmd.send(Command::Forget(id_of("fd-b"))).unwrap();
+    a_cmd.send(Command::Forget(id_of("fd-b").await)).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
     // A round-trip: the controller has handled both commands before `pairing_open` flips.
     a_cmd.send(Command::AllowPairing(true)).unwrap();
@@ -389,7 +402,7 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
     let (a_cmd, mut a) = spawn(config("fi-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("fi-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
-    b_cmd.send(Command::Forget(id_of("fi-a"))).unwrap();
+    b_cmd.send(Command::Forget(id_of("fi-a").await)).unwrap();
     wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
@@ -672,7 +685,7 @@ async fn a_paired_computers_name_is_saved_and_survives_a_restart() {
     let (_cmd, a) = spawn(again("nm-a"), Silent).await.unwrap();
     let listed = a.borrow().paired.clone();
     assert_eq!(listed.len(), 1);
-    assert_eq!((listed[0].id, listed[0].name.as_str()), (id_of("nm-b"), "nm-b"));
+    assert_eq!((listed[0].id, listed[0].name.as_str()), (id_of("nm-b").await, "nm-b"));
 }
 
 /// A platform whose display size can be changed between sessions.
@@ -707,7 +720,7 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
         .send(Command::Connect {
             address: b.borrow().address.unwrap(),
             side: Some(Side::Right),
-            expect: Some(id_of("rs-b")),
+            expect: Some(id_of("rs-b").await),
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
@@ -843,10 +856,11 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
     let (a_cmd, mut a) = spawn(config("side-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("side-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    let b_id = id_of("side-b").await;
     let redial = |side| Command::Connect {
         address: b.borrow().address.unwrap(),
         side,
-        expect: Some(id_of("side-b")),
+        expect: Some(b_id),
     };
     // Reconnect once with the peer's screen on the left, which is then what is saved.
     a_cmd.send(Command::Disconnect).unwrap();
@@ -871,4 +885,89 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
         desk.peer.x < desk.me.x,
         "no side picked: the saved side, not the default right"
     );
+}
+
+#[tokio::test]
+async fn a_dial_with_no_side_and_no_device_in_mind_puts_the_peer_on_the_right() {
+    let (a_cmd, mut a) = spawn(config("none-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("none-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
+    b_cmd.send(Command::AllowPairing(true)).unwrap();
+    a_cmd
+        .send(Command::Connect {
+            address: b.borrow().address.unwrap(),
+            side: None,
+            expect: None,
+        })
+        .unwrap();
+    let code = match wait(&mut a, "A pairing", |p| matches!(p, Phase::Pairing { .. }))
+        .await
+        .phase
+    {
+        Phase::Pairing { code, .. } => code,
+        other => panic!("{other:?}"),
+    };
+    wait(&mut b, "B pairing", |p| matches!(p, Phase::Pairing { .. })).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    let desk = wait(&mut a, "A connected", |p| matches!(p, Phase::Connected { .. }))
+        .await
+        .desk
+        .unwrap();
+    assert!(desk.peer.x > desk.me.x, "the default side is the right");
+}
+
+#[tokio::test]
+async fn a_controller_that_cannot_open_its_folder_or_bind_its_port_says_so_instead_of_starting() {
+    // A file where the settings folder should be.
+    let blocked = config("blocked-store", Os::Linux, 1, 1);
+    std::fs::write(&blocked.store_dir, b"not a folder").unwrap();
+    let started = spawn(blocked, Silent).await;
+    assert!(matches!(started, Err(StartError::Store(_))), "{:?}", started.err());
+    // A port somebody else holds.
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let taken = Config {
+        listen: held.local_addr().unwrap().to_string().parse().unwrap(),
+        ..config("taken-port", Os::Linux, 1, 1)
+    };
+    let started = spawn(taken, Silent).await;
+    assert!(matches!(started, Err(StartError::Bind(_))), "{:?}", started.err());
+}
+
+/// A loopback configuration with discovery on.
+fn discovering(name: &str) -> Config {
+    Config {
+        discovery: true,
+        ..config(name, Os::Linux, 1, 1)
+    }
+}
+
+#[tokio::test]
+async fn without_discovery_the_user_is_told_and_with_it_the_browser_is_freed_at_the_end() {
+    // Someone else holds the process's one browser, so this controller cannot browse.
+    let mdns = Mdns::start().expect("mDNS engine");
+    let held = Browser::start(&mdns).expect("the first browser");
+    let (commands, state) = spawn(discovering("no-browse"), Silent).await.unwrap();
+    assert_eq!(
+        state.borrow().notice.as_deref(),
+        Some("Couldn't look for other computers on your network. You can still type an address.")
+    );
+    assert!(state.borrow().nearby.is_empty());
+    drop((commands, state));
+    drop(held);
+    // With the browser free, a controller browses, and gives it back when its UI is gone.
+    let (commands, state) = spawn(discovering("browse"), Silent).await.unwrap();
+    assert_eq!(state.borrow().notice, None, "discovery started");
+    assert!(Browser::start(&mdns).is_err(), "the controller holds the browser");
+    drop((commands, state));
+    let mut freed = None;
+    for _ in 0..200 {
+        if let Ok(browser) = Browser::start(&mdns) {
+            freed = Some(browser);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed.is_some(), "the browser is free again once the controller ended");
+    drop(freed);
+    tokio::time::sleep(Duration::from_millis(300)).await; // the listener thread sees its channel close
 }

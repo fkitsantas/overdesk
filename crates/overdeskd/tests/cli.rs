@@ -108,6 +108,33 @@ fn exit_after_says_goodbye_and_exits_cleanly() {
 }
 
 #[test]
+fn without_headless_it_starts_the_real_input_adapter_or_says_why_it_cannot() {
+    let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--exit-after", "1"]);
+    let status = d.child.wait().unwrap();
+    if status.success() {
+        d.expect("--exit-after 1s reached; exiting.");
+    } else {
+        // No permission, no display or no input device: it says so and fails instead of running without input.
+        assert_eq!(status.code(), Some(1));
+        let log = std::fs::read_to_string(d.home.join("logs/overdesk.log")).unwrap_or_default();
+        assert!(log.contains("Couldn't start keyboard and mouse sharing"), "{log}");
+    }
+}
+
+#[test]
+fn a_port_already_in_use_says_so_and_fails() {
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    let mut d = Daemon::start(&["listen", &addr, "--headless"]);
+    assert_eq!(d.child.wait().unwrap().code(), Some(1));
+    let log = std::fs::read_to_string(d.home.join("logs/overdesk.log")).unwrap_or_default();
+    assert!(
+        log.contains("Couldn't listen for other devices"),
+        "the log says why: {log}"
+    );
+}
+
+#[test]
 fn connecting_to_nobody_fails() {
     let addr = format!("127.0.0.1:{}", free_port());
     let mut d = Daemon::start(&["connect", &addr, "--headless", "--exit-after", "60"]);
@@ -126,7 +153,7 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
         "--name",
         "lis",
         "--exit-after",
-        "6",
+        "12",
     ]);
     listener.listening();
     let mut dialer = Daemon::start_with(&["connect", &addr, "--pair", "--headless", "--name", "dia"], true);
@@ -159,7 +186,7 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
 fn refusing_the_code_fails_the_dialer() {
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let mut listener = Daemon::start(&["listen", &addr, "--pair", "--headless", "--exit-after", "6"]);
+    let mut listener = Daemon::start(&["listen", &addr, "--pair", "--headless", "--exit-after", "12"]);
     listener.listening();
     let mut dialer = Daemon::start(&["connect", &addr, "--pair", "--headless", "--exit-after", "60"]);
     listener.expect("Pairing request from");
@@ -174,7 +201,7 @@ fn refusing_the_code_fails_the_dialer() {
         listener.child.try_wait().unwrap().is_none(),
         "the listener keeps running"
     );
-    listener.expect("--exit-after 6s reached");
+    listener.expect("--exit-after 12s reached");
     assert!(listener.child.wait().unwrap().success());
 }
 

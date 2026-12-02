@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::Platform;
+use crate::platform::DynPlatform;
 use crate::task::AbortOnDrop;
 use dial::{Auto, Dial};
 use persist::{load_peers, load_side};
@@ -54,9 +55,17 @@ const DIAL_HOLD: Duration = Duration::from_secs(15);
 const CLAIMS_QUEUED: usize = 8;
 
 /// Starts the controller. Returns its command sender and live state.
-pub async fn spawn<P: Platform + Clone + Sync>(
+pub async fn spawn(
     config: Config,
-    platform: P,
+    platform: impl Platform + Sync,
+) -> Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), StartError> {
+    spawn_dyn(config, Arc::new(platform)).await
+}
+
+/// [`spawn`] on the one platform type the controller holds, so it is compiled once.
+async fn spawn_dyn(
+    config: Config,
+    platform: DynPlatform,
 ) -> Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), StartError> {
     // The identity may sit in the OS keychain, which can block: keep it off the async threads.
     let dir = config.store_dir.clone();
@@ -97,35 +106,36 @@ pub async fn spawn<P: Platform + Clone + Sync>(
     // Devices paired in an earlier run are listed before anything is heard.
     shared.refresh_nearby();
     // A device that cannot use mDNS (no interface) has no nearby list; it is told so.
-    let started = config.discovery.then(|| -> Result<_, String> {
-        let port = node.local_addr().map_err(|e| e.to_string())?.port();
-        let fp = identity.fingerprint();
-        let mdns = Mdns::start().map_err(|e| e.to_string())?;
-        let advertiser =
-            Advertiser::start(&mdns, &fp, &shared.me.name, shared.me.os, port).map_err(|e| e.to_string())?;
-        let (browser, changes) = Browser::start(&mdns).map_err(|e| e.to_string())?;
-        // The name is announced only while pairing is open; the task ends when the state is dropped.
-        let pairable = advertiser.pairable();
-        shared.book.announce_to(pairable.clone());
-        let mut open = shared.state.subscribe();
-        tokio::spawn(async move {
-            let mut was = false;
-            while open.changed().await.is_ok() {
-                let now = open.borrow_and_update().pairing_open;
-                if std::mem::replace(&mut was, now) != now {
-                    pairable.set(now);
+    let started = config
+        .discovery
+        .then(|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let port = node.local_addr()?.port();
+            let fp = identity.fingerprint();
+            let mdns = Mdns::start()?;
+            let advertiser = Advertiser::start(&mdns, &fp, &shared.me.name, shared.me.os, port)?;
+            let (browser, changes) = Browser::start(&mdns)?;
+            // The name is announced only while pairing is open; the task ends when the state is dropped.
+            let pairable = advertiser.pairable();
+            shared.book.announce_to(pairable.clone());
+            let mut open = shared.state.subscribe();
+            tokio::spawn(async move {
+                let mut was = false;
+                while open.changed().await.is_ok() {
+                    let now = open.borrow_and_update().pairing_open;
+                    if std::mem::replace(&mut was, now) != now {
+                        pairable.set(now);
+                    }
                 }
-            }
+            });
+            let shared = shared.clone();
+            // Ends when the browser drops with the controller and closes the channel.
+            std::thread::spawn(move || {
+                while let Ok(change) = changes.recv() {
+                    shared.on_change(change);
+                }
+            });
+            Ok((advertiser, browser))
         });
-        let shared = shared.clone();
-        // Ends when the browser drops with the controller and closes the channel.
-        std::thread::spawn(move || {
-            while let Ok(change) = changes.recv() {
-                shared.on_change(change);
-            }
-        });
-        Ok((advertiser, browser))
-    });
     let discovery = match started {
         Some(Ok(d)) => {
             log::info(format_args!("discovery started; VPN active: {}", (shared.vpn)()));
@@ -154,24 +164,30 @@ pub async fn spawn<P: Platform + Clone + Sync>(
     Ok((commands, state_rx))
 }
 
-/// Hands each platform notice (see [`crate::native::notices`]) to `deliver` (`None`: the notice
-/// was cleared) until it answers false, which it does once the controller is gone.
+/// Hands each platform notice (see `native::notices`) to `deliver` (`None`: the notice was
+/// cleared) until it answers false, which it does once the controller is gone.
+/// A build with no native platform (Android TV) has no notices.
 #[doc(hidden)]
 pub async fn forward_notices(mut deliver: impl FnMut(Option<&'static str>) -> bool) {
-    let mut notices = crate::native::notices();
-    while notices.changed().await.is_ok() {
-        if !deliver(*notices.borrow_and_update()) {
-            return;
+    #[cfg(any(target_os = "macos", windows, free_unix))]
+    {
+        let mut notices = crate::native::notices();
+        while notices.changed().await.is_ok() {
+            if !deliver(*notices.borrow_and_update()) {
+                return;
+            }
         }
     }
+    #[cfg(not(any(target_os = "macos", windows, free_unix)))]
+    let _ = &mut deliver;
 }
 
 /// The controller's main loop state: at most one session task runs at a time.
-struct Supervisor<P> {
+struct Supervisor {
     /// The listening socket and dialer.
     node: Arc<Node>,
     /// State shared with the session tasks.
-    shared: Arc<Shared<P>>,
+    shared: Arc<Shared>,
     /// The running attempt or session (one at a time); a finished handle counts as idle (it ended on its own).
     active: Option<AbortOnDrop>,
     /// Set by a local Disconnect; only a manual Connect lifts it.
@@ -187,7 +203,7 @@ struct Supervisor<P> {
     down_since: Option<Instant>,
 }
 
-impl<P: Platform + Clone + Sync> Supervisor<P> {
+impl Supervisor {
     /// Whether an attempt or session is running.
     fn busy(&self) -> bool {
         self.active.as_ref().is_some_and(|h| !h.0.is_finished())
@@ -387,12 +403,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
 
 /// The controller's main loop: handles UI commands and incoming connections, and runs
 /// at most one session task at a time.
-async fn control<P: Platform + Clone + Sync>(
-    node: Arc<Node>,
-    shared: Arc<Shared<P>>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    my_id: PeerId,
-) {
+async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>, my_id: PeerId) {
     let mut ctl = Supervisor {
         node,
         shared,
@@ -544,12 +555,7 @@ enum Farewell {
 
 /// Ends the running attempt or session on the user's say-so and returns to idle, telling the peer
 /// why with `farewell`.
-fn disconnect<P: Platform + Clone + Sync>(
-    shared: &Shared<P>,
-    active: &mut Option<AbortOnDrop>,
-    suppressed: &mut bool,
-    farewell: Farewell,
-) {
+fn disconnect(shared: &Shared, active: &mut Option<AbortOnDrop>, suppressed: &mut bool, farewell: Farewell) {
     // Only ending a live attempt means "leave me alone"; dismissing a Lost or
     // Error screen must not switch off auto-reconnect for every paired device.
     if ends_attempt(&shared.state.borrow().phase) {
@@ -570,9 +576,9 @@ fn disconnect<P: Platform + Clone + Sync>(
 
 /// Starts a dial in its own task, so a slow peer never blocks Disconnect. `auto` marks
 /// an automatic reconnect, whose failures are silent.
-fn dial<P: Platform + Clone + Sync>(
+fn dial(
     node: &Arc<Node>,
-    shared: &Arc<Shared<P>>,
+    shared: &Arc<Shared>,
     address: SocketAddrV4,
     side: Option<Side>,
     expect: Option<PeerId>,
@@ -621,11 +627,7 @@ fn dial<P: Platform + Clone + Sync>(
 /// Dials an address with no device in mind (typed, or from the command line). A paired device only shows
 /// its certificate to a dial that carries its pairing's key, so each keyed pin is tried first (each wrong
 /// one aborts at the first reply); none answering means a new device, dialed plainly to pair.
-async fn typed<P: Platform + Clone + Sync>(
-    node: &Node,
-    shared: &Shared<P>,
-    address: SocketAddrV4,
-) -> Result<Link, NetError> {
+async fn typed(node: &Node, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
     let (_, keyed) = shared.pins_and_keys();
     for (peer, key) in keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?))) {
         if let Ok(link) = node.connect_paired(address, peer, Some(key)).await {
@@ -637,8 +639,8 @@ async fn typed<P: Platform + Clone + Sync>(
 
 /// Runs a session future under a supervisor: if it panics, the UI gets an error screen
 /// instead of staying on the last phase forever. Aborting the returned handle aborts the session.
-fn spawn_session<P: Platform + Clone + Sync>(
-    shared: &Arc<Shared<P>>,
+fn spawn_session(
+    shared: &Arc<Shared>,
     generation: u64,
     session: impl Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {

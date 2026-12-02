@@ -132,7 +132,12 @@ impl Injector {
     /// Creates an injector, starting from wherever the cursor is now. Fails without
     /// Accessibility permission, since posted events would be silently dropped.
     pub fn new() -> Result<Self, MacError> {
-        if !permissions().1 {
+        Self::with_permission(permissions().1)
+    }
+
+    /// [`Self::new`] where `may_post` says whether Accessibility permission is granted.
+    fn with_permission(may_post: bool) -> Result<Self, MacError> {
+        if !may_post {
             return Err(MacError::NoPostPermission);
         }
         super::detect_keyboard_layout();

@@ -381,3 +381,133 @@ async fn an_unreadable_first_reading_hides_whatever_was_on_the_clipboard() {
         some("copied")
     );
 }
+
+/// A clipboard a test drives: its text and counter are set by hand, and a watcher hook, if `watched`.
+#[derive(Default)]
+struct Live {
+    /// The copy.
+    text: Mutex<Option<String>>,
+    /// The change counter; `None` has none.
+    count: Mutex<Option<i64>>,
+    /// Whether the OS notifies (so no polling).
+    watched: bool,
+    /// The hook the pump gave the OS.
+    hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// How many times the text was read.
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Live {
+    /// Copies `text`, bumping the counter if there is one.
+    fn copy(&self, text: &str) {
+        *self.text.lock().unwrap() = some(text);
+        if let Some(n) = self.count.lock().unwrap().as_mut() {
+            *n += 1;
+        }
+    }
+}
+
+impl Clipboard for Live {
+    fn clipboard_text(&self) -> Option<String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.text.lock().unwrap().clone()
+    }
+    fn clipboard_change_count(&self) -> Option<i64> {
+        *self.count.lock().unwrap()
+    }
+    fn watch_clipboard(&self, on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn Send>> {
+        self.watched.then(|| {
+            *self.hook.lock().unwrap() = Some(on_change);
+            Box::new(()) as Box<dyn Send>
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_copy_is_read_when_the_os_says_the_clipboard_changed() {
+    let live = Arc::new(Live {
+        watched: true,
+        ..Live::default()
+    });
+    live.copy("old");
+    let mut pump = ClipboardPump::start(live.clone());
+    assert_eq!(
+        pump.next_reading().await,
+        Some(Reading::Text(some("old"))),
+        "the baseline"
+    );
+    live.copy("new");
+    (live.hook.lock().unwrap().as_ref().expect("the pump asked to be told"))();
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(some("new"))));
+}
+
+#[tokio::test]
+async fn an_unmoved_change_counter_costs_no_read() {
+    let live = Arc::new(Live {
+        count: Mutex::new(Some(1)),
+        ..Live::default()
+    });
+    live.copy("old");
+    let mut pump = ClipboardPump::start(live.clone());
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(some("old"))));
+    let reads = live.reads.load(Ordering::SeqCst);
+    tokio::time::sleep(CLIPBOARD_POLL * 2 + CLIPBOARD_POLL / 2).await;
+    assert_eq!(live.reads.load(Ordering::SeqCst), reads, "a tick read only the counter");
+    live.copy("new");
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(some("new"))));
+}
+
+/// A clipboard that is private, and counts reads.
+struct Private(std::sync::atomic::AtomicUsize);
+impl Clipboard for Private {
+    fn clipboard_is_private(&self) -> bool {
+        true
+    }
+    fn clipboard_text(&self) -> Option<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        some("secret")
+    }
+}
+
+#[tokio::test]
+async fn a_private_copy_is_not_even_read() {
+    let p = Arc::new(Private(0.into()));
+    assert_eq!(read_clean(p.clone(), None).await, None);
+    assert_eq!(p.0.load(Ordering::SeqCst), 0);
+}
+
+/// A clipboard whose read panics.
+struct Panics;
+impl Clipboard for Panics {
+    fn clipboard_text(&self) -> Option<String> {
+        panic!("the OS call blew up");
+    }
+}
+
+#[tokio::test]
+async fn a_clipboard_read_that_panics_is_an_unclean_read_not_a_crash() {
+    assert_eq!(read_clean(Arc::new(Panics), None).await, None);
+}
+
+#[test]
+fn dropping_the_writer_ends_its_thread() {
+    /// Tells the test when the writer's thread has let go of what it owns.
+    struct Gone(std::sync::mpsc::Sender<()>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gone = Gone(tx);
+    let writer = ClipboardWriter::with(move |_: String| {
+        let _ = &gone;
+        false
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "alive while the writer is"
+    );
+    drop(writer);
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the thread returned");
+}

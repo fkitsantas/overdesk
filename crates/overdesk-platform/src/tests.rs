@@ -30,3 +30,23 @@ fn macos_has_no_clipboard_change_notification_and_a_dropped_watcher_is_gone() {
     assert!(!cfg!(windows) || watch.is_some());
     drop(watch);
 }
+
+#[test]
+fn a_started_watcher_keeps_its_guard_until_dropped_and_none_means_no_watcher() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    assert!(watching(None).is_none());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let watch = watching(Some(Box::new(Guard(dropped.clone())))).expect("a watcher");
+    assert!(!dropped.load(Ordering::SeqCst), "alive while held");
+    drop(watch);
+    assert!(dropped.load(Ordering::SeqCst), "dropping the watcher stops it");
+}

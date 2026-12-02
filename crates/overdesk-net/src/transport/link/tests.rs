@@ -194,3 +194,168 @@ async fn an_unreadable_datagram_is_skipped_and_the_next_motion_arrives() {
     };
     assert_eq!(got.unwrap(), m, "the garbage was dropped, not reported");
 }
+
+#[test]
+fn only_a_certificate_chain_names_a_peer() {
+    let cert = || CertificateDer::from(vec![1, 2, 3]);
+    let named = leaf_fingerprint(Some(Box::new(vec![cert()]))).unwrap();
+    assert_eq!(named, fingerprint(&cert()));
+    for (identity, why) in [
+        (None, "no certificate"),
+        (Some(Box::new(7u8) as Box<dyn std::any::Any>), "no certificate"),
+        (
+            Some(Box::new(Vec::<CertificateDer<'static>>::new())),
+            "empty certificate chain",
+        ),
+    ] {
+        let e = leaf_fingerprint(identity).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn gone_resolves_when_the_peer_leaves() {
+    let (_, server) = node();
+    let addr = server.local_addr().unwrap();
+    let (_, client) = node();
+    let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+    let (dialer, listener) = (dialer.unwrap(), listener.unwrap());
+    let gone = listener.gone();
+    tokio::pin!(gone);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut gone)
+            .await
+            .is_err(),
+        "still connected"
+    );
+    drop(dialer);
+    tokio::time::timeout(Duration::from_secs(5), gone)
+        .await
+        .expect("the closed connection ends the wait");
+}
+
+/// A dialer endpoint's raw QUIC connection to `server`, with no control stream opened, and the
+/// server's setup of it (which waits for that stream).
+#[allow(clippy::async_yields_async)] // the spawned setup is the point: it runs while the dial waits
+async fn raw_conn(
+    server: &super::super::node::Node,
+) -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    tokio::task::JoinHandle<Result<Link, NetError>>,
+) {
+    let id = crate::transport::Identity::generate().unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = crate::transport::endpoint_on(&id, socket, false).unwrap();
+    let dial = async {
+        endpoint
+            .connect(server.local_addr().unwrap().into(), super::super::identity::SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap()
+    };
+    // The setup future must run while the dial waits for the handshake, so it is spawned at once.
+    let (conn, setup) = tokio::join!(dial, async { tokio::spawn(server.accept().await.unwrap()) });
+    (endpoint, conn, setup)
+}
+
+#[tokio::test]
+async fn a_connection_that_is_already_closed_gives_no_link_in_either_role() {
+    let (_, server) = node();
+    let (_endpoint, conn, _setup) = raw_conn(&server).await;
+    conn.close(0u32.into(), b"gone");
+    for role in [Role::Dialer, Role::Listener] {
+        let made = Link::from_connection(conn.clone(), [0; 32], role, false).await;
+        assert!(matches!(made, Err(NetError::Closed(_))), "{role:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_control_stream_reset_before_its_first_byte_gives_no_link() {
+    let (_, server) = node();
+    let (_endpoint, conn, setup) = raw_conn(&server).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.reset(0u32.into()).unwrap();
+    let made = tokio::time::timeout(Duration::from_secs(5), setup)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(made, Err(NetError::Closed(_))));
+}
+
+#[tokio::test]
+async fn a_write_on_a_closed_connection_is_an_error() {
+    let (_, server) = node();
+    let addr = server.local_addr().unwrap();
+    let (_, client) = node();
+    let (dialer, _listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+    let Link { conn, mut send, .. } = dialer.unwrap();
+    CloseReason::Leave.close(&conn);
+    let wrote = write_frame(&mut send, &conn, &Control::Clipboard { text: "x".into() }).await;
+    assert!(matches!(wrote, Err(NetError::Closed(_))), "{wrote:?}");
+}
+
+#[tokio::test]
+async fn a_frame_cut_short_by_the_end_of_the_stream_or_split_and_unreadable_is_an_error() {
+    let (_, server) = node();
+    let addr = server.local_addr().unwrap();
+    let (_, client) = node();
+    let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+    let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
+    // Four bytes promised and arriving in two pieces, neither a message: split, then refused.
+    dialer.send.write_all(&[0, 0, 0, 4, 0xFF, 0xFF]).await.unwrap();
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        dialer.send.write_all(&[0xFF, 0xFF]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Then a prefix promising 1000 bytes, three bytes, and the end of the stream.
+        dialer.send.write_all(&[0, 0, 3, 232, 1, 2, 3]).await.unwrap();
+        dialer.send.finish().unwrap();
+        dialer
+    });
+    let split = read_frame::<Control>(&mut listener.recv, &listener.conn, 100).await;
+    assert!(
+        matches!(split, Err(NetError::Frame(FrameError::Malformed(_)))),
+        "{split:?}"
+    );
+    let cut = read_frame::<Control>(&mut listener.recv, &listener.conn, 2000).await;
+    assert!(
+        matches!(cut, Err(NetError::Closed(ref m)) if m.contains("mid-frame")),
+        "{cut:?}"
+    );
+    drop(late.await.unwrap());
+}
+
+#[tokio::test]
+async fn transfers_and_motion_on_a_closed_connection_end_with_an_error_and_a_shut_down_writer_stays_shut() {
+    let id = crate::transport::Identity::generate().unwrap();
+    let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (_, client) = node();
+    let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+    let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
+    listener.trust(|_| true).unwrap();
+    dialer.trust(|_| true).unwrap();
+    let (dtx, _drx) = dialer.split().unwrap();
+    let (_ltx, lrx) = listener.split().unwrap();
+    let incoming = lrx.transfers();
+    let (mut writer, accepted) = tokio::join!(
+        async { dtx.transfer_opener().open_transfer([6; 16]).await.unwrap() },
+        tokio::time::timeout(Duration::from_secs(2), incoming.accept()),
+    );
+    accepted.unwrap().unwrap();
+    // Shutting down twice is harmless, and a finished stream is not reset on drop.
+    tokio::io::AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+    CloseReason::Leave.close(&dtx.conn);
+    let opened = dtx.transfer_opener().open_transfer([7; 16]).await;
+    assert!(
+        matches!(opened, Err(NetError::Closed(_) | NetError::PeerLeft)),
+        "{:?}",
+        opened.err()
+    );
+    let heard = tokio::time::timeout(Duration::from_secs(2), lrx.motion().recv())
+        .await
+        .unwrap();
+    assert!(matches!(heard, Err(NetError::PeerLeft)), "{heard:?}");
+}

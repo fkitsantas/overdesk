@@ -16,7 +16,22 @@ use overdeskd::controller::{AppState, Phase, ends_attempt};
 use tray_icon::Icon;
 
 mod os;
-pub use os::{Tray, actions, probe};
+pub use os::{actions, open, probe};
+
+/// What makes the tray icon ([`open`]): whether the desktop has a tray, the state to show, whether
+/// "Open at login" is on and the extension's items.
+pub type Opener = fn(bool, Option<&AppState>, bool, &[crate::ext::MenuItemSpec]) -> Result<Box<dyn TrayMenu>, String>;
+
+/// What the app asks of the tray icon: the real one draws a native menu, a test's stand-in records the calls.
+pub trait TrayMenu {
+    /// Reflects the controller's state in the status line, tooltip and menu items.
+    fn sync(&self, state: &AppState);
+    /// Ticks or clears "Open at login" to match the real setting.
+    fn set_login(&self, on: bool);
+    /// The pairing code the menu shows now, if any: a "Codes match" pick answers this one, so a
+    /// pick made before a newer pairing reached the menu cannot confirm it.
+    fn shown_code(&self) -> Option<u32>;
+}
 
 /// The monochrome template glyph, 36x36 for Retina menu bars, rendered from
 /// `assets/brand/tray-template.svg`. macOS tints it for light and dark menu bars.

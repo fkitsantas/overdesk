@@ -287,21 +287,23 @@ fn the_file_manager_opens_the_folder_of_the_saved_file() {
 #[test]
 fn a_relaunch_starts_the_same_program_and_a_login_copy_stays_in_the_tray() {
     let exe = std::path::Path::new("/opt/overdesk/overdesk");
-    let plain = relaunch_command(exe, false);
+    let plain = relaunch_command(exe, false, false);
     assert_eq!(plain.get_program(), exe);
     assert_eq!(plain.get_args().count(), 0);
-    let hidden = relaunch_command(exe, true);
+    let hidden = relaunch_command(exe, true, false);
     assert_eq!(hidden.get_args().collect::<Vec<_>>(), [crate::BACKGROUND_ARG]);
+    // A path inside a bundle is only special on a Mac.
+    let bundled = std::path::Path::new("/Applications/Overdesk.app/Contents/MacOS/overdesk");
+    assert_eq!(relaunch_command(bundled, false, false).get_program(), bundled);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn inside_an_app_bundle_a_relaunch_goes_through_launch_services() {
     let exe = std::path::Path::new("/Applications/Overdesk.app/Contents/MacOS/overdesk");
-    let cmd = relaunch_command(exe, false);
+    let cmd = relaunch_command(exe, false, true);
     assert_eq!(cmd.get_program(), "open");
     assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-n", "/Applications/Overdesk.app"]);
-    let cmd = relaunch_command(exe, true);
+    let cmd = relaunch_command(exe, true, true);
     assert_eq!(
         cmd.get_args().collect::<Vec<_>>(),
         ["-n", "/Applications/Overdesk.app", "--args", crate::BACKGROUND_ARG]
@@ -352,6 +354,14 @@ fn the_computer_has_a_clean_name_and_an_address_on_the_network_or_none() {
     assert!(!name.chars().any(char::is_control), "{name:?}");
     assert_eq!(name, clean_name(&name), "already clean");
     assert!(lan_ip().is_none_or(|ip| !ip.is_unspecified() && !ip.is_multicast()));
+}
+
+#[test]
+fn only_a_real_ipv4_address_is_this_computers_address_on_the_network() {
+    let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    assert_eq!(routable(at("192.168.1.9:5000")), Some(Ipv4Addr::new(192, 168, 1, 9)));
+    assert_eq!(routable(at("0.0.0.0:5000")), None, "no route chose an interface");
+    assert_eq!(routable(at("[fe80::1]:5000")), None, "IPv6 is not offered");
 }
 
 #[cfg(not(target_os = "macos"))]

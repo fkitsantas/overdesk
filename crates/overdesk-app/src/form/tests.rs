@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::edition;
 
 #[test]
 fn a_finished_activation_keeps_the_email_and_a_failed_one_the_reason() {
@@ -17,20 +18,6 @@ fn cancelling_stops_only_a_wait() {
         matches!(form, Activation::Failed(_)),
         "an error stays until the next attempt"
     );
-}
-
-/// An edition whose browser page is not https, so starting it opens nothing.
-fn edition() -> Edition {
-    Edition {
-        licensed_to: None,
-        activate: || crate::ActivationStart {
-            url: "http://activate.invalid/x".into(),
-            code: "AB12-CD34".into(),
-            done: Box::pin(std::future::pending()),
-        },
-        pro: || true,
-        report: crate::free_report,
-    }
 }
 
 #[test]

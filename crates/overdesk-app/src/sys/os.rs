@@ -93,5 +93,7 @@ pub(crate) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
 pub(crate) fn relaunch() -> std::io::Result<()> {
     let exe = relaunch_exe(std::env::var_os("APPIMAGE"))?;
     // A login-started copy stays in the tray.
-    relaunch_command(&exe, crate::background()).spawn().map(drop)
+    relaunch_command(&exe, crate::background(), cfg!(target_os = "macos"))
+        .spawn()
+        .map(drop)
 }

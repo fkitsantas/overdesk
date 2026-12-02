@@ -671,3 +671,24 @@ fn seq_gate_accepts_forward_and_refuses_back_around_the_wrap() {
         );
     }
 }
+
+#[test]
+fn a_desk_screen_converts_to_its_rect() {
+    let screen = DeskScreen {
+        peer: PeerId([1; 16]),
+        name: "a".into(),
+        x: -5,
+        y: 7,
+        w: 30,
+        h: 40,
+    };
+    assert_eq!(
+        Rect::from(&screen),
+        Rect {
+            x: -5,
+            y: 7,
+            w: 30,
+            h: 40
+        }
+    );
+}

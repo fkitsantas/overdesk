@@ -462,3 +462,89 @@ fn malformed_pin_lines_are_skipped_and_pinning_still_works() {
     assert_eq!(s.pins().unwrap(), BTreeSet::from([[5; 32]]));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_write_that_cannot_rename_fails_and_leaves_no_temporary_file() {
+    let dir = temp_dir("write-refused");
+    std::fs::create_dir_all(dir.join("key.der").join("x")).unwrap();
+    assert!(write_private(&dir.join("key.der"), b"k").is_err());
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["key.der"], "the temporary file is gone");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_whose_folder_cannot_be_synced_still_succeeds() {
+    // A bare file name has the empty path as its folder, which cannot be opened.
+    let name = format!("overdesk-store-nosync-{}.tmpfile", std::process::id());
+    write_private(Path::new(&name), b"k").unwrap();
+    assert_eq!(std::fs::read(&name).unwrap(), b"k");
+    std::fs::remove_file(&name).unwrap();
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_or_read_is_an_error_naming_it_not_an_absent_file() {
+    let dir = temp_dir("read-refused");
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("plain"), b"x").unwrap();
+    assert_eq!(read_capped(&dir.join("missing"), 9).unwrap(), None);
+    let under_a_file = read_capped(&dir.join("plain").join("x"), 9).unwrap_err().to_string();
+    assert!(under_a_file.contains("x:"), "{under_a_file}");
+    let a_folder = read_capped(&dir.join("folder"), 9).unwrap_err().to_string();
+    assert!(a_folder.contains("folder:"), "{a_folder}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_sweep_leaves_everything_while_another_process_holds_the_folder_lock() {
+    let dir = temp_dir("sweep-locked");
+    let s = Store::open(&dir).unwrap();
+    s.pin([1; 32]).unwrap();
+    let leftover = dir.join("key.der.123.4.tmp");
+    std::fs::write(&leftover, b"k").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&leftover)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    let held = std::fs::OpenOptions::new().write(true).open(dir.join(".lock")).unwrap();
+    held.lock().unwrap();
+    Store::open(&dir).unwrap();
+    assert!(leftover.exists(), "a writer may be using it");
+    drop(held);
+    Store::open(&dir).unwrap();
+    assert!(!leftover.exists(), "swept once the lock is free");
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_listed_is_not_swept_and_does_not_stop_the_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("sweep-unlistable");
+    let s = Store::open(&dir).unwrap();
+    s.pin([1; 32]).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    s.sweep_temp_files();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn pins_that_belong_to_another_user_are_refused_by_name() {
+    let dir = temp_dir("pins-owner");
+    let s = Store::open(&dir).unwrap();
+    s.pin([1; 32]).unwrap();
+    assert!(s.pins_refusal_for(effective_uid()).is_none());
+    assert!(matches!(
+        s.pins_refusal_for(effective_uid().wrapping_add(1)),
+        Some(StoreWarning::PinsOwnedByOther)
+    ));
+    cleanup(dir);
+}

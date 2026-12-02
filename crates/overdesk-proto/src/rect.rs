@@ -53,3 +53,6 @@ impl Rect {
             && (o.y as i64) < self.bottom()
     }
 }
+
+#[cfg(test)]
+mod tests;

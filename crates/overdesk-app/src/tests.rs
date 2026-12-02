@@ -154,7 +154,7 @@ fn focusing_the_window_marks_it_visible() {
     let _ = app.apply(Message::Focus(true));
     assert!(app.visible);
 }
-use super::testing::{app, run, run_with, running, sent, state_of};
+use super::testing::{FakeTray, app, edition, run, run_in_window, run_with, running, sent, state_of};
 use overdesk_proto::{FEATURE_MAGIC_MOUSE, FEATURE_TRACKPAD};
 use overdeskd::controller::PeerView;
 use overdeskd::gestures::{GestureAction, Settings};
@@ -896,4 +896,70 @@ fn a_controller_state_goes_nowhere_once_the_app_stopped_listening() {
     // The controller is still alive: only a relay that gave up waits no longer than this.
     let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), relay(Some(rx), &mut out)).await });
     assert!(ended.is_ok(), "the relay kept waiting for states nobody reads");
+}
+
+#[test]
+fn the_tray_menu_follows_the_controller_and_reads_idle_before_it_runs() {
+    let (mut app, _rx) = running("tray-sync");
+    let (tray, calls) = FakeTray::showing(None);
+    app.tray = Some(tray);
+    app.sync_tray();
+    let _ = app.on_state(AppState::new("Mac".into(), Os::MacOs));
+    app.screen = Screen::Failed("x".into());
+    app.sync_tray();
+    // The idle state it falls back to names no computer.
+    assert_eq!(*calls.lock().unwrap(), ["sync Me", "sync Mac", "sync "]);
+}
+
+#[test]
+fn a_window_that_loses_focus_says_whether_it_was_minimised_and_a_minimised_one_stays_hidden() {
+    let mut app = app("minimised");
+    app.visible = true;
+    app.focused = true;
+    for (answer, want) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let ran = run_in_window(app.update(Message::Focus(false)), answer);
+        assert!(
+            matches!(ran.messages[..], [Message::Minimized(m)] if m == want),
+            "{answer:?}"
+        );
+    }
+    let _ = app.update(Message::Minimized(true));
+    assert!(!app.visible && !app.focused);
+    let _ = app.update(Message::Focus(true));
+    assert!(app.visible && app.focused, "a focused window is on screen");
+}
+
+#[test]
+fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition() {
+    let mut app = app("activate");
+    app.edition = Some(edition());
+    assert_eq!(app.apply(Message::Activate).units(), 1);
+    assert!(matches!(app.licence, form::Activation::Waiting { .. }));
+    app.refresh_pro();
+    assert!(app.pro);
+}
+
+#[test]
+fn a_background_start_on_wayland_also_minimises_the_window() {
+    let plain = |background, wayland| App::begin(Screen::Failed("x".into()), background, wayland).1.units();
+    let base = plain(false, false);
+    assert_eq!(plain(true, false), base);
+    assert_eq!(plain(false, true), base);
+    assert_eq!(plain(true, true), base + 1, "only both together");
+    // A start that can run adds the controller's start, a failed one does not.
+    assert_eq!(App::begin(Screen::Starting, false, false).1.units(), base + 1);
+}
+
+#[test]
+fn the_session_and_the_command_line_say_whether_to_hide_in_the_tray_or_minimise() {
+    let os = |s: &str| Some(std::ffi::OsString::from(s));
+    assert!(wayland_in(os("wayland-0")));
+    assert!(!wayland_in(os("")), "an empty variable is not a session");
+    assert!(!wayland_in(None));
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>().into_iter();
+    assert!(background_in(args(&["overdesk", "--background"])));
+    assert!(!background_in(args(&["--background"])), "the first item is the program");
+    assert!(!background_in(args(&["overdesk", "--other"])));
+    assert!(!is_pro(None));
+    assert!(is_pro(Some(&edition())));
 }

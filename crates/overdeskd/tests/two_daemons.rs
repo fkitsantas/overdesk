@@ -74,6 +74,19 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
         pc_log.lock().unwrap().contains(&Inject::Move { x: 4, y: 540 })
     })
     .await;
+    // From then on the Mac's moves travel as motion datagrams and land on the PC's screen.
+    mac_local
+        .send(Captured::Moved {
+            dx: 10,
+            dy: 0,
+            x: 1449,
+            y: 450,
+        })
+        .unwrap();
+    wait_for("PC to follow the Mac's pointer", || {
+        pc_log.lock().unwrap().contains(&Inject::Move { x: 14, y: 540 })
+    })
+    .await;
     wait_for("PC to inject Cmd as Ctrl", || {
         pc_log.lock().unwrap().contains(&Inject::Key {
             code: 0xE0,
@@ -535,5 +548,30 @@ async fn buttons_and_scrolls_reach_the_driven_peer_but_gestures_never_do() {
     assert!(
         !log.iter().any(|i| matches!(i, Inject::Gesture { .. })),
         "Free drops gestures"
+    );
+}
+
+#[test]
+fn the_debug_trace_shows_what_the_engine_did_and_never_what_was_typed() {
+    // The trace is on while OVERDESK_DEBUG is set for the process, so the session runs in a child of this test.
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "mac_drives_pc_and_pc_cleans_up_when_mac_vanishes",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("OVERDESK_DEBUG", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let trace = String::from_utf8_lossy(&out.stderr);
+    assert!(trace.contains("[debug] Local <- "), "events are named: {trace}");
+    assert!(
+        trace.contains("  -> [") && trace.contains("InjectKey"),
+        "so are the actions, keys hidden: {trace}"
+    );
+    assert!(
+        !trace.contains("pressed") && !trace.contains("code:"),
+        "a key shows neither its code nor whether it went down: {trace}"
     );
 }

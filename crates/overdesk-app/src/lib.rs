@@ -238,12 +238,27 @@ pub(crate) const BACKGROUND_ARG: &str = "--background";
 
 /// Whether the session is Wayland, where winit ignores hiding a window: it is minimised instead.
 fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    wayland_in(std::env::var_os("WAYLAND_DISPLAY"))
+}
+
+/// [`wayland`] for the value of `WAYLAND_DISPLAY`.
+fn wayland_in(display: Option<std::ffi::OsString>) -> bool {
+    display.is_some_and(|v| !v.is_empty())
 }
 
 /// Whether this run was started at login, to sit in the tray.
 fn background() -> bool {
-    std::env::args().skip(1).any(|a| a == BACKGROUND_ARG)
+    background_in(std::env::args())
+}
+
+/// [`background`] for a command line: its first item is the program's name.
+fn background_in(args: impl Iterator<Item = String>) -> bool {
+    args.skip(1).any(|a| a == BACKGROUND_ARG)
+}
+
+/// Whether the build's edition has Pro on now.
+fn is_pro(edition: Option<&Edition>) -> bool {
+    edition.is_some_and(|e| (e.pro)())
 }
 
 /// A macOS privacy permission that Overdesk needs before it can start.
@@ -314,7 +329,7 @@ struct App {
     /// never let a LAN device pop a code prompt. Starts `false`, so it fails closed.
     focused: bool,
     /// The menu-bar / system-tray icon, once created (never in a preview).
-    tray: Option<tray::Tray>,
+    tray: Option<Box<dyn tray::TrayMenu>>,
     /// The build's extension, if any.
     ext: Option<Arc<dyn Extension>>,
     /// The status line the extension published.
@@ -327,6 +342,8 @@ struct App {
     login: bool,
     /// Whether Pro features are on, read when a state or an activation arrives, not on every frame.
     pro: bool,
+    /// What the build says about its edition, taken when the app was made; absent for Free.
+    edition: Option<Edition>,
     /// Why the last change to "Open at login" failed, until the next attempt.
     login_error: Option<String>,
     /// The licence key row.
@@ -434,6 +451,7 @@ impl App {
     /// An app showing `screen` in `theme`, with nothing typed, expanded or pending.
     fn new(screen: Screen, theme: ThemeMode) -> Self {
         let store = store_dir();
+        let edition = EDITION.get().cloned();
         Self {
             screen,
             theme,
@@ -452,7 +470,8 @@ impl App {
             host: HOST.get().cloned(),
             ext_state: None,
             login: false,
-            pro: EDITION.get().is_some_and(|e| (e.pro)()),
+            pro: is_pro(edition.as_ref()),
+            edition,
             login_error: None,
             licence: Activation::default(),
             notice: None,
@@ -546,19 +565,22 @@ impl App {
                 None => (app, preview::shoot()),
             };
         }
-        let screen = first_screen(permissions());
+        Self::begin(first_screen(permissions()), background(), wayland())
+    }
+
+    /// The first screen, and the tasks that read the system's theme, tray, reduce-motion and login
+    /// settings; on Wayland a `background` start also minimises the window, which that
+    /// session cannot open hidden.
+    fn begin(screen: Screen, background: bool, wayland: bool) -> (Self, Task<Message>) {
         let starting = matches!(screen, Screen::Starting);
-        let app = Self {
-            ..Self::new(screen, ThemeMode::Light)
-        };
-        let theme = iced::system::theme().map(Message::Theme);
+        let app = Self::new(screen, ThemeMode::Light);
         let mut theme = Task::batch([
-            theme,
-            Task::perform(tray::probe(), |b| Message::Host(HostMsg::CreateTray(b))),
+            iced::system::theme().map(Message::Theme),
+            Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
             Task::perform(read_reduce_motion(), Message::ReduceMotion),
             host::login_at_start(),
         ]);
-        if background() && wayland() {
+        if background && wayland {
             // `visible: false` is ignored there, so the window is minimised as it opens.
             theme = Task::batch([
                 theme,
@@ -725,7 +747,7 @@ impl App {
                 self.send(c);
             }
             Message::Activate => {
-                if let Some(edition) = EDITION.get() {
+                if let Some(edition) = &self.edition {
                     return self.licence.start(edition);
                 }
             }
@@ -775,7 +797,7 @@ impl App {
 
     /// Asks the edition whether Pro is on now (the licence can change while running).
     fn refresh_pro(&mut self) {
-        self.pro = EDITION.get().is_some_and(|e| (e.pro)());
+        self.pro = is_pro(self.edition.as_ref());
     }
 
     /// Takes a state the controller published.
@@ -900,8 +922,10 @@ impl App {
             };
         }
         let mut subs = vec![
-            iced::window::close_requests().map(|id| Message::Host(HostMsg::CloseRequested(id))),
-            Subscription::run(tray::actions).map(|a| Message::Host(HostMsg::Tray(a))),
+            iced::window::close_requests()
+                .map(HostMsg::CloseRequested)
+                .map(Message::Host),
+            Subscription::run(tray::actions).map(HostMsg::Tray).map(Message::Host),
             // A second launch asks this copy to come forward, as the tray's "Open" does.
             Subscription::run(sys::second_launches).map(|()| host::show()),
             iced::system::theme_changes().map(Message::Theme),
@@ -910,7 +934,11 @@ impl App {
             iced::window::events().filter_map(|(_, e)| focus_change(&e)),
         ];
         if self.ext.is_some() {
-            subs.push(Subscription::run(host_requests).map(|r| Message::Host(HostMsg::Request(r))));
+            subs.push(
+                Subscription::run(host_requests)
+                    .map(HostMsg::Request)
+                    .map(Message::Host),
+            );
         }
         // Granting a permission in System Settings sends no event, so poll while waiting.
         // Not after a start that failed: the screen then waits for a relaunch and polling does nothing.
@@ -1073,83 +1101,8 @@ pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// What the tests share: running a task and apps whose files go to a scratch folder.
 #[cfg(test)]
-pub(crate) mod testing {
-    use super::*;
-    use iced::futures::StreamExt;
-    use iced_test::runtime::{Action, task::into_stream};
-
-    /// What a task did when it ran to its end.
-    #[derive(Debug, Default)]
-    pub(crate) struct Ran {
-        /// The messages it produced, in order.
-        pub(crate) messages: Vec<Message>,
-        /// Whether it asked the runtime to exit.
-        pub(crate) exited: bool,
-    }
-
-    /// Runs `task` to its end. Widget and window actions are dropped unanswered: a window query then
-    /// simply ends without a message.
-    pub(crate) fn run(task: Task<Message>) -> Ran {
-        run_with(|| task)
-    }
-
-    /// [`run`] for a task whose making needs the runtime (a timer): `make` is called inside it.
-    pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut ran = Ran::default();
-            let mut stream = into_stream(make()).unwrap_or_else(|| Box::pin(iced::futures::stream::empty()));
-            while let Some(action) = tokio::time::timeout(Duration::from_secs(10), stream.next())
-                .await
-                .expect("the task finished")
-            {
-                match action {
-                    Action::Output(m) => ran.messages.push(m),
-                    Action::Exit => ran.exited = true,
-                    _ => {}
-                }
-            }
-            ran
-        })
-    }
-
-    /// An app on the starting screen with no saved choices, writing into a scratch folder named `name`.
-    pub(crate) fn app(name: &str) -> App {
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        app.store = crate::scratch(name);
-        app.gestures = overdeskd::gestures::Settings::default();
-        app
-    }
-
-    /// An app on its main screen, idle, and the commands it sends the controller.
-    pub(crate) fn running(name: &str) -> (App, mpsc::UnboundedReceiver<Command>) {
-        let (commands, rx) = mpsc::unbounded_channel();
-        let mut app = app(name);
-        app.screen = Screen::Running {
-            commands,
-            state: AppState::new("Me".into(), overdesk_proto::Os::MacOs),
-        };
-        app.key = app.screen_key();
-        (app, rx)
-    }
-
-    /// Everything waiting in `rx`.
-    pub(crate) fn sent(rx: &mut mpsc::UnboundedReceiver<Command>) -> Vec<Command> {
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
-    }
-
-    /// The state of `app`'s main screen.
-    #[rustfmt::skip]
-    pub(crate) fn state_of(app: &App) -> &AppState {
-        let Screen::Running { state, .. } = &app.screen else { unreachable!("the test app is not running") };
-        state
-    }
-}
+pub(crate) mod testing;
 
 #[cfg(test)]
 mod tests;

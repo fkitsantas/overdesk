@@ -111,5 +111,9 @@ pub trait Platform: Clipboard {
     fn sync_key_state(&self) {}
 }
 
+/// The adapter as the controller and the session loop hold it: one type, however many platforms exist,
+/// so each of them is compiled once.
+pub(crate) type DynPlatform = std::sync::Arc<dyn Platform + Sync>;
+
 #[cfg(test)]
 mod tests;

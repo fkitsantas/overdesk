@@ -25,7 +25,7 @@ fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
         loaded,
         me,
         None,
-        (),
+        Arc::new(crate::testing::Silent),
     );
     assert!(
         rx.borrow()
@@ -67,7 +67,7 @@ fn a_new_notice_joins_one_not_yet_read_instead_of_replacing_it() {
 fn fresh(
     name: &str,
 ) -> (
-    Shared<()>,
+    Shared,
     watch::Receiver<AppState>,
     PathBuf,
     Arc<overdesk_net::store::Store>,
@@ -90,7 +90,7 @@ fn fresh(
         Ok(Default::default()),
         me,
         None,
-        (),
+        Arc::new(crate::testing::Silent),
     );
     shared.vpn = || false;
     (shared, rx, dir, store)

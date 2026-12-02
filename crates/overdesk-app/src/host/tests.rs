@@ -1,5 +1,6 @@
 use super::*;
 use crate::ext::{Extension, Opaque, StatusLine};
+use crate::testing::{FakeTray, run_in_window};
 use overdeskd::controller::AppState;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -265,7 +266,7 @@ fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
         "no way back: quit"
     );
     assert!(app.visible && app.focused);
-    let hide = app.hide(id);
+    let hide = app.hide(id, false);
     assert_eq!(hide.units(), 1);
     assert!(!app.visible && !app.focused, "pairing closes with the window");
 }
@@ -501,4 +502,114 @@ fn the_status_line_can_be_cleared_by_the_extension() {
     });
     let _ = host(&mut app, HostMsg::Request(Request::Status(None)));
     assert!(app.status.is_none());
+}
+
+#[test]
+fn a_tray_answers_the_code_its_menu_shows_and_not_a_code_it_never_showed() {
+    let (mut app, _rx) = running("host-answer");
+    let (tray, _) = FakeTray::showing(Some(123_456));
+    app.tray = Some(tray);
+    let ran = run(host(&mut app, HostMsg::Tray(tray::Action::Answer(false))));
+    assert!(matches!(
+        ran.messages[..],
+        [Message::Send(Command::Answer {
+            code: 123_456,
+            matches: false
+        })]
+    ));
+    let (tray, _) = FakeTray::showing(None);
+    app.tray = Some(tray);
+    assert!(
+        run(host(&mut app, HostMsg::Tray(tray::Action::Answer(true))))
+            .messages
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_login_setting_reaches_the_tray_when_it_is_read_and_again_when_it_changes() {
+    let (mut app, _rx) = running("host-tray-login");
+    let (tray, calls) = FakeTray::showing(None);
+    app.tray = Some(tray);
+    let _ = host(&mut app, HostMsg::LoginKnown(true));
+    assert!(app.login);
+    let _ = host(
+        &mut app,
+        HostMsg::LoginDone {
+            from_tray: true,
+            result: Err("denied".into()),
+        },
+    );
+    let _ = host(
+        &mut app,
+        HostMsg::LoginDone {
+            from_tray: true,
+            result: Ok(false),
+        },
+    );
+    assert_eq!(*calls.lock().unwrap(), ["login true", "login true", "login false"]);
+}
+
+#[test]
+fn closing_the_window_hides_it_and_on_wayland_minimises_it_instead() {
+    let (mut app, _rx) = running("host-hide");
+    let (tray, _) = FakeTray::showing(None);
+    app.tray = Some(tray);
+    let id = iced::window::Id::unique();
+    let ran = run_in_window(host(&mut app, HostMsg::CloseRequested(id)), None);
+    assert_eq!(ran.window, ["mode Hidden"]);
+    assert!(!ran.exited && !app.visible);
+    let ran = run_in_window(app.hide(id, true), None);
+    assert_eq!(ran.window, ["minimize true"], "winit ignores a hidden window there");
+}
+
+#[test]
+fn the_tray_brings_the_window_back_windowed_unminimised_and_focused() {
+    let (mut app, _rx) = running("host-forward");
+    app.visible = false;
+    let ran = run_in_window(host(&mut app, HostMsg::Tray(tray::Action::Show)), None);
+    assert_eq!(ran.window, ["mode Windowed", "minimize false", "focus"]);
+    assert!(app.visible);
+}
+
+/// Opens a tray that records its calls, or fails as a desktop without a tray does.
+fn open_fake(
+    host: bool,
+    _: Option<&AppState>,
+    _: bool,
+    _: &[crate::ext::MenuItemSpec],
+) -> Result<Box<dyn tray::TrayMenu>, String> {
+    if host {
+        Ok(FakeTray::showing(None).0)
+    } else {
+        Err("no host".into())
+    }
+}
+
+#[test]
+fn a_tray_that_opens_is_kept_and_one_that_cannot_shows_a_hidden_window() {
+    let (mut app, _rx) = running("host-open");
+    assert_eq!(app.create_tray(true, open_fake).units(), 0);
+    assert!(app.tray.is_some());
+    // Started at login, hidden, with no tray to bring it back: the window is shown.
+    let (mut app, _rx) = running("host-open-fail");
+    app.visible = false;
+    let ran = run(app.create_tray(false, open_fake));
+    assert!(app.tray.is_none());
+    assert!(matches!(
+        ran.messages[..],
+        [Message::Host(HostMsg::Tray(tray::Action::Show))]
+    ));
+}
+
+#[test]
+fn a_save_or_a_login_change_that_panics_is_reported_as_a_failure() {
+    let (app, _rx) = running("host-panic");
+    let ran = run(app.diagnose(false, |_, _, _| panic!("disk gone")));
+    assert!(matches!(&ran.messages[..], [Message::Host(HostMsg::Diagnosed(Err(e)))] if e.contains("panic")));
+    let ran = run(app.toggle_login(false, |_| panic!("registry gone")));
+    assert!(matches!(
+        &ran.messages[..],
+        [Message::Host(HostMsg::LoginDone { result: Err(e), .. })] if e.contains("panic")
+    ));
 }

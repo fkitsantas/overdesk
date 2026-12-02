@@ -26,6 +26,7 @@ use super::nearby::{apply_capped, drop_at, nearby_list, paired_list, recognise};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
+use crate::platform::DynPlatform;
 
 /// The longest the notice may grow by joining before a newer one replaces it.
 const NOTICE_LIMIT: usize = 400;
@@ -68,7 +69,7 @@ fn warn_if_unreadable(book: &PinBook, tell: impl FnOnce(String)) {
 }
 
 /// Everything a session task needs from the controller.
-pub(super) struct Shared<P> {
+pub(super) struct Shared {
     /// The store folder, which also holds [`PEERS_FILE`](super::persist::PEERS_FILE).
     pub(super) dir: PathBuf,
     /// Closes the running session's connection with a deliberate "bye".
@@ -128,10 +129,10 @@ pub(super) struct Shared<P> {
     /// Whether a VPN is up now (a field so tests decide it).
     pub(super) vpn: fn() -> bool,
     /// The OS adapter that captures and injects input.
-    pub(super) platform: P,
+    pub(super) platform: DynPlatform,
 }
 
-impl<P> Shared<P> {
+impl Shared {
     /// The state of a controller that has just started: nothing running, nothing heard, the
     /// pairing window closed, the VPN asked of the network.
     pub(super) fn new(
@@ -141,7 +142,7 @@ impl<P> Shared<P> {
         peers: Result<BTreeMap<PeerId, Known>, NetError>,
         me: Me,
         admit: Option<Arc<dyn Admit>>,
-        platform: P,
+        platform: DynPlatform,
     ) -> Self {
         if let Err(e) = &peers {
             log::warn(format_args!("could not read the saved computers: {e}"));
@@ -419,7 +420,7 @@ impl<P> Shared<P> {
     }
 }
 
-impl<P: Send + Sync + 'static> Shared<P> {
+impl Shared {
     /// Unpairs `peer`: deletes its pin, name, OS and side, and makes every session that is still setting
     /// up with it stale, so it cannot finish connecting with the old trust.
     pub(super) async fn unpair(self: &Arc<Self>, peer: PeerId) {

@@ -127,10 +127,15 @@ impl ResolvesServerCert for Gated {
         }
         let day = today();
         let mut decoy = self.decoy.relock();
-        if decoy.as_ref().is_none_or(|(d, _)| *d != day) {
-            *decoy = Some((day, Identity::generate().and_then(|id| id.resolver()).ok()?));
-        }
-        decoy.as_ref()?.1.resolve(hello)
+        let key = match decoy.as_ref() {
+            Some((d, key)) if *d == day => key.clone(),
+            _ => {
+                let key = Identity::generate().and_then(|id| id.resolver()).ok()?;
+                *decoy = Some((day, key.clone()));
+                key
+            }
+        };
+        key.resolve(hello)
     }
 }
 

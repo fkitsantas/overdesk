@@ -104,12 +104,23 @@ fn xml_escaped(path: &str) -> String {
     path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// An error as the sentence the window shows.
+#[cfg(not(free_unix))]
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
 /// The login item for the running executable.
 #[cfg(not(free_unix))]
 fn item() -> Result<AutoLaunch, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::env::current_exe().map_err(text).and_then(|exe| item_for(&exe))
+}
+
+/// The login item for the program at `exe`.
+#[cfg(not(free_unix))]
+fn item_for(exe: &Path) -> Result<AutoLaunch, String> {
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    let path = launch_path(&exe, appimage.as_deref()).to_string_lossy();
+    let path = launch_path(exe, appimage.as_deref()).to_string_lossy();
     #[cfg(windows)]
     let path = quoted(&path);
     #[cfg(target_os = "macos")]
@@ -121,7 +132,7 @@ fn item() -> Result<AutoLaunch, String> {
         .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(text)
 }
 
 /// Whether Overdesk is registered to open at login.
@@ -133,9 +144,8 @@ pub fn is_enabled() -> bool {
 /// Whether Overdesk is registered to open at login.
 #[cfg(not(free_unix))]
 pub fn is_enabled() -> bool {
-    item()
-        .and_then(|i| i.is_enabled().map_err(|e| e.to_string()))
-        .unwrap_or(false)
+    // A login item that cannot be read is not on.
+    item().ok().and_then(|i| i.is_enabled().ok()).unwrap_or(false)
 }
 
 /// On the first run of a packaged build, turns "Open at login" on once, so Overdesk
@@ -145,11 +155,11 @@ pub fn apply_default(store: &Path) {
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged(&exe, local.as_deref(), appimage.as_deref()));
-    apply_default_with(store, packaged, set);
+    apply_default_with(store, packaged, &mut set);
 }
 
 /// [`apply_default`] for a run known to be `packaged` or not, registering through `set`.
-fn apply_default_with(store: &Path, packaged: bool, set: impl FnOnce(bool) -> Result<(), String>) {
+fn apply_default_with(store: &Path, packaged: bool, set: &mut dyn FnMut(bool) -> Result<(), String>) {
     let marker = store.join(MARKER);
     if !packaged || marker.exists() {
         return;

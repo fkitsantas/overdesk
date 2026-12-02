@@ -35,6 +35,8 @@ pro-clipboard = ["arboard/image-data"]
 
 [dev-dependencies]
 overdeskd = { path = ".", features = ["testing"] }
+# A paused clock (`start_paused`, `time::advance`) for the timers; already a dependency, no new crate.
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints]
 workspace = true

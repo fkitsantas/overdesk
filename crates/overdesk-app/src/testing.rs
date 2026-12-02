@@ -1,0 +1,146 @@
+//! What the tests share: running a task, a window and a tray that answer, and apps whose files go to a scratch folder.
+
+use super::*;
+use iced::futures::StreamExt;
+use iced_test::runtime::{Action, task::into_stream};
+
+/// What a task did when it ran to its end.
+#[derive(Debug, Default)]
+pub(crate) struct Ran {
+    /// The messages it produced, in order.
+    pub(crate) messages: Vec<Message>,
+    /// Whether it asked the runtime to exit.
+    pub(crate) exited: bool,
+    /// What it asked of the window, in order, when a window answered (see [`run_in_window`]).
+    pub(crate) window: Vec<String>,
+}
+
+/// Runs `task` to its end. Widget and window actions are dropped unanswered: a window query then
+/// simply ends without a message.
+pub(crate) fn run(task: Task<Message>) -> Ran {
+    run_with(|| task)
+}
+
+/// [`run`] for a task whose making needs the runtime (a timer): `make` is called inside it.
+pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
+    drive(make, None)
+}
+
+/// [`run`] with a window open: it answers the oldest-window query, says `minimized` when asked
+/// whether it is minimised, and `Ran::window` lists what the task asked of it.
+pub(crate) fn run_in_window(task: Task<Message>, minimized: Option<bool>) -> Ran {
+    drive(|| task, Some(minimized))
+}
+
+/// Runs the task `make` returns; with `window` set, answers window queries as [`run_in_window`] says.
+fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> Ran {
+    use iced_test::runtime::window::Action as W;
+    let id = iced::window::Id::unique();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut ran = Ran::default();
+        let mut stream = into_stream(make()).unwrap_or_else(|| Box::pin(iced::futures::stream::empty()));
+        while let Some(action) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the task finished")
+        {
+            match action {
+                Action::Output(m) => ran.messages.push(m),
+                Action::Exit => ran.exited = true,
+                Action::Window(w) if window.is_some() => match w {
+                    W::GetOldest(reply) => drop(reply.send(Some(id))),
+                    W::GetMinimized(_, reply) => drop(reply.send(window.flatten())),
+                    W::SetMode(_, mode) => ran.window.push(format!("mode {mode:?}")),
+                    W::Minimize(_, on) => ran.window.push(format!("minimize {on}")),
+                    W::GainFocus(_) => ran.window.push("focus".into()),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        ran
+    })
+}
+
+/// A tray icon that records what the app asks of it, in order, instead of drawing a menu.
+pub(crate) struct FakeTray {
+    /// The calls so far: `sync <name>` (the controller state's computer name) and `login <on>`.
+    pub(crate) calls: Arc<Mutex<Vec<String>>>,
+    /// The pairing code its menu shows.
+    pub(crate) code: Option<u32>,
+}
+
+impl FakeTray {
+    /// A tray showing `code`, and the list of what it is asked.
+    pub(crate) fn showing(code: Option<u32>) -> (Box<dyn tray::TrayMenu>, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Box::new(Self {
+                calls: calls.clone(),
+                code,
+            }),
+            calls,
+        )
+    }
+}
+
+impl tray::TrayMenu for FakeTray {
+    fn sync(&self, state: &AppState) {
+        self.calls.lock().unwrap().push(format!("sync {}", state.name));
+    }
+    fn set_login(&self, on: bool) {
+        self.calls.lock().unwrap().push(format!("login {on}"));
+    }
+    fn shown_code(&self) -> Option<u32> {
+        self.code
+    }
+}
+
+/// An edition whose browser page is not https, so starting it opens nothing.
+pub(crate) fn edition() -> Edition {
+    Edition {
+        licensed_to: None,
+        activate: || ActivationStart {
+            url: "http://activate.invalid/x".into(),
+            code: "AB12-CD34".into(),
+            done: Box::pin(std::future::pending()),
+        },
+        pro: || true,
+        report: free_report,
+    }
+}
+
+/// An app on the starting screen with no saved choices, writing into a scratch folder named `name`.
+pub(crate) fn app(name: &str) -> App {
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    app.store = crate::scratch(name);
+    app.gestures = overdeskd::gestures::Settings::default();
+    app
+}
+
+/// An app on its main screen, idle, and the commands it sends the controller.
+pub(crate) fn running(name: &str) -> (App, mpsc::UnboundedReceiver<Command>) {
+    let (commands, rx) = mpsc::unbounded_channel();
+    let mut app = app(name);
+    app.screen = Screen::Running {
+        commands,
+        state: AppState::new("Me".into(), overdesk_proto::Os::MacOs),
+    };
+    app.key = app.screen_key();
+    (app, rx)
+}
+
+/// Everything waiting in `rx`.
+pub(crate) fn sent(rx: &mut mpsc::UnboundedReceiver<Command>) -> Vec<Command> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// The state of `app`'s main screen.
+#[rustfmt::skip]
+pub(crate) fn state_of(app: &App) -> &AppState {
+    let Screen::Running { state, .. } = &app.screen else { unreachable!("the test app is not running") };
+    state
+}
