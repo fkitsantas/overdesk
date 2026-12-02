@@ -4,8 +4,8 @@
 //! certificate, so a host on the network that dials the announced port learns nothing of the
 //! permanent id that rotating discovery hides.
 
-use std::collections::HashSet;
 use std::fmt::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ring::digest::{Context, SHA256};
@@ -18,16 +18,24 @@ use crate::pairing::{Fingerprint, PairKey};
 use crate::store::PinMap;
 use crate::sync::Relock;
 
-/// The TLS server name a dialer of a paired device sends: stable for the UTC `day`, and made by
-/// nobody without `key`. It is a bearer token (a host that sees the dial can replay it for about
-/// three days), so it keeps strangers from learning the certificate, not a sniffer on the path.
-/// The listener's fingerprint is part of it, so it is good for that device only. A letter first
-/// and 128 bits of hex make a valid DNS label.
-pub fn dial_name(key: &PairKey, listener: &Fingerprint, day: u32) -> String {
+/// The TLS server name a dialer of a paired device sends to `to`, the address it dials: stable for
+/// the UTC `day`, and made by nobody without `key`. It is a bearer token, but only for `to` (IP and
+/// port; the IPv6 zone and an IPv4-mapped form do not count): a host that is dialed at an address
+/// that is not the device's, a typed one or one from a replayed announcement, cannot relay the name
+/// to the device, which checks it against the address the connection reached it on. It keeps
+/// strangers from learning the certificate, not an on-path host that sees the dial to the device's
+/// own address (it can replay that for about three days). The listener's fingerprint is part of it,
+/// so it is good for that device only. A letter first and 128 bits of hex make a valid DNS label.
+pub fn dial_name(key: &PairKey, listener: &Fingerprint, to: SocketAddr, day: u32) -> String {
     let mut hash = Context::new(&SHA256);
-    hash.update(b"overdesk-dial-v1");
+    hash.update(b"overdesk-dial-v2");
     hash.update(key.as_bytes());
     hash.update(listener);
+    match to.ip().to_canonical() {
+        IpAddr::V4(ip) => hash.update(&ip.octets()),
+        IpAddr::V6(ip) => hash.update(&ip.octets()),
+    }
+    hash.update(&to.port().to_be_bytes());
     hash.update(&day.to_be_bytes());
     hash.finish().as_ref()[..16].iter().fold(String::from("t"), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -35,38 +43,17 @@ pub fn dial_name(key: &PairKey, listener: &Fingerprint, day: u32) -> String {
     })
 }
 
-/// The [`dial_name`]s the paired devices may use, kept for the day and pins they were made for so
-/// a flood of handshakes costs one lookup each. A device's clock may be a day off, so the names of
-/// the day before and after count too.
-#[derive(Default)]
-pub struct DialNames {
-    /// The day, listener and pins the set was built for.
-    built: Option<(u32, Fingerprint, PinMap)>,
-    /// Every name accepted for them.
-    names: HashSet<String>,
+/// Whether `name` is one a device in `pins` (keyed ones only) may dial `local` at `to` with on UTC
+/// `day`. A device's clock may be a day off, so the names of the day before and after count too. A
+/// few hashes per handshake, which the handshake's own signature dwarfs.
+pub fn knows(day: u32, local: &Fingerprint, to: SocketAddr, pins: &PinMap, name: &str) -> bool {
+    pins.values()
+        .flatten()
+        .any(|key| (day.saturating_sub(1)..=day.saturating_add(1)).any(|d| dial_name(key, local, to, d) == name))
 }
 
-impl DialNames {
-    /// Whether `name` is one a device in `pins` (keyed ones only) may dial `local` with on UTC `day`.
-    pub fn knows(&mut self, day: u32, local: &Fingerprint, pins: &PinMap, name: &str) -> bool {
-        if self
-            .built
-            .as_ref()
-            .is_none_or(|(d, l, p)| *d != day || l != local || p != pins)
-        {
-            let local = *local;
-            self.names = pins
-                .values()
-                .flatten()
-                .flat_map(|key| (day.saturating_sub(1)..=day.saturating_add(1)).map(move |d| dial_name(key, &local, d)))
-                .collect();
-            self.built = Some((day, local, pins.clone()));
-        }
-        self.names.contains(name)
-    }
-}
-
-/// Decides, from the server name a dialer sent, whether it gets this device's real certificate.
+/// Decides, from the server name a dialer sent and the local address its connection arrived on,
+/// whether it gets this device's real certificate.
 /// Until a hook is set (once, by the embedder that knows the pins and the pairing window) every
 /// dialer does, which is what a node in a test wants.
 ///
@@ -75,17 +62,17 @@ impl DialNames {
 #[derive(Default)]
 pub struct Gate(OnceLock<Hook>);
 
-/// A gate's decision from the server name.
-type Hook = Box<dyn Fn(&str) -> bool + Send + Sync>;
+/// A gate's decision from the server name and the local address dialed.
+type Hook = Box<dyn Fn(&str, SocketAddr) -> bool + Send + Sync>;
 
 impl Gate {
-    /// Whether a dialer that sent `name` gets the real certificate.
-    fn allows(&self, name: &str) -> bool {
-        self.0.get().is_none_or(|f| f(name))
+    /// Whether a dialer that sent `name` to `to` (this side's address) gets the real certificate.
+    fn allows(&self, name: &str, to: SocketAddr) -> bool {
+        self.0.get().is_none_or(|f| f(name, to))
     }
 
     /// Sets the hook; `false` if one was set already.
-    pub fn set(&self, hook: impl Fn(&str) -> bool + Send + Sync + 'static) -> bool {
+    pub fn set(&self, hook: impl Fn(&str, SocketAddr) -> bool + Send + Sync + 'static) -> bool {
         self.0.set(Box::new(hook)).is_ok()
     }
 }
@@ -96,8 +83,8 @@ impl std::fmt::Debug for Gate {
     }
 }
 
-/// The server's certificate resolver: the real certificate for a dialer the [`Gate`] allows, a
-/// throwaway one (made on first use) for any other.
+/// The certificates a listener serves: the real one for a dialer the [`Gate`] allows, a throwaway
+/// one (made on first use) for any other. It resolves through [`Dest`], one per connection.
 #[derive(Debug)]
 pub(super) struct Gated {
     /// This device's certificate and key.
@@ -120,13 +107,20 @@ impl Gated {
     }
 }
 
-impl ResolvesServerCert for Gated {
+/// [`Gated`] for one connection, which reached this device at `.1`: the resolver of the server
+/// configuration made for it (see [`super::node::Acceptor`]), since a TLS resolver is not told the
+/// address.
+#[derive(Debug)]
+pub(super) struct Dest(pub(super) Arc<Gated>, pub(super) SocketAddr);
+
+impl ResolvesServerCert for Dest {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if self.gate.allows(hello.server_name().unwrap_or("")) {
-            return self.real.resolve(hello);
+        let Self(this, to) = self;
+        if this.gate.allows(hello.server_name().unwrap_or(""), *to) {
+            return this.real.resolve(hello);
         }
         let day = today();
-        let mut decoy = self.decoy.relock();
+        let mut decoy = this.decoy.relock();
         let key = match decoy.as_ref() {
             Some((d, key)) if *d == day => key.clone(),
             _ => {

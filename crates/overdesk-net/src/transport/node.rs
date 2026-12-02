@@ -10,12 +10,13 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
+use rustls::server::ResolvesServerCert;
 use rustls::sign::SingleCertAndKey;
 
 use overdesk_proto::{LEN_PREFIX, MAX_FRAME_LEN};
 
 use super::error::{CloseReason, NetError, closed, io, tls};
-use super::gate::{Gate, Gated, dial_name};
+use super::gate::{Dest, Gate, Gated, dial_name};
 use super::identity::{Expect, Identity, PinLater, SERVER_NAME};
 use super::link::{Link, Role, peer_fingerprint};
 use crate::discovery::rid::today;
@@ -127,8 +128,8 @@ pub struct Node {
     local: Fingerprint,
     /// The TLS pieces of the endpoint, kept for the client configuration of each dial to a paired device.
     tls: (Arc<CryptoProvider>, Arc<SingleCertAndKey>),
-    /// Who is served the real certificate (see [`Node::set_gate`]).
-    gate: Arc<Gate>,
+    /// Who is served the real certificate (see [`Node::set_gate`]), and the server configuration of each connection.
+    gate: (Arc<Gate>, Acceptor),
     /// Counts handshakes in flight, overall and per source address.
     admission: Arc<Admission<Ipv4Addr>>,
     /// Counts links of unpinned peers waiting to be trusted, overall and per source address.
@@ -215,7 +216,8 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
 /// certificates mandatory, only the [`ALPN`] protocol, no session tickets, and the transport
 /// settings and incoming-connection bound of [`Node`]. With `transfers` the peer may also open one
 /// transfer stream. The server hands its certificate to every dialer; [`endpoint_configs_gated`]
-/// can withhold it.
+/// can withhold it. It is for dialing only: an endpoint that accepts needs the [`Acceptor`] of
+/// [`endpoint_configs_gated`].
 ///
 /// Not part of the stable API: it is the one piece of TLS and transport setup that an endpoint of
 /// another address family (Overdesk Pro's) shares with [`Node`], and it chooses no address.
@@ -229,11 +231,14 @@ pub fn endpoint_configs(
     identity: &Identity,
     transfers: bool,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
-    endpoint_configs_gated(identity, transfers, Arc::default())
+    let (server, client, _) = endpoint_configs_gated(identity, transfers, Arc::default())?;
+    Ok((server, client))
 }
 
 /// [`endpoint_configs`], whose server hands the real certificate only to the dialers `gate` allows
-/// and a throwaway one to the rest.
+/// (given the address each reached) and a throwaway one to the rest. The server configuration is the
+/// endpoint's default, which knows no address, so it gives the real certificate to no gated dialer:
+/// the connections to accept come through the [`Acceptor`] ([`accept_admitted`]).
 ///
 /// Not part of the stable API.
 ///
@@ -245,7 +250,7 @@ pub fn endpoint_configs_gated(
     identity: &Identity,
     transfers: bool,
     gate: Arc<Gate>,
-) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig, Acceptor), NetError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let resolver = identity.resolver()?; // one signing key for both sides
     configs(&provider, &resolver, transfers, gate)
@@ -258,18 +263,20 @@ fn configs(
     resolver: &Arc<SingleCertAndKey>,
     transfers: bool,
     gate: Arc<Gate>,
-) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig, Acceptor), NetError> {
     let verifier = Arc::new(PinLater(provider.clone()));
+    let gated = Arc::new(Gated::new(resolver.clone(), gate));
     let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls)?
         .with_client_cert_verifier(verifier.clone())
-        .with_cert_resolver(Arc::new(Gated::new(resolver.clone(), gate)));
+        .with_cert_resolver(Arc::new(Dest(gated.clone(), NO_ADDRESS)));
     server.alpn_protocols = vec![ALPN.to_vec()];
     // Dialers of different peers send different server names, so tickets could never resume
     // the right one: keep no session state.
     server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     server.send_tls13_tickets = 0;
+    let tls_config = server.clone();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).map_err(tls)?));
     server.transport_config(transport(transfers));
     // A desk has a handful of devices; bound the queue of not-yet-accepted connections
@@ -281,7 +288,55 @@ fn configs(
         .incoming_buffer_size(INCOMING_BUFFER)
         .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
     // Chain validation is replaced by fingerprint pinning; see `PinLater`.
-    Ok((server, client_config(provider, verifier, resolver, transfers)?))
+    let acceptor = Acceptor {
+        base: server.clone(),
+        tls: tls_config,
+        gated,
+    };
+    Ok((
+        server,
+        client_config(provider, verifier, resolver, transfers)?,
+        acceptor,
+    ))
+}
+
+/// The address of a connection whose destination is unknown, which no dial name is made for.
+const NO_ADDRESS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+/// Makes the server configuration of each accepted connection, whose certificate resolver knows the
+/// local address the connection arrived on, so the [`Gate`] can check that the dial name was made for
+/// it. A TLS resolver is given the ClientHello only, and quinn's `Incoming::accept_with` is the one
+/// place a per-connection configuration can be given.
+///
+/// Not part of the stable API.
+#[doc(hidden)]
+pub struct Acceptor {
+    /// The endpoint's server configuration: transport settings, token key and bounds are shared.
+    base: quinn::ServerConfig,
+    /// Its TLS configuration, whose resolver each connection replaces.
+    tls: rustls::ServerConfig,
+    /// The certificates to serve.
+    gated: Arc<Gated>,
+}
+
+impl Acceptor {
+    /// The configuration of a connection that reached this device at `to`.
+    fn config(&self, to: SocketAddr) -> Result<Arc<quinn::ServerConfig>, NetError> {
+        let mut tls_config = self.tls.clone();
+        tls_config.cert_resolver = Arc::new(Dest(self.gated.clone(), to)) as Arc<dyn ResolvesServerCert>;
+        let mut config = self.base.clone();
+        config.crypto = Arc::new(QuicServerConfig::try_from(tls_config).map_err(tls)?);
+        Ok(Arc::new(config))
+    }
+}
+
+/// The local address `incoming` reached: the IP it was sent to (from the packet itself, so right on
+/// a wildcard bind; quinn-udp reads it on Linux, macOS, Windows and the BSDs but not OpenBSD, NetBSD
+/// or Solaris, where the socket's own IP stands in) and the port of the socket. On a wildcard bind
+/// without the packet's IP it is unspecified, which no name is made for: only the pairing window opens.
+fn destination(endpoint: &Endpoint, incoming: &quinn::Incoming) -> SocketAddr {
+    let bound = endpoint.local_addr().unwrap_or(NO_ADDRESS);
+    SocketAddr::new(incoming.local_ip().unwrap_or(bound.ip()), bound.port())
 }
 
 /// The client side: mutual TLS 1.3 with `resolver`'s certificate, the server checked by `verifier`.
@@ -440,20 +495,23 @@ async fn paired_on(
 ) -> Result<Link, NetError> {
     let verifier = Arc::new(Expect(PinLater(provider.clone()), to.peer));
     let client = client_config(provider, verifier, resolver, transfers)?;
-    let name = to
-        .key
-        .map_or_else(|| SERVER_NAME.to_owned(), |key| dial_name(&key, &to.peer, to.day));
+    let name = to.key.map_or_else(
+        || SERVER_NAME.to_owned(),
+        |key| dial_name(&key, &to.peer, to.addr, to.day),
+    );
     dial_on(endpoint, Some(client), &name, to.addr, local, transfers, setup_timeout).await
 }
 
 /// The next incoming connection of `endpoint` whose source address is validated (QUIC Retry, so
 /// spoofed floods cost a stateless packet, not a handshake) and that `admit` takes: the caller's
-/// admission policy, whose slot comes back with it. Refused otherwise. `None` once the endpoint is closed.
+/// admission policy, whose slot comes back with it. Refused otherwise. The connection is accepted
+/// with the configuration `acceptor` makes for the address it reached. `None` once the endpoint is closed.
 #[doc(hidden)]
 pub async fn accept_admitted<S>(
     endpoint: &Endpoint,
+    acceptor: &Acceptor,
     mut admit: impl FnMut(&quinn::Incoming) -> Option<S>,
-) -> Option<(quinn::Incoming, S)> {
+) -> Option<(quinn::Connecting, S)> {
     loop {
         let incoming = endpoint.accept().await?;
         if !incoming.remote_address_validated() && incoming.may_retry() {
@@ -461,9 +519,17 @@ pub async fn accept_admitted<S>(
             continue;
         }
         // The address is validated now, so charging it to a per-source cap is meaningful.
-        match admit(&incoming) {
-            Some(slot) => return Some((incoming, slot)),
-            None => incoming.refuse(),
+        let Some(slot) = admit(&incoming) else {
+            incoming.refuse();
+            continue;
+        };
+        match acceptor.config(destination(endpoint, &incoming)) {
+            Ok(config) => {
+                if let Ok(connecting) = incoming.accept_with(config) {
+                    return Some((connecting, slot));
+                }
+            }
+            Err(_) => incoming.refuse(),
         }
     }
 }
@@ -487,7 +553,7 @@ pub async fn accept_admitted<S>(
 /// [`NetError::Closed`] if a limit passes, the handshake or stream setup fails or the unpaired pool is full.
 #[doc(hidden)]
 pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'static>(
-    incoming: quinn::Incoming,
+    connecting: quinn::Connecting,
     slot: Slot<K>,
     (local, transfers): (Fingerprint, bool),
     (setup_timeout, handshake_timeout): (Duration, Duration),
@@ -495,7 +561,7 @@ pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'sta
     charge: impl FnOnce() -> Option<Slot<K>>,
 ) -> Result<Link, NetError> {
     tokio::time::timeout(setup_timeout, async {
-        let conn = tokio::time::timeout(handshake_timeout, incoming)
+        let conn = tokio::time::timeout(handshake_timeout, connecting)
             .await
             .map_err(|_| closed("handshake timed out"))?
             .map_err(closed)?;
@@ -548,11 +614,11 @@ impl Node {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let resolver = identity.resolver()?;
         let gate = Arc::<Gate>::default();
-        let (server, client) = configs(&provider, &resolver, transfers, gate.clone())?;
+        let (server, client, acceptor) = configs(&provider, &resolver, transfers, gate.clone())?;
         Ok(Self {
             endpoint: endpoint_with(server, client, socket)?,
             tls: (provider, resolver),
-            gate,
+            gate: (gate, acceptor),
             local: identity.fingerprint(),
             admission: Arc::default(),
             unpaired: Arc::default(),
@@ -582,12 +648,13 @@ impl Node {
     }
 
     /// Limits the real certificate to the dialers `allows` accepts, given the TLS server name each sent
-    /// (a [`dial_name`] of a paired device, or the plain name of a first pairing); every other dialer is
+    /// (a [`dial_name`] of a paired device, made for the address it dialed, or the plain name of a first
+    /// pairing) and the local address its connection reached; every other dialer is
     /// served a throwaway certificate, so it learns nothing of this device and cannot pair. `allows`
     /// runs for each handshake, so it must be cheap: the embedder opens it for a paired device's
     /// name and while pairing is open. Set once; `false` if a gate was set already.
-    pub fn set_gate(&self, allows: impl Fn(&str) -> bool + Send + Sync + 'static) -> bool {
-        self.gate.set(allows)
+    pub fn set_gate(&self, allows: impl Fn(&str, SocketAddr) -> bool + Send + Sync + 'static) -> bool {
+        self.gate.0.set(allows)
     }
 
     /// Dials the paired device with certificate fingerprint `peer` at `addr` and opens the control
@@ -674,7 +741,7 @@ impl Node {
         &self,
         pinned: P,
     ) -> Option<impl Future<Output = Result<Link, NetError>> + use<P>> {
-        let (incoming, (slot, ip)) = accept_admitted(&self.endpoint, |incoming| {
+        let (connecting, (slot, ip)) = accept_admitted(&self.endpoint, &self.gate.1, |incoming| {
             let SocketAddr::V4(from) = incoming.remote_address() else {
                 return None;
             };
@@ -689,7 +756,7 @@ impl Node {
         let timeouts = (self.setup_timeout, self.handshake_timeout);
         Some(async move {
             let charge = || unpaired.enter(ip, MAX_UNPAIRED, MAX_UNPAIRED_PER_IP);
-            finish_incoming(incoming, slot, (local, transfers), timeouts, pinned, charge).await
+            finish_incoming(connecting, slot, (local, transfers), timeouts, pinned, charge).await
         })
     }
 }

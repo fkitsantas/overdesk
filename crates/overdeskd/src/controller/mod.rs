@@ -19,7 +19,7 @@ use overdesk_net::discovery::{Advertiser, Browser, Mdns};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
-use overdesk_net::transport::{CloseReason, DialNames, Link, NetError, Node};
+use overdesk_net::transport::{CloseReason, Link, NetError, Node, knows};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
 use tokio::sync::mpsc::error::TrySendError;
@@ -98,9 +98,9 @@ async fn spawn_dyn(
     // The real certificate goes to a paired device that proves its key and to anyone while pairing is
     // open; every other dialer gets a throwaway one, so the permanent id stays hidden.
     {
-        let (shared, local, names) = (shared.clone(), identity.fingerprint(), Mutex::new(DialNames::default()));
-        node.set_gate(move |name| {
-            shared.window.allowed() || names.relock().knows(today(), &local, &shared.pins_and_keys().1, name)
+        let (shared, local) = (shared.clone(), identity.fingerprint());
+        node.set_gate(move |name, to| {
+            shared.window.allowed() || knows(today(), &local, to, &shared.pins_and_keys().1, name)
         });
     }
     // Devices paired in an earlier run are listed before anything is heard.

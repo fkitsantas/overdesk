@@ -139,7 +139,7 @@ async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinne
 #[tokio::test]
 async fn a_stranger_never_learns_the_real_fingerprint_while_pairing_is_closed() {
     let (server_id, server) = node();
-    assert!(server.set_gate(|_| false));
+    assert!(server.set_gate(|_, _| false));
     let addr = server.local_addr().unwrap();
     let (_, stranger) = node();
     let (dialed, _) = tokio::join!(stranger.connect(addr), async { server.accept().await.unwrap().await });
@@ -152,7 +152,7 @@ async fn pairing_still_works_while_the_window_is_open() {
     let (server_id, server) = node();
     let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gate = open.clone();
-    server.set_gate(move |_| gate.load(std::sync::atomic::Ordering::SeqCst));
+    server.set_gate(move |_, _| gate.load(std::sync::atomic::Ordering::SeqCst));
     let addr = server.local_addr().unwrap();
     let (_, stranger) = node();
     let (closed_dial, _) = tokio::join!(stranger.connect(addr), async { server.accept().await.unwrap().await });
@@ -169,12 +169,9 @@ async fn a_paired_peer_connects_through_a_closed_gate_a_day_either_side() {
     let (client_id, client) = node();
     let key = PairKey::from_bytes([5; 32]);
     let pins = crate::store::PinMap::from([(client_id.fingerprint(), Some(key))]);
-    let (local, names) = (
-        server_id.fingerprint(),
-        Mutex::new(crate::transport::DialNames::default()),
-    );
+    let local = server_id.fingerprint();
     // The listener's clock says day 100.
-    server.set_gate(move |name| names.relock().knows(100, &local, &pins, name));
+    server.set_gate(move |name, to| crate::transport::knows(100, &local, to, &pins, name));
     let addr = server.local_addr().unwrap();
     let (sfp, cfp, client, server) = (server_id.fingerprint(), client_id.fingerprint(), &client, &server);
     let dial = |day: u32| async move {
@@ -191,6 +188,67 @@ async fn a_paired_peer_connects_through_a_closed_gate_a_day_either_side() {
     assert!(dialed.is_err(), "two days off is a stranger");
     let (dialed, _) = dial(100).await;
     assert!(dialed.is_ok(), "and the next dial still works");
+}
+
+/// A keyed dial of `server` at `addr` (it listens there) with the name made for `named`, on day 100;
+/// the dialer's pin of the server is `server_fp`. Returns whether the server showed its real certificate.
+async fn keyed_dial_shows_real_certificate(
+    server: &Node,
+    (client_id, client): (&Identity, &Node),
+    (server_fp, key): (Fingerprint, PairKey),
+    (addr, named): (SocketAddr, SocketAddr),
+) -> bool {
+    let (provider, resolver) = &client.tls;
+    let verifier = Arc::new(Expect(PinLater(provider.clone()), server_fp));
+    let config = client_config(provider, verifier, resolver, false).unwrap();
+    let name = dial_name(&key, &server_fp, named, 100);
+    let cfp = client_id.fingerprint();
+    let (dialed, _) = tokio::join!(
+        dial_on(&client.endpoint, Some(config), &name, addr, cfp, false, SETUP_TIMEOUT),
+        async { server.accept_with(move |f| *f == cfp).await.unwrap().await }
+    );
+    dialed.is_ok()
+}
+
+#[tokio::test]
+async fn a_name_made_for_one_address_is_refused_at_another_the_same_day() {
+    let (server_id, server) = node();
+    let client = node();
+    let key = PairKey::from_bytes([5; 32]);
+    let pins = crate::store::PinMap::from([(client.0.fingerprint(), Some(key))]);
+    let local = server_id.fingerprint();
+    server.set_gate(move |name, to| crate::transport::knows(100, &local, to, &pins, name));
+    let addr = SocketAddr::from(server.local_addr().unwrap());
+    let elsewhere = SocketAddr::new(addr.ip(), addr.port().wrapping_add(1));
+    let other_ip = SocketAddr::new("127.0.0.2".parse().unwrap(), addr.port());
+    let pair = (local, key);
+    let dial = |named| keyed_dial_shows_real_certificate(&server, (&client.0, &client.1), pair, (addr, named));
+    assert!(dial(addr).await, "the name made for the address dialed");
+    assert!(
+        !dial(elsewhere).await,
+        "a name captured for another port is a stranger's"
+    );
+    assert!(!dial(other_ip).await, "and for another IP");
+    assert!(dial(addr).await, "and the next honest dial still works");
+}
+
+#[tokio::test]
+async fn a_wildcard_bound_listener_checks_the_name_against_the_ip_the_packet_was_sent_to() {
+    let id = Identity::generate().unwrap();
+    let server = Node::bind(&id, "0.0.0.0:0".parse().unwrap()).unwrap();
+    let (client_id, client) = node();
+    let key = PairKey::from_bytes([5; 32]);
+    let pins = crate::store::PinMap::from([(client_id.fingerprint(), Some(key))]);
+    let local = id.fingerprint();
+    server.set_gate(move |name, to| crate::transport::knows(100, &local, to, &pins, name));
+    let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), server.local_addr().unwrap().port());
+    let wildcard = SocketAddr::new((*server.local_addr().unwrap().ip()).into(), addr.port());
+    let dial = |named| keyed_dial_shows_real_certificate(&server, (&client_id, &client), (local, key), (addr, named));
+    assert!(
+        dial(addr).await,
+        "the destination of the packet, not the wildcard socket address"
+    );
+    assert!(!dial(wildcard).await, "the unspecified address is nobody's");
 }
 
 #[tokio::test]
@@ -398,7 +456,10 @@ async fn an_endpoint_on_a_socket_of_ours_dials_a_paired_device_and_checks_its_ce
 async fn a_policy_that_refuses_turns_the_dial_away_and_a_closed_endpoint_ends_accepting() {
     let (_, server) = node();
     let endpoint = server.endpoint.clone();
-    let accepting = tokio::spawn(async move { accept_admitted(&endpoint, |_| None::<()>).await.is_none() });
+    let acceptor = endpoint_configs_gated(&Identity::generate().unwrap(), false, Arc::default())
+        .unwrap()
+        .2;
+    let accepting = tokio::spawn(async move { accept_admitted(&endpoint, &acceptor, |_| None::<()>).await.is_none() });
     let (_, client) = node();
     assert!(client.connect(server.local_addr().unwrap()).await.is_err());
     server.close();

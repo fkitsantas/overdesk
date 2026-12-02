@@ -1,45 +1,80 @@
 use super::*;
 
+use std::net::IpAddr;
+
 const KEY: PairKey = PairKey::from_bytes([7; 32]);
 const ME: Fingerprint = [1; 32];
 
+const NO_ADDRESS_FOR_TEST: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+const AT: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 7)), 4000);
+
 #[test]
-fn a_name_is_a_valid_server_name_that_differs_by_day_key_and_listener() {
-    let name = dial_name(&KEY, &ME, 5);
+fn a_name_is_a_valid_server_name_that_differs_by_day_key_listener_and_address() {
+    let name = dial_name(&KEY, &ME, AT, 5);
     assert!(rustls::pki_types::ServerName::try_from(name.as_str()).is_ok());
     assert!(name.len() <= 63, "one DNS label");
-    assert_eq!(name, dial_name(&KEY, &ME, 5));
-    assert_ne!(name, dial_name(&KEY, &ME, 6));
-    assert_ne!(name, dial_name(&PairKey::from_bytes([8; 32]), &ME, 5));
-    assert_ne!(name, dial_name(&KEY, &[2; 32], 5));
+    assert_eq!(name, dial_name(&KEY, &ME, AT, 5));
+    assert_ne!(name, dial_name(&KEY, &ME, AT, 6));
+    assert_ne!(name, dial_name(&PairKey::from_bytes([8; 32]), &ME, AT, 5));
+    assert_ne!(name, dial_name(&KEY, &[2; 32], AT, 5));
+    assert_ne!(
+        name,
+        dial_name(&KEY, &ME, "192.168.1.8:4000".parse().unwrap(), 5),
+        "another IP"
+    );
+    assert_ne!(
+        name,
+        dial_name(&KEY, &ME, "192.168.1.7:4001".parse().unwrap(), 5),
+        "another port"
+    );
 }
 
 #[test]
-fn a_listener_knows_the_names_of_a_day_either_side_and_only_of_keyed_pins() {
+fn a_name_ignores_the_ipv6_zone_and_the_mapped_form_of_an_ipv4_address() {
+    let v6 = |a: &str| dial_name(&KEY, &ME, a.parse().unwrap(), 5);
+    assert_eq!(
+        v6("[fe80::1%4]:9"),
+        v6("[fe80::1]:9"),
+        "the zone is local to the dialer"
+    );
+    assert_ne!(v6("[fe80::1]:9"), v6("[fe80::2]:9"));
+    assert_eq!(
+        v6("[::ffff:192.168.1.7]:4000"),
+        dial_name(&KEY, &ME, AT, 5),
+        "a dual-stack socket"
+    );
+}
+
+#[test]
+fn a_listener_knows_the_names_of_a_day_either_side_for_its_own_address_and_only_of_keyed_pins() {
     let pins = PinMap::from([([9; 32], Some(KEY)), ([8; 32], None)]);
-    let mut names = DialNames::default();
     for day in [4, 5, 6] {
-        assert!(names.knows(5, &ME, &pins, &dial_name(&KEY, &ME, day)), "day {day}");
+        assert!(knows(5, &ME, AT, &pins, &dial_name(&KEY, &ME, AT, day)), "day {day}");
     }
-    assert!(!names.knows(5, &ME, &pins, &dial_name(&KEY, &ME, 7)), "two days off");
-    assert!(!names.knows(5, &ME, &pins, "overdesk"));
+    assert!(!knows(5, &ME, AT, &pins, &dial_name(&KEY, &ME, AT, 7)), "two days off");
+    assert!(!knows(5, &ME, AT, &pins, "overdesk"));
     assert!(
-        !names.knows(5, &ME, &PinMap::new(), &dial_name(&KEY, &ME, 5)),
+        !knows(5, &ME, AT, &PinMap::new(), &dial_name(&KEY, &ME, AT, 5)),
         "forgotten"
     );
     assert!(
-        !names.knows(5, &[2; 32], &pins, &dial_name(&KEY, &ME, 5)),
+        !knows(5, &[2; 32], AT, &pins, &dial_name(&KEY, &ME, AT, 5)),
         "for another listener"
     );
-    assert!(names.knows(6, &ME, &pins, &dial_name(&KEY, &ME, 7)), "the day moved on");
+    let elsewhere: SocketAddr = "192.168.1.9:4000".parse().unwrap();
+    assert!(
+        !knows(5, &ME, elsewhere, &pins, &dial_name(&KEY, &ME, AT, 5)),
+        "a name made for another address is refused the same day"
+    );
 }
 
 #[test]
 fn a_gate_is_open_until_a_hook_is_set_once_and_never_shows_the_hook() {
     let gate = Gate::default();
-    assert!(gate.allows("anything"));
-    assert!(gate.set(|name| name == "paired"));
-    assert!(!gate.set(|_| true), "a second hook is refused");
-    assert!(gate.allows("paired") && !gate.allows("stranger"));
+    assert!(gate.allows("anything", AT));
+    assert!(gate.set(|name, to| name == "paired" && to == AT));
+    assert!(!gate.set(|_, _| true), "a second hook is refused");
+    assert!(gate.allows("paired", AT) && !gate.allows("stranger", AT));
+    assert!(!gate.allows("paired", NO_ADDRESS_FOR_TEST));
     assert_eq!(format!("{gate:?}"), "Gate(..)");
 }

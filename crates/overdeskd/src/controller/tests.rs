@@ -704,7 +704,7 @@ async fn a_stranger_turned_away_for_a_delay_makes_the_owner_hear_why() {
     for _ in 0..4 {
         shared.window.record(Ipv4Addr::LOCALHOST.into(), &dangle, false);
     }
-    sup.node.set_gate(|_| true);
+    sup.node.set_gate(|_, _| true);
     let (commands, cmd_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(control(sup.node.clone(), shared.clone(), cmd_rx, ME));
     let stranger = Node::bind(&Identity::generate().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
