@@ -407,3 +407,10 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **35.10 Mac: key held while connecting.** Steps: hold Cmd (then Shift, then the left mouse button) while the other computer connects, cross to it and release there. Expected: nothing stays held on the Mac; cross back and the escape chord still works.
 - [ ] **35.11 VoiceOver after the list changes.** Steps: with two nearby devices, put the VoiceOver cursor on the second device's Connect, then let a third device appear above it. Expected: the cursor stays on the same device's button and VO+Space connects to that device; buttons are read as "Connect, <name>"; "Open at login" is read as a switch and "Paired devices" as collapsed or expanded.
 - [ ] **35.12 Proxy save result (Pro).** Steps: in Use a proxy, enter a proxy and press Save without touching anything else. Expected: "Saving…" changes to the result straight away.
+
+## 36. Round 28 (added 2026-12-02)
+
+- [ ] **36.1 Fields with VoiceOver.** Steps: open "Enter an address instead", Tab into the field, type an address. Expected: VoiceOver says "Address of the other computer, text field" and reads what was typed. In Pro, the proxy fields read their labels; the Password field never reads its letters. The Apple TV PIN field reads "PIN shown on the TV".
+- [ ] **36.2 Status lines with VoiceOver.** Steps: type "abc" in the address field; in Pro, save a proxy. Expected: VoiceOver says "Type an IPv4 address like 192.168.1.50" without moving to it, and says the save result ("Saved…" or the error). A new notice banner is also read.
+- [ ] **36.3 Gesture picker with VoiceOver.** Steps: move to a gesture button, open its list, move through the choices. Expected: the button reads "<gesture>: <action>, collapsed/expanded"; the current choice reads as selected.
+- [ ] **36.4 Pro proxy switch.** Expected: VoiceOver reads "Use a proxy, switch, on/off".

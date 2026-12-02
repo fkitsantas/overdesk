@@ -19,7 +19,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
 };
 
-use crate::a11y::{Probe, Skip};
+use crate::a11y::{Live, Probe, Skip};
 use crate::backdrop;
 use crate::style::{accent, ink};
 
@@ -204,6 +204,8 @@ pub struct Fx<'a, M> {
     named: Option<String>,
     /// For a screen reader: the content only decorates, and is skipped.
     decorative: bool,
+    /// For a screen reader: the content is a status line, said when it changes.
+    live: bool,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -221,12 +223,19 @@ impl<'a, M> Fx<'a, M> {
             says: None,
             named: None,
             decorative: false,
+            live: false,
         }
     }
 
     /// Tells a screen reader to skip the content: it only decorates (a letter in a circle).
     pub fn decorative(mut self) -> Self {
         self.decorative = true;
+        self
+    }
+
+    /// Tells a screen reader the content is a status line (a notice, an error, a hint): it is said when it changes.
+    pub fn live(mut self) -> Self {
+        self.live = true;
         self
     }
 
@@ -319,12 +328,17 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
         // Tells the screen-reader walk (and no other operation) to pass over what is inside.
-        if self.decorative {
-            op.custom(None, layout.bounds(), &mut Skip(true));
+        if self.decorative || self.live {
+            let (on, off): (&mut dyn std::any::Any, &mut dyn std::any::Any) = if self.live {
+                (&mut Live(true), &mut Live(false))
+            } else {
+                (&mut Skip(true), &mut Skip(false))
+            };
+            op.custom(None, layout.bounds(), on);
             self.content
                 .as_widget_mut()
                 .operate(&mut tree.children[0], layout, renderer, op);
-            op.custom(None, layout.bounds(), &mut Skip(false));
+            op.custom(None, layout.bounds(), off);
             return;
         }
         if self.activate.is_some() {

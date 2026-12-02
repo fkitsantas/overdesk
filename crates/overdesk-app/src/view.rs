@@ -18,8 +18,8 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, muted, named, named_quiet, os_word, row_fx, small, subtitle,
-    title, wide,
+    Fade, Motion, banner, big, bold, button, cancel, forget_prompt, live, muted, named, named_quiet, os_word, row_fx,
+    small, subtitle, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -331,11 +331,14 @@ impl App {
         let mut section = column![title, text("Press a choice to change it.").size(13).style(muted)].spacing(4);
         for t in Trigger::ALL {
             let open = self.picking == Some(t);
+            let action = self.gestures.map.get(t, desktop).label(desktop);
             section = section.push(
                 row![
                     text(t.label()).size(13).style(muted).width(170),
-                    small(self.gestures.map.get(t, desktop).label(desktop))
+                    small(action)
                         .id(gesture_id(t))
+                        .named(format!("{}: {action}", t.label()))
+                        .expanded(open)
                         .style(style::segment(open))
                         .on_press(Message::PickGesture((!open).then_some(t))),
                 ]
@@ -353,6 +356,7 @@ impl App {
                         label.to_owned()
                     })
                     .style(style::segment(a == current))
+                    .selected(a == current)
                     .on_press(Message::Gesture(t, a))
                     .into()
                 });
@@ -383,7 +387,7 @@ impl App {
             subtitle(format!("Share {me}'s keyboard and mouse with another computer.")),
             if state.pairing_open {
                 // Pairing is only open while this window is focused: say so, so a code prompt is no surprise.
-                Element::from(text("Ready to pair").size(13).style(|t: &Theme| text::Style {
+                live(text("Ready to pair").size(13).style(|t: &Theme| text::Style {
                     color: Some(style::teal_text(t)),
                 }))
             } else {
@@ -433,7 +437,7 @@ impl App {
         .align_y(Alignment::Center);
         settings = settings.push(help_buttons());
         if let Some(e) = &self.login_error {
-            settings = settings.push(text(e.as_str()).size(13).style(muted));
+            settings = settings.push(live(text(e.as_str()).size(13).style(muted)));
         }
         page = page.push(Space::new().height(8)).push(settings);
         page = page.extend(self.ext_view(Slot::Settings, state, None));
@@ -578,7 +582,9 @@ impl App {
             );
             // Connect stays disabled for text that is not an address: say what is expected.
             if !self.form.address.trim().is_empty() && self.form.target().is_none() {
-                fallback = fallback.push(text("Type an IPv4 address like 192.168.1.50").size(13).style(muted));
+                fallback = fallback.push(live(
+                    text("Type an IPv4 address like 192.168.1.50").size(13).style(muted),
+                ));
             }
             fallback = fallback.extend(self.ext_view(Slot::Address, state, None));
         }
@@ -836,11 +842,6 @@ pub(crate) fn gesture_id(t: Trigger) -> String {
 /// A pairing code as the screen and the tray show it: "123 456".
 pub(crate) fn code_text(code: u32) -> String {
     format!("{:03} {:03}", code / 1000, code % 1000)
-}
-
-/// The question asked before a paired device is forgotten.
-fn forget_prompt(name: &str) -> String {
-    format!("Forget {name}? You'll need to pair again.")
 }
 
 /// How to call the device at `ip`: its name only if it is paired, since an announcement anyone on

@@ -30,6 +30,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
         shift: 0.0,
         act,
         skip: false,
+        live: false,
     };
     rig.el
         .as_widget_mut()
@@ -178,6 +179,7 @@ fn item(kind: Kind, label: &str) -> Item {
         enabled: true,
         focused: false,
         key: None,
+        value: None,
     }
 }
 
@@ -376,4 +378,82 @@ fn a_setting_reads_as_a_switch_and_a_show_hide_button_as_expanded_or_collapsed()
     let (_, shower) = &update.nodes[1];
     assert_eq!((shower.role(), shower.is_expanded()), (Role::Button, Some(false)));
     assert_eq!(shower.toggled(), None, "expanded, not checked");
+}
+
+/// A form: a labelled field, a masked one, a button, and a status line.
+fn form<'a>() -> Rig<'a, u8> {
+    let page: Element<'a, u8> = column![
+        text("Proxy address"),
+        iced::widget::text_input("http://proxy:8080", "http://10.0.0.1:3128").on_input(|_| 1),
+        text("Password"),
+        iced::widget::text_input("Optional", "hunter2")
+            .secure(true)
+            .on_input(|_| 2),
+        kit::small("Save").on_press(3),
+        kit::live(text("Saved.")),
+    ]
+    .into();
+    Rig::new(page, Size::new(300.0, 400.0))
+}
+
+#[test]
+fn a_field_is_named_by_its_label_and_reads_its_value_and_a_password_stays_masked() {
+    let items = walked(&mut form(), None);
+    let seen: Vec<_> = items
+        .iter()
+        .map(|i| (i.kind, i.label.as_str(), i.value.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Kind::Field, "Proxy address", Some("http://10.0.0.1:3128")),
+            (
+                Kind::Field,
+                "Password",
+                Some("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}")
+            ),
+            (Kind::Button, "Save", None),
+            (Kind::Status, "Saved.", None),
+        ],
+        "the label is the field's name, not read twice; the password's letters never reach the reader"
+    );
+    let tree = tree(&items, 1.0);
+    let role = |label: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .map(|(_, n)| (n.role(), n.value().map(str::to_owned), n.live()))
+            .unwrap()
+    };
+    assert_eq!(
+        role("Proxy address"),
+        (Role::TextInput, Some("http://10.0.0.1:3128".into()), None)
+    );
+    assert_eq!(role("Saved."), (Role::Status, None, Some(accesskit::Live::Polite)));
+}
+
+#[test]
+fn focusing_a_field_from_a_reader_moves_the_keyboard_there_and_off_the_button() {
+    let mut rig = form();
+    let items = walked(&mut rig, None);
+    walked(&mut rig, Some(Do::Focus(id_of(&items, "Save"))));
+    let items = walked(&mut rig, None);
+    let field = id_of(&items, "Proxy address");
+    assert_eq!(
+        acting(&items, Do::Focus(field)),
+        Some(Do::Focus(field)),
+        "a field is a target"
+    );
+    let on: Vec<_> = walked(&mut rig, Some(Do::Focus(field)))
+        .iter()
+        .filter(|i| i.focused)
+        .map(|i| i.label.clone())
+        .collect();
+    assert_eq!(on, ["Proxy address"]);
+    let on: Vec<_> = walked(&mut rig, None)
+        .iter()
+        .filter(|i| i.focused)
+        .map(|i| i.label.clone())
+        .collect();
+    assert_eq!(on, ["Proxy address"], "it stays");
 }

@@ -6,6 +6,10 @@
 //! until a screen reader asks for the tree ([`active`]), and a window at rest never walks: the walk
 //! follows messages, not frames.
 //!
+//! A text field is named by the label just above it and reads its value (a password field's is
+//! already masked by iced). Text inside a status line (`kit::live`) is a polite live region, so a
+//! notice, an error or a hint is said when it appears.
+//!
 //! A button's name is the text inside it (or the name the screen gives it: "Pair, Ada's PC"). Its node
 //! id comes from the widget's own `Id` when it has one, so it outlives a rebuilt tree and a list that
 //! grows above it, and the reader keeps its place; only a button with no `Id` falls back to its name
@@ -68,6 +72,10 @@ pub enum Kind {
     Text,
     /// Something to press.
     Button,
+    /// A text field: its label is the text just above it, its value what it shows.
+    Field,
+    /// Text that tells what just happened (a notice, an error, a hint): a reader says it when it changes.
+    Status,
 }
 
 /// One thing the reader can land on.
@@ -87,6 +95,8 @@ pub struct Item {
     pub focused: bool,
     /// The widget's own id, hashed ([`key_of`]): what keeps its node id as the list around it changes.
     pub key: Option<u64>,
+    /// A field's text: what was typed, or its placeholder while empty (a password field's is masked).
+    pub value: Option<String>,
 }
 
 /// What a reader asks of the app.
@@ -145,6 +155,9 @@ pub(crate) struct Probe {
 /// Sent through a walk around decorative content: while `true`, text is not listed.
 pub(crate) struct Skip(pub bool);
 
+/// Sent through a walk around a status line: while `true`, its text is listed as [`Kind::Status`].
+pub(crate) struct Live(pub bool);
+
 /// A widget id as a number, the same for the same id for as long as the app runs.
 pub(crate) fn key_of(id: &Id) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -172,6 +185,8 @@ struct Walk {
     act: Option<Do>,
     /// Inside decorative content: its text is not listed.
     skip: bool,
+    /// Inside a status line: its text is [`Kind::Status`].
+    live: bool,
 }
 
 impl Operation<Vec<Item>> for Walk {
@@ -193,21 +208,75 @@ impl Operation<Vec<Item>> for Walk {
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
         if !self.skip && !text.trim().is_empty() {
             self.items.push(Item {
-                kind: Kind::Text,
+                kind: if self.live { Kind::Status } else { Kind::Text },
                 label: text.trim().to_string(),
                 bounds: self.placed(bounds),
                 selected: None,
                 enabled: true,
                 focused: false,
                 key: None,
+                value: None,
             });
         }
+    }
+
+    // A field is named by the label just above it, which it takes over so it is not read twice.
+    fn text_input(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::TextInput,
+    ) {
+        let label = self
+            .items
+            .pop_if(|t| t.kind == Kind::Text)
+            .map(|t| t.label)
+            .unwrap_or_default();
+        self.items.push(Item {
+            kind: Kind::Field,
+            label,
+            bounds: self.placed(bounds),
+            selected: None,
+            enabled: true,
+            focused: false,
+            key: id.map(key_of),
+            value: Some(state.text().to_string()),
+        });
+    }
+
+    // A text input reports `focusable` right after `text_input`; a button's comes before its `custom`.
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        let placed = self.placed(bounds);
+        let Some((last, before)) = self.items.split_last_mut() else {
+            return;
+        };
+        if last.kind != Kind::Field || last.bounds != placed {
+            return;
+        }
+        if let Some(act) = self.act {
+            let (Do::Focus(target) | Do::Press(target)) = act;
+            if node_id(before, last).0 == target {
+                state.focus();
+            } else {
+                state.unfocus();
+            }
+        }
+        last.focused = state.is_focused();
     }
 
     // A button's content is walked before it reports, so the text just listed inside it is its name.
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
         if let Some(Skip(on)) = state.downcast_ref() {
             self.skip = *on;
+            return;
+        }
+        if let Some(Live(on)) = state.downcast_ref() {
+            self.live = *on;
             return;
         }
         let Some(probe) = state.downcast_mut::<Probe>() else {
@@ -236,6 +305,7 @@ impl Operation<Vec<Item>> for Walk {
             enabled: probe.enabled,
             focused: probe.focused,
             key: probe.key,
+            value: None,
         };
         if let Some(act) = self.act {
             let (Do::Focus(target) | Do::Press(target)) = act;
@@ -285,7 +355,9 @@ fn acting(items: &[Item], act: Do) -> Option<Do> {
     items
         .iter()
         .enumerate()
-        .any(|(i, it)| it.kind == Kind::Button && it.enabled && node_id(&items[..i], it).0 == target)
+        .any(|(i, it)| {
+            matches!(it.kind, Kind::Button | Kind::Field) && it.enabled && node_id(&items[..i], it).0 == target
+        })
         .then_some(act)
 }
 
@@ -300,6 +372,16 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
         let id = node_id(&items[..i], item);
         let mut node = match item.kind {
             Kind::Text => Node::new(Role::Label),
+            Kind::Status => {
+                let mut n = Node::new(Role::Status);
+                n.set_live(accesskit::Live::Polite);
+                n
+            }
+            Kind::Field => {
+                let mut n = Node::new(Role::TextInput);
+                n.set_value(item.value.as_deref().unwrap_or_default());
+                n
+            }
             Kind::Button => Node::new(match item.selected {
                 Some(State::Chosen(_)) => Role::RadioButton,
                 Some(State::On(_)) => Role::Switch,
@@ -320,6 +402,9 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
             }
             Some(State::Open(open)) => node.set_expanded(open),
             None => {}
+        }
+        if item.kind == Kind::Field {
+            node.add_action(Action::Focus);
         }
         if item.kind == Kind::Button {
             if item.enabled {
@@ -354,6 +439,7 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
         shift: 0.0,
         act,
         skip: false,
+        live: false,
     })
 }
 

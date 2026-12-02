@@ -260,11 +260,21 @@ pub fn muted(theme: &Theme) -> text::Style {
     }
 }
 
+/// The question a Forget button asks about the device `name`. Shared so every build words it alike.
+pub fn forget_prompt(name: &str) -> String {
+    format!("Forget {name}? You'll need to pair again.")
+}
+
+/// `content` as a status line: a screen reader says it when it changes (a notice, an error, a hint).
+pub fn live<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    Fx::new(content).live().into()
+}
+
 /// A dismissible notice strip above the current screen; `dismiss` is what pressing Dismiss sends.
 pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     container(
         row![
-            text(text_).size(13).style(muted).width(Fill),
+            live(text(text_).size(13).style(muted).width(Fill)),
             small("Dismiss").style(style::secondary).on_press(dismiss),
         ]
         .spacing(10)
