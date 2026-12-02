@@ -11,6 +11,9 @@ mod keystore;
 
 #[doc(hidden)]
 pub use keystore::keychain_helper_main;
+#[cfg(feature = "test-keystore")]
+#[doc(hidden)]
+pub use keystore::use_real as use_real_keystore;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

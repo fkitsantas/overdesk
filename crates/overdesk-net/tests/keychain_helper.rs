@@ -18,6 +18,10 @@ mod macos {
     /// A helper child of this binary ends in [`keychain_helper_main`]; the parent runs each check.
     pub fn main() {
         keychain_helper_main();
+        // With the `test-keystore` feature (a workspace test run turns it on) the store is a file; these
+        // checks are about the Keychain itself.
+        #[cfg(feature = "test-keystore")]
+        overdesk_net::store::use_real_keystore();
         for (name, check) in [
             (
                 "the_app_reaches_the_keychain_through_its_own_helper_child",

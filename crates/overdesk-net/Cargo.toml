@@ -38,6 +38,11 @@ windows-sys = { version = "0.61.2", features = [
 [lints]
 workspace = true
 
+[features]
+# For `[dev-dependencies]` only (never a normal dependency): keys live in files in the store folder
+# instead of the OS key store, so tests leave nothing in the user's Keychain.
+test-keystore = []
+
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
 

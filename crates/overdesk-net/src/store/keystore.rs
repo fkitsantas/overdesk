@@ -68,39 +68,37 @@ pub(super) fn finish_import(
 //   cannot be protected or written.
 // - `delete(dir, name)`: removes it; a missing one is not an error. `NetError::Io` if the
 //   store refuses the removal.
-#[cfg(test)]
-pub(super) use fake::{delete, load, save, use_real};
-#[cfg(not(test))]
+#[cfg(any(test, feature = "test-keystore"))]
+pub use fake::use_real;
+#[cfg(any(test, feature = "test-keystore"))]
+pub(super) use fake::{delete, load, save};
+#[cfg(not(any(test, feature = "test-keystore")))]
 pub(super) use imp::{delete, load, save};
 
-/// Tests only: an in-memory key store, so the many Store tests do not each pay for the real one
-/// (about a second per test on the macOS Keychain). A test calls [`use_real`] to run on `imp`.
-#[cfg(test)]
+/// Tests only (this crate's own, or another crate's with the `test-keystore` feature, which only
+/// `[dev-dependencies]` turn on): a key store that never touches the user's real one, so a test run
+/// leaves nothing in the Keychain, Credential store or Secret Service. Here it is in memory, so the
+/// many Store tests do not each pay for the real one (about a second per test on the macOS
+/// Keychain); under the feature it is the 0600 files of [`file`], which a daemon started by a test
+/// shares with it. A test calls [`use_real`] to run on `imp`.
+#[cfg(any(test, feature = "test-keystore"))]
 mod fake {
     use super::{NetError, Path, StoreWarning, Zeroizing, imp};
     use std::cell::Cell;
-    use std::path::PathBuf;
-    use std::sync::Mutex;
 
-    /// A store entry: its directory and name (`None` is the device key).
-    type Entry = (PathBuf, Option<String>);
-
-    /// Every entry's secret.
-    static MEM: Mutex<Vec<(Entry, Vec<u8>)>> = Mutex::new(Vec::new());
+    #[cfg(not(test))]
+    use super::file as backend;
+    #[cfg(test)]
+    use mem as backend;
 
     thread_local!(static REAL: Cell<bool> = const { Cell::new(false) });
 
     /// Puts the real platform store behind this test thread's [`load`], [`save`] and [`delete`].
-    pub(crate) fn use_real() {
+    pub fn use_real() {
         REAL.set(true);
     }
 
-    /// The [`Entry`] of a store entry.
-    fn entry(dir: &Path, name: Option<&str>) -> Entry {
-        (dir.to_path_buf(), name.map(str::to_owned))
-    }
-
-    /// In-memory stand-in for [`imp::load`].
+    /// Stand-in for [`imp::load`].
     pub(crate) fn load(
         dir: &Path,
         name: Option<&str>,
@@ -109,15 +107,10 @@ mod fake {
         if REAL.get() {
             return imp::load(dir, name, w);
         }
-        let e = entry(dir, name);
-        let mem = MEM.lock().unwrap();
-        Ok(mem
-            .iter()
-            .find(|(k, _)| *k == e)
-            .map(|(_, v)| Zeroizing::new(v.clone())))
+        backend::load(dir, name, w)
     }
 
-    /// In-memory stand-in for [`imp::save`].
+    /// Stand-in for [`imp::save`].
     pub(crate) fn save(
         dir: &Path,
         name: Option<&str>,
@@ -127,19 +120,67 @@ mod fake {
         if REAL.get() {
             return imp::save(dir, name, secret, w);
         }
-        delete(dir, name)?;
-        MEM.lock().unwrap().push((entry(dir, name), secret.to_vec()));
-        Ok(())
+        backend::save(dir, name, secret, w)
     }
 
-    /// In-memory stand-in for [`imp::delete`].
+    /// Stand-in for [`imp::delete`].
     pub(crate) fn delete(dir: &Path, name: Option<&str>) -> Result<(), NetError> {
         if REAL.get() {
             return imp::delete(dir, name);
         }
-        let e = entry(dir, name);
-        MEM.lock().unwrap().retain(|(k, _)| *k != e);
-        Ok(())
+        backend::delete(dir, name)
+    }
+
+    /// The in-memory store of this crate's own tests.
+    #[cfg(test)]
+    mod mem {
+        use super::{NetError, Path, StoreWarning, Zeroizing};
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        /// A store entry: its directory and name (`None` is the device key).
+        type Entry = (PathBuf, Option<String>);
+
+        /// Every entry's secret.
+        static MEM: Mutex<Vec<(Entry, Vec<u8>)>> = Mutex::new(Vec::new());
+
+        /// The [`Entry`] of a store entry.
+        fn entry(dir: &Path, name: Option<&str>) -> Entry {
+            (dir.to_path_buf(), name.map(str::to_owned))
+        }
+
+        /// The secret of an entry, if any.
+        pub(super) fn load(
+            dir: &Path,
+            name: Option<&str>,
+            _w: &mut Vec<StoreWarning>,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
+            let e = entry(dir, name);
+            let mem = MEM.lock().unwrap();
+            Ok(mem
+                .iter()
+                .find(|(k, _)| *k == e)
+                .map(|(_, v)| Zeroizing::new(v.clone())))
+        }
+
+        /// Stores a secret, replacing any previous one.
+        pub(super) fn save(
+            dir: &Path,
+            name: Option<&str>,
+            secret: &[u8],
+            _w: &mut Vec<StoreWarning>,
+        ) -> Result<(), NetError> {
+            delete(dir, name)?;
+            MEM.lock().unwrap().push((entry(dir, name), secret.to_vec()));
+            Ok(())
+        }
+
+        /// Removes an entry; a missing one is not an error.
+        pub(super) fn delete(dir: &Path, name: Option<&str>) -> Result<(), NetError> {
+            let e = entry(dir, name);
+            MEM.lock().unwrap().retain(|(k, _)| *k != e);
+            Ok(())
+        }
     }
 }
 
@@ -954,7 +995,7 @@ mod imp {
 use file as imp;
 
 /// The 0600 `key.der` file.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(any(not(any(target_os = "macos", windows)), all(feature = "test-keystore", not(test))))]
 mod file {
     use super::{NetError, Path, StoreWarning, Zeroizing};
     use crate::transport::io;

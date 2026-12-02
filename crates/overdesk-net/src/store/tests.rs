@@ -85,6 +85,14 @@ fn secret_names_cannot_escape_the_directory() {
 fn identity_survives_restart() {
     keystore::use_real();
     let dir = temp_dir("id");
+    /// Removes the real entry even when an assertion fails.
+    struct Entry(PathBuf);
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            let _ = keystore::delete(&self.0, None);
+        }
+    }
+    let _entry = Entry(dir.clone());
     let first = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
     let again = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
     assert_eq!(first, again);

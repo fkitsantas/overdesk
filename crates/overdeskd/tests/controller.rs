@@ -61,6 +61,18 @@ async fn wait(rx: &mut watch::Receiver<AppState>, what: &str, ok: impl Fn(&Phase
     }
 }
 
+/// Waits up to ten seconds for what the controller writes to disk on its blocking pool (the state
+/// can show a change a moment before the file has it); panics with `what` on timeout.
+async fn on_disk(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what} on disk");
+}
+
 #[tokio::test]
 async fn pair_connect_and_lose_a_peer() {
     let (a_cmd, mut a) = spawn(config("mac", Os::MacOs, 1440, 900), Silent).await.unwrap();
@@ -394,7 +406,10 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
         "a forgotten device never connects or errors"
     );
     a.wait_for(|s| s.paired.is_empty()).await.unwrap();
-    assert!(Store::open(id_dir("fd-a")).unwrap().pins().unwrap().is_empty());
+    on_disk("the pin gone", || {
+        Store::open(id_dir("fd-a")).unwrap().pins().unwrap().is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -681,6 +696,7 @@ async fn a_paired_computers_name_is_saved_and_survives_a_restart() {
     let (a_cmd, mut a) = spawn(config("nm-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, mut b) = spawn(config("nm-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a.wait_for(|s| s.paired.iter().any(|p| p.name == "nm-b")).await.unwrap(); // saved before shown
     drop(a_cmd);
     let (_cmd, a) = spawn(again("nm-a"), Silent).await.unwrap();
     let listed = a.borrow().paired.clone();
