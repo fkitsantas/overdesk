@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The tap thread: creating the Quartz tap, its run loop, and the private WindowServer calls. Only
+//! raw OS calls that need Input Monitoring and Accessibility live here; what the tap does with an
+//! event is in the parent module.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFString, CFType, kCFBooleanTrue, kCFRunLoopDefaultMode,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
+    CGEventType,
+};
+
+use crate::input::{EscapeChord, LocalDowns, Sink, Subpixel};
+use crate::mac::events::DockSwipe;
+
+use super::super::{MacError, detect_keyboard_layout, permissions};
+use super::{
+    HiddenCursor, SECURE_CHECK_EVERY, TAP_MASK, TapCtx, end_swallow_if_secure, recover_after_disable, tap_callback,
+    went_deaf,
+};
+
+/// The callback's real signature: the event is a raw pointer, since it may be null for tap-disabled types.
+type TapCallback = unsafe extern "C-unwind" fn(CGEventTapProxy, CGEventType, *mut CGEvent, *mut c_void) -> *mut CGEvent;
+
+/// The same, as [`CGEventTapCallBack`] declares it.
+type TapCallbackC =
+    unsafe extern "C-unwind" fn(CGEventTapProxy, CGEventType, NonNull<CGEvent>, *mut c_void) -> *mut CGEvent;
+
+/// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] wakes it sooner.
+/// Rare wakes keep an idle app off the CPU; this bounds how long a lost stop or a silently
+/// disabled tap goes unnoticed.
+const IDLE_TICK: Duration = Duration::from_secs(5);
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    /// Whether any app holds Secure Event Input (a password field, Terminal's Secure
+    /// Keyboard Entry): while it does, key events never reach an event tap.
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+/// Whether Secure Event Input is on now.
+pub(super) fn secure_input_enabled() -> bool {
+    // SAFETY: a plain query with no arguments and no preconditions; callable from any thread.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+unsafe extern "C" {
+    /// The C library's symbol lookup; `RTLD_DEFAULT` searches everything already loaded.
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+}
+
+/// `RTLD_DEFAULT` on macOS: search every image already loaded in the process.
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
+/// `_CGSDefaultConnection`: this process's connection id to the WindowServer.
+type CgsDefaultConnection = unsafe extern "C" fn() -> i32;
+/// `CGSSetConnectionProperty`: sets a property on WindowServer connection `target` on
+/// behalf of `cid`; returns a `CGError` (0 on success).
+type CgsSetConnectionProperty = unsafe extern "C" fn(cid: i32, target: i32, key: &CFString, value: &CFType) -> i32;
+
+/// Looks up a private SkyLight/CoreGraphics symbol by name; `None` if this macOS lacks it.
+fn private_symbol(name: &std::ffi::CStr) -> Option<NonNull<c_void>> {
+    // SAFETY: `name` is a valid NUL-terminated string and `RTLD_DEFAULT` a valid handle.
+    NonNull::new(unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) })
+}
+
+/// Lets this background process hide the cursor. Called once per tap.
+///
+/// PRIVATE API: a background process cannot hide the cursor (or stop it moving) through any
+/// public API; Deskflow, Barrier and Synergy rely on this property for the same reason. The
+/// two functions are looked up at run time, not linked, so a macOS release that removes them
+/// only leaves the cursor visible while on another device; it never stops the app starting.
+fn allow_background_cursor_hiding() {
+    let (Some(connection), Some(set)) = (
+        private_symbol(c"_CGSDefaultConnection"),
+        private_symbol(c"CGSSetConnectionProperty"),
+    ) else {
+        return;
+    };
+    // SAFETY: both symbols were just resolved by name from the system frameworks and have
+    // exactly these C signatures (they are what Deskflow and Barrier call).
+    let (connection, set) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, CgsDefaultConnection>(connection.as_ptr()),
+            std::mem::transmute::<*mut c_void, CgsSetConnectionProperty>(set.as_ptr()),
+        )
+    };
+    // SAFETY: plain C calls with a valid connection id and live CF objects.
+    unsafe {
+        let cid = connection();
+        if let Some(t) = kCFBooleanTrue {
+            set(cid, cid, &CFString::from_static_str("SetsCursorInBackground"), t);
+        }
+    }
+}
+
+/// The installed tap on the tap thread; dropping it (also on a panic) disables the tap, takes
+/// its source off the run loop and invalidates the port, so Quartz never calls into a dropped
+/// `TapCtx`. Declare it after the context so it drops first.
+struct TapGuard {
+    /// The tap's mach port.
+    port: CFRetained<CFMachPort>,
+    /// The port's run-loop source.
+    source: CFRetained<CFRunLoopSource>,
+    /// The run loop the source was added to.
+    run_loop: CFRetained<CFRunLoop>,
+    /// The mode the source was added in.
+    mode: Option<&'static CFString>,
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        CGEvent::tap_enable(&self.port, false);
+        self.run_loop.remove_source(Some(&self.source), self.mode);
+        self.port.invalidate();
+    }
+}
+
+/// The tap thread's run loop, handed to [`Capture`] so dropping it can stop the loop.
+struct RunLoop(CFRetained<CFRunLoop>);
+
+// SAFETY: `CFRunLoopStop` may be called from any thread (CFRunLoop is thread-safe for it), and it is the only
+// thing done with this handle off the tap thread.
+unsafe impl Send for RunLoop {}
+// SAFETY: as above; `stop` takes `&self` and CoreFoundation synchronises it.
+unsafe impl Sync for RunLoop {}
+
+/// A running event tap. Dropping it stops the tap thread.
+pub struct Capture {
+    /// Asks the tap thread to leave its run loop; set on drop.
+    stop: Arc<AtomicBool>,
+    /// The tap thread's run loop, stopped on drop.
+    run_loop: RunLoop,
+    /// Shared with the tap callback; see [`Capture::set_swallow`].
+    swallow: Arc<AtomicBool>,
+    /// Where the escape and warning go when a swallow is refused.
+    tx: Sink,
+    /// The tap thread; `None` only after it has been joined.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    /// Starts the tap on its own run-loop thread, delivering every event to `tx` on it.
+    /// Events reach local apps unmodified until [`Capture::set_swallow`] is turned on.
+    pub fn start_with(tx: Sink) -> Result<Self, MacError> {
+        // An active (event-consuming) tap needs Accessibility as well as Input Monitoring.
+        match permissions() {
+            (false, _) => return Err(MacError::NoListenPermission),
+            (_, false) => return Err(MacError::NoPostPermission),
+            _ => {}
+        }
+        detect_keyboard_layout();
+        let (ready_tx, ready_rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let swallow = Arc::new(AtomicBool::new(false));
+        let (stop_t, swallow_t, tx_t) = (stop.clone(), swallow.clone(), tx.clone());
+        let thread = std::thread::Builder::new()
+            .name("overdesk-mac-tap".into())
+            .spawn(move || run_tap(tx_t, swallow_t, stop_t, ready_tx))
+            .map_err(|_| MacError::TapCreateFailed)?;
+        // Wait for the thread to report: the outer `?` covers a thread that died before
+        // answering, the inner one a tap it could not create.
+        let run_loop = ready_rx.recv().map_err(|_| MacError::TapCreateFailed)??;
+        Ok(Self {
+            stop,
+            run_loop,
+            swallow,
+            tx,
+            thread: Some(thread),
+        })
+    }
+
+    /// While on, captured input is consumed instead of reaching local apps
+    /// (focus is on another peer). Refused, with a warning and `Captured::Escape`, while
+    /// Secure Event Input is on, since the peer's keys would then land in a local field.
+    pub fn set_swallow(&self, on: bool) {
+        self.swallow.store(on, Ordering::Relaxed);
+        if on {
+            end_swallow_if_secure(&self.tx, &self.swallow, secure_input_enabled());
+        }
+        // Wakes the tap thread, which hides or shows the cursor (keeping the counts balanced) and
+        // picks the poll rate for the new state.
+        self.run_loop.0.stop();
+    }
+}
+
+impl Capture {
+    /// Whether the tap thread still runs; a tap that died (its port went invalid) is dead for good.
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            // Stopping a run loop that has not started yet does nothing, so repeat it until
+            // the thread has left; once it runs, one call is enough and it never polls.
+            while !t.is_finished() {
+                self.run_loop.0.stop();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = t.join();
+        }
+    }
+}
+
+/// Body of the tap thread: creates an active `kCGHIDEventTap` tap at the head of the
+/// queue for every mouse, key, modifier and scroll event, attaches it to this thread's
+/// run loop, reports the run loop (or the failure) on `ready`, then runs the loop until `stop`.
+fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sender<Result<RunLoop, MacError>>) {
+    // Lives until this thread ends; only this thread's run loop touches it.
+    let ctx = Box::new(TapCtx {
+        tx,
+        swallow,
+        port: OnceCell::new(),
+        local: RefCell::new(LocalDowns::default()),
+        sub: RefCell::new(Subpixel::default()),
+        chord: RefCell::new(EscapeChord::default()),
+        cursor: HiddenCursor::default(),
+        dock: RefCell::new(DockSwipe::default()),
+        secure_checked: Cell::new(Instant::now()),
+        disabled_logged: Cell::new(None),
+        probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
+    });
+    let ctx_ptr = &*ctx as *const TapCtx as *mut c_void;
+    // SAFETY: `NonNull<CGEvent>` and `*mut CGEvent` are ABI-compatible, so `tap_callback` matches
+    // the C signature; it takes the raw pointer because Quartz may pass null for tap-disabled events.
+    let callback: CGEventTapCallBack = Some(unsafe { std::mem::transmute::<TapCallback, TapCallbackC>(tap_callback) });
+    // SAFETY: `ctx_ptr` outlives the tap
+    // because the tap and run-loop source are dropped before `ctx` at function exit.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::HIDEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            TAP_MASK,
+            callback,
+            ctx_ptr,
+        )
+    };
+    let Some(port) = port else {
+        let _ = ready.send(Err(MacError::TapCreateFailed));
+        return;
+    };
+    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+        port.invalidate();
+        let _ = ready.send(Err(MacError::TapCreateFailed));
+        return;
+    };
+    let _ = ctx.port.set(port.clone());
+    let Some(run_loop) = CFRunLoop::current() else {
+        port.invalidate();
+        let _ = ready.send(Err(MacError::TapCreateFailed));
+        return;
+    };
+    // SAFETY: reading an immutable CoreFoundation constant.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(Some(&source), mode);
+    CGEvent::tap_enable(&port, true);
+    let tap = TapGuard {
+        port,
+        source,
+        run_loop: run_loop.clone(),
+        mode,
+    };
+    allow_background_cursor_hiding();
+    let _ = ready.send(Ok(RunLoop(run_loop.clone())));
+
+    // Runs the loop in slices (`IDLE_TICK`, 250 ms while swallowing) until `Capture::drop` stops it
+    // or the port goes invalid.
+    // A dead port leaves the loop with no sources, so `run` would return at once forever: end
+    // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
+    // Whether the last look found the tap disabled (a revoked permission keeps it so).
+    let mut deaf = false;
+    let _end = EndGuard { ctx: &ctx, stop: &stop };
+    while !stop.load(Ordering::Relaxed) {
+        // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
+        // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
+        // long, and `set_swallow` stops the loop to change that.
+        // A `set_swallow` that stops the loop in the instant before it runs wakes nothing; the next
+        // tick (at most `IDLE_TICK`) then applies it. A re-read cannot close that gap, only a signalled source could.
+        let wait = if ctx.swallow.load(Ordering::Relaxed) {
+            SECURE_CHECK_EVERY
+        } else {
+            IDLE_TICK
+        };
+        CFRunLoop::run_in_mode(mode, wait.as_secs_f64(), false);
+        if ctx.swallow.load(Ordering::Relaxed) {
+            end_swallow_if_secure(&ctx.tx, &ctx.swallow, secure_input_enabled());
+        }
+        // The cursor follows the swallow flag even when no event arrives to do it.
+        ctx.cursor.set(ctx.swallow.load(Ordering::Relaxed));
+        if !tap.port.is_valid() {
+            break;
+        }
+        // macOS can disable a tap without telling the callback (no event arrives to carry the
+        // notice): turn it back on and forget what it missed.
+        let enabled = CGEvent::tap_is_enabled(&tap.port);
+        if !enabled {
+            CGEvent::tap_enable(&tap.port, true);
+        }
+        if went_deaf(&mut deaf, enabled) {
+            overdesk_proto::log::warn("macOS capture: the event tap was disabled; turned it back on");
+            recover_after_disable(&ctx);
+        }
+    }
+}
+
+/// Tells the engine when the tap thread ends without [`Capture`] asking (a dead port, a panic in
+/// the loop): control goes back to this Mac, and the escape is sent even when not swallowing,
+/// as a driven Mac's engine would otherwise never learn the capture is gone.
+struct EndGuard<'a> {
+    /// The tap's context, which holds the sink and the swallow flag.
+    ctx: &'a TapCtx,
+    /// Set by [`Capture`]'s drop: the end is wanted.
+    stop: &'a AtomicBool,
+}
+
+impl Drop for EndGuard<'_> {
+    fn drop(&mut self) {
+        if !self.stop.load(Ordering::Relaxed) {
+            self.ctx.tx.capture_lost(&self.ctx.swallow);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

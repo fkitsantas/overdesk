@@ -6,8 +6,8 @@ use std::time::Instant;
 use objc2_app_kit::NSEvent;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
-    CGMouseButton, CGScrollEventUnit,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGMouseButton,
+    CGScrollEventUnit,
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
@@ -22,9 +22,13 @@ const DEFAULT_DOUBLE_CLICK_MS: u64 = 500;
 
 /// The user's double-click interval in ms (System Settings › Mouse).
 fn double_click_ms() -> u64 {
-    let s = NSEvent::doubleClickInterval();
-    if s.is_finite() && s > 0.0 {
-        (s * 1000.0) as u64
+    interval_ms(NSEvent::doubleClickInterval())
+}
+
+/// A double-click interval of `seconds` in ms; the default for one that is not a positive number.
+fn interval_ms(seconds: f64) -> u64 {
+    if seconds.is_finite() && seconds > 0.0 {
+        (seconds * 1000.0) as u64
     } else {
         DEFAULT_DOUBLE_CLICK_MS
     }
@@ -54,7 +58,11 @@ fn button_number(b: Button) -> i64 {
 /// use of HID type 8 (`kIOHIDEventTypeZoom`), IOKit's `IOHIDEventTypes.h` (rotation = 5) and
 /// the public `CGGesturePhase` values in CoreGraphics' CGEventTypes.h; smart zoom is HID type 22
 /// (`kIOHIDEventTypeZoomToggle`) in Mac Mouse Fix's TouchSimulator.
-fn private_gesture_event(source: &CGEventSource, gesture: Gesture, phase: Phase) -> Option<CFRetained<CGEvent>> {
+pub(super) fn private_gesture_event(
+    source: &CGEventSource,
+    gesture: Gesture,
+    phase: Phase,
+) -> Option<CFRetained<CGEvent>> {
     const GESTURE_TYPE: u32 = 29; // kCGSEventGesture
     const HID_TYPE: CGEventField = CGEventField(110);
     const ZOOM_VALUE: CGEventField = CGEventField(113);
@@ -83,6 +91,15 @@ fn private_gesture_event(source: &CGEventSource, gesture: Gesture, phase: Phase)
     CGEvent::set_integer_value_field(Some(&ev), PHASE, phase_to_cg(phase).0);
     Some(ev)
 }
+
+/// Posts `ev` at the HID level, where real hardware events enter. Tests swap in their own `deliver`
+/// (see `tests`): they must never type or click on the machine that runs them.
+#[cfg(not(test))]
+fn deliver(ev: &CGEvent) {
+    CGEvent::post(objc2_core_graphics::CGEventTapLocation::HIDEventTap, Some(ev));
+}
+#[cfg(test)]
+use tests::deliver;
 
 /// Posts input that apps cannot tell apart from real Apple hardware.
 pub struct Injector {
@@ -120,11 +137,16 @@ impl Injector {
         }
         super::detect_keyboard_layout();
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok_or(MacError::SourceCreateFailed)?;
+        Ok(Self::with_source(source))
+    }
+
+    /// An injector posting from `source`, starting from wherever the cursor is now.
+    fn with_source(source: CFRetained<CGEventSource>) -> Self {
         // A fresh null event carries the current cursor location.
         let pos = CGEvent::new(None)
             .map(|e| CGEvent::location(Some(&e)))
             .unwrap_or(CGPoint { x: 0.0, y: 0.0 });
-        Ok(Self {
+        Self {
             source,
             keys: Pressed::default(),
             buttons: Pressed::default(),
@@ -135,7 +157,7 @@ impl Injector {
             epoch: Instant::now(),
             double_click_ms: double_click_ms(),
             notches: Notches::default(),
-        })
+        }
     }
 
     /// Tags `ev` as ours, gives it the flags of the held modifiers (keeping the system's
@@ -144,7 +166,7 @@ impl Injector {
         CGEvent::set_integer_value_field(Some(ev), CGEventField::EventSourceUserData, INJECTED_TAG);
         let caps = CGEvent::flags(Some(ev)).0 & FLAG_CAPS;
         CGEvent::set_flags(Some(ev), CGEventFlags(flags_for(self.keys.as_slice()) | caps));
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
+        deliver(ev);
     }
 
     /// Moves the pointer to desktop-box coordinates (points, top-left origin).
@@ -296,27 +318,4 @@ impl Injector {
 tracked_injector!(Injector, drop, pre = end_gesture);
 
 #[cfg(test)]
-mod tests {
-    use objc2_app_kit::{NSEventPhase, NSEventType};
-
-    use super::*;
-
-    /// AppKit must read our synthetic events back as the same gesture.
-    #[test]
-    fn gesture_roundtrip() {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
-        for (g, ty) in [
-            (Gesture::Magnify { milli: 123 }, NSEventType::Magnify),
-            (Gesture::Rotate { millideg: -4500 }, NSEventType::Rotate),
-        ] {
-            let ev = private_gesture_event(&source, g, Phase::Changed).unwrap();
-            let ns = NSEvent::eventWithCGEvent(&ev).unwrap();
-            assert_eq!(ns.r#type(), ty);
-            assert!(ns.phase().contains(NSEventPhase::Changed));
-            match g {
-                Gesture::Magnify { .. } => assert!((ns.magnification() - 0.123).abs() < 1e-6),
-                _ => assert!((f64::from(ns.rotation()) + 4.5).abs() < 1e-3, "{}", ns.rotation()),
-            }
-        }
-    }
-}
+mod tests;

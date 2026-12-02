@@ -53,3 +53,6 @@ fn linux() -> bool {
         .flatten()
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod tests;

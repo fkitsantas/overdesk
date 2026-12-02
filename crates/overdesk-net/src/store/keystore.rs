@@ -329,29 +329,19 @@ mod imp {
         }
     }
 
-    /// Wraps a Security framework error as [`NetError::Io`].
-    fn err(e: &security_framework::base::Error) -> NetError {
-        NetError::Io(format!("keychain: {e}"))
-    }
-
-    /// Runs one request in this process: the helper's work, and the fallback.
-    fn direct(req: &helper::Request) -> (u8, Zeroizing<Vec<u8>>) {
-        let fail = |e: &security_framework::base::Error| (FAILED, Zeroizing::new(err(e).to_string().into_bytes()));
+    /// Runs one request in this process: the helper's work, and the fallback. An item that is not
+    /// there is [`NOT_FOUND`] for every operation (deleting nothing is a success to [`unit`]).
+    pub(super) fn direct(req: &helper::Request) -> (u8, Zeroizing<Vec<u8>>) {
         let empty = || Zeroizing::new(Vec::new());
-        match req.op {
-            Op::Load => match get_generic_password(&req.service, &req.account) {
-                Ok(k) => (OK, Zeroizing::new(k)),
-                Err(e) if e.code() == NOT_FOUND_CODE => (NOT_FOUND, empty()),
-                Err(e) => fail(&e),
-            },
-            Op::Save => match set_generic_password(&req.service, &req.account, &req.secret) {
-                Ok(()) => (OK, empty()),
-                Err(e) => fail(&e),
-            },
-            Op::Delete => match delete_generic_password(&req.service, &req.account) {
-                Err(e) if e.code() != NOT_FOUND_CODE => fail(&e),
-                _ => (OK, empty()),
-            },
+        let done = match req.op {
+            Op::Load => get_generic_password(&req.service, &req.account).map(Zeroizing::new),
+            Op::Save => set_generic_password(&req.service, &req.account, &req.secret).map(|()| empty()),
+            Op::Delete => delete_generic_password(&req.service, &req.account).map(|()| empty()),
+        };
+        match done {
+            Ok(payload) => (OK, payload),
+            Err(e) if e.code() == NOT_FOUND_CODE => (NOT_FOUND, empty()),
+            Err(e) => (FAILED, Zeroizing::new(format!("io: keychain: {e}").into_bytes())),
         }
     }
 
@@ -420,6 +410,11 @@ mod imp {
         /// That code is then checked against this process's own designated requirement (the
         /// signature identity, or the code hash for an ad-hoc build). Any failure is "no".
         pub(super) fn is_our_code(sock: &UnixStream) -> bool {
+            check(sock).unwrap_or(false)
+        }
+
+        /// [`is_our_code`], `None` where any of the system calls fails.
+        fn check(sock: &UnixStream) -> Option<bool> {
             let mut token = [0u32; TOKEN_LEN / 4];
             let mut len = TOKEN_LEN as u32;
             // SAFETY: `token` is a writable buffer of `len` bytes; getsockopt keeps no pointer.
@@ -433,19 +428,17 @@ mod imp {
                 )
             };
             if got != 0 || len as usize != TOKEN_LEN {
-                return false;
+                return None;
             }
             // SAFETY: each call gets live arguments (the token buffer, references owned above it),
             // the callbacks statics are the system's own, and every result is released by `Owned`.
             unsafe {
-                let Some(data) = copy(|o| {
+                let data = copy(|o| {
                     *o = CFDataCreate(null(), token.as_ptr().cast(), TOKEN_LEN as isize);
                     0
-                }) else {
-                    return false;
-                };
+                })?;
                 let (keys, values) = ([kSecGuestAttributeAudit], [data.0]);
-                let Some(attrs) = copy(|o| {
+                let attrs = copy(|o| {
                     *o = CFDictionaryCreate(
                         null(),
                         keys.as_ptr(),
@@ -455,21 +448,11 @@ mod imp {
                         (&raw const kCFTypeDictionaryValueCallBacks).cast(),
                     );
                     0
-                }) else {
-                    return false;
-                };
-                let Some(guest) =
-                    copy(|o| SecCodeCopyGuestWithAttributes(null_mut::<c_void>().cast_const(), attrs.0, 0, o))
-                else {
-                    return false;
-                };
-                let Some(me) = copy(|o| SecCodeCopySelf(0, o)) else {
-                    return false;
-                };
-                let Some(requirement) = copy(|o| SecCodeCopyDesignatedRequirement(me.0, 0, o)) else {
-                    return false;
-                };
-                SecCodeCheckValidity(guest.0, 0, requirement.0) == 0
+                })?;
+                let guest = copy(|o| SecCodeCopyGuestWithAttributes(null_mut::<c_void>().cast_const(), attrs.0, 0, o))?;
+                let me = copy(|o| SecCodeCopySelf(0, o))?;
+                let requirement = copy(|o| SecCodeCopyDesignatedRequirement(me.0, 0, o))?;
+                Some(SecCodeCheckValidity(guest.0, 0, requirement.0) == 0)
             }
         }
     }
@@ -482,7 +465,11 @@ mod imp {
         use std::os::fd::FromRawFd;
         // SAFETY: descriptor 0 is open and owned by this process, which exits after this call;
         // if it is no socket, the peer check fails.
-        let mut sock = unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) };
+        serve_on(unsafe { UnixStream::from_raw_fd(0) })
+    }
+
+    /// [`serve`] on any socket.
+    pub(super) fn serve_on(mut sock: UnixStream) -> bool {
         if !peer::is_our_code(&sock) {
             return false;
         }
@@ -498,7 +485,7 @@ mod imp {
     }
 
     /// Why [`via_child`] gave no reply.
-    enum ChildError {
+    pub(super) enum ChildError {
         /// The helper did not start or refused (it exited without a reply, as after an update
         /// replaced the executable on disk): the caller may use the Keychain in-process.
         Unavailable(String),
@@ -506,10 +493,9 @@ mod imp {
         Failed(String),
     }
 
-    /// Runs one request in a child of this executable and returns its reply.
-    fn via_child(req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
+    /// Runs one request in a child of `exe` (this executable) and returns its reply.
+    pub(super) fn via_child(exe: &Path, req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), ChildError> {
         let unavailable = |e: &dyn std::fmt::Display| ChildError::Unavailable(e.to_string());
-        let exe = std::env::current_exe().map_err(|e| unavailable(&e))?;
         // This process holds the other end and writes the request: that is what the helper authenticates.
         let (mut mine, theirs) = UnixStream::pair().map_err(|e| unavailable(&e))?;
         let theirs_out = theirs.try_clone().map_err(|e| unavailable(&e))?;
@@ -520,18 +506,16 @@ mod imp {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| unavailable(&e))?;
-        let failed = |child: &mut std::process::Child, m: String| {
+        let end = |child: &mut std::process::Child, e: ChildError| {
             let _ = child.kill();
             let _ = child.wait();
-            ChildError::Failed(m)
+            e
         };
         let frame = helper::encode_request(req.op, &req.service, &req.account, &req.secret);
         let _ = mine.set_write_timeout(Some(TIMEOUT));
         if mine.write_all(&frame).is_err() {
             // A helper that refused has already gone, so the write fails.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(unavailable(&"request not delivered"));
+            return Err(end(&mut child, unavailable(&"request not delivered")));
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -542,8 +526,8 @@ mod imp {
         });
         let bytes = match rx.recv_timeout(TIMEOUT) {
             Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err(failed(&mut child, format!("keychain helper: {e}"))),
-            Err(_) => return Err(failed(&mut child, "keychain helper: timed out".into())),
+            Ok(Err(e)) => return Err(end(&mut child, ChildError::Failed(format!("keychain helper: {e}")))),
+            Err(_) => return Err(end(&mut child, ChildError::Failed("keychain helper: timed out".into()))),
         };
         let exited_ok = child.wait().is_ok_and(|s| s.success());
         if bytes.is_empty() || !exited_ok {
@@ -552,7 +536,8 @@ mod imp {
         helper::decode_reply(&bytes).map_err(|e| ChildError::Failed(format!("keychain helper: {e}")))
     }
 
-    /// Runs one request: in the helper when this process can have one, in-process if it cannot start.
+    /// Runs one request: in the helper when this process can have one (it called [`keychain_helper_main`]
+    /// and knows its own path), in-process otherwise.
     fn run(op: Op, dir: &Path, name: Option<&str>, secret: &[u8]) -> Result<(u8, Zeroizing<Vec<u8>>), NetError> {
         let (service, account) = target(dir, name);
         let req = helper::Request {
@@ -561,8 +546,14 @@ mod imp {
             account,
             secret: Zeroizing::new(secret.to_vec()),
         };
-        if HELPER_READY.load(Ordering::Relaxed) {
-            match via_child(&req) {
+        let exe = HELPER_READY.load(Ordering::Relaxed).then(std::env::current_exe);
+        answer(exe.and_then(Result::ok).as_deref(), &req)
+    }
+
+    /// Answers `req` in a child of `exe` if there is one, in-process if there is none or it cannot start.
+    pub(super) fn answer(exe: Option<&Path>, req: &helper::Request) -> Result<(u8, Zeroizing<Vec<u8>>), NetError> {
+        if let Some(exe) = exe {
+            match via_child(exe, req) {
                 Ok(reply) => return Ok(reply),
                 Err(ChildError::Failed(m)) => return Err(NetError::Io(m)),
                 Err(ChildError::Unavailable(m)) => {
@@ -575,11 +566,11 @@ mod imp {
                 }
             }
         }
-        Ok(direct(&req))
+        Ok(direct(req))
     }
 
     /// Maps a reply that should carry no payload to a result.
-    fn unit((status, payload): (u8, Zeroizing<Vec<u8>>)) -> Result<(), NetError> {
+    pub(super) fn unit((status, payload): (u8, Zeroizing<Vec<u8>>)) -> Result<(), NetError> {
         match status {
             OK | NOT_FOUND => Ok(()),
             _ => Err(NetError::Io(String::from_utf8_lossy(&payload).into_owned())),
@@ -990,80 +981,4 @@ mod file {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Plan, plan};
-    #[cfg(free_unix)]
-    use super::{StoreWarning, Zeroizing, finish_import};
-
-    /// The backend choice for every combination of Secret Service state and file presence.
-    #[test]
-    fn plan_covers_all_states() {
-        assert_eq!(plan(Some(true), true), Plan::UseSecretService);
-        assert_eq!(plan(Some(true), false), Plan::UseSecretService);
-        assert_eq!(plan(Some(false), true), Plan::Migrate);
-        assert_eq!(plan(Some(false), false), Plan::UseFile);
-        assert_eq!(plan(None, true), Plan::UseFile);
-        assert_eq!(plan(None, false), Plan::UseFile);
-    }
-
-    #[test]
-    fn helper_frames_round_trip_and_refuse_other_services() {
-        use super::helper::{Op, decode_reply, decode_request, encode_reply, encode_request};
-        let frame = encode_request(Op::Save, super::SERVICE, "/a/b", b"secret");
-        let req = decode_request(&frame[..]).unwrap();
-        assert_eq!(
-            (req.op, req.service.as_str(), req.account.as_str()),
-            (Op::Save, super::SERVICE, "/a/b")
-        );
-        assert_eq!(req.secret.as_slice(), b"secret");
-        let named = encode_request(Op::Load, super::SECRETS, "/a/b#n", &[]);
-        assert!(decode_request(&named[..]).is_ok());
-        for bad in [
-            encode_request(Op::Load, "com.apple.other", "/a/b", &[]),
-            encode_request(Op::Load, super::SERVICE, "relative", &[]),
-            encode_request(Op::Load, super::SERVICE, "", &[]),
-        ] {
-            assert!(decode_request(&bad[..]).is_err());
-        }
-        assert!(decode_request(&frame[..frame.len() - 1]).is_err(), "truncated");
-        assert!(decode_request(&[9u8][..]).is_err(), "unknown op");
-        let mut big = frame.to_vec();
-        let n = big.len();
-        big[n - 10..n - 6].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(decode_request(&big[..]).is_err(), "oversized secret");
-        let reply = encode_reply(super::helper::OK, b"key");
-        let (status, payload) = decode_reply(&reply).unwrap();
-        assert_eq!((status, payload.as_slice()), (super::helper::OK, &b"key"[..]));
-        assert_ne!(super::helper::NOT_FOUND, super::helper::FAILED);
-        assert!(decode_reply(&reply[..2]).is_err());
-        assert!(decode_reply(&[&reply[..], &[0]].concat()).is_err());
-    }
-
-    /// The legacy file goes only when the OS store gave back the identical key; every other
-    /// outcome keeps it and says why.
-    #[cfg(free_unix)]
-    #[test]
-    fn an_import_deletes_key_der_only_after_an_identical_read_back() {
-        let dir = std::env::temp_dir().join(format!("overdesk-import-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("key.der");
-        std::fs::write(&file, b"key").unwrap();
-        let mut w = Vec::new();
-        finish_import(&dir, b"key", Ok(None), &mut w);
-        finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"other".to_vec()))), &mut w);
-        finish_import(&dir, b"key", Err("no".into()), &mut w);
-        assert!(file.exists());
-        assert_eq!(
-            w,
-            [
-                StoreWarning::ImportNotReadBack,
-                StoreWarning::ImportNotReadBack,
-                StoreWarning::ImportFailed("no".into())
-            ]
-        );
-        finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
-        assert!(!file.exists());
-        assert_eq!(w.len(), 3);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
+mod tests;

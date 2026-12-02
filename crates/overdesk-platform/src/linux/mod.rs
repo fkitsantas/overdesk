@@ -22,3 +22,5 @@ pub mod layout;
 mod wayland;
 #[cfg(free_unix)]
 mod x11;
+#[cfg(free_unix)]
+mod x11_core;

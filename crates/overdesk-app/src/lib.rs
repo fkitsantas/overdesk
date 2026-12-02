@@ -13,6 +13,7 @@ mod form;
 mod host;
 mod icons;
 pub mod kit;
+mod launch;
 mod login;
 mod motion;
 #[cfg(feature = "preview")]
@@ -26,6 +27,7 @@ mod view;
 use ext::Request;
 use form::{Activation, AddressForm};
 use host::HostMsg;
+pub use launch::{claim_single_instance, run, run_with};
 use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 
 use std::any::Any;
@@ -144,25 +146,6 @@ static REQUESTS: Mutex<Option<mpsc::UnboundedReceiver<Request>>> = Mutex::new(No
 /// The extension's way back to the app, kept for the messages of its own screens.
 static HOST: OnceLock<Host> = OnceLock::new();
 
-/// Takes this user's single-instance lock, `false` when another copy of Overdesk holds it. Taken
-/// once per process, so calling it again (as [`run_with`] does) returns the first answer. An
-/// edition that does work before `run_with` (renewing a lease) calls it first and exits on `false`.
-pub fn claim_single_instance() -> bool {
-    static CLAIM: OnceLock<bool> = OnceLock::new();
-    *CLAIM.get_or_init(sys::single_instance)
-}
-
-/// Opens the window as [`run`] does, with a licence row for `edition` and, when given, the
-/// `extension`, if any. The controller is chosen at start-up, so a newly activated key
-/// applies after a restart.
-pub fn run_with(spawn: Spawn, edition: Edition, extension: Option<Arc<dyn Extension>>) -> iced::Result {
-    let _ = EDITION.set(edition);
-    if let Some(extension) = extension {
-        let _ = EXTENSION.set(extension);
-    }
-    run(spawn)
-}
-
 /// Makes a panic on any thread leave its place and message in the log (and so in the diagnostics
 /// file), then lets the previous hook print as before. Once only.
 fn log_panics() {
@@ -230,44 +213,6 @@ impl iced::Executor for Executor {
         let _guard = self.runtime().enter();
         f()
     }
-}
-
-/// Opens the window: Inter as the default font, the brand theme, and the controller's
-/// state as a subscription. `spawn` starts the controller, so another build can bring its own.
-pub fn run(spawn: Spawn) -> iced::Result {
-    log_panics();
-    let report = EDITION.get().map_or_else(|| free_report(0), |e| (e.report)(0));
-    overdesk_proto::log::info(format_args!(
-        "Overdesk {} ({}) on {}, {}",
-        report.version,
-        if report.pro { "Pro" } else { "Free" },
-        overdeskd::os_version(),
-        std::env::consts::ARCH
-    ));
-    // One copy per user: a second would install its own capture hook and tray icon before failing on the port.
-    #[cfg(not(feature = "preview"))]
-    if !claim_single_instance() {
-        overdesk_proto::log::warn("another copy of Overdesk is already running; exiting");
-        return Ok(());
-    }
-    let _ = SPAWN.set(spawn);
-    if let Some(extension) = EXTENSION.get() {
-        let (host, requests) = Host::channel();
-        *REQUESTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(requests);
-        let _ = HOST.set(host.clone());
-        extension.startup(host); // may end the process
-    }
-    iced::application(App::boot, App::update, App::view)
-        .executor::<Executor>()
-        .title("Overdesk")
-        .subscription(App::subscription)
-        .exit_on_close_request(false) // closing hides the window; the tray menu quits
-        .theme(App::theme)
-        .window(window_settings())
-        .font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice())
-        .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
-        .default_font(INTER)
-        .run()
 }
 
 /// The window: 760x720 (never below 640x480), with a transparent title bar merged into the
@@ -402,6 +347,8 @@ struct App {
     picking: Option<Trigger>,
     /// How far the page is scrolled, for the fade of the rows in it.
     scroll: f32,
+    /// The folder the settings, the identity and the logs live in.
+    store: std::path::PathBuf,
 }
 
 /// Everything that can change the app: controller events, system events and user input.
@@ -486,6 +433,7 @@ enum Message {
 impl App {
     /// An app showing `screen` in `theme`, with nothing typed, expanded or pending.
     fn new(screen: Screen, theme: ThemeMode) -> Self {
+        let store = store_dir();
         Self {
             screen,
             theme,
@@ -508,13 +456,14 @@ impl App {
             login_error: None,
             licence: Activation::default(),
             notice: None,
-            gestures: overdeskd::gestures::Settings::load(&store_dir()),
+            gestures: overdeskd::gestures::Settings::load(&store),
             save_seq: 0,
             shown: Vec::new(),
             key: 0,
             changed: None,
             picking: None,
             scroll: 0.0,
+            store,
         }
         .settled()
     }
@@ -597,15 +546,7 @@ impl App {
                 None => (app, preview::shoot()),
             };
         }
-        let (granted_listen, granted_post) = permissions();
-        let screen = if granted_listen && granted_post {
-            Screen::Starting
-        } else {
-            Screen::Permissions {
-                input_monitoring: granted_listen,
-                accessibility: granted_post,
-            }
-        };
+        let screen = first_screen(permissions());
         let starting = matches!(screen, Screen::Starting);
         let app = Self {
             ..Self::new(screen, ThemeMode::Light)
@@ -794,21 +735,14 @@ impl App {
                 self.refresh_pro();
             }
             Message::OpenSettings(p) => open_settings(p),
-            Message::Relaunch => {
-                match relaunch() {
-                    // The new copy is up: exit without unwinding, so drop the icon now or Windows keeps a ghost.
-                    Ok(()) => {
-                        self.tray = None;
-                        exit_after_relaunch()
-                    }
-                    Err(e) => {
-                        overdesk_proto::log::warn(format_args!("could not start a new copy: {e}"));
-                        self.notice = Some("Couldn't restart Overdesk. Quit and open it again.".into());
-                        // The notice is in the window, which may be hidden in the tray.
-                        return Task::done(host::show());
-                    }
+            Message::Relaunch => match relaunch() {
+                // The new copy is up: exit without unwinding, so drop the icon now or Windows keeps a ghost.
+                Ok(()) => {
+                    self.tray = None;
+                    exit_after_relaunch()
                 }
-            }
+                Err(e) => return self.relaunch_failed(&e),
+            },
             #[cfg(feature = "preview")]
             Message::Shot(shot) => preview::save(shot),
             #[cfg(feature = "preview")]
@@ -824,6 +758,14 @@ impl App {
             Message::Host(m) => return self.apply_host(m),
         }
         Task::none()
+    }
+
+    /// Tells the user the new copy did not start: this one stays.
+    fn relaunch_failed(&mut self, e: &std::io::Error) -> Task<Message> {
+        overdesk_proto::log::warn(format_args!("could not start a new copy: {e}"));
+        self.notice = Some("Couldn't restart Overdesk. Quit and open it again.".into());
+        // The notice is in the window, which may be hidden in the tray.
+        Task::done(host::show())
     }
 
     /// The screens the build's extension adds, if it has any.
@@ -883,20 +825,12 @@ impl App {
     fn save_gestures(&mut self) -> Task<Message> {
         let settings = self.gestures.clone();
         self.save_seq += 1;
-        let seq = self.save_seq;
+        let (seq, store) = (self.save_seq, self.store.clone());
         Task::perform(
             async move {
-                let saved = tokio::task::spawn_blocking(move || {
-                    // One write at a time, and an older one that lost the race is skipped: the newest wins.
-                    let mut last = LAST_SAVED.lock().unwrap_or_else(PoisonError::into_inner);
-                    if seq < *last {
-                        return Ok(());
-                    }
-                    *last = seq;
-                    settings.save(&store_dir())
-                })
-                .await
-                .unwrap_or_else(|e| Err(overdesk_net::transport::NetError::Io(e.to_string())));
+                let saved = tokio::task::spawn_blocking(move || save_newest(&LAST_SAVED, seq, &settings, &store))
+                    .await
+                    .unwrap_or_else(|e| Err(overdesk_net::transport::NetError::Io(e.to_string())));
                 if let Err(e) = &saved {
                     overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
                 }
@@ -919,12 +853,18 @@ impl App {
 
     /// Re-reads the macOS permissions and starts the controller once both are granted.
     fn poll_permissions(&mut self) -> Task<Message> {
+        self.on_permissions(permissions())
+    }
+
+    /// Takes the permissions as just read (Input Monitoring, Accessibility): shows them, and starts the
+    /// controller once both are granted.
+    fn on_permissions(&mut self, (listen, post): (bool, bool)) -> Task<Message> {
         if let Screen::Permissions {
             input_monitoring,
             accessibility,
         } = &mut self.screen
         {
-            (*input_monitoring, *accessibility) = permissions();
+            (*input_monitoring, *accessibility) = (listen, post);
             if *input_monitoring && *accessibility && !self.late_start {
                 // Both granted: try to start the controller as `boot` does; if the start fails the
                 // screen asks for a relaunch (see `late_start`).
@@ -966,19 +906,8 @@ impl App {
             Subscription::run(sys::second_launches).map(|()| host::show()),
             iced::system::theme_changes().map(Message::Theme),
             // Tab and Shift+Tab walk the controls; a field that wants the key has already taken it.
-            iced::event::listen_with(|event, status, _| match event {
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
-                    modifiers,
-                    ..
-                }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
-                _ => None,
-            }),
-            iced::window::events().filter_map(|(_, e)| match e {
-                iced::window::Event::Focused => Some(Message::Focus(true)),
-                iced::window::Event::Unfocused => Some(Message::Focus(false)),
-                _ => None,
-            }),
+            iced::event::listen_with(tab_key),
+            iced::window::events().filter_map(|(_, e)| focus_change(&e)),
         ];
         if self.ext.is_some() {
             subs.push(Subscription::run(host_requests).map(|r| Message::Host(HostMsg::Request(r))));
@@ -1029,6 +958,56 @@ fn preview_state(which: &str) -> (AppState, Option<(bool, bool)>, Option<ExtStat
         Some((state, ext)) => (state, perms, Some(ext)),
         None => (state, perms, None),
     }
+}
+
+/// The screen to open on given the permissions (Input Monitoring, Accessibility): the controller starts
+/// once both are granted, until then the user is asked for the rest.
+fn first_screen((listen, post): (bool, bool)) -> Screen {
+    if listen && post {
+        Screen::Starting
+    } else {
+        Screen::Permissions {
+            input_monitoring: listen,
+            accessibility: post,
+        }
+    }
+}
+
+/// Tab (or Shift+Tab) pressed where no field took it: the keyboard focus moves.
+fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
+        _ => None,
+    }
+}
+
+/// The window gaining or losing the focus; any other window event says nothing the app needs.
+fn focus_change(event: &iced::window::Event) -> Option<Message> {
+    match event {
+        iced::window::Event::Focused => Some(Message::Focus(true)),
+        iced::window::Event::Unfocused => Some(Message::Focus(false)),
+        _ => None,
+    }
+}
+
+/// Writes `settings` into `store` unless a newer save (a larger `seq`) already went through `last`.
+/// One write at a time, so the newest choice wins however the saves finish.
+fn save_newest(
+    last: &Mutex<u64>,
+    seq: u64,
+    settings: &overdeskd::gestures::Settings,
+    store: &std::path::Path,
+) -> Result<(), overdesk_net::transport::NetError> {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    if seq < *last {
+        return Ok(());
+    }
+    *last = seq;
+    settings.save(store)
 }
 
 /// The OS's "reduce motion" setting, read off the UI thread (on Linux it asks the desktop portal).
@@ -1094,162 +1073,83 @@ pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// What the tests share: running a task and apps whose files go to a scratch folder.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
-    use overdesk_proto::Os;
+    use iced::futures::StreamExt;
+    use iced_test::runtime::{Action, task::into_stream};
 
-    /// A peer id made of one repeated byte.
-    fn id_of(n: u8) -> PeerId {
-        PeerId([n; 16])
+    /// What a task did when it ran to its end.
+    #[derive(Debug, Default)]
+    pub(crate) struct Ran {
+        /// The messages it produced, in order.
+        pub(crate) messages: Vec<Message>,
+        /// Whether it asked the runtime to exit.
+        pub(crate) exited: bool,
     }
 
-    #[test]
-    fn a_failed_start_after_granting_permissions_asks_for_a_reopen_and_is_not_retried() {
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        app.screen = Screen::Starting;
-        app.late_start = true;
-        let _ = app.apply(Message::Started(Err("denied".into())));
-        assert!(matches!(
-            app.screen,
-            Screen::Permissions {
-                input_monitoring: true,
-                accessibility: true
+    /// Runs `task` to its end. Widget and window actions are dropped unanswered: a window query then
+    /// simply ends without a message.
+    pub(crate) fn run(task: Task<Message>) -> Ran {
+        run_with(|| task)
+    }
+
+    /// [`run`] for a task whose making needs the runtime (a timer): `make` is called inside it.
+    pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut ran = Ran::default();
+            let mut stream = into_stream(make()).unwrap_or_else(|| Box::pin(iced::futures::stream::empty()));
+            while let Some(action) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("the task finished")
+            {
+                match action {
+                    Action::Output(m) => ran.messages.push(m),
+                    Action::Exit => ran.exited = true,
+                    _ => {}
+                }
             }
-        ));
-        let _ = app.poll_permissions();
-        assert!(
-            matches!(app.screen, Screen::Permissions { .. }),
-            "the poll must not start it again"
-        );
-        // A failure at boot is still the plain failure screen.
-        app.late_start = false;
-        let _ = app.apply(Message::Started(Err("x".into())));
-        assert!(matches!(app.screen, Screen::Failed(_)));
+            ran
+        })
     }
 
-    #[test]
-    fn a_start_that_worked_clears_the_late_start_mark() {
+    /// An app on the starting screen with no saved choices, writing into a scratch folder named `name`.
+    pub(crate) fn app(name: &str) -> App {
         let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        app.late_start = true;
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
-        let _ = app.apply(Message::Started(Err("crashed".into())));
-        assert!(matches!(app.screen, Screen::Failed(_)));
+        app.store = crate::scratch(name);
+        app.gestures = overdeskd::gestures::Settings::default();
+        app
     }
 
-    #[test]
-    fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
-        let id = id_of(5);
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let state = AppState::new("Me".into(), Os::MacOs);
-        app.screen = Screen::Running { commands: tx, state };
-        let _ = app.apply(Message::AskForget(id));
-        assert_eq!(app.confirm_forget, Some(id));
-        assert!(rx.try_recv().is_err(), "asking forgets nothing");
-        let _ = app.apply(Message::CancelForget);
-        let _ = app.apply(Message::ConfirmForget);
-        assert!(rx.try_recv().is_err(), "a cancelled question forgets nothing");
-        let _ = app.apply(Message::AskForget(id));
-        let _ = app.apply(Message::ConfirmForget);
-        assert_eq!(rx.try_recv().unwrap(), Command::Forget(id));
-        assert_eq!(app.confirm_forget, None);
-    }
-
-    #[test]
-    fn swapping_the_forget_control_hands_the_focus_on() {
-        let id = id_of(5);
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        assert_eq!(
-            app.apply(Message::CancelForget).units(),
-            0,
-            "nothing was asked: nothing to refocus"
-        );
-        assert_eq!(
-            app.apply(Message::AskForget(id)).units(),
-            1,
-            "the confirm button takes the focus"
-        );
-        assert_eq!(
-            app.apply(Message::CancelForget).units(),
-            1,
-            "the Forget button takes it back"
-        );
-        assert_eq!(app.apply(Message::PickGesture(None)).units(), 0);
-    }
-
-    #[test]
-    fn a_pending_forget_is_dropped_when_the_device_leaves_the_paired_list() {
-        let id = id_of(5);
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        let mut state = AppState {
-            paired: vec![overdeskd::controller::PairedDevice {
-                id,
-                name: "PC".into(),
-                online: true,
-                os: None,
-            }],
-            ..AppState::new("Mac".into(), Os::MacOs)
-        };
+    /// An app on its main screen, idle, and the commands it sends the controller.
+    pub(crate) fn running(name: &str) -> (App, mpsc::UnboundedReceiver<Command>) {
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut app = app(name);
         app.screen = Screen::Running {
-            commands: tx,
-            state: state.clone(),
+            commands,
+            state: AppState::new("Me".into(), overdesk_proto::Os::MacOs),
         };
-        let _ = app.apply(Message::AskForget(id));
-        let _ = app.apply(Message::State(state.clone()));
-        assert_eq!(app.confirm_forget, Some(id), "still paired: the question stays");
-        state.paired.clear();
-        let _ = app.apply(Message::State(state));
-        assert_eq!(app.confirm_forget, None, "the other side forgot us meanwhile");
-    }
-    #[test]
-    fn the_app_moves_to_failed_when_the_controller_ends() {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
-        let (mut out, mut got) = iced::futures::channel::mpsc::channel(16);
-        drop(tx); // the controller ended
-        rt.block_on(relay(Some(rx), &mut out));
-        assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
-        // A start that left no receiver ends the same way.
-        rt.block_on(relay(None, &mut out));
-        assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
+        app.key = app.screen_key();
+        (app, rx)
     }
 
-    #[test]
-    fn dropping_the_executor_does_not_wait_for_a_parked_blocking_task() {
-        use iced::Executor as _;
-        let ex = Executor::new().unwrap();
-        let (release, parked) = std::sync::mpsc::channel::<()>();
-        ex.enter(|| tokio::task::spawn_blocking(move || parked.recv()));
-        let started = Instant::now();
-        drop(ex);
-        assert!(started.elapsed() < Duration::from_secs(2));
-        drop(release);
+    /// Everything waiting in `rx`.
+    pub(crate) fn sent(rx: &mut mpsc::UnboundedReceiver<Command>) -> Vec<Command> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    #[test]
-    fn the_ribbon_phase_follows_the_clock_not_the_frame_count() {
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        let t = app.epoch;
-        let _ = app.apply(Message::Frame(t + Duration::from_millis(100)));
-        assert!((app.phase - 0.24).abs() < 1e-3, "{}", app.phase);
-        // 500 ms is 1.2 turns: the phase wraps.
-        let _ = app.apply(Message::Frame(t + Duration::from_millis(500)));
-        assert!((app.phase - 0.2).abs() < 1e-3, "{}", app.phase);
-        // Days of uptime: 2.4 turns a second is a whole number of turns every 5 s.
-        let _ = app.apply(Message::Frame(t + Duration::from_millis(1_000_000_100)));
-        assert!((app.phase - 0.24).abs() < 1e-3, "{}", app.phase);
-    }
-
-    #[test]
-    fn focusing_the_window_marks_it_visible() {
-        let mut app = App::new(Screen::Starting, ThemeMode::Light);
-        app.visible = false;
-        let _ = app.apply(Message::Focus(false));
-        assert!(!app.visible);
-        let _ = app.apply(Message::Focus(true));
-        assert!(app.visible);
+    /// The state of `app`'s main screen.
+    #[rustfmt::skip]
+    pub(crate) fn state_of(app: &App) -> &AppState {
+        let Screen::Running { state, .. } = &app.screen else { unreachable!("the test app is not running") };
+        state
     }
 }
+
+#[cfg(test)]
+mod tests;

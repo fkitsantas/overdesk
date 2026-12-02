@@ -473,3 +473,67 @@ async fn a_display_change_ends_the_session_as_its_own_ending_not_a_loss() {
         .unwrap();
     assert_eq!(ended, overdeskd::Ended::Display);
 }
+
+#[tokio::test]
+async fn buttons_and_scrolls_reach_the_driven_peer_but_gestures_never_do() {
+    use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
+    let (a, b) = pair_sessions().await;
+    let (a_fake, b_fake) = (Recording::default(), Recording::default());
+    let (a_local, a_capture) = tokio::sync::mpsc::unbounded_channel();
+    let (_b_local, b_capture) = tokio::sync::mpsc::unbounded_channel();
+    let _a = tokio::spawn(run(a, a_capture, a_fake, |_| {}));
+    let _b = tokio::spawn(run(b, b_capture, b_fake.clone(), |_| {}));
+    // Past the right edge, so this computer drives the other.
+    a_local
+        .send(Captured::Moved {
+            dx: 5,
+            dy: 0,
+            x: 1439,
+            y: 450,
+        })
+        .unwrap();
+    let log = b_fake.log.clone();
+    wait_for("B to be driven", || {
+        log.lock().unwrap().iter().any(|i| matches!(i, Inject::Move { .. }))
+    })
+    .await;
+    a_local
+        .send(Captured::Gesture {
+            gesture: Gesture::SmartZoom,
+            phase: Phase::None,
+        })
+        .unwrap();
+    a_local
+        .send(Captured::Button {
+            button: Button::Right,
+            pressed: true,
+        })
+        .unwrap();
+    a_local
+        .send(Captured::Scroll {
+            dx: 0,
+            dy: -120,
+            unit: ScrollUnit::Notch120,
+            phase: Phase::None,
+        })
+        .unwrap();
+    wait_for("B to inject the scroll", || {
+        log.lock().unwrap().iter().any(|i| matches!(i, Inject::Scroll { .. }))
+    })
+    .await;
+    let log = log.lock().unwrap();
+    assert!(log.contains(&Inject::Button {
+        button: Button::Right,
+        pressed: true
+    }));
+    assert!(log.contains(&Inject::Scroll {
+        dx: 0,
+        dy: -120,
+        unit: ScrollUnit::Notch120,
+        phase: Phase::None
+    }));
+    assert!(
+        !log.iter().any(|i| matches!(i, Inject::Gesture { .. })),
+        "Free drops gestures"
+    );
+}

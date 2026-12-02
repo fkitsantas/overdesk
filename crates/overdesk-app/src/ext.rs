@@ -239,3 +239,6 @@ pub trait ProUi: Send + Sync {
         false
     }
 }
+
+#[cfg(test)]
+mod tests;

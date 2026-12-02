@@ -1,0 +1,852 @@
+use super::*;
+use crate::ActivationStart;
+use crate::ext::{Extension, ProUi, StatusLine};
+use iced_test::simulator;
+use overdesk_proto::PeerId as Id;
+use overdeskd::controller::{NearbyDevice, PairedDevice, PeerView};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+#[test]
+fn the_address_to_type_uses_the_lan_ip_when_listening_everywhere() {
+    let lan = Some("192.168.1.5".parse().unwrap());
+    let any = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 24801));
+    assert_eq!(
+        address_line(any, lan).as_deref(),
+        Some("This computer: 192.168.1.5:24801")
+    );
+    assert_eq!(address_line(any, None), None, "no network, nothing to show");
+    let bound = Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 7));
+    assert_eq!(address_line(bound, lan).as_deref(), Some("This computer: 10.0.0.2:7"));
+    assert_eq!(address_line(None, lan), None);
+}
+
+#[test]
+fn only_a_paired_device_is_called_by_name() {
+    let mut state = AppState::new("Mac".into(), overdesk_proto::Os::MacOs);
+    assert_eq!(who(&state, "192.168.1.5"), "the other computer (192.168.1.5)");
+    let mut ada = NearbyDevice {
+        name: "Ada's PC".into(),
+        os: overdesk_proto::Os::Windows,
+        address: "192.168.1.5:24801".parse().unwrap(),
+        id: overdesk_proto::PeerId([1; 16]),
+        paired: false,
+    };
+    state.nearby.push(ada.clone());
+    assert_eq!(
+        who(&state, "192.168.1.5"),
+        "the other computer (192.168.1.5)",
+        "an announced name is not trusted"
+    );
+    ada.paired = true;
+    state.nearby = vec![ada];
+    assert_eq!(who(&state, "192.168.1.5"), "Ada's PC");
+    assert_eq!(who(&state, "192.168.1.6"), "the other computer (192.168.1.6)");
+}
+
+#[test]
+fn forgetting_asks_by_name() {
+    assert_eq!(forget_prompt("MacBook"), "Forget MacBook? You'll need to pair again.");
+}
+
+fn id_of(n: u8) -> Id {
+    Id([n; 16])
+}
+
+fn device(name: &str, os: Os, n: u8, paired: bool) -> NearbyDevice {
+    NearbyDevice {
+        name: name.into(),
+        os,
+        address: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, n), 24801),
+        id: id_of(n),
+        paired,
+    }
+}
+
+/// An app on the running screen in `phase`, with the gesture choices at their defaults.
+fn running(phase: Phase, edit: impl FnOnce(&mut AppState)) -> App {
+    let mut state = AppState::new("Studio".into(), Os::MacOs);
+    state.phase = phase;
+    edit(&mut state);
+    let screen = Screen::Running {
+        commands: mpsc::unbounded_channel().0,
+        state,
+    };
+    let mut app = App::new(screen, ThemeMode::Light);
+    app.gestures = overdeskd::gestures::Settings::default();
+    app.pro = false;
+    app.settled()
+}
+
+fn idle(edit: impl FnOnce(&mut AppState)) -> App {
+    running(Phase::Idle, edit)
+}
+
+/// The window's whole page, tall enough that nothing scrolls out of reach.
+fn page(app: &App) -> iced_test::Simulator<'_, Message> {
+    iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(900.0, 3000.0), app.view())
+}
+
+fn has(ui: &mut iced_test::Simulator<'_, Message>, text: &str) -> bool {
+    ui.find(text).is_ok()
+}
+
+/// What pressing `label` sends, in order.
+fn press(el: Element<'_, Message>, label: &str) -> Vec<Message> {
+    let mut ui = simulator(el);
+    ui.click(label).unwrap_or_else(|_| panic!("{label:?} is on screen"));
+    ui.into_messages().collect()
+}
+
+#[rustfmt::skip]
+fn sent_command(messages: &[Message]) -> &Command {
+    let [Message::Send(c)] = messages else { panic!("expected one command, got {messages:?}") };
+    c
+}
+
+#[test]
+fn the_window_greets_a_starting_app_with_the_logo_and_no_pro_badge() {
+    let app = App::new(Screen::Starting, ThemeMode::Light);
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Starting…"));
+    assert!(!has(&mut ui, "PRO"));
+}
+
+#[test]
+fn a_pro_window_in_the_dark_says_pro_beside_the_logo() {
+    let mut app = App::new(Screen::Starting, ThemeMode::Dark);
+    app.pro = true;
+    app.changed = Some(crate::Instant::now());
+    assert!(has(&mut page(&app), "PRO"));
+}
+
+#[test]
+fn the_failed_screen_offers_try_again_quit_and_the_help_buttons() {
+    let app = App::new(Screen::Failed("Port in use".into()), ThemeMode::Light);
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Something went wrong") && has(&mut ui, "Port in use"));
+    assert!(has(&mut ui, "Report a bug…") && has(&mut ui, "Save diagnostics file"));
+    ui.click("Try again").unwrap();
+    ui.click("Quit").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(matches!(sent.as_slice(), [Message::Retry, Message::Quit]));
+}
+
+#[test]
+fn the_permissions_screen_asks_only_for_what_is_missing() {
+    let mut ui = simulator(permissions_view(true, false, false));
+    assert!(has(&mut ui, "Granted"));
+    assert!(has(
+        &mut ui,
+        "Overdesk starts by itself once both are granted. If it doesn't, reopen it."
+    ));
+    ui.click("Open Settings").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(matches!(
+        sent.as_slice(),
+        [Message::OpenSettings(Permission::Accessibility)]
+    ));
+    let sent = press(permissions_view(false, true, false), "Open Settings");
+    assert!(matches!(
+        sent.as_slice(),
+        [Message::OpenSettings(Permission::InputMonitoring)]
+    ));
+    let mut late = simulator(permissions_view(true, true, true));
+    assert!(has(&mut late, "Reopen Overdesk to finish."));
+    late.click("Reopen Overdesk").unwrap();
+    assert!(matches!(
+        late.into_messages().collect::<Vec<_>>().as_slice(),
+        [Message::Relaunch]
+    ));
+}
+
+#[test]
+fn the_permissions_screen_is_the_window_page_until_both_are_granted() {
+    let app = App::new(
+        Screen::Permissions {
+            input_monitoring: false,
+            accessibility: false,
+        },
+        ThemeMode::Light,
+    );
+    assert!(has(&mut page(&app), "Overdesk needs two permissions"));
+}
+
+#[test]
+fn the_idle_page_says_where_the_other_computer_is_and_whether_pairing_is_open() {
+    let mut app = idle(|_| {});
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Pair a device"));
+    assert!(has(&mut ui, "Share Studio's keyboard and mouse with another computer."));
+    assert!(has(&mut ui, "Which side of Studio is the other computer on?"));
+    assert!(
+        !has(&mut ui, "Ready to pair"),
+        "pairing is closed until the window is focused"
+    );
+    assert!(has(&mut ui, "✓ On the right") && has(&mut ui, "On the left"));
+    assert!(has(&mut ui, "Looking for computers on your network…"));
+    assert!(has(&mut ui, "Open at login: Off"));
+    drop(ui);
+    app = idle(|s| s.pairing_open = true);
+    app.form.side = Side::Left;
+    app.login = true;
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Ready to pair"));
+    assert!(has(&mut ui, "✓ On the left") && has(&mut ui, "On the right"));
+    assert!(has(&mut ui, "Open at login: On"));
+}
+
+#[test]
+fn the_side_and_login_buttons_send_what_they_say() {
+    let app = idle(|_| {});
+    let sent = press(app.view(), "On the left");
+    assert!(matches!(sent.as_slice(), [Message::Side(Side::Left)]));
+    let sent = press(app.view(), "Open at login: Off");
+    assert!(matches!(sent.as_slice(), [Message::Host(HostMsg::ToggleLogin)]));
+    let sent = press(app.view(), "Save diagnostics file");
+    assert!(matches!(
+        sent.as_slice(),
+        [Message::Host(HostMsg::Tray(crate::tray::Action::SaveDiagnostics))]
+    ));
+}
+
+#[test]
+fn a_login_error_is_shown_beside_the_settings() {
+    let mut app = idle(|_| {});
+    app.login_error = Some("Couldn't change the login item".into());
+    assert!(has(&mut page(&app), "Couldn't change the login item"));
+}
+
+#[test]
+fn the_extension_status_line_has_a_button_only_when_it_can_be_pressed() {
+    let mut app = idle(|_| {});
+    app.status = Some(StatusLine {
+        text: "Linked to 2 computers".into(),
+        button: Some(("Manage".into(), true)),
+    });
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Linked to 2 computers"));
+    ui.click("Manage").unwrap();
+    assert!(matches!(
+        ui.into_messages().collect::<Vec<_>>().as_slice(),
+        [Message::Host(HostMsg::ExtensionButton)]
+    ));
+    app.status = Some(StatusLine {
+        text: "Busy".into(),
+        button: Some(("Manage".into(), false)),
+    });
+    assert!(
+        press(app.view(), "Manage").is_empty(),
+        "a disabled button sends nothing"
+    );
+    app.status = Some(StatusLine {
+        text: "Just text".into(),
+        button: None,
+    });
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Just text") && !has(&mut ui, "Manage"));
+}
+
+#[test]
+fn an_unpaired_nearby_device_is_paired_on_the_chosen_side() {
+    let ada = device("Ada's PC", Os::Windows, 5, false);
+    let mut app = idle(|s| s.nearby = vec![ada.clone()]);
+    app.form.side = Side::Left;
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Ada's PC") && has(&mut ui, "Windows") && has(&mut ui, "W"));
+    assert!(!has(&mut ui, "Paired") && !has(&mut ui, "Forget"));
+    assert!(!has(&mut ui, "Looking for computers on your network…"));
+    let sent = press(app.view(), "Pair");
+    assert!(matches!(
+        sent_command(&sent),
+        Command::Connect { address, side: Some(Side::Left), expect: None } if *address == ada.address
+    ));
+}
+
+#[test]
+fn a_paired_nearby_device_connects_pinned_to_its_id_and_keeps_its_saved_side_unless_one_was_picked() {
+    let mac = device("Kitchen Mac", Os::MacOs, 6, true);
+    let mut app = idle(|s| s.nearby = vec![mac.clone()]);
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Paired") && has(&mut ui, "macOS") && has(&mut ui, "M"));
+    let sent = press(app.view(), "Connect");
+    assert!(matches!(
+        sent_command(&sent),
+        Command::Connect { side: None, expect: Some(id), .. } if *id == mac.id
+    ));
+    drop(ui);
+    app.form.picked = true;
+    app.form.side = Side::Right;
+    let sent = press(app.view(), "Connect");
+    assert!(matches!(
+        sent_command(&sent),
+        Command::Connect {
+            side: Some(Side::Right),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_linux_device_shows_the_first_letter_of_its_name() {
+    let app = idle(|s| s.nearby = vec![device("zeta", Os::Linux, 7, false)]);
+    assert!(has(&mut page(&app), "Z"));
+}
+
+#[test]
+fn a_device_that_left_is_still_listed_but_offers_nothing_to_press() {
+    let mut app = idle(|s| s.nearby = vec![device("Ada's PC", Os::Windows, 5, true)]);
+    app.shown[0].leaving = true;
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Ada's PC"));
+    assert!(press(app.view(), "Connect").is_empty());
+    assert!(!has(&mut ui, "Forget"));
+}
+
+#[test]
+fn forgetting_a_nearby_device_asks_first_and_the_question_offers_only_its_answers() {
+    let mut app = idle(|s| s.nearby = vec![device("Kitchen Mac", Os::MacOs, 6, true)]);
+    let sent = press(app.view(), "Forget");
+    assert!(matches!(sent.as_slice(), [Message::AskForget(id)] if *id == id_of(6)));
+    app.confirm_forget = Some(id_of(6));
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Forget Kitchen Mac? You'll need to pair again."));
+    assert!(
+        !has(&mut ui, "Connect"),
+        "the row offers only the answer to the question"
+    );
+    assert!(matches!(
+        press(app.view(), "Forget").as_slice(),
+        [Message::ConfirmForget]
+    ));
+    assert!(matches!(
+        press(app.view(), "Cancel").as_slice(),
+        [Message::CancelForget]
+    ));
+}
+
+#[test]
+fn paired_devices_that_are_away_are_collapsed_until_asked_for() {
+    let away = PairedDevice {
+        id: id_of(9),
+        name: "Old laptop".into(),
+        online: false,
+        os: Some(Os::Linux),
+    };
+    let unknown = PairedDevice {
+        id: id_of(10),
+        name: "Mystery".into(),
+        online: false,
+        os: None,
+    };
+    let here = PairedDevice {
+        id: id_of(11),
+        name: "Online one".into(),
+        online: true,
+        os: None,
+    };
+    let mut app = idle(|s| s.paired = vec![away, unknown, here]);
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Show paired devices (2)"));
+    assert!(!has(&mut ui, "Old laptop"));
+    assert!(matches!(
+        press(app.view(), "Show paired devices (2)").as_slice(),
+        [Message::TogglePaired]
+    ));
+    drop(ui);
+    app.show_paired = true;
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Hide paired devices (2)"));
+    assert!(has(&mut ui, "Old laptop") && has(&mut ui, "Mystery") && has(&mut ui, "Linux"));
+    assert!(!has(&mut ui, "Online one"), "a device that is nearby is listed there");
+    drop(ui);
+    app.confirm_forget = Some(id_of(9));
+    assert!(has(&mut page(&app), "Forget Old laptop? You'll need to pair again."));
+    assert!(matches!(
+        press(app.view(), "Forget").as_slice(),
+        [Message::ConfirmForget]
+    ));
+}
+
+#[test]
+fn a_connected_device_is_not_listed_among_the_paired_ones_away() {
+    let peer = PeerView {
+        id: id_of(9),
+        name: "Old laptop".into(),
+        os: Os::Linux,
+        features: 0,
+    };
+    let away = PairedDevice {
+        id: id_of(9),
+        name: "Old laptop".into(),
+        online: false,
+        os: Some(Os::Linux),
+    };
+    let app = running(
+        Phase::Connected {
+            peer,
+            mode: Mode::Local,
+        },
+        |s| s.paired = vec![away],
+    );
+    assert!(!has(&mut page(&app), "Show paired devices (1)"));
+    let idle_app = idle(|_| {});
+    assert!(!has(&mut page(&idle_app), "Show paired devices (0)"));
+}
+
+#[test]
+fn the_address_fallback_is_collapsed_until_opened() {
+    let app = idle(|_| {});
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Enter an address instead"));
+    assert!(!has(&mut ui, "Address of the other computer"));
+    assert!(matches!(
+        press(app.view(), "Enter an address instead").as_slice(),
+        [Message::ToggleAddress]
+    ));
+}
+
+#[test]
+fn the_open_fallback_shows_this_computers_address_and_connects_only_to_a_real_one() {
+    let mut app = idle(|s| s.address = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 24801)));
+    app.form.open = true;
+    app.form.lan_ip = Some(Ipv4Addr::new(192, 168, 1, 77));
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Hide address") && has(&mut ui, "Address of the other computer"));
+    assert!(has(&mut ui, "This computer: 192.168.1.77:24801"));
+    assert!(
+        !has(&mut ui, "Type an IPv4 address like 192.168.1.50"),
+        "nothing typed, nothing to correct"
+    );
+    assert!(press(app.view(), "Connect").is_empty(), "no address, no connect");
+
+    drop(ui);
+    app.form.address = "banana".into();
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "banana"), "the field shows what was typed");
+    assert!(has(&mut ui, "Type an IPv4 address like 192.168.1.50"));
+    assert!(press(app.view(), "Connect").is_empty());
+
+    drop(ui);
+    app.form.address = "192.168.1.50".into();
+    let mut ui = page(&app);
+    assert!(!has(&mut ui, "Type an IPv4 address like 192.168.1.50"));
+    ui.click("Connect").unwrap();
+    assert!(matches!(
+        ui.into_messages().collect::<Vec<_>>().as_slice(),
+        [Message::Connect]
+    ));
+    assert!(matches!(
+        press(app.view(), "Hide address").as_slice(),
+        [Message::ToggleAddress]
+    ));
+}
+
+#[test]
+fn pairing_shows_the_code_and_the_buttons_answer_it() {
+    let phase = Phase::Pairing {
+        peer: "192.168.1.9".into(),
+        code: 123_456,
+    };
+    let mut app = running(phase, |_| {});
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Check the code") && has(&mut ui, "123 456"));
+    assert!(has(
+        &mut ui,
+        "Make sure the other computer (192.168.1.9) shows the same code before you continue."
+    ));
+    let sent = press(app.view(), "Codes match");
+    assert!(matches!(
+        sent_command(&sent),
+        Command::Answer {
+            code: 123_456,
+            matches: true
+        }
+    ));
+    let sent = press(app.view(), "Cancel");
+    assert!(matches!(
+        sent_command(&sent),
+        Command::Answer {
+            code: 123_456,
+            matches: false
+        }
+    ));
+    drop(ui);
+    app.answered = Some(123_456);
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Waiting for the other computer (192.168.1.9) to confirm…"));
+    assert!(!has(&mut ui, "Codes match"), "answered once");
+    let sent = press(app.view(), "Cancel");
+    assert!(matches!(sent_command(&sent), Command::Disconnect));
+}
+
+#[test]
+fn connecting_names_a_paired_device_and_only_addresses_a_stranger() {
+    let app = running(
+        Phase::Connecting {
+            host: "192.168.1.5".into(),
+        },
+        |_| {},
+    );
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Connecting to the other computer (192.168.1.5)…"));
+    assert!(has(&mut ui, "Waiting for the other computer to answer."));
+    assert!(matches!(
+        sent_command(&press(app.view(), "Cancel")),
+        Command::Disconnect
+    ));
+    let known = running(
+        Phase::Connecting {
+            host: "192.168.1.5".into(),
+        },
+        |s| s.nearby = vec![device("Ada's PC", Os::Windows, 5, true)],
+    );
+    assert!(has(&mut page(&known), "Connecting to Ada's PC…"));
+}
+
+#[test]
+fn a_lost_connection_says_input_is_back_and_done_ends_it() {
+    let app = running(
+        Phase::Lost {
+            peer: "Ada's PC".into(),
+        },
+        |_| {},
+    );
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Lost connection to Ada's PC"));
+    assert!(has(
+        &mut ui,
+        "Your keyboard and mouse are back on Studio. Overdesk will keep trying."
+    ));
+    assert!(matches!(sent_command(&press(app.view(), "Done")), Command::Disconnect));
+}
+
+#[test]
+fn an_error_is_told_in_words_and_ok_goes_back() {
+    let app = running(Phase::Error("The other computer said no.".into()), |_| {});
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "That didn't work") && has(&mut ui, "The other computer said no."));
+    let sent = press(app.view(), "OK");
+    assert!(matches!(sent.as_slice(), [Message::Send(Command::Disconnect)]));
+}
+
+#[test]
+fn the_connected_page_names_the_peer_where_the_cursor_is_and_how_to_disconnect() {
+    let peer = PeerView {
+        id: id_of(5),
+        name: "Ada's PC".into(),
+        os: Os::Windows,
+        features: 0,
+    };
+    for (mode, status) in [
+        (Mode::Local, "Cursor is on Studio"),
+        (Mode::Driving, "Cursor is on Ada's PC"),
+        (Mode::Driven, "Ada's PC is using Studio"),
+    ] {
+        let app = running(
+            Phase::Connected {
+                peer: peer.clone(),
+                mode,
+            },
+            |_| {},
+        );
+        let mut ui = page(&app);
+        assert!(has(&mut ui, status), "{status}");
+        assert!(has(&mut ui, "Windows, connected") && has(&mut ui, "Ada's PC"));
+        assert!(!has(&mut ui, "Gestures from Ada's PC"), "only a Mac's gestures");
+    }
+    let app = running(
+        Phase::Connected {
+            peer,
+            mode: Mode::Local,
+        },
+        |_| {},
+    );
+    assert!(matches!(
+        sent_command(&press(app.view(), "Disconnect")),
+        Command::Disconnect
+    ));
+}
+
+#[test]
+fn the_gesture_choices_belong_to_a_mac_with_pointing_devices_on_a_desktop_that_has_a_picker() {
+    let mac = PeerView {
+        id: id_of(5),
+        name: "Studio Mac".into(),
+        os: Os::MacOs,
+        features: overdesk_proto::FEATURE_TRACKPAD,
+    };
+    let plain = PeerView {
+        features: 0,
+        ..mac.clone()
+    };
+    let mut app = idle(|_| {});
+    assert_eq!(app.gestures_mac(Some(&mac)).is_some(), gestures::has_picker());
+    assert_eq!(
+        app.gestures_mac(Some(&plain)),
+        None,
+        "no pointing device to report gestures"
+    );
+    assert_eq!(app.gestures_mac(None), None, "nobody seen yet");
+    app.gestures.seen = Some("Old Mac".into());
+    assert_eq!(app.gestures_mac(None).is_some(), gestures::has_picker());
+    assert_eq!(app.gestures_mac(Some(&plain)).is_some(), gestures::has_picker());
+}
+
+#[test]
+fn free_only_says_gestures_need_pro_and_the_section_is_empty_without_a_mac() {
+    let app = idle(|_| {});
+    let mut free = simulator(app.gestures_section(Some("Studio Mac")));
+    assert!(has(&mut free, "Gestures from Studio Mac") && has(&mut free, "Gestures need Overdesk Pro."));
+    let mut none = simulator(app.gestures_section(None));
+    assert!(!has(&mut none, "Gestures need Overdesk Pro."));
+}
+
+#[test]
+fn pro_lists_each_gesture_and_opening_one_lists_its_choices_with_the_current_one_ticked() {
+    let mut app = idle(|_| {});
+    app.pro = true;
+    let desktop = gestures::desktop();
+    let first = Trigger::ALL[0];
+    let mut ui = simulator(app.gestures_section(Some("Studio Mac")));
+    assert!(has(&mut ui, "Press a choice to change it."));
+    for t in Trigger::ALL {
+        assert!(has(&mut ui, t.label()), "{}", t.label());
+    }
+    let current = app.gestures.map.get(first, desktop).label(desktop).to_owned();
+    assert!(has(&mut ui, &current));
+    let sent = press(app.gestures_section(Some("Studio Mac")), &current);
+    assert!(matches!(sent.as_slice(), [Message::PickGesture(Some(t))] if *t == first));
+
+    drop(ui);
+    app.picking = Some(first);
+    let mut open = simulator(app.gestures_section(Some("Studio Mac")));
+    assert!(
+        has(&mut open, &format!("\u{2713} {current}")),
+        "the current choice carries a tick"
+    );
+    let sent = press(app.gestures_section(Some("Studio Mac")), &format!("\u{2713} {current}"));
+    assert!(matches!(sent.as_slice(), [Message::Gesture(t, _)] if *t == first));
+}
+
+#[test]
+fn the_notice_of_the_controller_and_of_the_app_each_have_a_dismiss() {
+    let mut app = idle(|s| s.notice = Some("Saved your settings".into()));
+    app.notice = Some("Couldn't save the log".into());
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Saved your settings") && has(&mut ui, "Couldn't save the log"));
+    ui.click("Dismiss").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(
+        matches!(sent.as_slice(), [Message::DismissNotice]),
+        "the app's own notice is on top"
+    );
+    app.notice = None;
+    let sent = press(app.view(), "Dismiss");
+    assert!(matches!(sent_command(&sent), Command::DismissNotice));
+}
+
+fn edition(licensed_to: Option<&str>) -> Edition {
+    Edition {
+        licensed_to: licensed_to.map(str::to_owned),
+        activate: || ActivationStart {
+            url: "http://x.invalid".into(),
+            code: "AB12-CD34".into(),
+            done: Box::pin(std::future::pending()),
+        },
+        pro: || true,
+        report: crate::free_report,
+    }
+}
+
+#[test]
+fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
+    let mut app = idle(|_| {});
+    let free = edition(None);
+    let mut ui = simulator(app.licence_view(&free));
+    assert!(has(&mut ui, "Sign in with the email you bought Pro with"));
+    assert!(matches!(
+        press(app.licence_view(&free), "Activate Pro").as_slice(),
+        [Message::Activate]
+    ));
+
+    let licensed = edition(Some("k@example.org"));
+    assert!(has(
+        &mut simulator(app.licence_view(&licensed)),
+        "Pro, licensed to k@example.org"
+    ));
+    assert!(matches!(
+        press(app.licence_view(&licensed), "Activate again").as_slice(),
+        [Message::Activate]
+    ));
+
+    drop(ui);
+    let _ = app.licence.start(&free);
+    let mut waiting = simulator(app.licence_view(&free));
+    assert!(has(
+        &mut waiting,
+        "Finish in your browser: sign in and type the code AB12-CD34"
+    ));
+    assert!(has(
+        &mut waiting,
+        "Couldn't open the browser. Open http://x.invalid to activate."
+    ));
+    assert!(matches!(
+        press(app.licence_view(&free), "Cancel").as_slice(),
+        [Message::CancelActivate]
+    ));
+
+    drop(waiting);
+    app.licence.finish(Err("No licence for that email".into()));
+    let mut failed = simulator(app.licence_view(&free));
+    assert!(has(&mut failed, "No licence for that email") && has(&mut failed, "Activate Pro"));
+
+    drop(failed);
+    app.licence.finish(Ok("k@example.org".into()));
+    assert!(has(
+        &mut simulator(app.licence_view(&free)),
+        "Pro, licensed to k@example.org"
+    ));
+    assert!(matches!(
+        press(app.licence_view(&free), "Restart to finish").as_slice(),
+        [Message::Relaunch]
+    ));
+}
+
+/// An extension that puts a word in every slot.
+struct Words;
+
+impl Extension for Words {
+    fn ui(&self) -> Option<&dyn ProUi> {
+        Some(self)
+    }
+}
+
+impl ProUi for Words {
+    fn view<'a>(&'a self, slot: crate::ext::Slot, _cx: &crate::ext::Ctx<'a>) -> Option<Element<'a, crate::ext::Msg>> {
+        use crate::ext::Slot;
+        let word = match slot {
+            Slot::Page => return None,
+            Slot::Banner => "ext banner",
+            Slot::Nearby => "ext nearby",
+            Slot::Address => "ext address",
+            Slot::Settings => "ext settings",
+        };
+        Some(text(word).into())
+    }
+}
+
+/// An extension that replaces the whole page.
+struct Whole;
+
+impl Extension for Whole {
+    fn ui(&self) -> Option<&dyn ProUi> {
+        Some(self)
+    }
+}
+
+impl ProUi for Whole {
+    fn view<'a>(&'a self, slot: crate::ext::Slot, _cx: &crate::ext::Ctx<'a>) -> Option<Element<'a, crate::ext::Msg>> {
+        (slot == crate::ext::Slot::Page).then(|| text("ext page").into())
+    }
+}
+
+#[test]
+fn an_extension_adds_to_the_slots_of_the_idle_page_and_a_nearby_row_replaces_the_waiting_text() {
+    let mut app = idle(|_| {});
+    app.ext = Some(Arc::new(Words));
+    app.form.open = true;
+    let mut ui = page(&app);
+    for word in ["ext banner", "ext nearby", "ext address", "ext settings"] {
+        assert!(has(&mut ui, word), "{word}");
+    }
+    assert!(!has(&mut ui, "Looking for computers on your network…"));
+}
+
+#[test]
+fn an_extension_page_replaces_the_apps_own() {
+    let mut app = idle(|_| {});
+    app.ext = Some(Arc::new(Whole));
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "ext page"));
+    assert!(!has(&mut ui, "Pair a device"));
+}
+
+#[test]
+fn a_pairing_code_has_two_groups_of_three() {
+    assert_eq!(code_text(123_456), "123 456");
+    assert_eq!(code_text(42), "000 042");
+}
+
+#[test]
+fn keyboard_focus_ids_are_unique_per_device_and_per_gesture() {
+    assert_ne!(forget_id(&id_of(1)), forget_id(&id_of(2)));
+    assert!(forget_id(&id_of(1)).starts_with("forget:"));
+    let ids: std::collections::HashSet<_> = Trigger::ALL.into_iter().map(gesture_id).collect();
+    assert_eq!(ids.len(), Trigger::ALL.len());
+    assert_ne!(CONFIRM_FORGET, forget_id(&id_of(1)));
+}
+
+#[test]
+fn the_light_and_dark_lockups_have_their_own_sizes() {
+    assert_eq!(lockup(ThemeMode::Light).1, (430, 58));
+    assert_eq!(lockup(ThemeMode::Dark).1, (424, 60));
+}
+
+/// Draws `app` in both themes: the colours that text styles compute from the theme are only read while drawing.
+fn draws_in_both_themes(app: &App) {
+    for mode in [iced::theme::Mode::Light, iced::theme::Mode::Dark] {
+        let snapshot = page(app).snapshot(&style::theme(mode));
+        assert!(snapshot.is_ok(), "{mode:?}: {:?}", snapshot.err());
+    }
+}
+
+#[test]
+fn the_pages_with_themed_text_draw_in_light_and_dark() {
+    let mut idle_app = idle(|s| {
+        s.pairing_open = true;
+        s.nearby = vec![device("Kitchen Mac", Os::MacOs, 6, true)];
+    });
+    idle_app.pro = true;
+    draws_in_both_themes(&idle_app);
+    let peer = PeerView {
+        id: id_of(5),
+        name: "Ada's PC".into(),
+        os: Os::Windows,
+        features: 0,
+    };
+    draws_in_both_themes(&running(
+        Phase::Connected {
+            peer,
+            mode: Mode::Driving,
+        },
+        |_| {},
+    ));
+    let perms = App::new(
+        Screen::Permissions {
+            input_monitoring: true,
+            accessibility: false,
+        },
+        ThemeMode::Dark,
+    );
+    draws_in_both_themes(&perms);
+}
+
+#[test]
+fn scrolling_the_page_reports_how_far() {
+    let app = idle(|_| {});
+    let mut ui = iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(900.0, 240.0), app.view());
+    ui.point_at(iced::Point::new(450.0, 150.0));
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -80.0 },
+    })]);
+    // The bar reports the new offset when the window next redraws.
+    let _ = ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(
+        crate::Instant::now(),
+    ))]);
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(
+        matches!(sent.as_slice(), [Message::Scrolled(y), ..] if *y > 0.0),
+        "{sent:?}"
+    );
+}

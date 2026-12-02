@@ -1,0 +1,361 @@
+use std::cell::RefCell;
+
+use objc2_app_kit::{NSEventPhase, NSEventType};
+
+use super::*;
+use crate::mac::events::{FLAG_COMMAND, FLAG_SHIFT};
+
+/// Keeps a copy of `ev` instead of posting it.
+pub(super) fn deliver(ev: &CGEvent) {
+    POSTED.with(|p| p.borrow_mut().extend(CGEvent::new_copy(Some(ev))));
+}
+
+thread_local! {
+    /// What [`deliver`] kept on this test's thread, oldest first.
+    pub(super) static POSTED: RefCell<Vec<CFRetained<CGEvent>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An injector over a real event source (which needs no permission), and its posted events so far.
+fn injector() -> Injector {
+    Injector::with_source(CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap())
+}
+
+/// Takes the events posted since the last call.
+fn posted() -> Vec<CFRetained<CGEvent>> {
+    POSTED.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
+fn int(ev: &CGEvent, f: CGEventField) -> i64 {
+    CGEvent::integer_value_field(Some(ev), f)
+}
+
+fn ty(ev: &CGEvent) -> CGEventType {
+    CGEvent::r#type(Some(ev))
+}
+
+fn flags(ev: &CGEvent) -> u64 {
+    CGEvent::flags(Some(ev)).0
+}
+
+/// The one event posted since the last call.
+fn one() -> CFRetained<CGEvent> {
+    let mut all = posted();
+    assert_eq!(all.len(), 1, "exactly one event");
+    all.remove(0)
+}
+
+#[test]
+fn buttons_have_quartz_numbers_in_order() {
+    let all = [
+        Button::Left,
+        Button::Right,
+        Button::Middle,
+        Button::Back,
+        Button::Forward,
+    ];
+    assert_eq!(all.map(button_number), [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn the_double_click_interval_comes_in_milliseconds_with_a_default_for_nonsense() {
+    assert_eq!(interval_ms(0.25), 250);
+    for nonsense in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(interval_ms(nonsense), DEFAULT_DOUBLE_CLICK_MS);
+    }
+    assert!(double_click_ms() > 0);
+}
+
+#[test]
+fn a_new_injector_needs_accessibility_and_says_so() {
+    let _flag = crate::mac::keymap::tests::ansi(); // a started injector reads the keyboard type
+    // Whether macOS says yes can change between two looks, so only the refusal is checked.
+    assert!(Injector::new().err().is_none_or(|e| e == MacError::NoPostPermission));
+    crate::mac::keymap::set_iso_keyboard(false);
+    assert!(posted().is_empty(), "creating an injector posts nothing");
+}
+
+#[test]
+fn every_posted_event_is_tagged_as_ours() {
+    let mut inj = injector();
+    inj.pointer(5.0, 5.0);
+    assert_eq!(int(&one(), CGEventField::EventSourceUserData), INJECTED_TAG);
+}
+
+#[test]
+fn the_pointer_moves_inside_the_desktop_box_and_stops_at_its_edge() {
+    let Rect { x: ox, y: oy, w, h } = desktop_bounds();
+    let mut inj = injector();
+    inj.pointer(10.0, 20.0);
+    let ev = one();
+    assert_eq!(ty(&ev), CGEventType::MouseMoved);
+    let at = CGEvent::location(Some(&ev));
+    assert_eq!((at.x, at.y), (f64::from(ox) + 10.0, f64::from(oy) + 20.0));
+    let (px, py) = (at.x, at.y);
+    inj.pointer(1.0e9, -1.0e9);
+    let ev = one();
+    let at = CGEvent::location(Some(&ev));
+    assert_eq!(
+        (at.x, at.y),
+        (f64::from(ox) + f64::from(w - 1), f64::from(oy)),
+        "clamped to the box corner"
+    );
+    let dx = CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaX);
+    let dy = CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaY);
+    assert_eq!((dx, dy), (at.x - px, at.y - py));
+    assert!(h > 0);
+}
+
+#[test]
+fn the_cursor_is_read_in_desktop_box_coordinates() {
+    let Rect { w, h, .. } = desktop_bounds();
+    let (x, y) = Injector::cursor();
+    assert!(
+        (0.0..=f64::from(w)).contains(&x) && (0.0..=f64::from(h)).contains(&y),
+        "{x},{y}"
+    );
+}
+
+#[test]
+fn a_move_with_a_button_held_is_a_drag_of_that_button() {
+    for (button, drag, number) in [
+        (Button::Left, CGEventType::LeftMouseDragged, 0),
+        (Button::Right, CGEventType::RightMouseDragged, 1),
+        (Button::Middle, CGEventType::OtherMouseDragged, 2),
+        (Button::Forward, CGEventType::OtherMouseDragged, 4),
+    ] {
+        let mut inj = injector();
+        inj.button(button, true);
+        posted();
+        inj.pointer(30.0, 30.0);
+        let ev = one();
+        assert_eq!(ty(&ev), drag, "{button:?}");
+        assert_eq!(int(&ev, CGEventField::MouseEventButtonNumber), number, "{button:?}");
+        inj.button(button, false);
+        inj.pointer(31.0, 31.0);
+        posted();
+    }
+}
+
+#[test]
+fn presses_and_releases_carry_type_number_and_click_count() {
+    let mut inj = injector();
+    for (button, down, up, number) in [
+        (Button::Left, CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, 0),
+        (Button::Right, CGEventType::RightMouseDown, CGEventType::RightMouseUp, 1),
+        (Button::Back, CGEventType::OtherMouseDown, CGEventType::OtherMouseUp, 3),
+    ] {
+        inj.button(button, true);
+        let ev = one();
+        assert_eq!(
+            (ty(&ev), int(&ev, CGEventField::MouseEventButtonNumber)),
+            (down, number)
+        );
+        assert_eq!(int(&ev, CGEventField::MouseEventClickState), 1);
+        inj.button(button, false);
+        let ev = one();
+        assert_eq!((ty(&ev), int(&ev, CGEventField::MouseEventButtonNumber)), (up, number));
+    }
+}
+
+#[test]
+fn a_quick_second_press_is_a_double_click_and_its_release_says_so() {
+    let mut inj = injector();
+    inj.button(Button::Left, true);
+    inj.button(Button::Left, false);
+    inj.button(Button::Left, true);
+    inj.button(Button::Left, false);
+    let clicks: Vec<_> = posted()
+        .iter()
+        .map(|e| int(e, CGEventField::MouseEventClickState))
+        .collect();
+    assert_eq!(clicks, [1, 1, 2, 2]);
+}
+
+#[test]
+fn a_key_posts_its_virtual_key_and_a_second_press_is_an_auto_repeat() {
+    let mut inj = injector();
+    assert!(inj.key(0x04, true), "A");
+    let ev = one();
+    assert_eq!(ty(&ev), CGEventType::KeyDown);
+    assert_eq!(int(&ev, CGEventField::KeyboardEventKeycode), 0x00);
+    assert_eq!(int(&ev, CGEventField::KeyboardEventAutorepeat), 0);
+    assert!(inj.key(0x04, true));
+    assert_eq!(int(&one(), CGEventField::KeyboardEventAutorepeat), 1);
+    assert!(inj.key(0x04, false));
+    let ev = one();
+    assert_eq!(ty(&ev), CGEventType::KeyUp);
+    assert_eq!(int(&ev, CGEventField::KeyboardEventAutorepeat), 0);
+}
+
+#[test]
+fn a_code_with_no_mac_key_posts_nothing() {
+    let mut inj = injector();
+    assert!(!inj.key(0xFFFF_FFFF, true));
+    assert!(posted().is_empty());
+    assert!(inj.keys.as_slice().is_empty(), "and is not tracked as held");
+}
+
+#[test]
+fn held_modifiers_set_the_flags_of_the_events_that_follow() {
+    let mut inj = injector();
+    inj.key(0xE1, true); // left Shift
+    inj.key(0xE3, true); // left Command
+    posted();
+    inj.key(0x04, true);
+    let ev = one();
+    assert_eq!(flags(&ev) & (FLAG_SHIFT | FLAG_COMMAND), FLAG_SHIFT | FLAG_COMMAND);
+    inj.key(0x04, false);
+    inj.key(0xE1, false);
+    posted();
+    inj.key(0x04, true);
+    let f = flags(&one());
+    assert_eq!(f & FLAG_SHIFT, 0, "Shift is up again");
+    assert_eq!(f & FLAG_COMMAND, FLAG_COMMAND);
+}
+
+#[test]
+fn a_chord_presses_in_order_and_releases_in_reverse() {
+    let mut inj = injector();
+    inj.chord(&[0xE0, 0x52]); // Ctrl+Up
+    let seq: Vec<_> = posted()
+        .iter()
+        .map(|e| (ty(e), int(e, CGEventField::KeyboardEventKeycode)))
+        .collect();
+    assert_eq!(
+        seq,
+        [
+            (CGEventType::FlagsChanged, 0x3B), // a modifier is a flags change, not a key edge
+            (CGEventType::KeyDown, 0x7E),
+            (CGEventType::KeyUp, 0x7E),
+            (CGEventType::FlagsChanged, 0x3B),
+        ]
+    );
+}
+
+#[test]
+fn release_all_lets_go_of_keys_buttons_and_an_open_gesture_newest_first() {
+    let mut inj = injector();
+    inj.key(0x04, true);
+    inj.key(0x05, true);
+    inj.button(Button::Left, true);
+    inj.gesture(Gesture::Magnify { milli: 500 }, Phase::Changed);
+    posted();
+    inj.release_all();
+    let evs = posted();
+    let kinds: Vec<_> = evs.iter().map(|e| ty(e)).collect();
+    assert_eq!(
+        kinds,
+        [
+            CGEventType(29),
+            CGEventType::KeyUp,
+            CGEventType::KeyUp,
+            CGEventType::LeftMouseUp
+        ]
+    );
+    let keycodes: Vec<_> = evs[1..3]
+        .iter()
+        .map(|e| int(e, CGEventField::KeyboardEventKeycode))
+        .collect();
+    assert_eq!(keycodes, [0x0B, 0x00], "B before A");
+    inj.release_all();
+    assert!(posted().is_empty(), "nothing left to release");
+}
+
+#[test]
+fn an_open_rotation_is_ended_without_movement_and_a_finished_one_is_not_ended_again() {
+    let mut inj = injector();
+    inj.gesture(Gesture::Rotate { millideg: 9000 }, Phase::Changed);
+    posted();
+    inj.release_all();
+    let ev = one();
+    assert_eq!(CGEvent::double_value_field(Some(&ev), CGEventField(114)), 0.0);
+    assert_eq!(int(&ev, CGEventField(132)), phase_to_cg(Phase::Ended).0);
+    inj.gesture(Gesture::Rotate { millideg: 9000 }, Phase::Ended);
+    posted();
+    inj.release_all();
+    assert!(posted().is_empty());
+}
+
+#[test]
+fn dropping_an_injector_releases_what_it_holds() {
+    let mut inj = injector();
+    inj.key(0x04, true);
+    posted();
+    drop(inj);
+    let ev = one();
+    assert_eq!(ty(&ev), CGEventType::KeyUp);
+}
+
+#[test]
+fn a_pixel_scroll_is_continuous_and_a_wheel_notch_is_a_line() {
+    let mut inj = injector();
+    inj.scroll(7, -9, ScrollUnit::Pixel, Phase::Changed);
+    let ev = one();
+    assert_eq!(ty(&ev), CGEventType::ScrollWheel);
+    assert_eq!(int(&ev, CGEventField::ScrollWheelEventIsContinuous), 1);
+    assert_eq!(int(&ev, CGEventField::ScrollWheelEventPointDeltaAxis1), -9);
+    assert_eq!(
+        int(&ev, CGEventField::ScrollWheelEventPointDeltaAxis2),
+        -7,
+        "Quartz is positive-left"
+    );
+    inj.scroll(0, 120, ScrollUnit::Notch120, Phase::None);
+    let ev = one();
+    assert_eq!(int(&ev, CGEventField::ScrollWheelEventIsContinuous), 0);
+    assert_eq!(int(&ev, CGEventField::ScrollWheelEventDeltaAxis1), 1);
+}
+
+#[test]
+fn a_fraction_of_a_notch_waits_until_a_whole_one_is_due() {
+    let mut inj = injector();
+    inj.scroll(0, 60, ScrollUnit::Notch120, Phase::None);
+    assert!(posted().is_empty());
+    inj.scroll(0, 60, ScrollUnit::Notch120, Phase::None);
+    assert_eq!(int(&one(), CGEventField::ScrollWheelEventDeltaAxis1), 1);
+}
+
+#[test]
+fn a_scroll_carries_its_phase() {
+    let mut inj = injector();
+    inj.scroll(0, 5, ScrollUnit::Pixel, Phase::Began);
+    let ev = one();
+    let (scroll, momentum) = phase_to_cg(Phase::Began);
+    assert_eq!(int(&ev, CGEventField::ScrollWheelEventScrollPhase), scroll);
+    assert_eq!(int(&ev, CGEventField::ScrollWheelEventMomentumPhase), momentum);
+}
+
+#[test]
+fn gestures_are_posted_and_the_neutral_ones_are_left_to_shortcuts() {
+    let mut inj = injector();
+    inj.gesture(Gesture::SmartZoom, Phase::None);
+    assert_eq!(int(&one(), CGEventField(110)), 22);
+    inj.gesture(Gesture::TwoFingerDoubleTap, Phase::None);
+    inj.gesture(Gesture::TwoFingerSwipe { right: true }, Phase::None);
+    assert!(posted().is_empty());
+}
+
+#[test]
+fn a_pinch_beyond_the_cap_is_limited() {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
+    let ev = private_gesture_event(&source, Gesture::Magnify { milli: i32::MAX }, Phase::Changed).unwrap();
+    assert_eq!(CGEvent::double_value_field(Some(&ev), CGEventField(113)), 64.0);
+}
+
+/// AppKit must read our synthetic events back as the same gesture.
+#[test]
+fn gesture_roundtrip() {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
+    for (g, ty) in [
+        (Gesture::Magnify { milli: 123 }, NSEventType::Magnify),
+        (Gesture::Rotate { millideg: -4500 }, NSEventType::Rotate),
+    ] {
+        let ev = private_gesture_event(&source, g, Phase::Changed).unwrap();
+        let ns = NSEvent::eventWithCGEvent(&ev).unwrap();
+        assert_eq!(ns.r#type(), ty);
+        assert!(ns.phase().contains(NSEventPhase::Changed));
+        match g {
+            Gesture::Magnify { .. } => assert!((ns.magnification() - 0.123).abs() < 1e-6),
+            _ => assert!((f64::from(ns.rotation()) + 4.5).abs() < 1e-3, "{}", ns.rotation()),
+        }
+    }
+}

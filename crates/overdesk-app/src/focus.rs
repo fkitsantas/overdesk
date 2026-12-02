@@ -18,10 +18,15 @@ const MARGIN: f32 = 16.0;
 /// Moves the focus to the next (or, `back`, the previous) control, then scrolls it into view.
 pub fn step(back: bool) -> Task<Message> {
     let focus = if back { focus_previous() } else { focus_next() };
-    focus.chain(operate(Reveal { page: None, to: None }).then(|to| match to {
+    focus.chain(operate(Reveal { page: None, to: None }).then(scroll))
+}
+
+/// Scrolls the page to `to`, if the focused control needs it.
+fn scroll(to: Option<f32>) -> Task<Message> {
+    match to {
         Some(y) => scroll_to(Id::new(PAGE), AbsoluteOffset { x: None, y: Some(y) }),
         None => Task::none(),
-    }))
+    }
 }
 
 /// Puts the keyboard focus on the control named `id` (see [`crate::kit::Button::id`]), for when a control
@@ -87,24 +92,4 @@ fn offset_to_show(page: Rectangle, offset: f32, item: Rectangle) -> Option<f32> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_page_scrolls_only_as_far_as_the_focused_control_needs() {
-        let page = Rectangle::new(iced::Point::new(0.0, 100.0), iced::Size::new(600.0, 400.0));
-        let at = |y: f32| Rectangle::new(iced::Point::new(0.0, y), iced::Size::new(100.0, 40.0));
-        assert_eq!(offset_to_show(page, 0.0, at(300.0)), None, "already in view");
-        assert_eq!(
-            offset_to_show(page, 0.0, at(560.0)),
-            Some(116.0),
-            "below: its bottom plus the margin"
-        );
-        assert_eq!(
-            offset_to_show(page, 500.0, at(300.0)),
-            Some(184.0),
-            "above: its top minus the margin"
-        );
-        assert_eq!(offset_to_show(page, 50.0, at(100.0)), Some(0.0), "never before the top");
-    }
-}
+mod tests;

@@ -73,6 +73,15 @@ pub fn busy(since: Instant, now: Instant) -> bool {
     busy_with(reduced(), since, now)
 }
 
+/// Sends `warmth` toward `target` from `now`: gliding, or at once when `reduced`.
+fn retarget(warmth: &mut Animation<f32>, target: f32, reduced: bool, now: Instant) {
+    if reduced {
+        *warmth = ease(target, HOVER);
+    } else {
+        warmth.go_mut(target, now);
+    }
+}
+
 /// A value that glides from its old place to a new one: which of several things is "it" (the
 /// screen with the cursor). Each thing's [`weight`](Self::weight) eases between 0.0 and 1.0.
 #[derive(Debug, Clone, Copy)]
@@ -340,11 +349,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             (true, true) => 2.0,
         };
         if st.warmth.value() != target {
-            if reduced() {
-                st.warmth = ease(target, HOVER);
-            } else {
-                st.warmth.go_mut(target, Instant::now());
-            }
+            retarget(&mut st.warmth, target, reduced(), Instant::now());
             shell.request_redraw();
         }
         if let Some(now) = redraw
@@ -481,48 +486,4 @@ impl<'a, M: 'a> From<Fx<'a, M>> for Element<'a, M, Theme, Renderer> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_needs_frames_only_until_it_is_done_and_never_when_reduced() {
-        let t0 = Instant::now();
-        assert!(busy_with(false, t0, t0 + CHANGE / 2));
-        assert!(
-            !busy_with(false, t0, t0 + CHANGE + Duration::from_millis(1)),
-            "settled: no frames"
-        );
-        assert!(!busy_with(true, t0, t0), "reduced motion: never");
-    }
-
-    #[test]
-    fn progress_eases_out_from_0_to_1_and_reduced_is_already_there() {
-        let t0 = Instant::now();
-        let (a, mid, end) = (
-            progress_with(false, t0, t0),
-            progress_with(false, t0, t0 + CHANGE / 2),
-            progress_with(false, t0, t0 + CHANGE * 2),
-        );
-        assert!(a < 0.01 && end > 0.99);
-        assert!(mid > 0.5, "ease-out is past halfway at half the time: {mid}");
-        assert_eq!(progress_with(true, t0, t0), 1.0);
-    }
-
-    #[test]
-    fn a_shift_takes_its_first_target_as_is_then_glides() {
-        let t0 = Instant::now();
-        let mut s = Shift::new(t0);
-        assert_eq!(
-            s.weight(true, true, t0),
-            1.0,
-            "before any target the current one counts"
-        );
-        s.follow(true, t0);
-        assert!(!s.busy(t0), "the first target does not glide");
-        s.follow(false, t0);
-        let late = t0 + CHANGE * 2;
-        assert!(s.busy(t0 + CHANGE / 4));
-        assert!(s.weight(true, false, t0) > 0.99, "the old one starts lit");
-        assert!(s.weight(false, false, late) > 0.99 && s.weight(true, false, late) < 0.01);
-    }
-}
+pub(crate) mod tests;

@@ -109,25 +109,4 @@ impl Activation {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_finished_activation_keeps_the_email_and_a_failed_one_the_reason() {
-        let mut form = Activation::default();
-        form.finish(Err("no Pro".into()));
-        assert!(matches!(&form, Activation::Failed(e) if e == "no Pro"));
-        form.finish(Ok("k@example.org".into()));
-        assert!(matches!(&form, Activation::Activated(e) if e == "k@example.org"));
-    }
-
-    #[test]
-    fn cancelling_stops_only_a_wait() {
-        let mut form = Activation::Failed("x".into());
-        form.cancel();
-        assert!(
-            matches!(form, Activation::Failed(_)),
-            "an error stays until the next attempt"
-        );
-    }
-}
+mod tests;

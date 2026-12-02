@@ -45,6 +45,9 @@ preview = []
 [lints]
 workspace = true
 
+[dev-dependencies]
+iced_test = "0.14.0"
+
 # .rpm for Fedora, openSUSE and the RHEL family: `cargo generate-rpm -p overdesk-app` (run by scripts/package.sh).
 # Paths are relative to the workspace root. The window-system libraries are dlopen()ed, so they are
 # required by soname (resolves on every rpm distro) rather than by package name (which differs on openSUSE).

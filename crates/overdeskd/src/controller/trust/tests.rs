@@ -1,0 +1,609 @@
+use super::*;
+/// A host on the network.
+const LAN: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
+
+#[test]
+fn backoff_grows_and_caps() {
+    let secs = |n| pairing_backoff(n).as_secs();
+    assert_eq!([0, 1, 2, 3, 99].map(secs), [0, 10, 30, 60, 60]);
+}
+
+#[test]
+fn backoff_blocks_only_until_its_deadline() {
+    let t0 = Instant::now();
+    let mut b = Backoff::default();
+    for _ in 0..FREE_DECLINES {
+        b.decline(t0);
+    }
+    assert!(!b.blocked(t0), "the first declines are free");
+    b.decline(t0);
+    assert!(b.blocked(t0 + Duration::from_secs(9)));
+    assert!(!b.blocked(t0 + Duration::from_secs(10)));
+    b.decline(t0);
+    assert!(b.blocked(t0 + Duration::from_secs(29)));
+}
+
+/// A pin book on a fresh folder.
+fn book(name: &str) -> (PinBook, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("overdesk-trust-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).expect("store");
+    (PinBook::new(dir.clone(), Arc::new(store)), dir)
+}
+
+/// A fingerprint whose peer id is `n` repeated.
+fn fp(n: u8) -> Fingerprint {
+    [n; 32]
+}
+
+#[test]
+fn pins_follow_the_file_and_forget_revokes() {
+    let (book, dir) = book("pins");
+    assert!(book.load().is_empty());
+    let before = book.generation();
+    book.store.pin(fp(1)).unwrap();
+    book.store.pin(fp(2)).unwrap();
+    assert_eq!(*book.load(), BTreeSet::from([fp(1), fp(2)]));
+    assert!(book.still_trusted(before, &fp(1)));
+    assert!(!book.still_trusted(before, &fp(3)));
+    let mut errors = Vec::new();
+    assert!(book.unpin_peer(peer_id(&fp(1)), |e| errors.push(e)));
+    assert!(!book.unpin_peer(peer_id(&fp(1)), |e| errors.push(e)), "already gone");
+    assert!(errors.is_empty());
+    assert_eq!(*book.load(), BTreeSet::from([fp(2)]));
+    book.revoke(peer_id(&fp(1)));
+    assert!(
+        book.still_trusted(before, &fp(2)),
+        "another peer's Forget leaves it alone"
+    );
+    book.revoke(peer_id(&fp(2)));
+    assert!(
+        !book.still_trusted(before, &fp(2)),
+        "a Forget made the old session stale"
+    );
+    assert!(book.still_trusted(book.generation(), &fp(2)));
+    let (a, b) = (book.load(), book.load());
+    assert!(Arc::ptr_eq(&a, &b), "a hit hands out the cached set, not a copy");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pairing_key_follows_its_pin_and_forget_deletes_it() {
+    let (book, dir) = book("keys");
+    let key = PairKey::from_bytes([5; 32]);
+    book.store.pin_keyed(fp(1), key).unwrap();
+    book.store.pin(fp(2)).unwrap();
+    assert_eq!(*book.load_keyed(), PinMap::from([(fp(1), Some(key)), (fp(2), None)]));
+    assert!(book.unpin_peer(peer_id(&fp(1)), drop));
+    assert_eq!(
+        *book.load_keyed(),
+        PinMap::from([(fp(2), None)]),
+        "no key, no recognition"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unreadable_pins_are_reported_once_and_trust_nobody() {
+    let (book, dir) = book("bad");
+    book.store.pin(fp(1)).unwrap();
+    assert!(!book.load().is_empty() && book.take_warning().is_none());
+    // A file that cannot be read at all (a malformed line is only skipped, by the store).
+    std::fs::remove_file(dir.join("pins.txt")).unwrap();
+    std::fs::create_dir(dir.join("pins.txt")).unwrap();
+    assert!(book.load().is_empty(), "nobody is trusted");
+    assert!(!book.contains(&fp(1)));
+    assert!(
+        book.take_warning().is_some(),
+        "any reader's failure is kept for whoever tells the user"
+    );
+    assert!(
+        book.take_warning().is_none() && book.load().is_empty(),
+        "once per outage"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_the_expected_pinned_peer_passes() {
+    let pins = BTreeSet::from([fp(1)]);
+    assert_eq!(check_expected(None, &fp(9), &pins), Ok(()));
+    assert_eq!(check_expected(Some(peer_id(&fp(1))), &fp(1), &pins), Ok(()));
+    assert_eq!(
+        check_expected(Some(peer_id(&fp(2))), &fp(1), &pins),
+        Err(UnexpectedPeer)
+    );
+    assert_eq!(
+        check_expected(Some(peer_id(&fp(2))), &fp(2), &pins),
+        Err(UnexpectedPeer)
+    );
+}
+
+#[test]
+fn dangling_exchanges_are_charged_to_their_own_address() {
+    let (w, other) = (PairingWindow::default(), "10.0.0.9".parse().unwrap());
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
+    for _ in 0..FREE_DANGLES - 1 {
+        w.record(LAN, &dangle, false);
+    }
+    assert!(w.allowed_from(LAN), "the first few are free");
+    w.record(LAN, &dangle, false);
+    assert!(!w.allowed_from(LAN), "then that address is refused");
+    assert!(!w.admit(std::net::SocketAddr::new(LAN, 5000)));
+    assert!(w.allowed_from(other) && w.allowed(), "nobody else is");
+    w.dangling.relock()[0].2 = Instant::now() - DANGLE_MEMORY - Duration::from_secs(1);
+    assert!(w.allowed_from(LAN), "and only for ten minutes");
+}
+
+#[test]
+fn an_honest_pairing_and_a_decline_never_dangle() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for _ in 0..FREE_DANGLES * 2 {
+        w.record(LAN, &Ok([1; 32]), true);
+        w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
+        w.record(LAN, &Err::<(), _>(SessionError::TimedOut), true); // after the code: the user's prompt, not a stall
+    }
+    assert!(w.dangling.relock().is_empty());
+}
+
+#[test]
+fn a_stall_before_the_code_and_a_hang_up_after_it_are_charged_to_the_address_not_to_everyone() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    let net = || Err::<(), _>(SessionError::Net(NetError::Closed("gone".into())));
+    for _ in 0..FREE_DANGLES {
+        w.record(LAN, &Err::<(), _>(SessionError::TimedOut), false);
+    }
+    assert!(w.allowed_from(LAN), "the first stall is free");
+    w.record(LAN, &net(), false);
+    assert!(!w.allowed_from(LAN), "holding the pairing slot for nothing is not free");
+    let other: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+    for _ in 0..FREE_DANGLES {
+        w.record(other, &Err::<(), _>(SessionError::PeerGone), true);
+    }
+    assert!(
+        !w.allowed_from(other) && w.allowed(),
+        "and the user's own backoff is untouched"
+    );
+    w.record("10.0.0.7".parse().unwrap(), &Err::<(), _>(SessionError::Declined), true);
+    assert_eq!(
+        w.backoff.relock().declined,
+        FREE_DANGLES + 1,
+        "a hang-up after the code costs the user a prompt, like their own 'doesn't match'"
+    );
+}
+
+#[test]
+fn hanging_up_after_the_code_from_many_addresses_still_meets_the_global_delay() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for n in 0..=FREE_DECLINES {
+        w.record(
+            std::net::Ipv4Addr::from(n + 1).into(),
+            &Err::<(), _>(SessionError::PeerGone),
+            true,
+        );
+    }
+    assert!(!w.allowed(), "a stranger cannot dodge the count by changing address");
+}
+
+#[test]
+fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    let stall = Err::<(), _>(SessionError::TimedOut);
+    for _ in 0..FREE_DANGLES {
+        w.record(LAN, &stall, false);
+    }
+    assert!(
+        w.allowed_from(LAN),
+        "flaky Wi-Fi: three tries and the real device still gets in"
+    );
+    w.record(LAN, &stall, false);
+    assert!(!w.allowed_from(LAN), "but a source that keeps stalling is refused");
+    w.dangling.relock()[0].2 = Instant::now() - DANGLE_MEMORY - Duration::from_secs(1);
+    w.record(LAN, &stall, false);
+    assert!(w.allowed_from(LAN), "ten quiet minutes make the next one free again");
+}
+
+#[test]
+fn a_success_clears_that_addresss_charges() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for _ in 0..FREE_DANGLES - 1 {
+        w.record(LAN, &Err::<(), _>(SessionError::TimedOut), false);
+    }
+    w.record(LAN, &Ok([1; 32]), true);
+    assert!(w.dangling.relock().is_empty());
+}
+
+#[test]
+fn a_key_function_counts_addresses_together() {
+    let w = PairingWindow::with_key(|_| LAN);
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for n in 0..=FREE_DANGLES {
+        w.record(
+            std::net::Ipv4Addr::from(n + 1).into(),
+            &Err::<(), _>(SessionError::TimedOut),
+            false,
+        );
+    }
+    assert!(
+        !w.allowed_from("10.9.9.9".parse().unwrap()),
+        "one source, however many addresses"
+    );
+}
+
+#[test]
+fn the_dangling_list_stays_small() {
+    let w = PairingWindow::default();
+    for n in 0..=DANGLE_MAX_IPS as u32 + 5 {
+        w.record(
+            std::net::Ipv4Addr::from(n).into(),
+            &Err::<(), _>(SessionError::Pairing(PairError::Dangling)),
+            false,
+        );
+    }
+    assert_eq!(w.dangling.relock().len(), DANGLE_MAX_IPS);
+}
+
+#[test]
+fn a_refused_address_is_told_to_wait_and_the_oldest_charge_is_evicted_first() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
+    for _ in 0..FREE_DANGLES {
+        w.record(LAN, &dangle, false);
+    }
+    assert_eq!(w.refusal(LAN), CloseReason::PairingPaused);
+    assert!(w.delay_left(LAN).is_some_and(|d| d > Duration::from_secs(590)));
+    assert_eq!(w.refusal("10.0.0.9".parse().unwrap()), CloseReason::NotPaired);
+    // Filling the list with fresh addresses must not push out the one charged most recently.
+    for n in 1..DANGLE_MAX_IPS as u32 + 8 {
+        w.record(std::net::Ipv4Addr::from(n).into(), &dangle, false);
+        w.record(LAN, &dangle, false);
+    }
+    assert!(!w.allowed_from(LAN));
+}
+
+#[test]
+fn the_window_is_closed_until_opened_and_backs_off() {
+    let w = PairingWindow::default();
+    assert!(!w.allowed());
+    let slot = w.claim().expect("free");
+    assert!(w.claim().is_none(), "one pairing at a time");
+    drop(slot);
+    assert!(w.claim().is_some(), "free again once it ended");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    w.set(Some(deadline));
+    assert!(w.allowed() && w.closes_at(deadline));
+    w.set(Some(deadline + Duration::from_secs(1)));
+    assert!(!w.closes_at(deadline), "re-armed");
+    for _ in 0..10 {
+        w.record(LAN, &Err::<(), _>(SessionError::Pairing(PairError::BadReveal)), false);
+    }
+    assert!(w.allowed(), "broken exchanges that showed no code never stall it");
+    w.set(None);
+    assert!(!w.allowed());
+}
+
+#[test]
+fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
+    let w = PairingWindow::default();
+    let (a, b): (std::net::SocketAddr, std::net::SocketAddr) =
+        ("10.0.0.2:5000".parse().unwrap(), "10.0.0.3:5001".parse().unwrap());
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert!(w.admit(a) && w.admit(b));
+    let slot = w.claim().expect("a pairing is on screen");
+    w.set(None); // the app closes the window when a code appears
+    assert!(
+        w.admitted(a) && w.admitted(b),
+        "the second admit did not overwrite the first"
+    );
+    drop(slot);
+    assert!(!w.admitted(a) && !w.admitted(b), "once each");
+    // An admission nobody used expires, so a later redial from the same port is a stranger.
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert!(w.admit(a));
+    w.admitted.relock()[0].1 = Instant::now() - ADMIT_TTL - Duration::from_secs(1);
+    let slot = w.claim().expect("free");
+    w.set(None);
+    assert!(!w.admitted(a));
+    drop(slot);
+}
+
+#[test]
+fn one_host_cannot_push_other_admitted_links_out() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    let other: std::net::SocketAddr = "10.0.0.9:7000".parse().unwrap();
+    assert!(w.admit(other));
+    for port in 5000..5020 {
+        assert!(w.admit(std::net::SocketAddr::from(([10, 0, 0, 2], port))));
+    }
+    let _slot = w.claim().expect("free");
+    w.set(None);
+    assert!(w.admitted(other), "the other host's place survived");
+    let held = (5000..5020).filter(|p| w.admitted(([10, 0, 0, 2], *p).into())).count();
+    assert_eq!(held, ADMIT_PER_IP);
+}
+
+#[test]
+fn a_link_that_was_let_in_is_not_turned_away_when_the_window_closes_under_it() {
+    let w = PairingWindow::default();
+    let at: std::net::SocketAddr = "10.0.0.2:5000".parse().unwrap();
+    assert!(!w.admit(at), "closed window admits nobody");
+    assert!(!w.admitted(at));
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert!(w.admit(at));
+    let slot = w.claim().expect("free");
+    w.set(None);
+    assert!(!w.allowed());
+    assert!(!w.admitted("10.0.0.3:5000".parse().unwrap()), "only that link");
+    assert!(w.admitted(at));
+    assert!(!w.admitted(at), "once");
+    drop(slot);
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert!(w.admit(at));
+    w.set(None);
+    assert!(
+        !w.admitted(at),
+        "the user closing the window with nothing on screen withdraws it"
+    );
+}
+
+#[test]
+fn a_stranger_turned_away_by_the_delay_is_told_apart_from_a_closed_window() {
+    let w = PairingWindow::default();
+    assert_eq!(w.refusal(LAN), CloseReason::NotPaired, "closed");
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert_eq!(
+        (w.refusal(LAN), w.delay_left(LAN)),
+        (CloseReason::NotPaired, None),
+        "open and free"
+    );
+    for _ in 0..=FREE_DECLINES {
+        w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
+    }
+    let left = w.delay_left(LAN).expect("the sixth decline earns a delay");
+    assert!(
+        left > Duration::from_secs(8) && left <= Duration::from_secs(10),
+        "{left:?}"
+    );
+    assert_eq!(w.refusal(LAN), CloseReason::PairingPaused);
+    w.set(None);
+    assert_eq!(w.refusal(LAN), CloseReason::NotPaired, "a closed window shows no delay");
+}
+
+#[test]
+fn the_delay_notice_counts_whole_seconds_in_plain_english() {
+    assert_eq!(
+        delay_notice(Duration::from_millis(9_100)),
+        "Someone on your network keeps trying to pair with this computer. Pairing will open again in 10 seconds."
+    );
+    assert!(delay_notice(Duration::from_millis(300)).ends_with("in 1 second."));
+}
+
+#[test]
+fn only_time_clears_the_delay_not_reopening_the_window() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for _ in 0..=FREE_DECLINES {
+        w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
+    }
+    assert!(!w.allowed());
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert!(
+        !w.allowed(),
+        "renewing a window that is still open keeps what strangers earned"
+    );
+    w.set(None);
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    assert!(!w.allowed(), "reopening the window never wipes what strangers earned");
+    let mut b = Backoff::default();
+    let t = Instant::now();
+    for _ in 0..=FREE_DECLINES {
+        b.decline(t);
+    }
+    assert!(b.blocked(t));
+    b.decline(t + DECLINE_MEMORY + Duration::from_secs(1));
+    assert!(
+        !b.blocked(t + DECLINE_MEMORY + Duration::from_secs(1)),
+        "old declines are forgotten"
+    );
+}
+
+#[test]
+fn repeated_declines_count_against_the_next_pairing() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for _ in 0..10 {
+        w.record(LAN, &Err::<(), _>(SessionError::TimedOut), false);
+        w.record(
+            LAN,
+            &Err::<(), _>(SessionError::Net(NetError::Closed("gone".into()))),
+            false,
+        );
+    }
+    for _ in 0..FREE_DECLINES {
+        w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
+    }
+    assert!(
+        w.allowed(),
+        "timeouts, dropped links and a few declines never lock the real device out"
+    );
+    w.record(
+        LAN,
+        &Err::<(), _>(SessionError::Net(NetError::Closed("hung up after the code".into()))),
+        true,
+    );
+    assert!(
+        !w.allowed(),
+        "a stranger cannot keep showing codes until one is accepted, even by hanging up"
+    );
+}
+
+#[test]
+fn a_pin_after_an_unpin_is_seen_even_when_the_file_stamp_repeats() {
+    let (book, dir) = book("stamp");
+    book.store.pin(fp(1)).unwrap();
+    assert_eq!(*book.load(), BTreeSet::from([fp(1)]));
+    let stamp = book.cache.relock().stamp.0.unwrap();
+    book.unpin_peer(peer_id(&fp(1)), drop);
+    book.store.pin(fp(2)).unwrap();
+    // The same modified time and length as when it was cached: a coarse clock can do this.
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("pins.txt"))
+        .unwrap()
+        .set_modified(stamp.0)
+        .unwrap();
+    assert_eq!(*book.load(), BTreeSet::from([fp(2)]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_later_group_write_on_the_folder_is_seen_through_the_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let (book, dir) = book("mode");
+    book.store.pin(fp(1)).unwrap();
+    assert_eq!(*book.load(), BTreeSet::from([fp(1)]));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(book.load().is_empty(), "refused again, not served from the cache");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_answer_reaches_only_the_code_it_names() {
+    let w = PairingWindow::default();
+    let mut rx = w.prompt(7);
+    assert!(!w.answer(Some(8), true));
+    assert!(rx.try_recv().is_err(), "a click on another code is ignored");
+    assert!(w.answer(Some(7), true));
+    assert_eq!(rx.try_recv(), Ok(true));
+    assert!(!w.answer(Some(7), true), "nothing is left to answer");
+    let mut rx = w.prompt(7);
+    assert!(w.answer(None, false));
+    assert_eq!(rx.try_recv(), Ok(false), "an unnamed answer takes whatever is showing");
+}
+
+#[test]
+fn a_moved_device_skips_its_backoff_at_most_once_a_minute() {
+    let (id, now) = (PeerId([7; 16]), Instant::now());
+    let (mut retry, mut forgiven) = (BTreeMap::new(), BTreeMap::new());
+    retry.insert(id, now + Duration::from_secs(60));
+    assert!(forgive_move(&mut retry, &mut forgiven, id, now));
+    assert!(retry.is_empty());
+    // A spoofed announcement at yet another address cannot clear the next backoff early.
+    retry.insert(id, now + Duration::from_secs(60));
+    assert!(!forgive_move(
+        &mut retry,
+        &mut forgiven,
+        id,
+        now + Duration::from_secs(10)
+    ));
+    assert!(retry.contains_key(&id));
+    assert!(forgive_move(&mut retry, &mut forgiven, id, now + MOVE_FORGIVE_EVERY));
+    assert!(retry.is_empty());
+}
+
+#[tokio::test]
+async fn unpinning_off_the_async_threads_reports_found_missing_and_unwritable() {
+    let (book, dir) = book("unpin-blocking");
+    book.store.pin(fp(1)).unwrap();
+    assert_eq!(book.unpin_blocking(peer_id(&fp(1))).await, (true, None));
+    assert_eq!(
+        book.unpin_blocking(peer_id(&fp(1))).await,
+        (false, None),
+        "already gone"
+    );
+    std::fs::remove_file(dir.join("pins.txt")).unwrap();
+    std::fs::create_dir(dir.join("pins.txt")).unwrap();
+    let (found, error) = book.unpin_blocking(peer_id(&fp(2))).await;
+    assert!(!found && error.is_some_and(|e| e.contains("pins.txt")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_dropped_prompt_leaves_nothing_to_answer() {
+    let w = PairingWindow::default();
+    let mut rx = w.prompt(5);
+    w.drop_prompt();
+    assert!(rx.try_recv().is_err());
+    assert!(!w.answer(Some(5), true), "the answer has nowhere to go");
+}
+
+#[test]
+fn the_admitted_list_drops_its_oldest_place_when_full() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    let at = |n: u8| std::net::SocketAddr::from(([10, 0, 0, n], 7000));
+    for n in 1..=ADMIT_MAX as u8 + 1 {
+        assert!(w.admit(at(n)));
+    }
+    let _slot = w.claim().expect("free");
+    w.set(None);
+    assert!(!w.admitted(at(1)), "the oldest place went");
+    assert!(w.admitted(at(ADMIT_MAX as u8 + 1)), "the newest stayed");
+}
+
+/// Two linked ends over loopback QUIC: `(dialer, listener)`.
+async fn linked() -> (Link, Link) {
+    use overdesk_net::transport::{Identity, Node};
+    let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let a_node = Node::bind(&a, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let b_node = Node::bind(&b, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = b_node.local_addr().unwrap();
+    let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+    (a_link.unwrap(), b_link.unwrap())
+}
+
+/// Pairs `link` the way the controller does, the user at once agreeing to every code.
+async fn pair_agreeing(link: &mut Link, book: &PinBook, window: &PairingWindow) -> Result<(), Unpaired> {
+    pair_with_user(
+        link,
+        Direction::Outbound,
+        book,
+        window,
+        |p| {
+            if let Phase::Pairing { code, .. } = p {
+                window.answer(Some(code), true);
+            }
+        },
+        || {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_second_pairing_while_one_runs_is_turned_away_without_a_prompt() {
+    let (mut a, _b) = linked().await;
+    let (book, dir) = book("busy");
+    let window = PairingWindow::default();
+    let _running = window.claim().expect("free");
+    assert_eq!(pair_agreeing(&mut a, &book, &window).await, Err(Unpaired::Refused));
+    assert!(book.load().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_pairing_that_cannot_be_saved_fails_here_but_not_for_the_peer() {
+    let ((mut a, mut b), (book_a, dir_a), (book_b, dir_b)) = (linked().await, book("save-a"), book("save-b"));
+    std::fs::remove_file(dir_a.join("pins.txt")).ok();
+    std::fs::create_dir(dir_a.join("pins.txt")).unwrap();
+    let (wa, wb) = (PairingWindow::default(), PairingWindow::default());
+    let (ra, rb) = tokio::join!(pair_agreeing(&mut a, &book_a, &wa), pair_agreeing(&mut b, &book_b, &wb));
+    assert_eq!(
+        ra,
+        Err(Unpaired::Failed("Couldn't save the pairing. Try again.".into()))
+    );
+    assert_eq!(rb, Ok(()));
+    assert_eq!(book_b.load().len(), 1, "the peer saved its side");
+    for d in [dir_a, dir_b] {
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}

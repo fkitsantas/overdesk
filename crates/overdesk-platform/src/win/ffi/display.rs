@@ -132,3 +132,6 @@ pub(super) fn cursor_local() -> (i32, i32) {
     let Rect { x: ox, y: oy, .. } = virtual_screen();
     (to_local(at.x, ox), to_local(at.y, oy))
 }
+
+#[cfg(test)]
+mod tests;

@@ -110,3 +110,6 @@ pub trait Platform: Clipboard {
     /// to it. Pro only. The default does nothing.
     fn sync_key_state(&self) {}
 }
+
+#[cfg(test)]
+mod tests;

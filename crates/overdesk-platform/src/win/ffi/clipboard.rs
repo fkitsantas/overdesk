@@ -171,3 +171,6 @@ pub fn clipboard_is_private() -> bool {
         marker_is_private(value_matters, value_matters.then(|| clipboard_dword(format)).flatten())
     })
 }
+
+#[cfg(test)]
+mod tests;

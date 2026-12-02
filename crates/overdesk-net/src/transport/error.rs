@@ -152,29 +152,4 @@ pub(super) fn closed_on(conn: &Connection, e: impl std::fmt::Display) -> NetErro
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_close_reason_round_trips_and_a_peers_words_are_other() {
-        use CloseReason::Other;
-        for (r, _) in CloseReason::TABLE {
-            assert_eq!(CloseReason::from_code(r.code().as_bytes()), r);
-        }
-        for words in [&b"Your bank needs you to click here."[..], b"", b"BYE", b"BUSY"] {
-            assert_eq!(CloseReason::from_code(words), Other);
-        }
-    }
-
-    #[test]
-    fn closed_reasons_are_made_safe_to_show() {
-        let NetError::Closed(text) = closed("bad\n\u{202e}reason\x1b[2J") else {
-            panic!()
-        };
-        assert_eq!(text, "badreason[2J");
-        let NetError::Closed(text) = closed("x".repeat(500)) else {
-            panic!()
-        };
-        assert_eq!(text.chars().count(), 200);
-    }
-}
+mod tests;

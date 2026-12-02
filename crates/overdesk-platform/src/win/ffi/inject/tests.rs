@@ -1,0 +1,201 @@
+use std::cell::{Cell, RefCell};
+
+use super::*;
+use crate::win::keymap::scan_to_code;
+
+thread_local! {
+    /// The records [`send_inputs`] kept on this test's thread, one entry per call.
+    static SENT: RefCell<Vec<Vec<INPUT>>> = const { RefCell::new(Vec::new()) };
+    /// Whether the next calls are refused, as Windows does for an elevated window.
+    static BLOCKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `SendInput` would be given: remembers the records and says how many were injected.
+pub(super) fn keep(inputs: &[INPUT]) -> u32 {
+    if BLOCKED.get() {
+        return 0;
+    }
+    SENT.with(|s| s.borrow_mut().push(inputs.to_vec()));
+    inputs.len() as u32
+}
+
+/// The calls made since the last time, oldest first.
+fn calls() -> Vec<Vec<INPUT>> {
+    SENT.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+fn mouse(i: &INPUT) -> MOUSEINPUT {
+    assert_eq!(i.r#type, INPUT_MOUSE);
+    // SAFETY: the type says the mouse arm is the one set.
+    unsafe { i.Anonymous.mi }
+}
+
+fn keyboard(i: &INPUT) -> KEYBDINPUT {
+    assert_eq!(i.r#type, INPUT_KEYBOARD);
+    // SAFETY: the type says the keyboard arm is the one set.
+    unsafe { i.Anonymous.ki }
+}
+
+/// The one record of the one call made.
+fn only() -> INPUT {
+    let mut all = calls();
+    assert_eq!((all.len(), all[0].len()), (1, 1));
+    all.remove(0).remove(0)
+}
+
+#[test]
+fn a_mouse_record_is_tagged_and_carries_its_fields() {
+    let m = mouse(&mouse_input(-5, 7, 120, MOUSEEVENTF_WHEEL));
+    assert_eq!((m.dx, m.dy, m.mouseData, m.dwFlags), (-5, 7, 120, MOUSEEVENTF_WHEEL));
+    assert_eq!(m.dwExtraInfo, INJECTED_TAG);
+}
+
+#[test]
+fn a_key_goes_in_by_scan_code_with_the_extended_prefix_as_a_flag() {
+    let a = keyboard(&key_input(0x04, true).unwrap());
+    assert_eq!((a.wVk, a.wScan, a.dwFlags), (0, 0x1E, KEYEVENTF_SCANCODE));
+    assert_eq!(a.dwExtraInfo, INJECTED_TAG);
+    let up = keyboard(&key_input(0x52, false).unwrap()); // Up arrow: extended
+    assert_eq!(up.dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+    assert_eq!(scan_to_code(0xE000 | up.wScan), Some(0x52));
+    assert!(key_input(0xFFFF_FFFF, true).is_none(), "a code Windows has no key for");
+}
+
+#[test]
+fn a_scroll_is_a_vertical_then_a_horizontal_wheel_record_and_only_the_used_ones() {
+    let (both, n) = wheel_inputs(240, -120, ScrollUnit::Notch120);
+    let (v, h) = (mouse(&both[0]), mouse(&both[1]));
+    assert_eq!(n, 2);
+    assert_eq!((v.dwFlags, v.mouseData as i32), (MOUSEEVENTF_WHEEL, -120));
+    assert_eq!((h.dwFlags, h.mouseData as i32), (MOUSEEVENTF_HWHEEL, 240));
+    let (_, n) = wheel_inputs(0, 0, ScrollUnit::Notch120);
+    assert_eq!(n, 0);
+    let (one, n) = wheel_inputs(0, 5, ScrollUnit::Pixel);
+    assert_eq!(n, 1);
+    assert_eq!(mouse(&one[0]).dwFlags, MOUSEEVENTF_WHEEL);
+}
+
+#[test]
+fn the_pointer_is_posted_absolute_across_the_virtual_screen_and_remembered_as_our_own_warp() {
+    let mut inj = Injector::new().unwrap();
+    // Not the origin: the hook tests use that point, and the last warp is process-wide.
+    inj.pointer(100.0, 100.0);
+    let m = mouse(&only());
+    assert_eq!(
+        m.dwFlags,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+    );
+    assert_eq!(
+        LAST_WARP.load(Ordering::Relaxed),
+        (u64::from(m.dx as u16) << 16) | u64::from(m.dy as u16)
+    );
+}
+
+#[test]
+fn every_button_has_its_own_down_and_up_flags() {
+    let mut inj = Injector::new().unwrap();
+    let cases = [
+        (Button::Left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+        (Button::Right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        (Button::Middle, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        (Button::Back, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1),
+        (Button::Forward, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2),
+    ];
+    for (button, down, up, data) in cases {
+        inj.button(button, true);
+        let m = mouse(&only());
+        assert_eq!((m.dwFlags, m.mouseData), (down, data), "{button:?} down");
+        inj.button(button, false);
+        let m = mouse(&only());
+        assert_eq!((m.dwFlags, m.mouseData), (up, data), "{button:?} up");
+    }
+}
+
+#[test]
+fn a_blocked_release_stays_held_and_release_all_retries_it() {
+    let mut inj = Injector::new().unwrap();
+    inj.button(Button::Left, true);
+    inj.key(0x04, true);
+    calls();
+    BLOCKED.set(true);
+    inj.button(Button::Left, false);
+    inj.key(0x04, false);
+    assert!(
+        inj.buttons.contains(&Button::Left) && inj.keys.contains(&0x04),
+        "still tracked as held"
+    );
+    BLOCKED.set(false);
+    inj.release_all();
+    let flat: Vec<_> = calls().into_iter().flatten().collect();
+    assert_eq!(flat.len(), 2);
+    assert!(!inj.buttons.contains(&Button::Left) && !inj.keys.contains(&0x04));
+}
+
+#[test]
+fn a_key_with_no_windows_scan_code_is_refused_and_not_sent() {
+    let mut inj = Injector::new().unwrap();
+    assert!(!inj.key(0xFFFF_FFFF, true));
+    assert!(calls().is_empty());
+    assert!(inj.key(0x04, true));
+    assert_eq!(keyboard(&only()).wScan, 0x1E);
+}
+
+#[test]
+fn a_scroll_is_capped_and_sent_in_one_call() {
+    let mut inj = Injector::new().unwrap();
+    inj.scroll(0, i32::MAX, ScrollUnit::Notch120, Phase::None);
+    let all = calls();
+    assert_eq!(all.len(), 1);
+    assert_eq!(mouse(&all[0][0]).mouseData as i32, 7680, "64 notches at most");
+    inj.scroll(0, 0, ScrollUnit::Pixel, Phase::None);
+    assert!(calls().iter().all(Vec::is_empty), "nothing to scroll sends nothing");
+}
+
+#[test]
+fn a_pinch_is_ctrl_wheel_ctrl_in_one_call_and_waits_for_a_whole_notch() {
+    let mut inj = Injector::new().unwrap();
+    inj.gesture(Gesture::Magnify { milli: 50 }, Phase::Changed);
+    assert!(calls().is_empty(), "half a notch is not due yet");
+    inj.gesture(Gesture::Magnify { milli: 50 }, Phase::Changed);
+    let all = calls();
+    assert_eq!(all.len(), 1);
+    let call = &all[0];
+    assert_eq!(call.len(), 3);
+    assert_eq!(keyboard(&call[0]).dwFlags & KEYEVENTF_KEYUP, 0);
+    assert_eq!(mouse(&call[1]).mouseData as i32, 120);
+    assert_eq!(keyboard(&call[2]).dwFlags & KEYEVENTF_KEYUP, KEYEVENTF_KEYUP);
+    inj.gesture(Gesture::Rotate { millideg: 9000 }, Phase::Changed);
+    assert!(calls().is_empty(), "rotate has no Windows equivalent");
+}
+
+#[test]
+fn a_pinch_while_the_remote_user_holds_ctrl_does_not_touch_ctrl() {
+    let mut inj = Injector::new().unwrap();
+    inj.key(CTRL_KEY, true);
+    calls();
+    inj.gesture(Gesture::Magnify { milli: 100 }, Phase::Changed);
+    let all = calls();
+    assert_eq!((all.len(), all[0].len()), (1, 1));
+    assert_eq!(mouse(&all[0][0]).dwFlags, MOUSEEVENTF_WHEEL);
+}
+
+#[test]
+fn a_blocked_pinch_keeps_ctrl_tracked_so_it_is_released() {
+    let mut inj = Injector::new().unwrap();
+    BLOCKED.set(true);
+    inj.gesture(Gesture::Magnify { milli: 100 }, Phase::Changed);
+    BLOCKED.set(false);
+    assert!(inj.keys.contains(&CTRL_KEY));
+    inj.release_all();
+    assert_eq!(keyboard(&only()).dwFlags & KEYEVENTF_KEYUP, KEYEVENTF_KEYUP);
+}
+
+#[test]
+fn the_cursor_is_read_inside_the_virtual_screen_box() {
+    let Rect { w, h, .. } = virtual_screen();
+    let (x, y) = Injector::cursor();
+    assert!(
+        (0.0..=f64::from(w)).contains(&x) && (0.0..=f64::from(h)).contains(&y),
+        "{x},{y}"
+    );
+}

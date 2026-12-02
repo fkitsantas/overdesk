@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The `overdeskd` command line, run as a real process on a scratch `OVERDESK_HOME`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+/// A running `overdeskd` whose standard output arrives line by line; killed on drop.
+struct Daemon {
+    child: Child,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+    home: std::path::PathBuf,
+}
+
+impl Daemon {
+    fn start(args: &[&str]) -> Self {
+        Self::start_with(args, false)
+    }
+
+    /// As [`Daemon::start`]; with `debug` the session trace (`OVERDESK_DEBUG`) is kept to be read.
+    fn start_with(args: &[&str], debug: bool) -> Self {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let home = std::env::temp_dir().join(format!("overdesk-cli-{}-{n}", std::process::id()));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_overdeskd"))
+            .args(args)
+            .env("OVERDESK_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if debug { Stdio::piped() } else { Stdio::null() })
+            .envs(debug.then_some(("OVERDESK_DEBUG", "1")))
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = channel();
+        std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(l))));
+        Self {
+            child,
+            lines,
+            seen: vec![],
+            home,
+        }
+    }
+
+    /// Waits for an output line containing `what` and returns it.
+    fn expect(&mut self, what: &str) -> String {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no output line with {what:?}; saw {:?}", self.seen));
+            self.seen.push(line.clone());
+            if line.contains(what) {
+                return line;
+            }
+        }
+    }
+
+    /// Waits until the daemon's log says it listens, so a dialer started next finds it.
+    fn listening(&self) {
+        for _ in 0..600 {
+            let log = std::fs::read_to_string(self.home.join("logs/overdesk.log")).unwrap_or_default();
+            if log.contains("controller listening") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the daemon never started listening");
+    }
+
+    fn type_line(&mut self, text: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{text}").unwrap();
+        stdin.flush().unwrap();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+        drop(std::fs::remove_dir_all(&self.home));
+    }
+}
+
+/// A UDP port nobody holds right now.
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn a_bad_command_line_exits_with_status_2() {
+    let mut d = Daemon::start(&["connect", "not-an-address"]);
+    assert_eq!(d.child.wait().unwrap().code(), Some(2));
+}
+
+#[test]
+fn exit_after_says_goodbye_and_exits_cleanly() {
+    let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--headless", "--exit-after", "1"]);
+    d.expect("--exit-after 1s reached; exiting.");
+    assert!(d.child.wait().unwrap().success());
+}
+
+#[test]
+fn connecting_to_nobody_fails() {
+    let addr = format!("127.0.0.1:{}", free_port());
+    let mut d = Daemon::start(&["connect", &addr, "--headless", "--exit-after", "60"]);
+    assert_eq!(d.child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut listener = Daemon::start(&[
+        "listen",
+        &addr,
+        "--pair",
+        "--headless",
+        "--name",
+        "lis",
+        "--exit-after",
+        "6",
+    ]);
+    listener.listening();
+    let mut dialer = Daemon::start_with(&["connect", &addr, "--pair", "--headless", "--name", "dia"], true);
+    let code_a = listener.expect("Pairing request from");
+    let code_b = dialer.expect("Pairing request from");
+    assert_eq!(
+        code_a.split("Code: ").nth(1).map(|s| &s[..7]),
+        code_b.split("Code: ").nth(1).map(|s| &s[..7]),
+        "both screens show the same code"
+    );
+    assert!(code_a.ends_with("[y/N]"));
+    listener.type_line("Y");
+    dialer.type_line("y");
+    assert!(listener.expect("Connected to").contains("dia"));
+    assert!(dialer.expect("Connected to").contains("lis"));
+    // The listener's time runs out and it says goodbye; the dialer reports it and ends cleanly.
+    dialer.expect("lis disconnected.");
+    dialer.expect("Disconnected.");
+    assert!(dialer.child.wait().unwrap().success());
+    let mut trace = String::new();
+    std::io::Read::read_to_string(dialer.child.stderr.as_mut().unwrap(), &mut trace).unwrap();
+    assert!(
+        trace.contains("[debug] Local <- "),
+        "the session trace names the engine's mode and events: {trace}"
+    );
+    assert!(listener.child.wait().unwrap().success());
+}
+
+#[test]
+fn refusing_the_code_fails_the_dialer() {
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut listener = Daemon::start(&["listen", &addr, "--pair", "--headless", "--exit-after", "6"]);
+    listener.listening();
+    let mut dialer = Daemon::start(&["connect", &addr, "--pair", "--headless", "--exit-after", "60"]);
+    listener.expect("Pairing request from");
+    dialer.expect("Pairing request from");
+    dialer.type_line("n");
+    listener.type_line("y");
+    assert_eq!(dialer.child.wait().unwrap().code(), Some(1));
+    // The listener outlives the failed attempt and says what went wrong.
+    let said = listener.expect("");
+    assert!(said.contains("Pairing"), "{said}");
+    assert!(
+        listener.child.try_wait().unwrap().is_none(),
+        "the listener keeps running"
+    );
+    listener.expect("--exit-after 6s reached");
+    assert!(listener.child.wait().unwrap().success());
+}
+
+#[test]
+fn without_a_home_folder_it_says_what_to_set_and_fails() {
+    let out = Command::new(env!("CARGO_BIN_EXE_overdeskd"))
+        .args(["listen", "--headless"])
+        .env("OVERDESK_HOME", "")
+        .env_remove("HOME")
+        .env_remove("APPDATA")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Set OVERDESK_HOME"));
+}

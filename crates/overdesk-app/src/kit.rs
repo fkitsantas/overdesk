@@ -225,3 +225,6 @@ pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     .style(style::panel)
     .into()
 }
+
+#[cfg(test)]
+mod tests;

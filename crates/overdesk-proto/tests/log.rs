@@ -23,6 +23,22 @@ fn lines_reach_the_file_in_the_logs_folder_with_a_utc_time_and_a_level() {
         assert_eq!(level_and_text, rest);
     }
     assert_eq!(log::dir(), Some(store.join("logs").as_path()));
+    // A repeated line is counted, not written, until the count is asked for.
+    log::warn(format_args!("careful {}", 7));
+    log::warn(format_args!("careful {}", 7));
+    let file = store.join("logs").join(log::FILE);
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
+    log::flush();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .ends_with("INFO last line repeated 2 times"),
+        "{text}"
+    );
+    log::flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "owed once");
     // A second init changes nothing.
     log::init(&store.join("elsewhere"));
     assert_eq!(log::dir(), Some(store.join("logs").as_path()));

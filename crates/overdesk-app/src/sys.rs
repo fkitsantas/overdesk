@@ -3,62 +3,52 @@
 //! computer's name and address, permissions, and relaunching.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::PoisonError;
 
 use overdesk_net::text::sanitize_name;
-use overdeskd::controller::{self, AppState, Command, StartError};
-use overdeskd::native::{self, NativePlatform};
+use overdeskd::controller::{self, StartError};
+use overdeskd::native;
 use overdeskd::{Me, store_dir};
-use tokio::sync::mpsc;
 
-use super::{PORT, Permission, SPAWN, STATE};
+use super::{PORT, Permission};
 
-/// Starts the native platform and the controller, and hands back its command sender
-/// and first state.
-pub(super) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState), String> {
-    let spawn = SPAWN.get().ok_or("the app was started without a controller")?;
-    native::set_name_reader(device_name);
-    // Both can block (the OS grants capture and injection, `scutil` answers), and neither needs
-    // the other: start them together, off the async threads.
-    let (platform, name, displays) = iced::futures::future::join3(
-        tokio::task::spawn_blocking(NativePlatform::start),
-        tokio::task::spawn_blocking(device_name),
-        tokio::task::spawn_blocking(|| (overdeskd::native::main_display_size(), overdeskd::native::monitors())),
-    )
-    .await;
-    let platform = platform
-        .map_err(|e| {
-            overdesk_proto::log::warn(format_args!("platform start failed: {e}"));
-            "Overdesk couldn't set up keyboard and mouse sharing on this computer.".to_owned()
-        })?
-        .map_err(|e| start_error_text(&StartError::Input(e)))?;
-    let ((width, height), monitors) = displays.unwrap_or_default();
-    overdesk_proto::log::info(format_args!(
-        "displays: {}",
-        monitors
-            .iter()
-            .map(|m| format!("{}x{}", m.w, m.h))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
-    let config = controller::Config {
+mod os;
+pub(super) use os::{exit_after_relaunch, open_settings, relaunch, second_launches, single_instance, start};
+
+/// The controller's settings for this computer: listening on [`PORT`] and announcing itself, under
+/// `name` (or the fallback when it could not be read) with a main screen of `size` pixels.
+fn controller_config(name: Option<String>, (width, height): (u32, u32)) -> controller::Config {
+    controller::Config {
         store_dir: store_dir(),
         listen: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT),
         discovery: true,
         admit: None,
         me: Me {
-            name: name.unwrap_or_else(|_| FALLBACK_NAME.into()),
+            name: name.unwrap_or_else(|| FALLBACK_NAME.into()),
             os: overdeskd::this_os(),
             width,
             height,
             features: 0,
         },
+    }
+}
+
+/// The displays as the log lists them: "1440x900, 1920x1080".
+fn displays_text(monitors: &[overdesk_proto::Rect]) -> String {
+    monitors
+        .iter()
+        .map(|m| format!("{}x{}", m.w, m.h))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The System Settings address of the pane that grants `which`.
+#[cfg(any(target_os = "macos", test))]
+fn settings_url(which: Permission) -> String {
+    let pane = match which {
+        Permission::InputMonitoring => "Privacy_ListenEvent",
+        Permission::Accessibility => "Privacy_Accessibility",
     };
-    let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;
-    let now = state.borrow().clone();
-    // The subscription takes the state from here, once per start.
-    *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
-    Ok((commands, now))
+    format!("x-apple.systempreferences:com.apple.preference.security?{pane}")
 }
 
 /// What a person should read when the controller could not start, in place of the raw error.
@@ -158,32 +148,14 @@ pub(super) fn permissions() -> (bool, bool) {
     (true, true)
 }
 
-/// Opens System Settings at the pane that grants `which`, on macOS.
-pub(super) fn open_settings(which: Permission) {
-    #[cfg(target_os = "macos")]
-    {
-        overdeskd::native::request_permissions();
-        let pane = match which {
-            Permission::InputMonitoring => "Privacy_ListenEvent",
-            Permission::Accessibility => "Privacy_Accessibility",
-        };
-        match std::process::Command::new("open")
-            .arg(format!(
-                "x-apple.systempreferences:com.apple.preference.security?{pane}"
-            ))
-            .spawn()
-        {
-            Ok(child) => reap(child),
-            Err(e) => overdesk_proto::log::warn(format_args!("could not open System Settings: {e}")),
-        }
-    }
-    // Other platforms have no settings pane to open.
-    let _ = which;
-}
-
 /// Opens `target` (an `https://` address) in the default browser. Returns once the opener has
 /// started. Anything else is refused: the opener would run a file or a program just as readily.
 pub(super) fn open(target: &str) -> std::io::Result<()> {
+    spawn_reaped(opener(target)?)
+}
+
+/// The command that opens `target` in the browser, if it is an `https://` address.
+fn opener(target: &str) -> std::io::Result<std::process::Command> {
     use std::process::Command;
     if !target.starts_with("https://") {
         return Err(std::io::Error::new(
@@ -191,50 +163,58 @@ pub(super) fn open(target: &str) -> std::io::Result<()> {
             "not an https address",
         ));
     }
+    #[cfg(target_os = "macos")]
+    let mut opener = Command::new("open");
     // No shell on Windows: `&` in the address would end a `cmd` command.
-    let mut opener = if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else if cfg!(windows) {
+    #[cfg(windows)]
+    let mut opener = {
         let mut c = Command::new("rundll32");
         c.arg("url.dll,FileProtocolHandler");
         c
-    } else {
-        Command::new("xdg-open")
     };
-    opener.arg(target).spawn().map(reap)
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut opener = Command::new("xdg-open");
+    opener.arg(target);
+    Ok(opener)
 }
 
-/// Shows `file` in the file manager: selected in Finder or Explorer, or its folder on Linux and the BSDs.
-pub(super) fn reveal(file: &std::path::Path) -> std::io::Result<()> {
+/// The command that shows `file` in the file manager: selected in Finder or Explorer, or its folder on Linux and the BSDs.
+pub(super) fn reveal_command(file: &std::path::Path) -> std::process::Command {
     use std::process::Command;
     #[cfg(target_os = "macos")]
-    return Command::new("open").arg("-R").arg(file).spawn().map(reap);
+    return {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(file);
+        c
+    };
     // Raw, since std would quote `/select,<path>` as one word, which Explorer misreads.
     #[cfg(windows)]
-    return std::os::windows::process::CommandExt::raw_arg(&mut Command::new("explorer"), select_arg(file))
-        .spawn()
-        .map(reap);
+    return {
+        let mut c = Command::new("explorer");
+        std::os::windows::process::CommandExt::raw_arg(&mut c, select_arg(file));
+        c
+    };
     #[cfg(not(any(target_os = "macos", windows)))]
-    Command::new("xdg-open")
-        .arg(file.parent().unwrap_or(file))
-        .spawn()
-        .map(reap)
+    {
+        let mut c = Command::new("xdg-open");
+        c.arg(file.parent().unwrap_or(file));
+        c
+    }
 }
 
-/// Waits for an opener on a short-lived thread, so it does not stay a zombie once it exits.
-fn reap(mut child: std::process::Child) {
+/// Starts `command` and waits for it on a short-lived thread, so it does not stay a zombie once it exits.
+pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
+    Ok(())
 }
 
-/// Takes the one-per-user lock in the store folder and keeps it until the process ends. `false`
-/// when another copy holds it. It retries for a second, since a relaunch starts the new copy
-/// while the old one is still exiting. Any other failure (the folder, the file, the lock) is logged
-/// and counts as free, so `true`: this guard must not stop Overdesk from starting.
-pub(super) fn single_instance() -> bool {
-    lock_in(&store_dir()) || {
-        notify_running(&store_dir());
+/// [`single_instance`](os::single_instance) with the folder given and `keep` to hold the lock in, for the life of the process.
+fn single_instance_in(dir: &std::path::Path, keep: &std::sync::OnceLock<std::fs::File>) -> bool {
+    lock_in(dir, keep) || {
+        notify_running(dir);
         false
     }
 }
@@ -243,6 +223,12 @@ pub(super) fn single_instance() -> bool {
 /// for a socket address, a short one per user (`$XDG_RUNTIME_DIR`, else `/tmp`).
 #[cfg(unix)]
 fn endpoint(dir: &std::path::Path) -> std::path::PathBuf {
+    endpoint_with(dir, std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)) // 0700 and ours, where it exists
+}
+
+/// [`endpoint`] given the runtime folder, if the session has one.
+#[cfg(unix)]
+fn endpoint_with(dir: &std::path::Path, run: Option<std::path::PathBuf>) -> std::path::PathBuf {
     use std::os::unix::fs::MetadataExt;
     // sun_path holds 104 bytes (BSD, macOS) to 108 (Linux), the NUL included; a longer path cannot be bound.
     const FITS: usize = 100;
@@ -253,7 +239,6 @@ fn endpoint(dir: &std::path::Path) -> std::path::PathBuf {
     // Too long: a short per-user path, named for the store folder's owner (the store is private to this user).
     let uid = std::fs::metadata(dir).map_or(0, |m| m.uid());
     let name = "overdesk.sock";
-    let run = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from); // 0700 and ours, where it exists
     let short = run
         .filter(|r| r.as_os_str().len() + name.len() < FITS)
         .map(|r| r.join(name));
@@ -320,58 +305,54 @@ fn listen(dir: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
     Ok(listener)
 }
 
-/// Yields once for every second launch, which asks this copy to show its window. Ends if the
-/// endpoint cannot be made (the second launch then just exits, as before).
-pub(super) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
-    iced::stream::channel(4, async |mut out: iced::futures::channel::mpsc::Sender<()>| {
-        let dir = store_dir();
-        #[cfg(unix)]
-        let listener = match listen(&dir) {
-            Ok(l) => l,
+/// Answers each second launch on the endpoint in `dir` by sending to `out`, until `out` is closed.
+async fn serve(dir: &std::path::Path, mut out: iced::futures::channel::mpsc::Sender<()>) {
+    #[cfg(unix)]
+    let listener = match listen(dir) {
+        Ok(l) => l,
+        Err(e) => return overdesk_proto::log::warn(format_args!("single instance: no listener: {e}")),
+    };
+    #[cfg(windows)]
+    let mut server = {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        // The first instance only: a pipe someone else made under this name is not ours to use.
+        match ServerOptions::new().first_pipe_instance(true).create(endpoint(dir)) {
+            Ok(s) => s,
             Err(e) => return overdesk_proto::log::warn(format_args!("single instance: no listener: {e}")),
-        };
+        }
+    };
+    loop {
+        #[cfg(unix)]
+        let ok = listener.accept().await.map(drop);
         #[cfg(windows)]
-        let mut server = {
-            use tokio::net::windows::named_pipe::ServerOptions;
-            // The first instance only: a pipe someone else made under this name is not ours to use.
-            match ServerOptions::new().first_pipe_instance(true).create(endpoint(&dir)) {
-                Ok(s) => s,
-                Err(e) => return overdesk_proto::log::warn(format_args!("single instance: no listener: {e}")),
-            }
-        };
-        loop {
-            #[cfg(unix)]
-            let ok = listener.accept().await.map(drop);
-            #[cfg(windows)]
-            let ok = server.connect().await.and_then(|()| {
-                tokio::net::windows::named_pipe::ServerOptions::new()
-                    .create(endpoint(&dir))
-                    .map(|next| drop(std::mem::replace(&mut server, next)))
-            });
-            // `server` is still the connected instance if the next one could not be made: it would
-            // answer "connected" at once, every time. Rebuild it before the loop goes on.
-            #[cfg(windows)]
-            if ok.is_err() {
-                match tokio::net::windows::named_pipe::ServerOptions::new().create(endpoint(&dir)) {
-                    Ok(fresh) => server = fresh,
-                    Err(e) => {
-                        overdesk_proto::log::warn(format_args!("single instance: pipe lost: {e}"));
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    }
-                }
-            }
-            match ok {
-                // The caller going away ends the listener; an error (a dropped connection, no file
-                // descriptors for a moment) must not, or a second launch would never be answered again.
-                Ok(()) if out.try_send(()).is_err_and(|e| e.is_disconnected()) => return,
-                Ok(()) => {}
+        let ok = server.connect().await.and_then(|()| {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .create(endpoint(dir))
+                .map(|next| drop(std::mem::replace(&mut server, next)))
+        });
+        // `server` is still the connected instance if the next one could not be made: it would
+        // answer "connected" at once, every time. Rebuild it before the loop goes on.
+        #[cfg(windows)]
+        if ok.is_err() {
+            match tokio::net::windows::named_pipe::ServerOptions::new().create(endpoint(dir)) {
+                Ok(fresh) => server = fresh,
                 Err(e) => {
-                    overdesk_proto::log::warn(format_args!("single instance: accept failed: {e}"));
+                    overdesk_proto::log::warn(format_args!("single instance: pipe lost: {e}"));
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             }
         }
-    })
+        match ok {
+            // The caller going away ends the listener; an error (a dropped connection, no file
+            // descriptors for a moment) must not, or a second launch would never be answered again.
+            Ok(()) if out.try_send(()).is_err_and(|e| e.is_disconnected()) => return,
+            Ok(()) => {}
+            Err(e) => {
+                overdesk_proto::log::warn(format_args!("single instance: accept failed: {e}"));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
 }
 
 /// Opens (creating, private to the user) the lock file in `dir`, which is created the same way:
@@ -388,9 +369,8 @@ fn open_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     open.open(dir.join("overdesk.lock"))
 }
 
-/// [`single_instance`] with the folder given.
-fn lock_in(dir: &std::path::Path) -> bool {
-    static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+/// Takes the lock in `dir`, keeping it in `keep`.
+fn lock_in(dir: &std::path::Path, keep: &std::sync::OnceLock<std::fs::File>) -> bool {
     let file = match open_lock(dir) {
         Ok(file) => file,
         Err(e) => {
@@ -405,7 +385,7 @@ fn lock_in(dir: &std::path::Path) -> bool {
                 if let Err(e) = other {
                     overdesk_proto::log::warn(format_args!("single instance: could not lock: {e}"));
                 }
-                let _ = LOCK.set(file); // kept open for the life of the process
+                let _ = keep.set(file); // kept open for the life of the process
                 return true;
             }
         }
@@ -420,18 +400,18 @@ fn select_arg(file: &std::path::Path) -> String {
     format!("/select,\"{}\"", file.display().to_string().replace('/', "\\"))
 }
 
-/// Starts a fresh process, since permissions take effect for a new process only. Inside a
-/// macOS `.app` bundle it goes through `open -n`, so LaunchServices attributes the
-/// permissions to the bundle rather than to the terminal or parent that started it. An
-/// AppImage runs from a temporary mount, so it restarts the file `$APPIMAGE` names instead
-/// (which may just have been replaced). On success the caller ends this process with
-/// [`exit_after_relaunch`]; on failure this one must stay.
-pub(super) fn relaunch() -> std::io::Result<()> {
-    let exe = std::env::var_os("APPIMAGE")
+/// The program a relaunch starts: the AppImage file `appimage` names, on Linux (this run is inside a
+/// temporary mount that vanishes), else this executable.
+fn relaunch_exe(appimage: Option<std::ffi::OsString>) -> std::io::Result<std::path::PathBuf> {
+    appimage
         .filter(|_| cfg!(target_os = "linux"))
         .map(std::path::PathBuf::from)
-        .map_or_else(std::env::current_exe, Ok)?;
-    let background = crate::background(); // a login-started copy stays in the tray
+        .map_or_else(std::env::current_exe, Ok)
+}
+
+/// The command that starts `exe` again, hidden in the tray when `background`. Inside a macOS `.app`
+/// bundle it is `open -n` on the bundle.
+fn relaunch_command(exe: &std::path::Path, background: bool) -> std::process::Command {
     let path = exe.to_string_lossy();
     let bundle = if cfg!(target_os = "macos") {
         path.split_once(".app/Contents/MacOS/")
@@ -446,23 +426,16 @@ pub(super) fn relaunch() -> std::io::Result<()> {
             if background {
                 open.args(["--args", crate::BACKGROUND_ARG]);
             }
-            open.spawn()
+            open
         }
         None => {
             let mut cmd = std::process::Command::new(exe);
             if background {
                 cmd.arg(crate::BACKGROUND_ARG);
             }
-            cmd.spawn()
+            cmd
         }
     }
-    .map(drop)
-}
-
-/// Ends this process once [`relaunch`] started the new one.
-pub(super) fn exit_after_relaunch() -> ! {
-    overdesk_proto::log::flush(); // a pending "repeated N times" is not lost at exit
-    std::process::exit(0);
 }
 
 /// Parses an IPv4 `ip:port`, or a bare IPv4 address on the default port.
@@ -485,157 +458,4 @@ pub(super) fn lan_ip() -> Option<Ipv4Addr> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn a_long_store_path_still_gets_a_socket_path_that_fits() {
-        let short = std::path::Path::new("/tmp/store");
-        assert_eq!(endpoint(short), short.join("overdesk.sock"));
-        let long = std::path::PathBuf::from(format!("/tmp/{}", "d".repeat(120)));
-        let path = endpoint(&long);
-        assert!(path.as_os_str().len() < 104, "{path:?}");
-        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("overdesk"));
-        assert!(
-            path.starts_with("/tmp") || std::env::var_os("XDG_RUNTIME_DIR").is_some(),
-            "{path:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_tmp_folder_is_made_private_and_a_foreign_or_loose_one_is_refused() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = crate::scratch("priv");
-        let uid = std::fs::metadata(&base).unwrap().uid();
-        let dir = base.join("overdesk-x");
-        private_folder(&dir, uid).unwrap();
-        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
-        private_folder(&dir, uid).expect("an existing private folder is fine");
-        assert!(private_folder(&dir, uid + 1).is_err(), "someone else's folder");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(private_folder(&dir, uid).is_err(), "a folder others can enter");
-        let link = base.join("link");
-        std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(private_folder(&link, uid).is_err(), "a link");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn an_address_may_leave_out_the_port() {
-        assert_eq!(
-            parse_address(" 10.0.0.2:7 "),
-            Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 7))
-        );
-        assert_eq!(
-            parse_address("10.0.0.2"),
-            Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), PORT))
-        );
-        assert_eq!(parse_address("my-mac.local"), None);
-        assert_eq!(parse_address("[2001:db8::5]"), None, "IPv4 only");
-        assert_eq!(parse_address("[2001:db8::5]:24801"), None);
-        assert_eq!(parse_address("2001:db8::5"), None);
-        assert_eq!(parse_address(""), None);
-    }
-
-    #[test]
-    fn each_start_failure_has_its_own_sentence_without_the_raw_error() {
-        let detail = "raw-os-detail";
-        let errors = [
-            StartError::Bind(detail.into()),
-            StartError::Store(detail.into()),
-            StartError::Layout(detail.into()),
-            StartError::Input(native::StartError::PermissionDenied),
-            StartError::Input(native::StartError::Capture(detail.into())),
-        ];
-        let texts: Vec<_> = errors.iter().map(start_error_text).collect();
-        for (i, text) in texts.iter().enumerate() {
-            assert!(!text.contains(detail), "{text}");
-            assert!(!texts[..i].contains(text), "two failures read the same: {text}");
-        }
-        assert!(
-            texts[0].contains(&PORT.to_string()),
-            "the port in use is named: {}",
-            texts[0]
-        );
-    }
-
-    #[test]
-    fn a_device_name_is_cleaned_and_never_empty() {
-        assert_eq!(clean_name("Ada\u{202e}'s\nMac\u{0}"), "Ada'sMac");
-        assert_eq!(clean_name(&"x".repeat(500)).chars().count(), 64);
-        assert_eq!(mid(&clean_name("")), "this computer", "lower-case inside a sentence");
-        assert_eq!(mid("Office PC"), "Office PC");
-        assert_eq!(clean_name(""), "This computer");
-        assert_eq!(clean_name("\u{202e}\n \u{200b}"), "This computer");
-    }
-
-    #[test]
-    fn a_second_copy_does_not_get_the_lock() {
-        let dir = crate::scratch("lock");
-        assert!(lock_in(&dir));
-        assert!(!lock_in(&dir), "a second try in the same process is refused too");
-        let other = std::fs::File::open(dir.join("overdesk.lock")).unwrap();
-        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_first_run_creates_the_folder_and_lock_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::scratch("lock-mode").join("new");
-        open_lock(&dir).unwrap();
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&dir), mode(&dir.join("overdesk.lock"))), (0o700, 0o600));
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_second_launch_reaches_the_running_copy() {
-        let dir = crate::scratch("wake");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let listener = listen(&dir).unwrap();
-            notify_running(&dir);
-            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                .await
-                .expect("the listener saw the second launch")
-                .unwrap();
-        });
-        // A stale socket file from a crash does not stop the next holder.
-        rt.block_on(async { listen(&dir).unwrap() });
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_https_addresses_are_opened() {
-        for target in [
-            "file:///etc/passwd",
-            "calc.exe",
-            "http://overdesk.org",
-            "/bin/sh",
-            "-a Calculator",
-            "",
-        ] {
-            let e = open(target).unwrap_err();
-            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{target}");
-        }
-    }
-
-    #[test]
-    fn explorer_gets_the_path_quoted_on_its_own_with_backslashes() {
-        let arg = |p: &str| select_arg(std::path::Path::new(p));
-        assert_eq!(
-            arg(r"C:\Users\Ada B\Downloads\d.txt"),
-            r#"/select,"C:\Users\Ada B\Downloads\d.txt""#
-        );
-        assert_eq!(arg(r"D:\A, B\x,y.txt"), r#"/select,"D:\A, B\x,y.txt""#);
-        assert_eq!(arg("C:/Users/Ada/d.txt"), r#"/select,"C:\Users\Ada\d.txt""#);
-    }
-}
+mod tests;

@@ -9,17 +9,17 @@ mod clipboard;
 mod display;
 mod inject;
 mod pointing;
+mod prompt;
 mod tap;
 
 pub use clipboard::{clipboard_change_count, clipboard_is_private};
 pub use display::{main_display_size, monitors};
 pub use inject::Injector;
 pub use pointing::pointing_features;
+pub use prompt::request_permissions;
 pub use tap::Capture;
 
-use objc2_core_graphics::{
-    CGPreflightListenEventAccess, CGPreflightPostEventAccess, CGRequestListenEventAccess, CGRequestPostEventAccess,
-};
+use objc2_core_graphics::{CGPreflightListenEventAccess, CGPreflightPostEventAccess};
 
 /// Stamped into `kCGEventSourceUserData` of every event we post, so our own tap ignores
 /// it. Every peer both captures and injects; without this, input would loop forever.
@@ -75,15 +75,7 @@ pub fn permissions() -> (bool, bool) {
     (CGPreflightListenEventAccess(), CGPreflightPostEventAccess())
 }
 
-/// Shows the system permission prompts for anything not yet granted.
-pub fn request_permissions() {
-    let (listen, post) = permissions();
-    if !listen {
-        CGRequestListenEventAccess();
-    }
-    if !post {
-        CGRequestPostEventAccess();
-    }
-}
-
 pub use crate::input::Captured;
+
+#[cfg(test)]
+mod tests;

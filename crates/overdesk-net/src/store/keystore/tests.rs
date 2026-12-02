@@ -1,0 +1,183 @@
+#[cfg(any(free_unix, target_os = "macos"))]
+use super::Zeroizing;
+use super::{Plan, plan};
+#[cfg(free_unix)]
+use super::{StoreWarning, finish_import};
+
+/// The backend choice for every combination of Secret Service state and file presence.
+#[test]
+fn plan_covers_all_states() {
+    assert_eq!(plan(Some(true), true), Plan::UseSecretService);
+    assert_eq!(plan(Some(true), false), Plan::UseSecretService);
+    assert_eq!(plan(Some(false), true), Plan::Migrate);
+    assert_eq!(plan(Some(false), false), Plan::UseFile);
+    assert_eq!(plan(None, true), Plan::UseFile);
+    assert_eq!(plan(None, false), Plan::UseFile);
+}
+
+/// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.
+#[cfg(target_os = "macos")]
+fn ask(frame: &[u8]) -> (u8, Vec<u8>) {
+    use std::io::{Read, Write};
+    let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    mine.write_all(frame).unwrap();
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs));
+    let mut reply = Vec::new();
+    mine.read_to_end(&mut reply).unwrap();
+    assert!(served.join().unwrap(), "it answered");
+    let (status, payload) = super::helper::decode_reply(&reply).unwrap();
+    (status, payload.to_vec())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_helper_serves_its_own_code_one_item_at_a_time_and_refuses_any_other_item() {
+    use super::helper::{FAILED, NOT_FOUND, OK, Op, encode_request as req};
+    let account = format!("/overdesk-serve-test-{}", std::process::id());
+    let (load, delete) = (
+        req(Op::Load, super::SERVICE, &account, &[]),
+        req(Op::Delete, super::SERVICE, &account, &[]),
+    );
+    let outcome = std::panic::catch_unwind(|| {
+        assert_eq!(ask(&load), (NOT_FOUND, vec![]));
+        assert_eq!(ask(&req(Op::Save, super::SERVICE, &account, b"one")), (OK, vec![]));
+        assert_eq!(ask(&req(Op::Save, super::SERVICE, &account, b"two")), (OK, vec![]));
+        assert_eq!(ask(&load), (OK, b"two".to_vec()));
+        assert_eq!(ask(&delete), (OK, vec![]));
+        assert_eq!(ask(&load), (NOT_FOUND, vec![]));
+        assert_eq!(ask(&delete), (NOT_FOUND, vec![]), "nothing there, nothing to delete");
+        // Items of any other service or of no absolute path are never touched.
+        for (bad, why) in [
+            (req(Op::Load, "com.apple.other", &account, &[]), "service refused"),
+            (req(Op::Load, super::SERVICE, "relative", &[]), "account refused"),
+            (vec![9].into(), "unknown operation"),
+        ] {
+            assert_eq!(ask(&bad), (FAILED, why.as_bytes().to_vec()));
+        }
+    });
+    ask(&delete);
+    outcome.unwrap();
+}
+
+#[test]
+fn helper_frames_round_trip_and_refuse_other_services() {
+    use super::helper::{Op, decode_reply, decode_request, encode_reply, encode_request};
+    let frame = encode_request(Op::Save, super::SERVICE, "/a/b", b"secret");
+    let req = decode_request(&frame[..]).unwrap();
+    assert_eq!(
+        (req.op, req.service.as_str(), req.account.as_str()),
+        (Op::Save, super::SERVICE, "/a/b")
+    );
+    assert_eq!(req.secret.as_slice(), b"secret");
+    let named = encode_request(Op::Load, super::SECRETS, "/a/b#n", &[]);
+    assert!(decode_request(&named[..]).is_ok());
+    for bad in [
+        encode_request(Op::Load, "com.apple.other", "/a/b", &[]),
+        encode_request(Op::Load, super::SERVICE, "relative", &[]),
+        encode_request(Op::Load, super::SERVICE, "", &[]),
+    ] {
+        assert!(decode_request(&bad[..]).is_err());
+    }
+    assert!(decode_request(&frame[..frame.len() - 1]).is_err(), "truncated");
+    assert!(decode_request(&[9u8][..]).is_err(), "unknown op");
+    let mut big = frame.to_vec();
+    let n = big.len();
+    big[n - 10..n - 6].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(decode_request(&big[..]).is_err(), "oversized secret");
+    let reply = encode_reply(super::helper::OK, b"key");
+    let (status, payload) = decode_reply(&reply).unwrap();
+    assert_eq!((status, payload.as_slice()), (super::helper::OK, &b"key"[..]));
+    assert_ne!(super::helper::NOT_FOUND, super::helper::FAILED);
+    assert!(decode_reply(&reply[..2]).is_err());
+    assert!(decode_reply(&[&reply[..], &[0]].concat()).is_err());
+}
+
+/// The legacy file goes only when the OS store gave back the identical key; every other
+/// outcome keeps it and says why.
+#[cfg(free_unix)]
+#[test]
+fn an_import_deletes_key_der_only_after_an_identical_read_back() {
+    let dir = std::env::temp_dir().join(format!("overdesk-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key.der");
+    std::fs::write(&file, b"key").unwrap();
+    let mut w = Vec::new();
+    finish_import(&dir, b"key", Ok(None), &mut w);
+    finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"other".to_vec()))), &mut w);
+    finish_import(&dir, b"key", Err("no".into()), &mut w);
+    assert!(file.exists());
+    assert_eq!(
+        w,
+        [
+            StoreWarning::ImportNotReadBack,
+            StoreWarning::ImportNotReadBack,
+            StoreWarning::ImportFailed("no".into())
+        ]
+    );
+    finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
+    assert!(!file.exists());
+    assert_eq!(w.len(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_that_is_missing_or_silent_never_yields_a_secret() {
+    use super::helper::{Op, Request};
+    use super::imp::{ChildError, via_child};
+    let req = Request {
+        op: Op::Load,
+        service: super::SERVICE.into(),
+        account: "/overdesk-no-such-account".into(),
+        secret: Zeroizing::new(Vec::new()),
+    };
+    let run = |exe: &str| via_child(std::path::Path::new(exe), &req);
+    // Gone, or exiting at once without a word (as a replaced executable does): the caller may fall back.
+    assert!(matches!(run("/nonexistent/overdesk"), Err(ChildError::Unavailable(_))));
+    assert!(matches!(run("/usr/bin/false"), Err(ChildError::Unavailable(_))));
+    // The same with a request too big for the socket's buffers, so the write meets the closed end.
+    let big = Request {
+        op: Op::Save,
+        service: req.service.clone(),
+        account: req.account.clone(),
+        secret: Zeroizing::new(vec![7; super::helper::MAX]),
+    };
+    let gone = via_child(std::path::Path::new("/usr/bin/false"), &big);
+    assert!(matches!(gone, Err(ChildError::Unavailable(_))));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_that_cannot_start_falls_back_to_the_keychain_in_this_process() {
+    use super::helper::{NOT_FOUND, Op, Request};
+    let account = format!("/overdesk-fallback-test-{}", std::process::id());
+    let req = |op| Request {
+        op,
+        service: super::SERVICE.into(),
+        account: account.clone(),
+        secret: Zeroizing::new(b"fallback".to_vec()),
+    };
+    let gone = Some(std::path::Path::new("/usr/bin/false"));
+    let outcome = std::panic::catch_unwind(|| {
+        assert_eq!(super::imp::answer(gone, &req(Op::Load)).unwrap().0, NOT_FOUND);
+        super::imp::answer(gone, &req(Op::Save)).unwrap();
+        let (_, secret) = super::imp::answer(None, &req(Op::Load)).unwrap();
+        assert_eq!(
+            secret.as_slice(),
+            b"fallback",
+            "what the fallback saved is what any path reads"
+        );
+    });
+    super::imp::answer(None, &req(Op::Delete)).unwrap();
+    outcome.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_reply_is_an_error_with_its_text_and_a_missing_item_is_not() {
+    use super::helper::{FAILED, NOT_FOUND, OK};
+    use super::imp::unit;
+    assert!(unit((OK, Zeroizing::new(Vec::new()))).is_ok());
+    assert!(unit((NOT_FOUND, Zeroizing::new(Vec::new()))).is_ok());
+    assert!(matches!(unit((FAILED, Zeroizing::new(b"boom".to_vec()))), Err(super::NetError::Io(m)) if m == "boom"));
+}

@@ -1,0 +1,464 @@
+use super::*;
+
+#[test]
+fn key_matches_cert_parses_once_and_tells_mismatch_from_unusable() {
+    let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let ((cert_a, key_a), (_, key_b)) = (a.to_der(), b.to_der());
+    assert!(matches!(key_matches_cert(&cert_a, &key_a), Ok(true)));
+    assert!(matches!(key_matches_cert(&cert_a, &key_b), Ok(false)));
+    assert!(matches!(key_matches_cert(&cert_a, b"junk"), Err(NetError::Tls(_))));
+}
+
+/// A fresh, unique store path; also the Keychain account on macOS.
+fn temp_dir(name: &str) -> PathBuf {
+    // Canonical, because `Store::open` canonicalises and the key store entry is named by it.
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let d = base.join(format!("overdesk-store-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// A delete must succeed, except on Linux, where it reports a missing Secret Service (a
+/// headless box) as an error even though the file store is gone.
+fn removed(r: Result<(), NetError>) {
+    if cfg!(not(free_unix)) {
+        r.unwrap();
+    }
+}
+
+/// Removes the protected key entry and the directory.
+fn cleanup(dir: PathBuf) {
+    removed(keystore::delete(&dir, None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn secrets_round_trip_replace_and_delete_apart_from_the_identity() {
+    let dir = temp_dir("secret");
+    let store = Store::open(&dir).unwrap();
+    let fp = store.identity().unwrap().fingerprint();
+    assert_eq!(store.load_secret("seed-a").unwrap(), None);
+    store.save_secret("seed-a", b"one").unwrap();
+    store.save_secret("seed-b", b"two").unwrap();
+    store.save_secret("seed-a", b"three").unwrap();
+    assert_eq!(store.load_secret("seed-a").unwrap().as_deref(), Some(&b"three"[..]));
+    assert_eq!(store.load_secret("seed-b").unwrap().as_deref(), Some(&b"two"[..]));
+    // Reopened (as after a restart) and next to an untouched identity.
+    let again = Store::open(&dir).unwrap();
+    assert_eq!(again.load_secret("seed-b").unwrap().as_deref(), Some(&b"two"[..]));
+    assert_eq!(again.identity().unwrap().fingerprint(), fp);
+    removed(again.delete_secret("seed-a"));
+    removed(again.delete_secret("seed-a")); // already gone: fine
+    assert_eq!(again.load_secret("seed-a").unwrap(), None);
+    assert_eq!(again.load_secret("seed-b").unwrap().as_deref(), Some(&b"two"[..]));
+    removed(again.delete_secret("seed-b"));
+    cleanup(dir);
+}
+
+#[test]
+fn unpin_removes_only_that_fingerprint() {
+    let dir = temp_dir("unpin");
+    let store = Store::open(&dir).unwrap();
+    store.pin([1; 32]).unwrap();
+    store.pin([2; 32]).unwrap();
+    assert!(!store.unpin(PeerId([3; 16])).unwrap(), "not pinned: fine");
+    assert!(store.unpin(PeerId([1; 16])).unwrap());
+    assert_eq!(store.pins().unwrap(), BTreeSet::from([[2; 32]]));
+    assert!(store.unpin(PeerId([2; 16])).unwrap());
+    assert!(store.pins().unwrap().is_empty());
+    cleanup(dir);
+}
+
+#[test]
+fn secret_names_cannot_escape_the_directory() {
+    let dir = temp_dir("secret-name");
+    let store = Store::open(&dir).unwrap();
+    for bad in ["", "../x", "a/b", "A", "x.y", &"n".repeat(65)] {
+        assert!(store.save_secret(bad, b"x").is_err(), "{bad:?}");
+        assert!(store.load_secret(bad).is_err());
+        assert!(store.delete_secret(bad).is_err());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn identity_survives_restart() {
+    keystore::use_real();
+    let dir = temp_dir("id");
+    let first = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
+    let again = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
+    assert_eq!(first, again);
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_existing_folder_keeps_its_mode_and_a_new_one_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("existing");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Store::open(&dir).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode(&dir),
+        0o755,
+        "a folder that was already there is not the store's to chmod"
+    );
+    let fresh = dir.join("fresh");
+    Store::open(&fresh).unwrap();
+    assert_eq!(mode(&fresh), 0o700);
+    cleanup(dir);
+}
+
+#[test]
+fn separate_handles_on_one_directory_neither_split_the_identity_nor_lose_pins() {
+    let dir = temp_dir("race");
+    let stores: Vec<Store> = (0..4).map(|_| Store::open(&dir).unwrap()).collect();
+    let fps: Vec<_> = std::thread::scope(|sc| {
+        let hs: Vec<_> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                sc.spawn(move || {
+                    let fp = st.identity().unwrap().fingerprint();
+                    st.pin([i as u8; 32]).unwrap();
+                    fp
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(fps.iter().all(|f| *f == fps[0]));
+    assert_eq!(stores[0].pins().unwrap().len(), 4);
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("perm");
+    Store::open(&dir).unwrap().identity().unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    // Only the file backend keeps key.der: the OS stores hold the key elsewhere.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if dir.join("key.der").exists() {
+        assert_eq!(mode(&dir.join("key.der")), 0o600);
+    }
+    cleanup(dir);
+}
+
+#[test]
+fn cert_without_its_key_is_an_error_and_is_never_regenerated() {
+    let dir = temp_dir("nokey");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    let cert = std::fs::read(s.dir.join("cert.der")).unwrap();
+    removed(keystore::delete(&s.dir, None));
+    assert!(s.identity().is_err());
+    assert_eq!(std::fs::read(s.dir.join("cert.der")).unwrap(), cert);
+    cleanup(dir);
+}
+
+#[test]
+fn a_key_for_another_certificate_is_refused() {
+    let dir = temp_dir("mismatch");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    keystore::save(&s.dir, None, &Identity::generate().unwrap().to_der().1, &mut Vec::new()).unwrap();
+    assert!(matches!(s.identity(), Err(NetError::Tls(_))));
+    cleanup(dir);
+}
+
+#[test]
+fn unreadable_cert_is_an_error_not_absent() {
+    let dir = temp_dir("certdir");
+    let s = Store::open(&dir).unwrap();
+    std::fs::create_dir(s.dir.join("cert.der")).unwrap(); // reading a directory fails, not NotFound
+    assert!(s.identity().is_err());
+    std::fs::remove_dir(s.dir.join("cert.der")).unwrap();
+    cleanup(dir);
+}
+
+#[test]
+fn an_oversized_pins_file_is_an_error_not_a_truncation() {
+    let dir = temp_dir("bigpins");
+    let s = Store::open(&dir).unwrap();
+    std::fs::write(s.dir.join("pins.txt"), vec![b'a'; MAX_PINS_BYTES as usize + 1]).unwrap();
+    assert!(s.read_pins().is_err());
+    cleanup(dir);
+}
+
+#[test]
+fn a_non_utf8_byte_spoils_only_its_own_line_and_the_error_names_the_file() {
+    let dir = temp_dir("lossy");
+    let s = Store::open(&dir).unwrap();
+    let mut text = format!("{}\n", hex(&[5; 32])).into_bytes();
+    text.extend_from_slice(b"\xff\xfe junk\n");
+    std::fs::write(s.dir.join("pins.txt"), text).unwrap();
+    assert_eq!(s.pins().unwrap(), BTreeSet::from([[5; 32]]));
+    std::fs::write(s.dir.join("pins.txt"), vec![b'a'; MAX_PINS_BYTES as usize + 1]).unwrap();
+    assert!(s.pins().unwrap_err().to_string().contains("pins.txt"));
+    cleanup(dir);
+}
+
+#[test]
+fn open_sweeps_old_crash_leftovers_and_only_those() {
+    let dir = temp_dir("sweep");
+    let s = Store::open(&dir).unwrap();
+    s.pin([1; 32]).unwrap(); // makes `.lock`
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let make = |name: &str, aged: bool| {
+        let p = dir.join(name);
+        std::fs::write(&p, b"k").unwrap();
+        if aged {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    };
+    make("key.der.123.4.tmp", true);
+    make("key.der.123.5.tmp", false); // maybe a live writer
+    make("notes.tmp", true);
+    make("key.der.x.4.tmp", true);
+    Store::open(&dir).unwrap();
+    let left: BTreeSet<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert_eq!(
+        left,
+        ["key.der.123.5.tmp", "key.der.x.4.tmp", "notes.tmp"]
+            .map(String::from)
+            .into()
+    );
+    cleanup(dir);
+}
+
+#[test]
+fn open_canonicalises_the_directory() {
+    let dir = temp_dir("canon");
+    let spelled = dir.join("sub").join("..");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let s = Store::open(&spelled).unwrap();
+    assert_eq!(s.dir, std::fs::canonicalize(&dir).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_pins_are_all_kept_and_leave_no_temp_files() {
+    let dir = temp_dir("racepins");
+    let s = std::sync::Arc::new(Store::open(&dir).unwrap());
+    let threads: Vec<_> = (0..8u8)
+        .map(|i| {
+            let s = s.clone();
+            std::thread::spawn(move || s.pin([i; 32]).unwrap())
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    assert_eq!(s.pins().unwrap().len(), 8);
+    assert!(
+        std::fs::read_dir(&s.dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn corrupt_key_entry_is_an_error_not_a_panic() {
+    let dir = temp_dir("badkey");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    keystore::save(&dir, None, b"junk", &mut Vec::new()).unwrap();
+    assert!(s.identity().is_err());
+    cleanup(dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn corrupt_dpapi_blob_is_an_error_not_a_panic() {
+    let dir = temp_dir("baddpapi");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    std::fs::write(dir.join("key.dpapi"), b"not a blob").unwrap();
+    assert!(s.identity().is_err());
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn pins_in_a_folder_others_can_write_are_not_loaded_and_not_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("openpins");
+    let s = Store::open(&dir).unwrap();
+    s.pin([7; 32]).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let e = s
+        .pins()
+        .expect_err("an error, so the caller reports it and never caches an empty set");
+    assert!(e.to_string().contains("chmod -R go-w '"), "{e}");
+    assert!(s.pin([9; 32]).is_err() && s.unpin(PeerId([7; 16])).is_err());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(s.pins().unwrap(), BTreeSet::from([[7; 32]]), "nothing was lost");
+    std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(s.pins().is_err());
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_own_store_that_others_can_only_read_is_made_private_and_its_pins_load() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("tighten");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    s.pin([7; 32]).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let again = Store::open(&dir).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (0o700, 0o600));
+    assert_eq!(again.pins().unwrap(), BTreeSet::from([[7; 32]]));
+    assert!(again.take_warnings().is_empty());
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pins_file_swapped_for_a_fifo_in_a_folder_others_can_write_never_hangs_the_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("fifo");
+    Store::open(&dir).unwrap().identity().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    if !std::process::Command::new("mkfifo")
+        .arg(dir.join("pins.txt"))
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return cleanup(dir);
+    }
+    let d = dir.clone();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(Store::open(&d).is_ok()));
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "open hung");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_others_can_write_stays_refused_and_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for (dir_mode, pins_mode) in [(0o775, 0o600), (0o700, 0o660), (0o755, 0o666)] {
+        let dir = temp_dir("tighten-writable");
+        let s = Store::open(&dir).unwrap();
+        s.identity().unwrap();
+        s.pin([7; 32]).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(pins_mode)).unwrap();
+        let again = Store::open(&dir).unwrap();
+        assert_eq!((mode(&dir), mode(&dir.join("pins.txt"))), (dir_mode, pins_mode));
+        assert!(again.pins().is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cleanup(dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_folder_without_a_certificate_is_not_the_stores_to_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("nocert");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    Store::open(&dir).unwrap();
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o775);
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_pins_file_is_not_blessed_by_tightening_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("linkpins");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    let elsewhere = temp_dir("linkpins-target");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("pins.txt"), "").unwrap();
+    std::fs::set_permissions(elsewhere.join("pins.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("pins.txt"), dir.join("pins.txt")).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let again = Store::open(&dir).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o755);
+    assert_eq!(mode(&elsewhere.join("pins.txt")), 0o666);
+    assert!(again.pins().is_err());
+    cleanup(dir);
+    cleanup(elsewhere);
+}
+
+#[test]
+fn the_chmod_hint_survives_a_quote_in_the_path() {
+    let text = StoreWarning::PinsOpenToOthers(PathBuf::from("/a'b")).to_string();
+    assert!(text.ends_with(r"chmod -R go-w '/a'\''b'"), "{text}");
+}
+
+#[test]
+fn pins_round_trip_and_dedupe() {
+    let dir = temp_dir("pins");
+    let s = Store::open(&dir).unwrap();
+    assert!(s.pins().unwrap().is_empty());
+    s.pin([7; 32]).unwrap();
+    s.pin([7; 32]).unwrap();
+    s.pin([9; 32]).unwrap();
+    assert_eq!(
+        Store::open(&dir).unwrap().pins().unwrap(),
+        BTreeSet::from([[7; 32], [9; 32]])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pairing_key_lives_beside_its_pin_and_goes_with_it() {
+    let dir = temp_dir("pinkeys");
+    let s = Store::open(&dir).unwrap();
+    let (k1, k2) = (PairKey::from_bytes([0xaa; 32]), PairKey::from_bytes([0xbb; 32]));
+    s.pin_keyed([1; 32], k1).unwrap();
+    s.pin([1; 32]).unwrap(); // a plain pin never drops the key already there
+    s.pin([2; 32]).unwrap(); // no key: a pin discovery does not recognise
+    s.pin_keyed([3; 32], k1).unwrap();
+    s.pin_keyed([3; 32], k2).unwrap(); // pairing again replaces it
+    let reopened = Store::open(&dir).unwrap().pin_map().unwrap();
+    assert_eq!(
+        reopened,
+        PinMap::from([([1; 32], Some(k1)), ([2; 32], None), ([3; 32], Some(k2))])
+    );
+    assert_eq!(s.pins().unwrap().len(), 3);
+    assert!(s.unpin(PeerId([1; 16])).unwrap());
+    assert!(
+        !std::fs::read_to_string(dir.join("pins.txt"))
+            .unwrap()
+            .contains(&hex(&[0xaa; 32]))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn malformed_pin_lines_are_skipped_and_pinning_still_works() {
+    let dir = temp_dir("corrupt");
+    let s = Store::open(&dir).unwrap();
+    std::fs::write(dir.join("pins.txt"), "not hex\n").unwrap();
+    assert!(s.pins().unwrap().is_empty());
+    s.pin([5; 32]).unwrap();
+    assert_eq!(s.pins().unwrap(), BTreeSet::from([[5; 32]]));
+    std::fs::remove_dir_all(dir).unwrap();
+}

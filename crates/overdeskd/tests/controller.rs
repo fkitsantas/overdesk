@@ -8,15 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use overdesk_core::engine::{Inject, Mode};
+use overdesk_net::pairing::Fingerprint;
 use overdesk_net::pairing::peer_id;
 use overdesk_net::session::Me;
 use overdesk_net::store::Store;
+use overdesk_net::transport::{CloseReason, Link};
 use overdesk_net::transport::{Identity, Node};
+use overdesk_platform::input::Captured;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
 use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, spawn};
 use overdeskd::testing::Silent;
-use overdeskd::{Clipboard, DaemonError, Platform, Side};
+use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side};
 use tokio::sync::watch;
 
 /// A fresh, empty store folder for one controller.
@@ -727,5 +730,145 @@ async fn a_command_that_changes_nothing_publishes_nothing() {
     assert!(
         matches!(ended, Ok(Err(_))),
         "nothing changed, nothing published: {ended:?}"
+    );
+}
+
+/// An admit hook that turns every peer away with `0`.
+struct Refuse(CloseReason);
+
+impl Admit for Refuse {
+    fn admit<'a>(&'a self, _: &'a mut Link, _: &'a Introduced, _: &'a Fingerprint) -> AdmitFuture<'a> {
+        Box::pin(async move { Err(self.0) })
+    }
+}
+
+#[tokio::test]
+async fn a_peer_the_admit_hook_refuses_gets_an_error_and_this_side_a_notice() {
+    let mut cfg = config("adm-b", Os::Windows, 1920, 1080);
+    cfg.admit = Some(Arc::new(Refuse(CloseReason::NeedsPro)));
+    let (a_cmd, mut a) = spawn(config("adm-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(cfg, Silent).await.unwrap();
+    let code = start_pairing(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    b_cmd.send(Command::Answer { code, matches: true }).unwrap();
+    // A either hears the refusal during setup (an error) or finishes setup first and loses the link.
+    let sa = wait(&mut a, "A refused", |p| {
+        matches!(p, Phase::Error(_) | Phase::Lost { .. })
+    })
+    .await;
+    assert!(
+        match &sa.phase {
+            Phase::Error(e) => e == "Connecting to that device needs Overdesk Pro.",
+            other => matches!(other, Phase::Lost { .. }),
+        },
+        "{:?}",
+        sa.phase
+    );
+    let sb = b.wait_for(|s| s.notice.is_some()).await.map(|s| s.clone()).unwrap();
+    assert_eq!(
+        sb.notice.as_deref(),
+        Some("A computer without Overdesk Pro tried to connect to this computer.")
+    );
+    assert_eq!(sb.phase, Phase::Idle);
+}
+
+/// A platform whose captured input the test feeds, and which remembers what was injected.
+#[derive(Clone, Default)]
+struct Fed {
+    /// The sender for the capture stream of the current session.
+    feed: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Captured>>>>,
+    /// Everything injected.
+    log: Arc<std::sync::Mutex<Vec<Inject>>>,
+}
+
+impl Clipboard for Fed {}
+
+impl Platform for Fed {
+    fn swallow(&self, _on: bool) {}
+    fn inject(&self, action: Inject) {
+        self.log.lock().unwrap().push(action);
+    }
+    fn capture(&self) -> tokio::sync::mpsc::UnboundedReceiver<Captured> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.feed.lock().unwrap() = Some(tx);
+        rx
+    }
+}
+
+#[tokio::test]
+async fn pushing_past_the_edge_shows_the_mode_on_both_screens() {
+    let (a_plat, b_plat) = (Fed::default(), Fed::default());
+    let (a_cmd, mut a) = spawn(config("mode-a", Os::MacOs, 1440, 900), a_plat.clone())
+        .await
+        .unwrap();
+    let (b_cmd, mut b) = spawn(config("mode-b", Os::Windows, 1920, 1080), b_plat.clone())
+        .await
+        .unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    let mode = |p: &Phase, m| matches!(p, Phase::Connected { mode, .. } if *mode == m);
+    let feed = a_plat.feed.lock().unwrap().clone().expect("the session captures input");
+    feed.send(Captured::Moved {
+        dx: 5,
+        dy: 0,
+        x: 1439,
+        y: 450,
+    })
+    .unwrap();
+    wait(&mut a, "A driving", |p| mode(p, Mode::Driving)).await;
+    wait(&mut b, "B driven", |p| mode(p, Mode::Driven)).await;
+    assert!(
+        b_plat.log.lock().unwrap().contains(&Inject::Move { x: 4, y: 540 }),
+        "B got the entry point"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_with_a_blank_name_is_shown_as_the_other_computer() {
+    let mut blank = config("blank-b", Os::Windows, 1920, 1080);
+    blank.me.name = "  ".into();
+    let (a_cmd, mut a) = spawn(config("blank-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(blank, Silent).await.unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    let desk = a.borrow().desk.clone().unwrap();
+    assert!(
+        matches!(&a.borrow().phase, Phase::Connected { peer, .. } if peer.name == "the other computer"),
+        "{:?}",
+        a.borrow().phase
+    );
+    assert_eq!(desk.peer.name, "the other computer");
+}
+
+#[tokio::test]
+async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_saved_with() {
+    let (a_cmd, mut a) = spawn(config("side-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("side-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    let redial = |side| Command::Connect {
+        address: b.borrow().address.unwrap(),
+        side,
+        expect: Some(id_of("side-b")),
+    };
+    // Reconnect once with the peer's screen on the left, which is then what is saved.
+    a_cmd.send(Command::Disconnect).unwrap();
+    wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
+    a_cmd.send(redial(Some(Side::Left))).unwrap();
+    let left = wait(&mut a, "A on the left", |p| matches!(p, Phase::Connected { .. })).await;
+    let desk = left.desk.unwrap();
+    assert!(desk.peer.x < desk.me.x, "the peer's screen is on the left");
+    let peers = id_dir("side-a").join("peers.txt");
+    for _ in 0..200 {
+        if std::fs::read_to_string(&peers).is_ok_and(|t| t.contains("\tleft")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    a_cmd.send(Command::Disconnect).unwrap();
+    wait(&mut a, "A idle again", |p| *p == Phase::Idle).await;
+    a_cmd.send(redial(None)).unwrap();
+    let again = wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
+    let desk = again.desk.unwrap();
+    assert!(
+        desk.peer.x < desk.me.x,
+        "no side picked: the saved side, not the default right"
     );
 }

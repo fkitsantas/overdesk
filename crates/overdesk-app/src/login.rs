@@ -11,6 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
+mod os;
+pub use os::{change, set};
+
 #[cfg(not(free_unix))]
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
 
@@ -135,38 +138,19 @@ pub fn is_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Registers or removes the login item.
-#[cfg(free_unix)]
-pub fn set(on: bool) -> Result<(), String> {
-    let file = autostart_file()?;
-    if !on {
-        return match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        };
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    let entry = desktop_entry(launch_path(&exe, appimage.as_deref()))?;
-    overdesk_net::store::write_private(&file, entry.as_bytes()).map_err(|e| e.to_string())
-}
-
-/// Registers or removes the login item.
-#[cfg(not(free_unix))]
-pub fn set(on: bool) -> Result<(), String> {
-    let item = item()?;
-    if on { item.enable() } else { item.disable() }.map_err(|e| e.to_string())
-}
-
 /// On the first run of a packaged build, turns "Open at login" on once, so Overdesk
 /// behaves like a background utility. Does nothing for development builds, and never
 /// again after the first run, so turning it off sticks.
 pub fn apply_default(store: &Path) {
-    let marker = store.join(MARKER);
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged(&exe, local.as_deref(), appimage.as_deref()));
+    apply_default_with(store, packaged, set);
+}
+
+/// [`apply_default`] for a run known to be `packaged` or not, registering through `set`.
+fn apply_default_with(store: &Path, packaged: bool, set: impl FnOnce(bool) -> Result<(), String>) {
+    let marker = store.join(MARKER);
     if !packaged || marker.exists() {
         return;
     }
@@ -184,79 +168,4 @@ pub fn apply_default(store: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packaged_only_when_installed() {
-        let local = Path::new(r"C:\Users\Ana\AppData\Local");
-        let mac = Path::new("/Users/a/Applications/Overdesk.app/Contents/MacOS/overdesk");
-        assert!(is_packaged(mac, None, None));
-        assert!(is_packaged(
-            Path::new(r"C:\Users\ana\appdata\local\Programs\Overdesk\overdesk.exe"),
-            Some(local),
-            None
-        ));
-        assert!(!is_packaged(
-            Path::new("/Users/a/src/Overdesk/target/debug/overdesk"),
-            None,
-            None
-        ));
-        assert!(!is_packaged(
-            Path::new("/Users/a/src/Overdesk/target/release/Overdesk.app/Contents/MacOS/overdesk"),
-            None,
-            None
-        ));
-        assert!(!is_packaged(
-            Path::new(r"C:\src\target\release\overdesk.exe"),
-            Some(local),
-            None
-        ));
-        assert!(!is_packaged(Path::new(r"C:\Tools\overdesk.exe"), Some(local), None));
-    }
-
-    #[test]
-    fn the_autostart_entry_quotes_the_path() {
-        let e = desktop_entry(Path::new(r#"/usr/local/bin/My "Desk" 100%"#)).unwrap();
-        assert!(e.contains(r#"Exec="/usr/local/bin/My \\"Desk\\" 100%%""#), "{e}");
-        assert!(e.starts_with("[Desktop Entry]\n"));
-        assert!(e.contains(" --background\n"), "starts hidden at login: {e}");
-    }
-
-    #[test]
-    fn the_autostart_entry_escapes_what_a_shell_would_expand_and_refuses_line_breaks() {
-        let e = desktop_entry(Path::new(r"/home/a$b/`x`/c\d/o")).unwrap();
-        assert!(e.contains(r#"Exec="/home/a\\$b/\\`x\\`/c\\\\d/o""#), "{e}");
-        assert!(desktop_entry(Path::new("/tmp/a\nExec=evil")).is_err());
-        assert!(desktop_entry(Path::new("/tmp/a\rb")).is_err());
-    }
-
-    #[test]
-    fn login_paths_are_safe_for_their_formats() {
-        assert_eq!(quoted(r"C:\Users\Ana Maria\o.exe"), r#""C:\Users\Ana Maria\o.exe""#);
-        assert_eq!(xml_escaped("/A&B/<x>/o"), "/A&amp;B/&lt;x&gt;/o");
-    }
-
-    #[test]
-    fn linux_installs_and_appimage() {
-        let mount = Path::new("/tmp/.mount_OverdeXYZ/usr/bin/overdesk");
-        let image = Path::new("/home/a/Apps/Overdesk.AppImage");
-        assert!(is_packaged(Path::new("/usr/bin/overdesk"), None, None));
-        assert!(is_packaged(Path::new("/opt/Overdesk/overdesk"), None, None));
-        assert!(is_packaged(mount, None, Some(image)));
-        assert!(!is_packaged(mount, None, None)); // the mount alone proves nothing
-        assert!(!is_packaged(mount, None, Some(Path::new("relative.AppImage"))));
-        assert!(!is_packaged(
-            mount,
-            None,
-            Some(Path::new("/home/a/src/target/release/Overdesk.AppImage"))
-        ));
-        assert!(!is_packaged(
-            Path::new("/home/a/src/Overdesk/target/debug/overdesk"),
-            None,
-            None
-        ));
-        assert_eq!(launch_path(mount, Some(image)), image);
-        assert_eq!(launch_path(mount, None), mount);
-    }
-}
+mod tests;

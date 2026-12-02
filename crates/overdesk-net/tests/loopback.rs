@@ -376,6 +376,22 @@ async fn hello_with_wrong_version_or_forged_id_is_rejected() {
 }
 
 #[tokio::test]
+async fn a_first_frame_that_is_not_a_hello_is_refused() {
+    within(async {
+        let mut p = trusted().await;
+        p.dialer
+            .send_control(&Control::Key { code: 4, pressed: true })
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello(&mut p.listener, &me("pc")).await,
+            Err(SessionError::NoHello)
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn pairing_message_type_is_distinct_on_the_wire() {
     // Guards the gate above: a Pairing frame is not a Control frame.
     within(async {
@@ -611,6 +627,53 @@ async fn a_shut_down_transfer_reads_as_complete() {
         let mut all = Vec::new();
         r.read_to_end(&mut all).await.unwrap();
         assert_eq!(all, b"whole");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_frame_far_larger_than_one_packet_arrives_whole() {
+    within(async {
+        let mut p = trusted().await;
+        let text = "é".repeat(400_000);
+        p.dialer
+            .send_control(&Control::Clipboard { text: text.clone() })
+            .await
+            .unwrap();
+        assert_eq!(p.listener.recv_control().await.unwrap(), Control::Clipboard { text });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_closer_ends_the_link_with_the_reason_it_is_given() {
+    within(async {
+        let p = trusted().await;
+        let (tx, _rx) = p.dialer.split().unwrap();
+        tx.closer().close(CloseReason::Busy);
+        let (_tx, mut rx) = p.listener.split().unwrap();
+        let ended = rx.recv_control().await.unwrap_err();
+        assert!(matches!(ended, NetError::Refused(CloseReason::Busy)), "{ended}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_transfer_writer_accepts_nothing_more_but_closes_quietly() {
+    within(async {
+        let p = trusted_with([true, true]).await;
+        let (dtx, _drx) = p.dialer.split().unwrap();
+        let (_ltx, _lrx) = p.listener.split().unwrap();
+        let mut w = dtx.transfer_opener().open_transfer([3; 16]).await.unwrap();
+        w.shutdown().await.unwrap();
+        let late = w.write_all(b"after the end").await.unwrap_err();
+        assert_eq!(
+            late.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "bytes after the end are refused"
+        );
+        w.flush().await.unwrap();
+        w.shutdown().await.unwrap();
     })
     .await;
 }

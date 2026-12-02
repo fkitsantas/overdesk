@@ -40,3 +40,8 @@ workspace = true
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
+
+# This test binary is its own Keychain helper (it needs a `main` that calls `keychain_helper_main` first).
+[[test]]
+name = "keychain_helper"
+harness = false

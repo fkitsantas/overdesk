@@ -421,10 +421,23 @@ fn downloads() -> Option<PathBuf> {
         .filter(|d| d.is_dir())
 }
 
-/// Saves the diagnostics file, then opens the support page (`report`) or shows the file in the
-/// file manager. Blocking: it reads the OS version, the displays, the network and the log.
-pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, String> {
-    let osv = overdeskd::os_version();
+/// The support page for `facts` on a system that calls itself `osv`: what the user would otherwise be asked.
+fn support_url(facts: &Facts, osv: &str) -> String {
+    report_url(&[
+        ("from", "app"),
+        ("app", facts.edition.version),
+        ("edition", edition_id(&facts.edition)),
+        ("os", std::env::consts::OS),
+        ("osv", osv),
+        ("arch", arch_id(std::env::consts::ARCH)),
+        ("peers", &peers_value(&facts.peers)),
+        ("diag", FILE_NAME),
+    ])
+}
+
+/// Writes the diagnostics file into `downloads` (when this computer has one) or else `store`, with the
+/// log (read from the log folder, scrubbed) after the header; nothing is opened yet.
+fn save(facts: &Facts, osv: &str, store: &Path, downloads: Option<PathBuf>) -> Result<Saved, String> {
     let displays = overdeskd::native::monitors()
         .iter()
         .map(|m| format!("{}x{}", m.w, m.h))
@@ -437,387 +450,52 @@ pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, Str
         &[store, home.as_deref().unwrap_or(Path::new(""))],
         &facts.names,
     );
-    let text = compose(&facts, &osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
-    let name = FILE_NAME;
-    let mut dirs: Vec<(PathBuf, bool)> = downloads().map(|d| (d, true)).into_iter().collect();
+    let text = compose(facts, osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
+    let mut dirs: Vec<(PathBuf, bool)> = downloads.into_iter().map(|d| (d, true)).collect();
     dirs.push((store.to_path_buf(), false));
-    let (path, in_downloads) = write_first(&dirs, name, &text)?;
-    log::info(format_args!("diagnostics saved as {name} ({} bytes)", text.len()));
-    let (opened, url) = if report {
-        let url = report_url(&[
-            ("from", "app"),
-            ("app", facts.edition.version),
-            ("edition", edition_id(&facts.edition)),
-            ("os", std::env::consts::OS),
-            ("osv", &osv),
-            ("arch", arch_id(std::env::consts::ARCH)),
-            ("peers", &peers_value(&facts.peers)),
-            ("diag", name),
-        ]);
-        let opened = sys::open(&url);
-        if let Err(e) = &opened {
-            log::warn(format_args!("could not open the support page: {e}"));
-        }
-        (opened.is_ok(), Some(url))
-    } else {
-        (sys::reveal(&path).is_ok(), None)
-    };
+    let (path, in_downloads) = write_first(&dirs, FILE_NAME, &text)?;
+    log::info(format_args!("diagnostics saved as {FILE_NAME} ({} bytes)", text.len()));
     Ok(Saved {
-        name: name.to_owned(),
+        name: FILE_NAME.to_owned(),
         path,
         in_downloads,
-        opened,
-        url,
+        opened: false,
+        url: None,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use overdesk_proto::{Os, PeerId};
-    use overdeskd::controller::{NearbyDevice, PairedDevice};
-
-    fn report(lines: &[&str]) -> EditionReport {
-        EditionReport {
-            pro: false,
-            version: "0.1.0",
-            lines: lines.iter().map(|l| (*l).to_owned()).collect(),
-        }
-    }
-
-    #[test]
-    fn the_newest_whole_lines_fit_under_the_cap_after_the_header() {
-        let header = vec!["app: 1".to_owned()];
-        let logs = "one\ntwo\nthree\nfour\n";
-        let full = build(&header, logs, 10_000);
-        assert!(full.starts_with("# app: 1\n"));
-        assert!(full.ends_with("one\ntwo\nthree\nfour\n"));
-        let base = build(&header, "", 10_000).len();
-        // Room for exactly the last two lines ("three\nfour\n" is 11 bytes) and a byte to spare.
-        let cut = build(&header, logs, base + 12);
-        assert!(cut.ends_with("three\nfour\n") && !cut.contains("two"), "{cut}");
-        assert!(cut.len() <= base + 12);
-        // Not even one line fits: the header stands alone, never half a line.
-        assert_eq!(build(&header, logs, base + 3), build(&header, "", 10_000));
-    }
-
-    #[test]
-    fn a_big_log_is_cut_to_the_cap_in_bytes_on_a_line_boundary() {
-        let logs: String = (0..100_000).map(|n| format!("line {n} é✓\n")).collect();
-        let text = build(&["x".to_owned()], &logs, MAX_BYTES);
-        assert!(text.len() <= MAX_BYTES && text.len() > MAX_BYTES - 64);
-        assert!(text.ends_with("line 99999 é✓\n"));
-        assert!(text.lines().skip(2).all(|l| l.starts_with("line ")));
-    }
-
-    #[test]
-    fn the_logs_are_the_old_file_then_the_new_one_with_bad_bytes_replaced() {
-        let dir = crate::scratch("diag-logs");
-        std::fs::write(dir.join(log::OLD), b"old no newline").unwrap();
-        std::fs::write(dir.join(log::FILE), b"new \xff\n").unwrap();
-        assert_eq!(read_logs(&dir), "old no newline\nnew \u{fffd}\n");
-        assert_eq!(read_logs(&dir.join("missing")), "");
-    }
-
-    #[test]
-    fn the_support_link_is_exactly_the_contract() {
-        let url = report_url(&[
-            ("from", "app"),
-            ("app", "0.1.0"),
-            ("edition", "free"),
-            ("os", "macos"),
-            ("osv", "macOS 15.2"),
-            ("arch", "arm64"),
-            ("peers", &peers_value(&["windows", "linux"])),
-            ("diag", "overdesk-diagnostics-20261128-123456.txt"),
-        ]);
-        assert_eq!(
-            url,
-            "https://overdesk.org/support?from=app&app=0.1.0&edition=free&os=macos&osv=macOS%2015.2\
-             &arch=arm64&peers=windows%2Clinux&diag=overdesk-diagnostics-20261128-123456.txt"
-        );
-    }
-
-    #[test]
-    fn values_are_encoded_cut_to_64_characters_and_unknown_ones_left_out() {
-        let long = "é".repeat(100);
-        let url = report_url(&[("osv", &long), ("peers", ""), ("diag", "a&b=c#d")]);
-        assert_eq!(url, format!("{SUPPORT}?osv={}&diag=a%26b%3Dc%23d", "%C3%A9".repeat(64)));
-        assert_eq!(report_url(&[]), format!("{SUPPORT}?"));
-        let many = [
-            "macos", "windows", "freebsd", "openbsd", "android", "linux", "macos", "windows", "linux",
-        ];
-        let peers = peers_value(&many);
-        assert!(
-            peers.len() <= 64 && !peers.ends_with(',') && peers.starts_with("macos,windows"),
-            "{peers}"
-        );
-        assert!(many.join(",").starts_with(&peers));
-    }
-
-    #[test]
-    fn the_architecture_is_arm64_or_as_rust_names_it() {
-        assert_eq!((arch_id("aarch64"), arch_id("x86_64")), ("arm64", "x86_64"));
-    }
-
-    #[test]
-    fn windows_folders_go_in_debug_escaped_and_forward_slash_forms_too() {
-        let home = Path::new(r"C:\Users\ana");
-        let logs = r#"plain C:\Users\ana\x, debug "C:\\Users\\ana\\x", slashes C:/Users/ana/x"#;
-        assert_eq!(scrub(logs, &[home], &[]), r#"plain ~\x, debug "~\\x", slashes ~/x"#);
-    }
-
-    #[test]
-    fn the_log_tail_loses_addresses_and_the_user_folder() {
-        let home = Path::new("/home/ada");
-        let store = Path::new("/srv/ov");
-        let logs = "incoming connection from 192.168.1.20:24801.\nto [fe80::1]:7 and 2001:db8::5, v1.2.3\n\
-                    could not start: open /home/ada/.overdesk/x and /srv/ov/id\nat 12:30:45 ok\n";
-        assert_eq!(
-            scrub(logs, &[store, home, Path::new("")], &[]),
-            "incoming connection from <ip>.\nto [<ip>]:7 and <ip>, v1.2.3\n\
-             could not start: open ~/.overdesk/x and ~/id\nat 12:30:45 ok\n"
-        );
-    }
-
-    #[test]
-    fn the_log_tail_loses_device_names_longest_first_and_paths_in_any_case() {
-        let names = ["Ada".to_owned(), "Ada's Mac".to_owned(), "PC".to_owned()];
-        assert_eq!(
-            scrub("paired Ada's Mac, Ada, PC ok", &[], &names),
-            "paired <device>, <device>, PC ok"
-        );
-        let mac = ["Mac".to_owned()];
-        assert_eq!(
-            scrub("Mac, Machine, a Mac.", &[], &mac),
-            "<device>, Machine, a <device>."
-        );
-        assert_eq!(
-            replace_all(r"C:\USERS\Ada\x c:\users\ada", r"C:\Users\Ada", "~", true),
-            r"~\x ~"
-        );
-        assert_eq!(
-            replace_all("/Users/ada /users/ada", "/Users/ada", "~", false),
-            "~ /users/ada"
-        );
-    }
-
-    #[test]
-    fn an_introduced_peer_loses_its_name_even_when_no_state_knows_it() {
-        let line = "12:00 peer introduced: ab12 \"Old Laptop\", Windows, screen 1x1\nnext \"Old Laptop\"\n";
-        assert_eq!(
-            scrub(line, &[], &[]),
-            "12:00 peer introduced: ab12 \"<device>\", Windows, screen 1x1\nnext \"Old Laptop\"\n"
-        );
-    }
-
-    #[test]
-    fn names_match_in_any_case_and_an_address_glued_to_letters_still_goes() {
-        let names = vec!["Ada's Mac".to_string()];
-        assert_eq!(scrub("paired ADA'S MAC ok", &[], &names), "paired <device> ok");
-        assert_eq!(scrub("from abc10.0.0.5 ok", &[], &[]), "from abc<ip> ok");
-        assert_eq!(scrub("at x10.0.0.5:24801.", &[], &[]), "at x<ip>.");
-        assert_eq!(scrub("beef ab1c 10.0.0.5", &[], &[]), "beef ab1c <ip>");
-    }
-
-    #[test]
-    fn logs_are_cut_to_the_newest_whole_lines_before_scrubbing() {
-        assert_eq!(tail_lines("a\nb\n", 10), "a\nb\n");
-        assert_eq!(tail_lines("aaa\nbbb\nccc\n", 8), "bbb\nccc\n", "on a line start");
-        assert_eq!(tail_lines("aaa\nbbb\nccc\n", 7), "ccc\n", "mid-line moves on");
-        assert_eq!(tail_lines("ééé", 3), "", "never inside a character");
-        assert_eq!(tail_lines("x\n", 0), "");
-    }
-
-    #[test]
-    fn scrub_handles_overlapping_special_empty_and_cased_names() {
-        let both = ["Mac".to_owned(), "Mac mini".to_owned()];
-        assert_eq!(scrub("Mac mini and Mac", &[], &both), "<device> and <device>");
-        let odd = ["a.*b(c)".to_owned(), "[x]+$".to_owned()];
-        assert_eq!(
-            scrub("saw a.*b(c) and axxb(c) and [x]+$", &[], &odd),
-            "saw <device> and axxb(c) and <device>"
-        );
-        let empty = [String::new(), "   ".to_owned()];
-        assert_eq!(scrub("nothing changes here", &[], &empty), "nothing changes here");
-        assert_eq!(replace_all(r"c:\users\ADA\x", r"C:\Users\Ada", "~", true), r"~\x");
-    }
-
-    #[test]
-    fn downloads_honours_xdg_when_absolute_else_the_home_folder() {
-        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v))
-        };
-        let xdg = if cfg!(windows) { r"C:\dl" } else { "/dl" };
-        assert_eq!(
-            downloads_from(env(Box::leak(Box::new([("XDG_DOWNLOAD_DIR", xdg), (home, "/h")])))),
-            Some(PathBuf::from(xdg))
-        );
-        let relative = downloads_from(env(Box::leak(Box::new([("XDG_DOWNLOAD_DIR", "rel"), (home, "/h")]))));
-        assert_eq!(relative, Some(PathBuf::from("/h").join("Downloads")));
-        assert_eq!(downloads_from(env(&[])), None);
-    }
-
-    #[test]
-    fn the_file_goes_to_the_first_folder_that_takes_it() {
-        let base = crate::scratch("diag-save");
-        let blocked = base.join("file");
-        std::fs::write(&blocked, b"x").unwrap(); // a file cannot be a folder
-        let (path, downloads) = write_first(
-            &[(blocked.join("dl"), true), (base.join("store"), false)],
-            "d.txt",
-            "hi",
-        )
-        .unwrap();
-        assert!(!downloads);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "hi");
-        assert!(write_first(&[(blocked.join("dl"), true)], "d.txt", "hi").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn saving_replaces_a_planted_link_and_an_old_loose_mode_without_following_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = crate::scratch("diag-link");
-        let (target, file) = (base.join("target"), base.join("d.txt"));
-        std::fs::write(&target, "mine").unwrap();
-        std::os::unix::fs::symlink(&target, &file).unwrap();
-        write_first(&[(base.clone(), false)], "d.txt", "hi").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            "mine",
-            "the link was not followed"
-        );
-        std::fs::write(&file, "old").unwrap(); // a plain file now, in an old loose mode
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_first(&[(base.clone(), false)], "d.txt", "new").unwrap();
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn the_notice_names_downloads_only_when_the_file_is_there() {
-        let saved = |in_downloads, opened| Saved {
-            name: "f.txt".into(),
-            path: PathBuf::from("/store/f.txt"),
-            in_downloads,
-            opened,
-            url: None,
-        };
-        assert_eq!(saved(true, true).notice(), "Saved f.txt to Downloads.");
-        assert!(saved(false, true).notice().starts_with("Saved f.txt to /store."));
-        assert!(saved(true, false).notice().ends_with("couldn't open it for you."));
-        let report = Saved {
-            url: Some("https://overdesk.org/support".into()),
-            ..saved(true, false)
-        };
-        assert!(report.notice().contains("Attach it to your report."));
-        assert!(report.notice().ends_with("Go to overdesk.org/support."));
-        assert!(report.notice().contains("couldn't open your browser."));
-    }
-
-    #[test]
-    fn the_header_has_peers_by_short_id_and_os_and_never_a_code_a_pin_or_a_name() {
-        let id = PeerId([0xab; 16]);
-        let state = AppState {
-            phase: Phase::Pairing {
-                peer: "10.0.0.2".into(),
-                code: 123_456,
-            },
-            paired: vec![PairedDevice {
-                id,
-                name: "Ada's private laptop".into(),
-                online: true,
-                os: Some(Os::Windows),
-            }],
-            nearby: vec![NearbyDevice {
-                name: "Ada's private laptop".into(),
-                os: Os::Windows,
-                address: "10.0.0.2:24801".parse().unwrap(),
-                id,
-                paired: true,
-            }],
-            ..AppState::new("Ada's Mac".into(), Os::MacOs)
-        };
-        let f = facts(Some(&state), report(&[]));
-        let text = f.lines.join("\n");
-        assert!(text.contains("paired: abababab windows online"), "{text}");
-        assert!(text.contains("connection: pairing"));
-        assert_eq!(f.peers, ["windows"]);
-        // A paired computer that is away still reports the OS saved from its last session.
-        let away = AppState {
-            paired: vec![PairedDevice {
-                id,
-                name: "Ada's private laptop".into(),
-                online: false,
-                os: Some(Os::Linux),
-            }],
-            nearby: vec![],
-            ..state.clone()
-        };
-        let f = facts(Some(&away), report(&[]));
-        assert!(f.lines.join("\n").contains("paired: abababab linux offline"));
-        assert_eq!(f.peers, ["linux"]);
-        for secret in ["123456", "Ada"] {
-            assert!(!text.contains(secret), "{secret} in {text}");
-        }
-        // No address, nor free text, whatever the phase.
-        assert!(!text.contains("10.0.0.2"), "{text}");
-        for phase in [
-            Phase::Connecting {
-                host: "10.9.8.7".into(),
-            },
-            Phase::Error("cannot reach 10.9.8.7 /home/ada/key".into()),
-        ] {
-            let st = AppState {
-                phase,
-                address: Some("10.1.1.1:24801".parse().unwrap()),
-                ..away.clone()
-            };
-            let t = facts(Some(&st), report(&[])).lines.join("\n");
-            assert!(!t.contains("10.") && !t.contains("ada"), "{t}");
-        }
-    }
-
-    #[test]
-    fn the_file_has_its_header_lines_then_the_log_within_the_cap() {
-        let facts = Facts {
-            edition: EditionReport {
-                pro: true,
-                version: "9.9.9",
-                lines: vec!["licence: Pro".into()],
-            },
-            lines: vec!["connection: idle".into()],
-            peers: vec![],
-            names: vec![],
-        };
-        let logs: String = (0..60_000)
-            .map(|n| format!("2026-01-01T00:00:00Z INFO line {n}\n"))
-            .collect();
-        let text = compose(&facts, "macOS 15.2", "1440x900, 1920x1080", false, 1_000_000_000, &logs);
-        let head: Vec<&str> = text.lines().take(9).collect();
-        assert_eq!(
-            head,
-            [
-                "# Overdesk diagnostics, 2001-09-09T01:46:40Z",
-                "# app: 9.9.9",
-                "# edition: pro",
-                "# os: macOS 15.2",
-                &format!("# arch: {}", arch_id(std::env::consts::ARCH)),
-                "# displays: 1440x900, 1920x1080",
-                "# vpn active: false",
-                "# connection: idle",
-                "# licence: Pro",
-            ]
-        );
-        assert!(text.len() <= MAX_BYTES && text.ends_with("INFO line 59999\n"));
-    }
-
-    #[test]
-    fn without_a_controller_the_header_says_so() {
-        let f = facts(None, report(&[]));
-        assert_eq!(f.lines, ["connection: controller not running"]);
-        assert!(f.peers.is_empty());
-    }
+/// Saves the diagnostics file, then opens the support page (`report`) or shows the file in the
+/// file manager. Blocking: it reads the OS version, the displays, the network and the log.
+pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, String> {
+    let open = |url: &str| sys::open(url);
+    let reveal = |file: &Path| sys::spawn_reaped(sys::reveal_command(file));
+    run_with(facts, store, report, downloads(), &open, &reveal)
 }
+
+/// [`run`] with the Downloads folder and the two ways to show the result given: `open` takes the support
+/// link, `reveal` the file.
+fn run_with(
+    facts: Facts,
+    store: &Path,
+    report: bool,
+    downloads: Option<PathBuf>,
+    open: &dyn Fn(&str) -> std::io::Result<()>,
+    reveal: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<Saved, String> {
+    let osv = overdeskd::os_version();
+    let mut saved = save(&facts, &osv, store, downloads)?;
+    if report {
+        let url = support_url(&facts, &osv);
+        let opened = open(&url);
+        if let Err(e) = &opened {
+            log::warn(format_args!("could not open the support page: {e}"));
+        }
+        (saved.opened, saved.url) = (opened.is_ok(), Some(url));
+    } else {
+        saved.opened = reveal(&saved.path).is_ok();
+    }
+    Ok(saved)
+}
+
+#[cfg(test)]
+mod tests;

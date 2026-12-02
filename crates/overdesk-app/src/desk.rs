@@ -93,21 +93,16 @@ impl Program<Message> for DeskMap<'_> {
             .as_ref()
             .is_some_and(|m| m.desk == *desk && m.glow == glow && m.dark == dark && m.size == size)
         {
-            // A degenerate Desk has nothing to scale; draw nothing rather than divide by zero.
-            let Some(rects) = layout(desk, bounds.width, bounds.height) else {
-                *memo = None;
-                return Vec::new();
-            };
-            let ribbon = ribbon(rects, desk);
-            state.cache.clear();
-            *memo = Some(Drawn {
+            // A degenerate Desk has nothing to scale: nothing is drawn rather than dividing by zero.
+            *memo = layout(desk, bounds.width, bounds.height).map(|rects| Drawn {
                 desk: desk.clone(),
                 glow,
                 dark,
                 size,
                 rects,
-                ribbon,
+                ribbon: ribbon(rects, desk),
             });
+            state.cache.clear();
         }
         let Some(Drawn { rects, ribbon, .. }) = memo.as_ref() else {
             return Vec::new();
@@ -455,79 +450,4 @@ fn shorten(text: &str, width: f32, size: f32, font: iced::Font) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn screen(x: i32, y: i32, w: u32, h: u32) -> ScreenView {
-        ScreenView {
-            name: String::new(),
-            x,
-            y,
-            w,
-            h,
-        }
-    }
-
-    /// Two screens, this device's first.
-    fn pair(me: ScreenView, peer: ScreenView) -> DeskPair {
-        DeskPair { me, peer }
-    }
-
-    #[test]
-    fn touching_needs_side_by_side_screens_with_a_shared_edge_segment() {
-        let a = screen(0, 0, 100, 100);
-        assert!(touch(&a, &screen(100, 20, 50, 50)), "right-hand neighbour");
-        assert!(touch(&a, &screen(-50, 90, 50, 50)), "left, overlapping by 10");
-        assert!(!touch(&a, &screen(10, 100, 50, 50)), "below is not side by side");
-        assert!(!touch(&a, &screen(100, 100, 50, 50)), "corner only");
-        assert!(!touch(&a, &screen(150, 0, 50, 50)), "a gap apart");
-    }
-
-    #[test]
-    fn inset_keeps_neighbours_a_gap_apart_inside_the_padding() {
-        let desk = pair(screen(0, 0, 200, 100), screen(200, 0, 200, 100));
-        let r = layout(&desk, 400.0, 300.0).unwrap();
-        assert!((r[1].x - (r[0].x + r[0].width) - GAP).abs() < 0.01);
-        assert!(r[0].x >= PAD - 0.01 && r[1].x + r[1].width <= 400.0 - PAD + 0.01);
-        assert!(layout(&pair(screen(0, 0, 0, 10), screen(0, 0, 0, 10)), 400.0, 300.0).is_none());
-    }
-
-    #[test]
-    fn the_ribbon_joins_neighbours_whichever_side_the_peer_is_on() {
-        let right = pair(screen(0, 0, 200, 100), screen(200, 0, 200, 100));
-        let left = pair(screen(200, 0, 200, 100), screen(0, 0, 200, 100));
-        for desk in [&right, &left] {
-            let rects = layout(desk, 400.0, 300.0).unwrap();
-            let r = ribbon(rects, desk).expect("neighbours are joined");
-            assert!(r.start.x < r.end.x, "from the left-hand screen to the right-hand one");
-        }
-        let apart = pair(screen(0, 0, 100, 100), screen(300, 0, 100, 100));
-        assert!(ribbon(layout(&apart, 400.0, 300.0).unwrap(), &apart).is_none());
-    }
-
-    #[test]
-    fn labels_are_shortened_to_fit() {
-        let font = iced::Font::with_name("Inter");
-        assert_eq!(fit("fedora", 200.0, 14.0, font), "fedora");
-        let name = "DESKTOP-7Q2K4LM-WITH-A-VERY-LONG-HOSTNAME";
-        let short = fit(name, 90.0, 14.0, font);
-        assert!(short.ends_with('…') && short.len() < name.len(), "{short}");
-        assert!(measure(&short, 14.0, font) <= 90.0, "{short}");
-        // One more character would no longer fit: the cut is the longest.
-        let n = short.chars().count();
-        let longer = format!("{}…", name.chars().take(n).collect::<String>());
-        assert!(measure(&longer, 14.0, font) > 90.0, "{short}");
-        assert_eq!(fit("anything", 5.0, 14.0, font), "");
-    }
-
-    #[test]
-    fn a_label_just_too_wide_keeps_all_but_its_end() {
-        let font = iced::Font::default();
-        let name = "A computer name chosen by the peer";
-        let full = measure(name, 14.0, font);
-        // Every shorter prefix fits: the bisection must still never index past the text.
-        let out = fit(name, full - 0.01, 14.0, font);
-        assert!(out.ends_with('…') && out.chars().count() <= name.chars().count());
-        assert_eq!(fit("", -1.0, 14.0, font), "");
-    }
-}
+mod tests;

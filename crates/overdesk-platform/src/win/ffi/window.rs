@@ -92,3 +92,6 @@ pub(super) fn quit_thread(thread: JoinHandle<()>, id: u32) {
     }
     let _ = thread.join();
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,307 @@
+use super::*;
+
+#[test]
+fn runs_of_motion_and_of_smooth_scroll_fold_but_nothing_else_does() {
+    let mut m = Msg::Motion(1.0, 2.0);
+    assert!(merge(&mut m, Msg::Motion(3.0, -1.0)).is_none());
+    assert!(matches!(m, Msg::Motion(x, y) if x == 4.0 && y == 1.0));
+    assert!(matches!(
+        merge(&mut m, Msg::Button(0x110, true)),
+        Some(Msg::Button(0x110, true))
+    ));
+    assert!(
+        matches!(merge(&mut m, Msg::Smooth(1.0, 1.0)), Some(Msg::Smooth(..))),
+        "different kinds stay apart"
+    );
+    let mut s = Msg::Smooth(0.5, 0.0);
+    assert!(merge(&mut s, Msg::Smooth(0.5, 2.0)).is_none());
+    assert!(matches!(s, Msg::Smooth(x, y) if x == 1.0 && y == 2.0));
+}
+
+#[test]
+fn a_homing_move_never_folds_with_the_move_after_it() {
+    let mut m = Msg::Motion(-HOME, -HOME);
+    assert!(matches!(
+        merge(&mut m, Msg::Motion(5.0, 6.0)),
+        Some(Msg::Motion(5.0, 6.0))
+    ));
+    assert!(matches!(m, Msg::Motion(x, y) if x == -HOME && y == -HOME));
+    let mut real = Msg::Motion(5.0, 6.0);
+    assert!(merge(&mut real, Msg::Motion(HOME, 0.0)).is_some());
+}
+
+#[test]
+fn a_full_queue_drops_everything_but_releases() {
+    let full = 0;
+    let reserve_only = RESERVE;
+    for free in [full, reserve_only] {
+        assert!(!admit(&Msg::Motion(1.0, 1.0), free));
+        assert!(!admit(&Msg::Smooth(1.0, 1.0), free));
+        assert!(!admit(&Msg::Steps(false, 1), free));
+        assert!(!admit(&Msg::Key(30, true), free));
+        assert!(!admit(&Msg::Button(0x110, true), free));
+        assert!(admit(&Msg::Key(30, false), free));
+        assert!(admit(&Msg::Button(0x110, false), free));
+    }
+    assert!(admit(&Msg::Key(30, true), RESERVE + 1));
+    assert!(admit(&Msg::Motion(1.0, 1.0), QUEUE));
+}
+
+#[test]
+fn a_swallow_switch_keeps_only_the_latest_and_reports_a_dead_task() {
+    let (tx, mut rx) = watch::channel(false);
+    tx.send(true).unwrap();
+    tx.send(false).unwrap();
+    assert!(rx.has_changed().unwrap());
+    assert!(!*rx.borrow_and_update());
+    assert!(!tx.is_closed());
+    drop(rx);
+    assert!(tx.is_closed());
+}
+
+/// A scratch folder of its own, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("overdesk-wl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        Self(p)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_saved_token_is_read_back_trimmed_and_kept_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("token");
+    assert_eq!(load_token(&dir.0), None, "nothing saved yet");
+    save_token(&dir.0, "abc-123").unwrap();
+    assert_eq!(load_token(&dir.0).as_deref(), Some("abc-123"));
+    assert_eq!(
+        std::fs::metadata(token_path(&dir.0)).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    save_token(&dir.0, "new\n").unwrap();
+    assert_eq!(load_token(&dir.0).as_deref(), Some("new"), "a later save replaces it");
+    save_token(&dir.0, "  \n").unwrap();
+    assert_eq!(load_token(&dir.0), None, "a blank token is no token");
+    let leftovers = std::fs::read_dir(&dir.0).unwrap().count();
+    assert_eq!(leftovers, 1, "no temporary file stays behind");
+}
+
+#[test]
+fn a_token_cannot_be_saved_where_the_folder_cannot_be_made() {
+    let dir = Dir::new("blocked");
+    std::fs::write(&dir.0, b"a file, not a folder").unwrap();
+    assert!(save_token(&dir.0, "t").is_err());
+}
+
+#[test]
+fn a_portal_call_is_given_its_own_answer_or_a_timeout_message() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    assert_eq!(rt.block_on(within(async { 7 })), Ok(7));
+    let late = rt.block_on(within(std::future::pending::<()>()));
+    assert_eq!(late, Err("the portal did not answer in time".to_string()));
+}
+
+#[test]
+fn a_startup_error_names_the_reason_and_the_x11_fallback() {
+    let LinuxError::Wayland(text) = unavailable("no bus") else {
+        panic!("not a Wayland error")
+    };
+    assert!(text.contains("no bus"), "{text}");
+}
+
+#[test]
+fn a_portal_task_reports_ready_and_a_late_failure_is_a_warning() {
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let warnings = Warnings::new(move |w| log.lock().unwrap().push(w));
+    let done = start_portal_task("test", warnings.clone(), |ready| {
+        Box::pin(async move {
+            if let Some(r) = ready.take() {
+                let _ = r.send(Ok(()));
+            }
+            Err("went away".to_string())
+        })
+    })
+    .unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Warning::PortalEnded {
+            what: "test",
+            error: "went away".into()
+        }]
+    );
+    let early = start_portal_task("test", warnings, |_| Box::pin(async { Err("no consent".to_string()) }));
+    assert!(matches!(early, Err(LinuxError::Wayland(t)) if t.contains("no consent")));
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a failure before ready is the caller's error, not a warning"
+    );
+}
+
+#[test]
+fn the_desk_size_and_monitors_are_what_capture_last_read() {
+    *PRIMARY.lock().unwrap() = Some((3840, 1080));
+    *MONITORS.lock().unwrap() = vec![Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    }];
+    assert_eq!(main_display_size(), (3840, 1080));
+    assert_eq!(
+        monitors(),
+        [Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080
+        }]
+    );
+}
+
+#[test]
+fn a_capture_task_that_ends_unasked_sends_the_escape_and_a_wanted_end_does_not() {
+    let (tx, rx) = Sink::channel();
+    drop(EscapeOnDrop {
+        tx: tx.clone(),
+        quitting: true,
+    });
+    assert!(rx.try_recv().is_err());
+    drop(EscapeOnDrop { tx, quitting: false });
+    assert_eq!(rx.try_recv(), Ok(Captured::Escape));
+}
+
+#[test]
+fn the_capture_commands_go_out_on_a_channel_and_the_adapter_knows_when_it_is_dead() {
+    let (cmds, rx) = watch::channel((false, None));
+    let (_done_tx, done) = channel();
+    let c = Capture {
+        cmds: Some(cmds),
+        done: Mutex::new(done),
+    };
+    assert!(c.is_alive());
+    c.set_swallow(true);
+    c.set_neighbours(Some([true, false, false, true]));
+    assert_eq!(*rx.borrow(), (true, Some([true, false, false, true])));
+    drop(rx);
+    assert!(!c.is_alive());
+}
+
+/// The injector's pointer tracker is process-wide: tests that move the pointer take turns.
+static POINTER_TESTS: Mutex<()> = Mutex::new(());
+
+/// An injector over a queue of `room` requests that no portal reads, and that queue's receiver.
+fn injector(room: usize) -> (Injector, MsgRx<Msg>) {
+    let (tx, rx) = bounded(room);
+    let (_done_tx, done) = channel(); // gone at once: dropping the injector does not wait
+    let inj = Injector {
+        tx: Some(tx),
+        done,
+        keys: Pressed::default(),
+        buttons: Pressed::default(),
+        scroll: Notches::default(),
+        pinch: Notches::default(),
+        moves: Vec::new(),
+        scrolls: Vec::new(),
+        drop_logged: overdesk_proto::log::Latch::new(),
+    };
+    (inj, rx)
+}
+
+fn queued(rx: &mut MsgRx<Msg>) -> Vec<Msg> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[test]
+fn buttons_and_keys_are_queued_by_evdev_code_and_tracked_until_released() {
+    let (mut inj, mut rx) = injector(QUEUE);
+    inj.button(Button::Left, true);
+    assert!(inj.key(0x04, true));
+    assert!(!inj.key(0xFFFF_FFFF, true), "a code Linux has no key for");
+    let keycode = i32::from(code_to_keycode(0x04).unwrap()) - 8;
+    let left = i32::try_from(evdev_from_button(Button::Left)).unwrap();
+    let got = queued(&mut rx);
+    assert!(matches!(got[..], [Msg::Button(b, true), Msg::Key(k, true)] if b == left && k == keycode));
+    inj.release_all();
+    let got = queued(&mut rx);
+    assert!(matches!(got[..], [Msg::Key(k, false), Msg::Button(b, false)] if b == left && k == keycode));
+    inj.release_all();
+    assert!(queued(&mut rx).is_empty(), "nothing is held any more");
+}
+
+#[test]
+fn a_full_queue_drops_a_press_and_lets_go_of_everything_but_still_takes_a_release() {
+    let (mut inj, mut rx) = injector(1); // never more than the reserve free: only releases fit
+    inj.key(0x04, true);
+    inj.button(Button::Right, true);
+    assert!(queued(&mut rx).is_empty(), "the presses were dropped");
+    assert!(
+        inj.keys.as_slice().is_empty() && inj.buttons.as_slice().is_empty(),
+        "and not tracked"
+    );
+    inj.key(0x04, false);
+    assert!(matches!(queued(&mut rx)[..], [Msg::Key(_, false)]));
+}
+
+#[test]
+fn scrolling_is_smooth_for_pixels_and_whole_steps_for_wheel_notches() {
+    let (mut inj, mut rx) = injector(QUEUE);
+    inj.scroll(0, 40, ScrollUnit::Pixel, Phase::Changed);
+    assert!(matches!(queued(&mut rx)[..], [Msg::Smooth(..)]));
+    inj.scroll(0, 120, ScrollUnit::Notch120, Phase::None);
+    assert!(matches!(queued(&mut rx)[..], [Msg::Steps(false, s)] if s != 0));
+    inj.scroll(0, 30, ScrollUnit::Notch120, Phase::None);
+    assert!(queued(&mut rx).is_empty(), "a quarter notch waits");
+}
+
+#[test]
+fn a_pinch_is_ctrl_down_a_wheel_step_and_ctrl_up_and_other_gestures_are_ignored() {
+    let (mut inj, mut rx) = injector(QUEUE);
+    inj.gesture(Gesture::Rotate { millideg: 9000 }, Phase::Changed);
+    assert!(queued(&mut rx).is_empty());
+    inj.gesture(Gesture::Magnify { milli: 100 }, Phase::Changed);
+    let ctrl = i32::from(code_to_keycode(CTRL_KEY).unwrap()) - 8;
+    assert!(matches!(
+        queued(&mut rx)[..],
+        [Msg::Key(c1, true), Msg::Steps(false, -1), Msg::Key(c2, false)] if c1 == ctrl && c2 == ctrl
+    ));
+}
+
+#[test]
+fn the_pointer_moves_by_relative_steps_and_the_adapter_dies_with_its_queue() {
+    let _turn = POINTER_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut inj, mut rx) = injector(QUEUE);
+    with_pointer(Pointer::forget);
+    inj.pointer(100.0, 50.0);
+    let moves = queued(&mut rx);
+    assert!(!moves.is_empty() && moves.iter().all(|m| matches!(m, Msg::Motion(..))));
+    assert_eq!(Injector::cursor(), (100.0, 50.0));
+    assert!(inj.is_alive());
+    drop(rx);
+    assert!(!inj.is_alive());
+    inj.pointer(10.0, 10.0); // a dropped delta makes the tracker forget where it was
+    assert_eq!(Injector::cursor(), (0.0, 0.0));
+}
+
+#[test]
+fn dropping_an_injector_releases_what_it_holds_without_waiting() {
+    let (mut inj, mut rx) = injector(QUEUE);
+    inj.key(0x04, true);
+    queued(&mut rx);
+    drop(inj);
+    assert!(matches!(queued(&mut rx)[..], [Msg::Key(_, false)]));
+}

@@ -1,0 +1,16 @@
+# Files no automated test can run, one per line: a path regex, then why. Read by scripts/coverage.sh and
+# coverage.ps1. Pull testable logic out of a file before listing it; every entry is reviewed.
+(^|/)tests\.rs$                            test code, not product code (each module's tests live in its tests.rs)
+/src/testing\.rs$                           test support shared by the crate's tests
+crates/overdesk-app/src/main\.rs$           starts the Keychain helper and the window
+crates/overdesk-app/src/launch\.rs$         runs the iced event loop and claims the single-instance lock
+crates/overdesk-app/src/sys/os\.rs$         real input capture, the permission prompt, the user's lock and socket, relaunch, exit
+crates/overdesk-app/src/tray/os\.rs$        the OS tray icon (muda menus exist only on the main thread)
+crates/overdesk-app/src/login/os\.rs$       writes the real LaunchAgent, registry key or autostart file
+crates/overdeskd/src/native\.rs$            real capture, injection and clipboard wiring (needs OS permissions); its logic is tested
+crates/overdesk-platform/src/mac/ffi/prompt\.rs$       system permission prompts only the user can answer
+crates/overdesk-platform/src/mac/ffi/tap/thread\.rs$   creates the Quartz event tap (Input Monitoring, Accessibility)
+crates/overdesk-platform/src/win/ffi/hooks/thread\.rs$ installs system-wide hooks; registry and SystemParametersInfo reads
+crates/overdesk-platform/src/linux/x11\.rs$            X connection, grabs, XTEST injection, clipboard probe
+crates/overdesk-platform/src/linux/layout/live\.rs$    live X keyboard-mapping and XKB requests
+crates/overdesk-platform/src/linux/wayland/portal\.rs$ D-Bus portal sessions and the libei stream

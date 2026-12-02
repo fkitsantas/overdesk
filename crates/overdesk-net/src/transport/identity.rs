@@ -243,47 +243,4 @@ impl ClientCertVerifier for PinLater {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only ECDSA P-256 is offered, and a freshly generated identity can sign with it, so
-    /// pairing keeps working (certificates of every build use that scheme).
-    #[test]
-    fn only_the_scheme_our_certificates_use_is_offered() {
-        let schemes = PinLater(Arc::new(rustls::crypto::ring::default_provider())).schemes();
-        assert_eq!(schemes, [SignatureScheme::ECDSA_NISTP256_SHA256]);
-        let id = Identity::generate().unwrap();
-        let signer = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            id.key.as_slice(),
-        )))
-        .unwrap();
-        assert!(signer.choose_scheme(&schemes).is_some());
-    }
-
-    #[test]
-    fn der_round_trip_keeps_the_key() {
-        let id = Identity::generate().unwrap();
-        let (cert, key) = id.to_der();
-        assert_eq!(Identity::from_der(cert, key).fingerprint(), id.fingerprint());
-    }
-
-    #[test]
-    fn a_signature_verifies_with_this_devices_key_and_only_for_its_message() {
-        use ring::signature::{
-            ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey,
-        };
-        let id = Identity::generate().unwrap();
-        let sig = id.sign(b"overdesk-test-message-1").unwrap();
-        assert_eq!(sig.len(), 64, "r || s");
-        let pair = EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            &id.key,
-            &ring::rand::SystemRandom::new(),
-        )
-        .unwrap();
-        let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pair.public_key().as_ref().to_vec());
-        assert!(public.verify(b"overdesk-test-message-1", &sig).is_ok());
-        assert!(public.verify(b"overdesk-test-message-2", &sig).is_err());
-        assert_eq!(crate::pairing::fingerprint(id.cert_der()), id.fingerprint());
-    }
-}
+mod tests;

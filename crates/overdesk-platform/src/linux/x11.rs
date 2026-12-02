@@ -5,7 +5,7 @@
 //! Xorg and XWayland only; `ffi` picks this backend for X11 sessions and the portal backend
 //! for Wayland ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,7 @@ use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
-use x11rb::protocol::xinput::{self, ConnectionExt as _, Fp3232, XIEventMask};
+use x11rb::protocol::xinput::{self, ConnectionExt as _, XIEventMask};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, GrabMode,
     GrabStatus, WindowClass,
@@ -26,15 +26,16 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use super::events::{button_from_x, wheel_from_x, x_button};
+use super::events::x_button;
 use super::ffi::LinuxError;
-use super::keymap::{
-    set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode, x11_keycode_to_code as keycode_to_code,
+use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
+use super::x11_core::{
+    Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
+    xtest_devices,
 };
 use crate::input::EscapeChord;
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches, tracked_injector,
-    with_ctrl,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, cap_scroll, pinch_notches, tracked_injector, with_ctrl,
 };
 
 /// Command telling the capture thread to start grabbing local input.
@@ -206,11 +207,8 @@ impl Capture {
             tx,
             keep_xtest,
             ignore,
-            absolute,
-            screen,
-            last_abs: HashMap::new(),
+            raw: RawMotion::new(absolute, screen),
             chord: EscapeChord::default(),
-            motion: Subpixel::default(),
             frozen: None,
             warned: false,
             quitting: false,
@@ -317,9 +315,6 @@ impl Drop for Capture {
     }
 }
 
-/// Absolute devices by id with their X and Y valuator ranges.
-type Absolute = HashMap<u16, [(f64, f64); 2]>;
-
 /// Queries every input device once and returns the XTest ids to ignore (none when `keep_xtest`)
 /// and the absolute devices; see [`xtest_devices`] and [`absolute_devices`].
 fn device_tables(conn: &RustConnection, keep_xtest: bool) -> Result<(HashSet<u16>, Absolute), LinuxError> {
@@ -337,63 +332,6 @@ fn device_tables(conn: &RustConnection, keep_xtest: bool) -> Result<(HashSet<u16
     Ok((ignore, absolute_devices(&infos)))
 }
 
-/// Device ids of the XTest virtual pointer and keyboard: the source of every injected event.
-fn xtest_devices(infos: &[xinput::XIDeviceInfo]) -> HashSet<u16> {
-    infos
-        .iter()
-        .filter(|d| d.name.starts_with(b"Virtual core XTEST"))
-        .map(|d| d.deviceid)
-        .collect()
-}
-
-/// Absolute pointing devices (usb-tablet of a VM, graphics tablets) by device id, with the
-/// `(min, max)` range of their X and Y valuators: their raw motion is a position, not a delta.
-fn absolute_devices(infos: &[xinput::XIDeviceInfo]) -> Absolute {
-    infos
-        .iter()
-        .filter_map(|d| {
-            let mut axes = [None; 2];
-            for c in &d.classes {
-                if let xinput::DeviceClassData::Valuator(v) = &c.data
-                    && v.mode == xinput::ValuatorMode::ABSOLUTE
-                    && let Some(a) = axes.get_mut(usize::from(v.number))
-                {
-                    *a = Some((fp(&v.min), fp(&v.max)));
-                }
-            }
-            Some((d.deviceid, [axes[0]?, axes[1]?]))
-        })
-        .collect()
-}
-
-/// Where raw absolute value `v` lies on a screen `extent` pixels wide, given the axis `range`.
-fn scaled(v: f64, range: (f64, f64), extent: f64) -> f64 {
-    let span = range.1 - range.0;
-    if span > 0.0 { (v - range.0) / span * extent } else { 0.0 }
-}
-
-/// A 32.32 fixed-point number as a float.
-fn fp(v: &Fp3232) -> f64 {
-    f64::from(v.integral) + f64::from(v.frac) / 4_294_967_296.0
-}
-
-/// Reads `axis` (valuator number) out of a raw event's packed valuators: `mask` says which
-/// axes are present and `values` holds those only, in axis order.
-fn valuator(mask: &[u32], values: &[Fp3232], axis: usize) -> f64 {
-    let present = |i: usize| mask.get(i / 32).is_some_and(|w| w >> (i % 32) & 1 == 1);
-    if !present(axis) {
-        return 0.0;
-    }
-    let index = (0..axis).filter(|&i| present(i)).count();
-    values.get(index).map_or(0.0, fp)
-}
-
-/// Whether `OVERDESK_X11_CAPTURE_XTEST` asks to capture XTest input: only the value `1`
-/// counts, so `=0` (the natural way to switch it off) does not enable it.
-fn capture_xtest(v: Option<&std::ffi::OsStr>) -> bool {
-    v == Some(std::ffi::OsStr::new("1"))
-}
-
 /// The capture thread's state; it owns every grab so releasing them never crosses threads.
 struct Thread {
     /// Shared with [`Capture`], which only sends it client messages.
@@ -408,16 +346,10 @@ struct Thread {
     keep_xtest: bool,
     /// Source device ids whose events are ours (XTest) and must not be captured again.
     ignore: HashSet<u16>,
-    /// Absolute source devices and their X and Y valuator ranges (see [`absolute_devices`]).
-    absolute: Absolute,
-    /// Size of the root window in pixels, to scale absolute positions to.
-    screen: (f64, f64),
-    /// The last screen-scaled position of each absolute source, to turn positions into deltas.
-    last_abs: HashMap<u16, (f64, f64)>,
+    /// Decodes raw motion into whole pixels (see [`RawMotion`]).
+    raw: RawMotion,
     /// Failsafe detector for the escape chord.
     chord: EscapeChord,
-    /// Carries the fractional part of accelerated motion between events.
-    motion: Subpixel,
     /// While swallowing: where the cursor is held. `None` while input is local.
     frozen: Option<(i16, i16)>,
     /// Whether a refused grab was already reported as a warning.
@@ -457,15 +389,15 @@ impl Thread {
                 // A device came or went: rebuild the tables (a stale one sums a tablet as deltas).
                 Event::XinputHierarchy(_) => {
                     if let Ok((ignore, absolute)) = device_tables(&self.conn, self.keep_xtest) {
-                        self.last_abs.retain(|id, _| absolute.contains_key(id));
-                        (self.ignore, self.absolute) = (ignore, absolute);
+                        self.ignore = ignore;
+                        self.raw.set_devices(absolute);
                     }
                     true
                 }
                 // The root window was resized (monitor plugged in or rotated).
                 Event::RandrScreenChangeNotify(_) => {
                     if let Some(g) = self.conn.get_geometry(self.root).ok().and_then(|c| c.reply().ok()) {
-                        self.screen = (f64::from(g.width), f64::from(g.height));
+                        self.raw.set_screen((f64::from(g.width), f64::from(g.height)));
                     }
                     true
                 }
@@ -530,7 +462,7 @@ impl Thread {
         if ok {
             self.listen = listen;
             self.chord = EscapeChord::default();
-            self.last_abs.clear();
+            self.raw.forget_positions();
         }
         ok
     }
@@ -631,77 +563,45 @@ impl Thread {
 
     /// The whole pixels due after raw motion `e`, keeping the fractional rest.
     fn feed(&mut self, e: &xinput::RawMotionEvent) -> (i32, i32) {
-        let (mut x, mut y) = (
-            valuator(&e.valuator_mask, &e.axisvalues, 0),
-            valuator(&e.valuator_mask, &e.axisvalues, 1),
-        );
-        if let Some(r) = self.absolute.get(&e.sourceid) {
-            // Raw values of a tablet are positions: the delta is the change since its last event
-            // (none on the first, which only says where the device is).
-            let now = (scaled(x, r[0], self.screen.0), scaled(y, r[1], self.screen.1));
-            let last = self.last_abs.insert(e.sourceid, now).unwrap_or(now);
-            (x, y) = (now.0 - last.0, now.1 - last.1);
-        }
-        self.motion.feed(x, y)
+        self.raw.feed(e.sourceid, &e.valuator_mask, &e.axisvalues)
     }
 
     /// Reports raw motion of `dx`, `dy` whole pixels. While swallowing the cursor is warped back to its held spot
     /// (a core warp makes no raw event), so it never reaches a screen edge and stalls; the
     /// raw deltas keep flowing regardless.
     fn moved(&mut self, dx: i32, dy: i32) -> bool {
-        if dx == 0 && dy == 0 {
-            return true;
-        }
-        // Mid-screen and short: no need to ask the server where the pointer is.
-        if self.tx.skips_move(dx, dy, self.frozen.is_some()) {
-            return true;
-        }
-        let (x, y) = match self.frozen {
-            Some((x, y)) => {
-                let _ = self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, x, y);
-                let _ = self.conn.flush();
-                (x, y)
-            }
-            None => self.pointer(),
-        };
-        let (x, y) = (i32::from(x), i32::from(y));
-        // Far from every edge the engine has no use for a move: skip the send.
-        if !self.tx.wants_move(dx, dy, x, y, self.frozen.is_some()) {
-            return true;
-        }
-        self.send(Captured::Moved { dx, dy, x, y })
+        let (conn, root) = (&self.conn, self.root);
+        let report = move_report(
+            &self.tx,
+            self.frozen,
+            (dx, dy),
+            |x, y| {
+                let _ = conn.warp_pointer(NONE, root, 0, 0, 0, 0, x, y);
+                let _ = conn.flush();
+            },
+            || self.pointer(),
+        );
+        report.is_none_or(|c| self.send(c))
     }
 
-    /// Reports a raw button edge: buttons 1-3, 8, 9 as buttons, 4-7 presses as scroll clicks.
+    /// Reports a raw button edge (see [`button_event`]).
     fn button(&mut self, n: u32, pressed: bool) -> bool {
-        if let Some(button) = button_from_x(n) {
-            return self.send(Captured::Button { button, pressed });
-        }
-        match wheel_from_x(n) {
-            // The open engine only uses scrolling while driving (swallowing).
-            Some((dx, dy)) if pressed && self.frozen.is_some() => self.send(Captured::Scroll {
-                dx,
-                dy,
-                unit: ScrollUnit::Notch120,
-                phase: Phase::None,
-            }),
-            _ => true,
-        }
+        button_event(n, pressed, self.frozen.is_some()).is_none_or(|c| self.send(c))
     }
 
     /// Reports a raw key edge, checking the escape chord first so it also fires while
     /// grabbed: it releases the grabs itself, then tells the engine.
     /// `forward` false feeds the chord only and sends no `Key` event.
     fn key(&mut self, keycode: u32, pressed: bool, forward: bool) -> bool {
-        let Some(code) = keycode_to_code(keycode) else {
-            return true;
-        };
-        if self.chord.key(code, pressed) {
-            self.release();
-            // The Esc that completes the chord is not forwarded: the peer never sees it.
-            return self.send(Captured::Escape);
+        match key_report(&mut self.chord, keycode, pressed, forward) {
+            KeyReport::Nothing => true,
+            KeyReport::Event(c) => self.send(c),
+            KeyReport::Escape => {
+                self.release();
+                // The Esc that completes the chord is not forwarded: the peer never sees it.
+                self.send(Captured::Escape)
+            }
         }
-        !forward || self.send(Captured::Key { code, pressed })
     }
 }
 
@@ -1085,19 +985,9 @@ impl Drop for ClipboardGuard {
 
 #[cfg(test)]
 mod private_tests {
-    use super::{capture_xtest, connection_dead, is_answer, offers_hint, scaled, targets_private};
-    use std::ffi::OsStr;
+    use super::{connection_dead, is_answer, offers_hint, targets_private};
     use x11rb::errors::{ConnectionError, ReplyError};
     use x11rb::protocol::xproto::{AtomEnum, GetPropertyReply};
-
-    #[test]
-    fn absolute_positions_scale_to_the_screen() {
-        assert_eq!(scaled(0.0, (0.0, 32767.0), 1920.0), 0.0);
-        assert_eq!(scaled(32767.0, (0.0, 32767.0), 1920.0), 1920.0);
-        assert_eq!(scaled(50.0, (0.0, 100.0), 200.0), 100.0);
-        assert_eq!(scaled(5.0, (7.0, 7.0), 200.0), 0.0);
-    }
-
     #[test]
     fn only_a_reply_to_our_own_request_is_an_answer() {
         let n = x11rb::protocol::xproto::SelectionNotifyEvent {
@@ -1113,14 +1003,6 @@ mod private_tests {
         assert!(!is_answer(&n, 4, 6, 7));
         assert!(!is_answer(&n, 5, 9, 7));
         assert!(!is_answer(&n, 5, 6, 9));
-    }
-
-    #[test]
-    fn xtest_override_needs_exactly_one() {
-        assert!(capture_xtest(Some(OsStr::new("1"))));
-        assert!(!capture_xtest(Some(OsStr::new("0"))));
-        assert!(!capture_xtest(Some(OsStr::new(""))));
-        assert!(!capture_xtest(None));
     }
 
     #[test]

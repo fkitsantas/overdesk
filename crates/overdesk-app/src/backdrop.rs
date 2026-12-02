@@ -158,33 +158,4 @@ impl<Message> Program<Message> for Backdrop {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_glow_is_strongest_at_its_centre_and_gone_at_its_edge() {
-        let size = iced::Size::new(800.0, 600.0);
-        let (w, h) = (100, 75);
-        let px = render(w, h, size, true, 0..h);
-        let at = |x: u32, y: u32| &px[((y * w + x) * 4) as usize..][..4];
-        assert_eq!(px.len(), (w * h * 4) as usize);
-        // Near the violet centre the colour is far from Near-Black; mid-left, away from every glow, it is close.
-        let base = [0x0B, 0x0B, 0x10];
-        let near = |p: &[u8]| p[..3].iter().zip(base).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
-        assert!(near(at(1, 0)) > 30, "{:?}", at(1, 0));
-        assert!(near(at(w / 2, h - 1)) < near(at(1, 0)));
-        assert_eq!(at(1, 0)[3], 255);
-    }
-
-    /// Timing of the bitmap work per resize step (run with `--ignored --nocapture`, release).
-    #[test]
-    #[ignore = "timing"]
-    fn timing_render() {
-        let size = iced::Size::new(1920.0, 1080.0);
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
-            std::hint::black_box(render(240, 135, size, true, 0..135));
-        }
-        eprintln!("render 240x135: {:?} each", t.elapsed() / 20);
-    }
-}
+mod tests;

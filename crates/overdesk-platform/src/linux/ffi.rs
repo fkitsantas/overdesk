@@ -242,3 +242,6 @@ impl Injector {
         dispatch!(self, release_all())
     }
 }
+
+#[cfg(test)]
+mod tests;

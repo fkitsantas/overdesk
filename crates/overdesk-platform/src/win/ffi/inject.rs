@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use windows_sys::Win32::Foundation::GetLastError;
+#[cfg(not(test))]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 
 use super::display::{cursor_local, virtual_screen};
@@ -88,18 +90,27 @@ fn wheel_inputs(dx: i32, dy: i32, unit: ScrollUnit) -> ([INPUT; 2], usize) {
     (out, n)
 }
 
-/// Injects `inputs` in one `SendInput` call, so Windows keeps them together and in
-/// order. True only when every record was injected; a blocked injection (for example into an
-/// elevated window, under UIPI) returns 0, so callers keep a failed release tracked.
-fn send_inputs(inputs: &[INPUT]) -> bool {
+/// The `SendInput` call: how many records Windows injected. Tests swap in their own `raw_send`
+/// (see `tests`): they must never type or click on the machine that runs them.
+#[cfg(not(test))]
+fn raw_send(inputs: &[INPUT]) -> u32 {
     // SAFETY: `inputs` is a valid slice of INPUT structs for the duration of the call.
-    let sent = unsafe {
+    unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         )
-    };
+    }
+}
+#[cfg(test)]
+use tests::keep as raw_send;
+
+/// Injects `inputs` in one `SendInput` call, so Windows keeps them together and in
+/// order. True only when every record was injected; a blocked injection (for example into an
+/// elevated window, under UIPI) returns 0, so callers keep a failed release tracked.
+fn send_inputs(inputs: &[INPUT]) -> bool {
+    let sent = raw_send(inputs);
     let ok = sent as usize == inputs.len();
     // Log on the first failure only; a success re-arms it.
     if ok {
@@ -217,3 +228,6 @@ impl Injector {
 }
 
 tracked_injector!(Injector, drop);
+
+#[cfg(test)]
+mod tests;

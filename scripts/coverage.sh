@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Line coverage of the workspace's tests on this OS; fails under COVERAGE_FLOOR (97). Needs cargo-llvm-cov
+# (`cargo install cargo-llvm-cov`, `rustup component add llvm-tools-preview`). Files no test can run are
+# listed, with the reason, in coverage-exclude.txt. Arguments go to cargo llvm-cov.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ignore=$(grep -v '^[[:space:]]*#' coverage-exclude.txt | awk 'NF{print $1}' | paste -sd'|' - || true)
+# The Keychain helper test runs this example from the coverage build's examples folder.
+if [[ "$(uname)" == Darwin ]]; then CARGO_TARGET_DIR=target/llvm-cov-target cargo build -q -p overdesk-net --example keychain_parent; fi
+# Arguments choose the crates (e.g. -p overdesk-net); none means the whole workspace.
+scope=(--workspace); [[ $# -gt 0 ]] && scope=()
+cargo llvm-cov ${scope[@]+"${scope[@]}"} --no-clean --ignore-filename-regex "${ignore:-^$}" --fail-under-lines "${COVERAGE_FLOOR:-97}" "$@"

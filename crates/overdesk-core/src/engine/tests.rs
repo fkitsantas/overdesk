@@ -1031,3 +1031,53 @@ fn inject_for_remaps_keys_and_passes_only_valid_text() {
         None
     );
 }
+
+#[test]
+fn scroll_is_forwarded_while_driving_and_injected_while_driven_and_nowhere_else() {
+    let scroll = |dy| Control::Scroll {
+        dx: 0,
+        dy,
+        unit: ScrollUnit::Notch120,
+        phase: Phase::None,
+    };
+    let mut mac = driving();
+    let out = mac.handle(
+        Event::Local(Local::Scroll {
+            dx: 0,
+            dy: -120,
+            unit: ScrollUnit::Notch120,
+            phase: Phase::None,
+        }),
+        1,
+    );
+    assert!(out.contains(&Action::Send(scroll(-120))), "{out:?}");
+    let mut pc = driven(0);
+    let out = pc.handle(Event::Peer(scroll(120)), 1);
+    assert!(
+        out.contains(&Action::Inject(Inject::Scroll {
+            dx: 0,
+            dy: 120,
+            unit: ScrollUnit::Notch120,
+            phase: Phase::None
+        })),
+        "{out:?}"
+    );
+    assert!(matches!(
+        inject_for(scroll(1), Os::Linux, Os::Linux),
+        Some(Inject::Scroll { dy: 1, .. })
+    ));
+    let mut idle = engine(PC);
+    assert!(
+        !idle
+            .handle(Event::Peer(scroll(120)), 1)
+            .iter()
+            .any(|a| matches!(a, Action::Inject(_)))
+    );
+}
+
+#[test]
+fn the_engine_reports_the_monitors_it_was_given_or_the_whole_screen() {
+    assert_eq!(engine(MAC).monitors(), [r(0, 0, 1440, 900)]);
+    let two = vec![r(0, 0, 720, 900), r(720, 0, 720, 900)];
+    assert_eq!(engine_on(MAC, two.clone()).monitors(), two);
+}

@@ -1,0 +1,108 @@
+use super::*;
+use crate::Message;
+use iced_test::simulator;
+use overdeskd::Mode;
+
+/// What pressing the text `label` in `view` sends, in order.
+fn pressed(view: impl Into<Element<'static, Message>>, label: &str) -> Vec<Message> {
+    let mut ui = simulator(view);
+    ui.click(label).expect("the label is on screen");
+    ui.into_messages().collect()
+}
+
+#[test]
+fn a_pressed_button_sends_its_message_and_a_disabled_one_sends_nothing() {
+    let sent = pressed(big("Go").on_press(Message::Retry), "Go");
+    assert!(matches!(sent.as_slice(), [Message::Retry]));
+    let off = pressed(small("Go").on_press_maybe(None), "Go");
+    assert!(off.is_empty(), "a disabled button is inert");
+    let wide = pressed(wide("Wide").on_press(Message::Quit), "Wide");
+    assert!(matches!(wide.as_slice(), [Message::Quit]));
+}
+
+#[test]
+fn a_button_with_a_look_and_an_id_still_presses() {
+    let b = big("Styled")
+        .id("styled")
+        .padding(4)
+        .style(style::primary)
+        .on_press(Message::Quit);
+    assert!(matches!(pressed(b, "Styled").as_slice(), [Message::Quit]));
+}
+
+#[test]
+fn cancel_ends_the_attempt() {
+    let sent = pressed(cancel(big("Cancel")), "Cancel");
+    assert!(matches!(sent.as_slice(), [Message::Send(Command::Disconnect)]));
+}
+
+#[test]
+fn a_banner_shows_its_text_and_dismiss_sends_what_it_was_given() {
+    let view = banner("Saved your settings", Message::DismissNotice);
+    let mut ui = simulator(view);
+    assert!(ui.find("Saved your settings").is_ok());
+    ui.click("Dismiss").expect("Dismiss is on screen");
+    assert!(matches!(
+        ui.into_messages().collect::<Vec<_>>().as_slice(),
+        [Message::DismissNotice]
+    ));
+}
+
+#[test]
+fn titles_and_subtitles_show_their_words() {
+    let view: Element<'_, Message> = iced::widget::column![title("Hello"), subtitle("Underneath")].into();
+    let mut ui = simulator(view);
+    assert!(ui.find("Hello").is_ok());
+    assert!(ui.find("Underneath").is_ok());
+}
+
+#[test]
+fn a_device_row_shows_its_name_with_or_without_an_os() {
+    for os in [Some(Os::MacOs), None] {
+        let view: Element<'_, Message> = named(os, text("Ada's PC"));
+        assert!(simulator(view).find("Ada's PC").is_ok());
+    }
+    let bare: Element<'_, Message> = marked(None, "", text("Nameless"));
+    assert!(simulator(bare).find("Nameless").is_ok());
+    let row: Element<'_, Message> = row_fx(text("Row"), None);
+    assert!(simulator(row).find("Row").is_ok());
+}
+
+#[test]
+fn every_os_is_named_for_people() {
+    let words: Vec<_> = [Os::MacOs, Os::Windows, Os::Linux, Os::Android].map(os_word).into();
+    assert_eq!(words, ["macOS", "Windows", "Linux", "Android TV"]);
+}
+
+#[test]
+fn the_status_line_says_where_the_cursor_is_in_each_mode() {
+    let lines = |mode| status_lines("Mac", "Ada", mode, "Ctrl+Esc");
+    assert_eq!(
+        lines(Mode::Local),
+        (
+            "Cursor is on Mac".to_string(),
+            "Move the cursor across the screen edge to use Ada.".to_string()
+        )
+    );
+    assert_eq!(
+        lines(Mode::Driving),
+        (
+            "Cursor is on Ada".to_string(),
+            "Press Ctrl+Esc to take back control at any time.".to_string()
+        )
+    );
+    assert_eq!(
+        lines(Mode::Driven),
+        (
+            "Ada is using Mac".to_string(),
+            "Move this computer's mouse to take control back.".to_string()
+        )
+    );
+}
+
+#[test]
+fn bold_is_semibold_and_muted_text_takes_the_themes_muted_ink() {
+    assert_eq!(bold().weight, font::Weight::Semibold);
+    let theme = style::theme(iced::theme::Mode::Light);
+    assert_eq!(muted(&theme).color, Some(style::muted(&theme)));
+}

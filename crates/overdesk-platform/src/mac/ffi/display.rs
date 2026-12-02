@@ -66,3 +66,6 @@ pub fn main_display_size() -> (u32, u32) {
 pub fn monitors() -> Vec<Rect> {
     box_relative(&read_displays())
 }
+
+#[cfg(test)]
+mod tests;

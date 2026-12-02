@@ -65,6 +65,9 @@ pub fn clipboard_is_private() -> bool {
     false
 }
 
+#[cfg(test)]
+mod tests;
+
 /// Checks every keymap shares: each table is one-to-one and round-trips through its two
 /// lookups, and the letters, digits and function row all have a native key.
 #[cfg(test)]

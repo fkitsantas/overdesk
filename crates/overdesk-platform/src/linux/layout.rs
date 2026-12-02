@@ -10,17 +10,14 @@
 
 use std::time::{Duration, Instant};
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event;
-use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::ConnectionExt as _;
-use x11rb::rust_connection::RustConnection;
-
 use super::ffi::session_is_x11;
 use super::keymap::x11_code_to_keycode as code_to_keycode;
-use super::keysym::{KeyMap, Sym, classify, mods_from_xkb, pick};
-use super::x11::connect;
+use super::keysym::{Sym, classify, mods_from_xkb, pick};
 use crate::text::{Layout, Mods, OsMods, Raw, compose_pending};
+
+mod live;
+
+use live::Live;
 
 /// How long to leave the X server alone after a failed connection before trying again, so a
 /// missing or restarting server costs one attempt per interval, not one per key.
@@ -29,99 +26,30 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// The XKB `Mod2` mask bit, where Num Lock lives on every common layout.
 const MOD2: u16 = 0x10;
 
-/// A live connection and what it has learned. A key press costs no round trip: the keyboard
-/// mapping is fetched once and the XKB group follows state-notify events, both drained from
-/// the socket without waiting.
-struct Live {
-    /// The connection, with XKB state and keyboard-change events selected where XKB exists.
-    conn: RustConnection,
-    /// The whole keyboard mapping; `None` after the server reported a change, until refetched.
-    map: Option<KeyMap>,
-    /// The active XKB group.
-    group: usize,
-    /// Num Lock (Mod2) is locked on.
-    num: bool,
+/// The active XKB group and whether Num Lock (Mod2) is locked on, from a state report.
+fn group_and_num_lock(group: u8, locked_mods: u16) -> (usize, bool) {
+    (usize::from(group), locked_mods & MOD2 != 0)
 }
 
-impl Live {
-    /// Connects and reads the initial group; `None` if the server cannot be reached.
-    fn connect() -> Option<Self> {
-        let (conn, _) = connect().ok()?;
-        let (mut group, mut num) = (0, false);
-        // Without XKB the first group is used and never changes.
-        if xkb::use_extension(&conn, 1, 0).ok()?.reply().is_ok_and(|r| r.supported) {
-            let all = xkb::EventType::STATE_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY;
-            conn.xkb_select_events(
-                xkb::ID::USE_CORE_KBD.into(),
-                xkb::EventType::from(0u16),
-                all,
-                xkb::MapPart::from(0u16),
-                xkb::MapPart::from(0u16),
-                &xkb::SelectEventsAux::new(),
-            )
-            .ok()?;
-            let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok()?;
-            group = usize::from(u8::from(state.group));
-            num = u16::from(state.locked_mods) & MOD2 != 0;
-        }
-        Some(Self {
-            conn,
-            map: None,
-            group,
-            num,
-        })
-    }
+/// The modifiers the server holds: base and latched ones count as held, locked ones as toggles.
+fn held_mods(base: u16, latched: u16, locked: u16) -> OsMods {
+    mods_from_xkb(base | latched, locked)
+}
 
-    /// Applies the events that arrived since last time; `Err` if the connection is broken.
-    fn drain(&mut self) -> Result<(), ()> {
-        while let Some(event) = self.conn.poll_for_event().map_err(|_| ())? {
-            match event {
-                Event::XkbStateNotify(s) => {
-                    self.group = usize::from(u8::from(s.group));
-                    self.num = u16::from(s.locked_mods) & MOD2 != 0;
-                }
-                Event::MappingNotify(_) | Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => self.map = None,
-                _ => {}
-            }
-        }
-        Ok(())
-    }
+/// Whether a failed connect at `retry_at` still forbids a new attempt at `now`.
+fn backing_off(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_some_and(|t| now < t)
+}
 
-    /// Applies `pick` to the keysyms of `keycode` and the active group, inside the borrow so no
-    /// copy is made per key; `Err` if the connection is broken.
-    fn lookup<T>(&mut self, keycode: u8, pick: impl FnOnce(&[u32], usize, bool) -> T) -> Result<Option<T>, ()> {
-        self.drain()?;
-        if self.map.is_none() {
-            let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
-            let r = self
-                .conn
-                .get_keyboard_mapping(min, max - min + 1)
-                .map_err(|_| ())?
-                .reply()
-                .map_err(|_| ())?;
-            self.map = Some(KeyMap {
-                min,
-                per: usize::from(r.keysyms_per_keycode),
-                syms: r.keysyms,
-            });
+/// What the keysym `sym` types, remembering a dead key's accent in `pending` for the next one.
+fn key_for(pending: &mut Option<char>, sym: u32) -> Raw {
+    match classify(sym) {
+        Sym::None => Raw::None,
+        Sym::Dead(accent) => {
+            *pending = Some(accent);
+            Raw::Dead
         }
-        Ok(self
-            .map
-            .as_ref()
-            .and_then(|m| m.of(keycode))
-            .map(|syms| pick(syms, self.group, self.num)))
-    }
-
-    /// The modifier state the server holds; `Err` if the connection is broken.
-    fn os_mods(&mut self) -> Result<OsMods, ()> {
-        let r = self
-            .conn
-            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
-            .map_err(|_| ())?
-            .reply()
-            .map_err(|_| ())?;
-        let held = u16::from(r.base_mods) | u16::from(r.latched_mods);
-        Ok(mods_from_xkb(held, u16::from(r.locked_mods)))
+        Sym::Char(c) => Raw::Text(compose_pending(pending, c.to_string())),
     }
 }
 
@@ -142,7 +70,7 @@ impl X11Layout {
     /// off after a failed connect, or when `f` fails (which also drops the connection).
     fn with_live<T>(&mut self, f: impl FnOnce(&mut Live) -> Result<T, ()>) -> Option<T> {
         if self.live.is_none() {
-            if !session_is_x11() || self.retry_at.is_some_and(|t| Instant::now() < t) {
+            if !session_is_x11() || backing_off(self.retry_at, Instant::now()) {
                 return None;
             }
             self.live = Live::connect();
@@ -167,14 +95,7 @@ impl Layout for X11Layout {
         let Some(Some(sym)) = self.with_live(|l| l.lookup(keycode, picked)) else {
             return Raw::None;
         };
-        match classify(sym) {
-            Sym::None => Raw::None,
-            Sym::Dead(accent) => {
-                self.pending = Some(accent);
-                Raw::Dead
-            }
-            Sym::Char(c) => Raw::Text(compose_pending(&mut self.pending, c.to_string())),
-        }
+        key_for(&mut self.pending, sym)
     }
 
     fn reset(&mut self) {
@@ -190,3 +111,6 @@ impl Layout for X11Layout {
         self.with_live(Live::os_mods)
     }
 }
+
+#[cfg(test)]
+mod tests;

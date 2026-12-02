@@ -1,0 +1,127 @@
+use super::*;
+
+/// A fresh empty folder.
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("overdesk-log-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn one_huge_line_is_cut_on_a_char_boundary() {
+    let line = format_line(0, "INFO", &"é".repeat(10_000));
+    assert!(line.len() < 2 * MAX_LINE_CHARS + 40, "{}", line.len());
+    assert!(line.ends_with("é\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn folders_made_for_the_log_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp("private");
+    let dir = root.join("store").join("logs");
+    private_dirs(&dir).unwrap();
+    for d in [&dir, dir.parent().unwrap()] {
+        assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_file_is_private_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("mode");
+    append(&mut Sink::default(), &dir, "x\n", LIMIT).unwrap();
+    let mode = std::fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn times_are_utc_including_leap_days_and_year_ends() {
+    assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+    assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(utc(1_000_000_000), "2001-09-09T01:46:40Z");
+    assert_eq!(utc(1_767_225_599), "2025-12-31T23:59:59Z");
+}
+
+#[test]
+fn a_line_cannot_be_split_by_what_it_carries() {
+    let line = format_line(0, "INFO", "peer \"A\r\nFAKE\" \u{1b}[31mred \u{202E}rtl\u{200B}");
+    assert!(!line.contains('\u{202E}') && !line.contains('\u{200B}'));
+    assert_eq!(line.matches('\n').count(), 1);
+    assert!(line.ends_with('\n') && !line.contains('\r') && !line.contains('\u{1b}'));
+    assert!(line.starts_with("1970-01-01T00:00:00Z INFO peer"));
+}
+
+#[test]
+fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
+    let dir = temp("rotate");
+    let mut sink = Sink::default();
+    for n in 0..10 {
+        append(&mut sink, &dir, &format!("line {n}\n"), 25).unwrap();
+    }
+    let new = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    let old = std::fs::read_to_string(dir.join(OLD)).unwrap();
+    assert_eq!(new, "line 9\n");
+    assert_eq!(old, "line 6\nline 7\nline 8\n");
+    assert!(new.len() <= 25 && old.len() <= 25);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no third file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_rotation_drops_the_old_lines_and_logging_goes_on() {
+    let dir = temp("refused");
+    // A non-empty folder in the old file's place makes the rename fail, as a scanner's lock does on Windows.
+    std::fs::create_dir_all(dir.join(OLD).join("x")).unwrap();
+    let mut sink = Sink::default();
+    append(&mut sink, &dir, "aaaa\n", 8).unwrap();
+    append(&mut sink, &dir, "bbbb\n", 8).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "bbbb\n");
+}
+
+#[test]
+fn identical_lines_in_a_row_are_written_once_then_counted() {
+    let mut c = Collapse::default();
+    let push = |c: &mut Collapse, l, w| {
+        let mut out = Vec::new();
+        c.push(l, w, |l, w| out.push(format!("{l} {w}")));
+        out
+    };
+    assert_eq!(push(&mut c, "WARN", "down"), ["WARN down"]);
+    assert!(push(&mut c, "WARN", "down").is_empty());
+    assert!(push(&mut c, "WARN", "down").is_empty());
+    // Same text at another level, or other text, ends the run and reports it.
+    assert_eq!(
+        push(&mut c, "INFO", "down"),
+        ["INFO last line repeated 2 times", "INFO down"]
+    );
+    assert_eq!(push(&mut c, "INFO", "up"), ["INFO up"], "no repeats, nothing owed");
+    assert_eq!(c.take(), None);
+    assert!(push(&mut c, "INFO", "up").is_empty());
+    assert_eq!(c.take().as_deref(), Some("last line repeated once"));
+    assert_eq!(c.take(), None, "reported once");
+}
+
+#[test]
+fn a_latch_fires_once_until_cleared() {
+    let latch = Latch::default();
+    assert!(!latch.0.load(Ordering::Relaxed));
+    latch.warn_once("x");
+    assert!(latch.0.load(Ordering::Relaxed));
+    latch.warn_once("x");
+    latch.clear();
+    assert!(!latch.0.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_missing_folder_is_an_error_not_a_panic() {
+    assert!(append(&mut Sink::default(), Path::new("/nonexistent/overdesk"), "x\n", LIMIT).is_err());
+}
+
+#[test]
+fn a_peer_id_is_shortened_to_eight_hex_digits() {
+    assert_eq!(short_id(&PeerId([0xab; 16])), "abababab");
+}

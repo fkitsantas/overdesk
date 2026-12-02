@@ -41,14 +41,4 @@ fn known_downloads() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_answer_is_an_absolute_path_and_only_windows_gives_one() {
-        // Windows without the folder, or any other system, answers `None`.
-        if let Some(p) = downloads_dir() {
-            assert!(cfg!(windows) && p.is_absolute(), "{p:?}");
-        }
-    }
-}
+mod tests;

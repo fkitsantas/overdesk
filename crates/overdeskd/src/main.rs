@@ -27,6 +27,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const DEFAULT_PORT: u16 = 24801;
 
 /// The parsed command line.
+#[derive(Debug)]
 struct Args {
     /// The address to accept connections on, when running `listen`.
     listen: Option<SocketAddrV4>,
@@ -44,9 +45,9 @@ struct Args {
     exit_after: Option<u64>,
 }
 
-/// Parses the command line, returning a usage message on error.
-fn parse() -> Result<Args, String> {
-    let mut a = std::env::args().skip(1);
+/// Parses the command line (without the program name), returning a usage message on error.
+/// `name` is the device name used unless `--name` says otherwise.
+fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, String> {
     let default_listen = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_PORT);
     let mut args = Args {
         listen: None,
@@ -54,7 +55,7 @@ fn parse() -> Result<Args, String> {
         pair: false,
         headless: false,
         side: Side::Right,
-        name: std::env::var("HOSTNAME").unwrap_or_else(|_| "overdesk".into()),
+        name,
         exit_after: None,
     };
     let addr = |s: Option<String>| {
@@ -220,7 +221,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let args = match parse() {
+    let name = std::env::var("HOSTNAME").unwrap_or_else(|_| "overdesk".into());
+    let args = match parse(std::env::args().skip(1), name) {
         Ok(a) => a,
         Err(e) => {
             log::warn(&e);
@@ -277,3 +279,6 @@ async fn start_native(args: Args) -> Result<(), String> {
 async fn start_native(_args: Args) -> Result<(), String> {
     Err("no input adapter for this OS yet; use --headless".into())
 }
+
+#[cfg(test)]
+mod tests;

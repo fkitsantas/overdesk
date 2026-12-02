@@ -31,6 +31,7 @@ impl std::fmt::Display for NoHome {
 pub fn try_store_dir() -> Result<PathBuf, NoHome> {
     let old = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     store_dir_from(
+        this_os(),
         std::env::var_os("OVERDESK_HOME"),
         std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" }),
         old,
@@ -52,6 +53,7 @@ pub fn store_dir() -> PathBuf {
 /// `None` without either variable. Never the temp or working folder, so pairings are not
 /// scattered around the disk or left readable by others.
 fn store_dir_from(
+    os: Os,
     overridden: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     old_home: Option<std::ffi::OsString>,
@@ -60,15 +62,15 @@ fn store_dir_from(
         return Some(dir.into());
     }
     let home = PathBuf::from(home.filter(|h| !h.is_empty())?);
-    Some(if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Overdesk")
-    } else if cfg!(windows) {
-        let old = old_home
-            .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join("Overdesk"));
-        prefer_existing_old(home.join("Overdesk"), old)
-    } else {
-        home.join(".overdesk")
+    Some(match os {
+        Os::MacOs => home.join("Library/Application Support/Overdesk"),
+        Os::Windows => {
+            let old = old_home
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join("Overdesk"));
+            prefer_existing_old(home.join("Overdesk"), old)
+        }
+        Os::Linux | Os::Android => home.join(".overdesk"),
     })
 }
 
@@ -119,50 +121,4 @@ fn os_of(name: &str) -> Os {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_bsds_announce_linux_on_the_wire() {
-        for (name, os) in [
-            ("macos", Os::MacOs),
-            ("windows", Os::Windows),
-            ("linux", Os::Linux),
-            ("freebsd", Os::Linux),
-            ("openbsd", Os::Linux),
-        ] {
-            assert_eq!(os_of(name), os, "{name}");
-        }
-    }
-
-    #[test]
-    fn store_dir_prefers_the_override_and_never_falls_back_to_a_shared_folder() {
-        let dir = |o: Option<&str>, h: Option<&str>| store_dir_from(o.map(Into::into), h.map(Into::into), None);
-        assert_eq!(dir(Some("/x"), Some("/home/a")), Some(PathBuf::from("/x")));
-        assert!(dir(None, Some("/home/a")).unwrap().starts_with("/home/a"));
-        assert_eq!(dir(None, None), None);
-        assert_eq!(dir(Some(""), Some("")), None, "empty variables count as unset");
-    }
-
-    #[test]
-    fn an_older_windows_store_is_kept_until_the_new_one_exists() {
-        let root = std::env::temp_dir().join(format!("overdesk-env-{}", std::process::id()));
-        let (new, old) = (root.join("new"), root.join("old"));
-        std::fs::create_dir_all(&old).unwrap();
-        assert_eq!(
-            prefer_existing_old(new.clone(), Some(old.clone())),
-            new,
-            "an unrelated folder of that name is not adopted"
-        );
-        std::fs::write(old.join("cert.der"), b"x").unwrap();
-        assert_eq!(prefer_existing_old(new.clone(), Some(old.clone())), old);
-        std::fs::create_dir_all(&new).unwrap();
-        assert_eq!(
-            prefer_existing_old(new.clone(), Some(old)),
-            new,
-            "the new one wins once it exists"
-        );
-        assert_eq!(prefer_existing_old(new.clone(), None), new);
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
+mod tests;

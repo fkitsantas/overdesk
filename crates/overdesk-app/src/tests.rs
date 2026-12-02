@@ -1,0 +1,899 @@
+use super::*;
+use overdesk_proto::Os;
+
+/// A peer id made of one repeated byte.
+fn id_of(n: u8) -> PeerId {
+    PeerId([n; 16])
+}
+
+#[test]
+fn a_failed_start_after_granting_permissions_asks_for_a_reopen_and_is_not_retried() {
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    app.screen = Screen::Starting;
+    app.late_start = true;
+    let _ = app.apply(Message::Started(Err("denied".into())));
+    assert!(matches!(
+        app.screen,
+        Screen::Permissions {
+            input_monitoring: true,
+            accessibility: true
+        }
+    ));
+    let _ = app.poll_permissions();
+    assert!(
+        matches!(app.screen, Screen::Permissions { .. }),
+        "the poll must not start it again"
+    );
+    // A failure at boot is still the plain failure screen.
+    app.late_start = false;
+    let _ = app.apply(Message::Started(Err("x".into())));
+    assert!(matches!(app.screen, Screen::Failed(_)));
+}
+
+#[test]
+fn a_start_that_worked_clears_the_late_start_mark() {
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    app.late_start = true;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    let _ = app.apply(Message::Started(Err("crashed".into())));
+    assert!(matches!(app.screen, Screen::Failed(_)));
+}
+
+#[test]
+fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
+    let id = id_of(5);
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let state = AppState::new("Me".into(), Os::MacOs);
+    app.screen = Screen::Running { commands: tx, state };
+    let _ = app.apply(Message::AskForget(id));
+    assert_eq!(app.confirm_forget, Some(id));
+    assert!(rx.try_recv().is_err(), "asking forgets nothing");
+    let _ = app.apply(Message::CancelForget);
+    let _ = app.apply(Message::ConfirmForget);
+    assert!(rx.try_recv().is_err(), "a cancelled question forgets nothing");
+    let _ = app.apply(Message::AskForget(id));
+    let _ = app.apply(Message::ConfirmForget);
+    assert_eq!(rx.try_recv().unwrap(), Command::Forget(id));
+    assert_eq!(app.confirm_forget, None);
+}
+
+#[test]
+fn swapping_the_forget_control_hands_the_focus_on() {
+    let id = id_of(5);
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    assert_eq!(
+        app.apply(Message::CancelForget).units(),
+        0,
+        "nothing was asked: nothing to refocus"
+    );
+    assert_eq!(
+        app.apply(Message::AskForget(id)).units(),
+        1,
+        "the confirm button takes the focus"
+    );
+    assert_eq!(
+        app.apply(Message::CancelForget).units(),
+        1,
+        "the Forget button takes it back"
+    );
+    assert_eq!(app.apply(Message::PickGesture(None)).units(), 0);
+}
+
+#[test]
+fn a_pending_forget_is_dropped_when_the_device_leaves_the_paired_list() {
+    let id = id_of(5);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    let mut state = AppState {
+        paired: vec![overdeskd::controller::PairedDevice {
+            id,
+            name: "PC".into(),
+            online: true,
+            os: None,
+        }],
+        ..AppState::new("Mac".into(), Os::MacOs)
+    };
+    app.screen = Screen::Running {
+        commands: tx,
+        state: state.clone(),
+    };
+    let _ = app.apply(Message::AskForget(id));
+    let _ = app.apply(Message::State(state.clone()));
+    assert_eq!(app.confirm_forget, Some(id), "still paired: the question stays");
+    state.paired.clear();
+    let _ = app.apply(Message::State(state));
+    assert_eq!(app.confirm_forget, None, "the other side forgot us meanwhile");
+}
+#[test]
+fn the_app_moves_to_failed_when_the_controller_ends() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
+    let (mut out, mut got) = iced::futures::channel::mpsc::channel(16);
+    drop(tx); // the controller ended
+    rt.block_on(relay(Some(rx), &mut out));
+    assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
+    // A start that left no receiver ends the same way.
+    rt.block_on(relay(None, &mut out));
+    assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
+}
+
+#[test]
+fn dropping_the_executor_does_not_wait_for_a_parked_blocking_task() {
+    use iced::Executor as _;
+    let ex = Executor::new().unwrap();
+    let (release, parked) = std::sync::mpsc::channel::<()>();
+    ex.enter(|| tokio::task::spawn_blocking(move || parked.recv()));
+    let started = Instant::now();
+    drop(ex);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(release);
+}
+
+#[test]
+fn the_ribbon_phase_follows_the_clock_not_the_frame_count() {
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    let t = app.epoch;
+    let _ = app.apply(Message::Frame(t + Duration::from_millis(100)));
+    assert!((app.phase - 0.24).abs() < 1e-3, "{}", app.phase);
+    // 500 ms is 1.2 turns: the phase wraps.
+    let _ = app.apply(Message::Frame(t + Duration::from_millis(500)));
+    assert!((app.phase - 0.2).abs() < 1e-3, "{}", app.phase);
+    // Days of uptime: 2.4 turns a second is a whole number of turns every 5 s.
+    let _ = app.apply(Message::Frame(t + Duration::from_millis(1_000_000_100)));
+    assert!((app.phase - 0.24).abs() < 1e-3, "{}", app.phase);
+}
+
+#[test]
+fn focusing_the_window_marks_it_visible() {
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    app.visible = false;
+    let _ = app.apply(Message::Focus(false));
+    assert!(!app.visible);
+    let _ = app.apply(Message::Focus(true));
+    assert!(app.visible);
+}
+use super::testing::{app, run, run_with, running, sent, state_of};
+use overdesk_proto::{FEATURE_MAGIC_MOUSE, FEATURE_TRACKPAD};
+use overdeskd::controller::PeerView;
+use overdeskd::gestures::{GestureAction, Settings};
+
+/// A peer that reports the pointing devices in `features`.
+fn mac_peer(name: &str, features: u64) -> Phase {
+    Phase::Connected {
+        peer: PeerView {
+            id: id_of(9),
+            name: name.into(),
+            os: Os::MacOs,
+            features,
+        },
+        mode: Mode::Local,
+    }
+}
+
+#[test]
+fn the_open_edition_reports_itself_as_free_at_this_version() {
+    assert_eq!(
+        free_report(3),
+        EditionReport {
+            pro: false,
+            version: env!("CARGO_PKG_VERSION"),
+            lines: vec![]
+        }
+    );
+    let start = ActivationStart {
+        url: "https://example.org/secret-path".into(),
+        code: "AB12-CD34".into(),
+        done: Box::pin(async { Ok(String::new()) }),
+    };
+    let shown = format!("{start:?}");
+    assert!(shown.contains("AB12-CD34") && !shown.contains("secret-path"), "{shown}");
+}
+
+#[test]
+fn the_window_opens_at_the_designed_size_and_hidden_only_when_started_at_login() {
+    let w = window_settings();
+    assert_eq!((w.size.width, w.size.height), (760.0, 720.0));
+    let min = w.min_size.unwrap();
+    assert_eq!((min.width, min.height), (640.0, 480.0));
+    assert_eq!(w.visible, !background());
+    assert!(!background(), "the test binary is not started with --background");
+}
+
+#[test]
+fn a_panic_on_any_thread_reaches_the_previous_hook_after_the_log() {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let harness = std::panic::take_hook(); // keeps other tests' failures readable
+    std::panic::set_hook(Box::new(move |info| {
+        let what = info.payload().downcast_ref::<&str>().copied().unwrap_or("?");
+        SEEN.lock().unwrap().push(what.to_owned());
+        harness(info);
+    }));
+    log_panics();
+    log_panics(); // once only: a second call must not stack another hook
+    let _ = std::thread::spawn(|| panic!("boom-from-a-thread")).join();
+    let _ = std::panic::catch_unwind(|| std::panic::panic_any(7_u8));
+    let seen = SEEN.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|w| *w == "boom-from-a-thread").count(),
+        1,
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|w| *w == "?"),
+        "a payload that is no text still goes on: {seen:?}"
+    );
+}
+
+#[test]
+fn the_executor_runs_futures_and_blocks_on_them() {
+    use iced::Executor as _;
+    let ex = Executor::new().unwrap();
+    assert_eq!(ex.block_on(async { 6 * 7 }), 42);
+    let (tx, rx) = std::sync::mpsc::channel();
+    ex.spawn(async move {
+        tx.send("ran").unwrap();
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("ran"));
+    assert!(ex.enter(|| tokio::runtime::Handle::try_current().is_ok()));
+}
+
+#[test]
+fn a_new_app_shows_what_it_was_given_and_waits_for_the_window_to_be_looked_at() {
+    let app = app("new");
+    assert!(matches!(app.screen, Screen::Starting));
+    assert_eq!(app.key, 1);
+    assert!(!app.focused, "pairing fails closed until the window is focused");
+    assert_eq!(app.visible, !background());
+    assert!(app.tray.is_none() && app.ext.is_none() && app.notice.is_none() && !app.pro);
+    assert_eq!(app.theme().unwrap().palette(), style::theme(ThemeMode::Light).palette());
+    assert_ne!(
+        App::new(Screen::Starting, ThemeMode::Dark).theme().unwrap().palette(),
+        app.theme().unwrap().palette()
+    );
+}
+
+#[test]
+fn each_screen_and_phase_has_its_own_key() {
+    let (mut app, _rx) = running("keys");
+    let phases = [
+        Phase::Idle,
+        Phase::Connecting { host: "h".into() },
+        Phase::Pairing {
+            peer: "p".into(),
+            code: 1,
+        },
+        mac_peer("Mac", 0),
+        Phase::Lost { peer: "p".into() },
+        Phase::Error("e".into()),
+    ];
+    let mut keys: Vec<u8> = phases
+        .into_iter()
+        .map(|phase| {
+            app.screen = Screen::Running {
+                commands: mpsc::unbounded_channel().0,
+                state: AppState {
+                    phase,
+                    ..AppState::new("Me".into(), Os::MacOs)
+                },
+            };
+            app.screen_key()
+        })
+        .collect();
+    for screen in [
+        Screen::Permissions {
+            input_monitoring: false,
+            accessibility: false,
+        },
+        Screen::Starting,
+        Screen::Failed("x".into()),
+    ] {
+        app.screen = screen;
+        keys.push(app.screen_key());
+    }
+    keys.sort_unstable();
+    assert_eq!(keys, [0, 1, 2, 3, 4, 5, 6, 7, 8], "no two screens share a key");
+}
+
+#[test]
+fn booting_starts_the_controller_only_once_both_permissions_are_granted() {
+    assert!(matches!(first_screen((true, true)), Screen::Starting));
+    for grant in [(false, false), (true, false), (false, true)] {
+        assert!(
+            matches!(first_screen(grant), Screen::Permissions { input_monitoring, accessibility } if (input_monitoring, accessibility) == grant),
+            "{grant:?}"
+        );
+    }
+    let (app, task) = App::boot();
+    let granted = permissions() == (true, true);
+    assert_eq!(matches!(app.screen, Screen::Starting), granted);
+    // The system theme, the tray, the reduce-motion setting and the login item; then the start.
+    let wayland_hide = usize::from(background() && wayland());
+    assert_eq!(task.units(), 4 + wayland_hide + usize::from(granted));
+    assert!(!app.late_start);
+}
+
+#[test]
+fn pairing_opens_with_the_focus_on_an_idle_app_and_closes_with_it() {
+    let (mut app, mut rx) = running("pairing");
+    assert!(
+        !app.pairing_wanted(),
+        "an unfocused window never lets a code prompt appear"
+    );
+    let _ = app.update(Message::Focus(true));
+    assert_eq!(sent(&mut rx), [Command::AllowPairing(true)]);
+    let _ = app.update(Message::Focus(true));
+    assert!(sent(&mut rx).is_empty(), "no change, nothing sent");
+    let _ = app.update(Message::Focus(false));
+    assert_eq!(sent(&mut rx), [Command::AllowPairing(false)]);
+    // A connection in progress closes it too, and a renewal is sent only while wanted.
+    let _ = app.update(Message::Focus(true));
+    let _ = sent(&mut rx);
+    let _ = app.update(Message::KeepPairingOpen);
+    assert_eq!(sent(&mut rx), [Command::AllowPairing(true)]);
+    let busy = AppState {
+        phase: Phase::Connecting { host: "h".into() },
+        ..state_of(&app).clone()
+    };
+    let _ = app.update(Message::State(busy));
+    assert_eq!(sent(&mut rx), [Command::AllowPairing(false)]);
+    let _ = app.update(Message::KeepPairingOpen);
+    assert!(
+        sent(&mut rx).is_empty(),
+        "a late tick after the window closed renews nothing"
+    );
+}
+
+#[test]
+fn a_screen_change_is_noticed_for_the_fade() {
+    let mut app = app("fade");
+    assert!(app.changed.is_none());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = app.update(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    assert_eq!(app.key, 3);
+    assert!(app.changed.is_some());
+    let before = app.changed;
+    let _ = app.update(Message::Scrolled(40.0));
+    assert_eq!((app.changed, app.scroll), (before, 40.0), "scrolling is no new screen");
+}
+
+#[test]
+fn retrying_starts_again_and_quitting_leaves_the_app() {
+    let mut app = app("retry");
+    app.screen = Screen::Failed("x".into());
+    let task = app.apply(Message::Retry);
+    assert!(matches!(app.screen, Screen::Starting));
+    assert_eq!(task.units(), 1, "the start is under way");
+    assert!(run(app.apply(Message::Quit)).exited);
+}
+
+#[test]
+fn granted_permissions_start_the_controller_once_and_a_partial_grant_only_shows_progress() {
+    let mut app = app("perms");
+    app.screen = Screen::Permissions {
+        input_monitoring: false,
+        accessibility: false,
+    };
+    assert_eq!(app.on_permissions((true, false)).units(), 0);
+    assert!(matches!(
+        app.screen,
+        Screen::Permissions {
+            input_monitoring: true,
+            accessibility: false
+        }
+    ));
+    assert!(!app.late_start);
+    assert_eq!(app.on_permissions((true, true)).units(), 1, "both granted: start");
+    assert!(matches!(app.screen, Screen::Starting) && app.late_start);
+    assert_eq!(
+        app.on_permissions((true, true)).units(),
+        0,
+        "not while it is already starting"
+    );
+    // Another screen has no permissions to show.
+    let (mut running, _rx) = running("perms-running");
+    assert_eq!(running.on_permissions((false, false)).units(), 0);
+    assert!(matches!(running.screen, Screen::Running { .. }));
+}
+
+#[test]
+fn small_messages_change_only_their_own_part_of_the_app() {
+    let mut app = app("small");
+    let _ = app.apply(Message::Theme(ThemeMode::Dark));
+    assert_eq!(app.theme, ThemeMode::Dark);
+    let _ = app.apply(Message::ReduceMotion(false));
+    assert!(!motion::reduced());
+    let _ = app.apply(Message::TogglePaired);
+    assert!(app.show_paired);
+    let _ = app.apply(Message::TogglePaired);
+    assert!(!app.show_paired);
+    let _ = app.apply(Message::ToggleAddress);
+    assert!(app.form.open);
+    let _ = app.apply(Message::Address("10.0.0.2".into()));
+    let _ = app.apply(Message::Side(Side::Left));
+    assert_eq!(
+        (app.form.address.as_str(), app.form.side, app.form.picked),
+        ("10.0.0.2", Side::Left, true)
+    );
+    let _ = app.apply(Message::Scrolled(12.5));
+    assert_eq!(app.scroll, 12.5);
+    app.notice = Some("hi".into());
+    let _ = app.apply(Message::DismissNotice);
+    assert!(app.notice.is_none());
+    assert_eq!(
+        app.apply(Message::Tab(true)).units(),
+        app.apply(Message::Tab(false)).units()
+    );
+    assert_eq!(app.apply(Message::Sweep).units(), 0, "no devices, nothing to sweep");
+}
+
+#[test]
+fn a_gesture_list_opens_closes_and_keeps_the_focus_on_its_toggle() {
+    let mut app = app("pick");
+    assert_eq!(app.apply(Message::PickGesture(Some(Trigger::DoubleTap))).units(), 1);
+    assert_eq!(app.picking, Some(Trigger::DoubleTap));
+    assert_eq!(
+        app.apply(Message::PickGesture(None)).units(),
+        1,
+        "the toggle takes the focus back"
+    );
+    assert_eq!(app.picking, None);
+    assert_eq!(app.apply(Message::PickGesture(None)).units(), 0, "nothing was open");
+}
+
+#[test]
+fn a_window_that_loses_the_focus_asks_whether_it_was_minimised() {
+    let mut app = app("focus");
+    app.visible = false;
+    assert_eq!(
+        app.apply(Message::Focus(true)).units(),
+        1,
+        "the reduce-motion setting is read again"
+    );
+    assert!(app.focused && app.visible);
+    assert_eq!(app.apply(Message::Focus(false)).units(), 1, "asks the window");
+    assert!(!app.focused);
+    let _ = app.apply(Message::Focus(true));
+    let _ = app.apply(Message::Minimized(false));
+    assert!(app.focused && app.visible);
+    let _ = app.apply(Message::Minimized(true));
+    assert!(
+        !app.focused && !app.visible,
+        "a hidden window stays hidden and unfocused"
+    );
+}
+
+#[test]
+fn choosing_a_gesture_applies_now_saves_to_disk_and_keeps_the_focus() {
+    let mut app = app("gesture");
+    app.picking = Some(Trigger::SwipeLeft);
+    let ran = run(app.apply(Message::Gesture(Trigger::SwipeLeft, GestureAction::Overview)));
+    assert!(
+        matches!(ran.messages[..], [Message::GesturesSaved(true)]),
+        "{:?}",
+        ran.messages
+    );
+    assert_eq!(app.picking, None);
+    assert_eq!(app.gestures.map.0[1], GestureAction::Overview);
+    assert_eq!(Settings::load(&app.store), app.gestures, "what the next start reads");
+}
+
+#[test]
+fn a_gesture_that_could_not_be_saved_says_so_and_keeps_applying() {
+    let mut app = app("gesture-fail");
+    let blocked = app.store.join("file");
+    std::fs::write(&blocked, b"x").unwrap();
+    app.store = blocked.join("store");
+    let ran = run(app.save_gestures());
+    assert!(
+        matches!(ran.messages[..], [Message::GesturesSaved(false)]),
+        "{:?}",
+        ran.messages
+    );
+    let _ = app.apply(Message::GesturesSaved(true));
+    assert!(app.notice.is_none());
+    let _ = app.apply(Message::GesturesSaved(false));
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Couldn't save that choice. It applies until you quit.")
+    );
+}
+
+#[test]
+fn the_newest_gesture_save_wins_however_they_finish() {
+    let dir = crate::scratch("newest");
+    let last = Mutex::new(0);
+    let named = |n: &str| Settings {
+        seen: Some(n.into()),
+        ..Settings::default()
+    };
+    save_newest(&last, 2, &named("two"), &dir).unwrap();
+    save_newest(&last, 1, &named("one"), &dir).unwrap();
+    assert_eq!(
+        Settings::load(&dir).seen.as_deref(),
+        Some("two"),
+        "the late older save is skipped"
+    );
+    save_newest(&last, 3, &named("three"), &dir).unwrap();
+    assert_eq!(Settings::load(&dir).seen.as_deref(), Some("three"));
+    let blocked = dir.join("file");
+    std::fs::write(&blocked, b"x").unwrap();
+    assert!(save_newest(&last, 5, &named("x"), &blocked.join("s")).is_err());
+}
+
+#[test]
+fn a_connected_mac_with_a_pointing_device_is_remembered_once() {
+    let (mut app, _rx) = running("remember");
+    let base = state_of(&app).clone();
+    let with_mouse = |name| AppState {
+        phase: mac_peer(name, FEATURE_MAGIC_MOUSE),
+        ..base.clone()
+    };
+    let ran = run(app.on_state(with_mouse("Ada's Mac")));
+    assert!(matches!(ran.messages[..], [Message::GesturesSaved(true)]));
+    assert_eq!(app.gestures.seen.as_deref(), Some("Ada's Mac"));
+    assert_eq!(Settings::load(&app.store).seen.as_deref(), Some("Ada's Mac"));
+    assert_eq!(
+        app.on_state(with_mouse("Ada's Mac")).units(),
+        0,
+        "already known: nothing to save"
+    );
+    let trackpad = AppState {
+        phase: mac_peer("Studio", FEATURE_TRACKPAD),
+        ..state_of(&app).clone()
+    };
+    assert_eq!(app.on_state(trackpad).units(), 1);
+    assert_eq!(app.gestures.seen.as_deref(), Some("Studio"));
+    // A Mac with no pointing device, or another system, is not remembered.
+    let plain = AppState {
+        phase: mac_peer("Mini", 0),
+        ..state_of(&app).clone()
+    };
+    assert_eq!(app.on_state(plain).units(), 0);
+    assert_eq!(app.gestures.seen.as_deref(), Some("Studio"));
+}
+
+#[test]
+fn a_new_state_clears_what_it_made_stale_and_follows_the_nearby_list() {
+    let (mut app, _rx) = running("state");
+    let dev = |n: u8| overdeskd::controller::NearbyDevice {
+        name: format!("PC {n}"),
+        os: Os::Windows,
+        address: "10.0.0.2:24801".parse().unwrap(),
+        id: id_of(n),
+        paired: false,
+    };
+    app.answered = Some(5);
+    app.form.picked = true;
+    let state = AppState {
+        nearby: vec![dev(1), dev(2)],
+        ..state_of(&app).clone()
+    };
+    let _ = app.on_state(state.clone());
+    assert_eq!(
+        (app.answered, app.form.picked),
+        (None, true),
+        "idle keeps a side picked by hand"
+    );
+    assert_eq!(app.shown.len(), 2);
+    // A connection ends the hand-picked side's turn.
+    let busy = AppState {
+        phase: Phase::Connecting { host: "h".into() },
+        ..state.clone()
+    };
+    let _ = app.on_state(busy);
+    assert!(!app.form.picked);
+    // A device that leaves fades out and is swept once the fade is over.
+    let gone = AppState {
+        nearby: vec![dev(1)],
+        ..state
+    };
+    let ran = run_with(|| app.on_state(gone));
+    assert!(app.shown.iter().any(|l| l.leaving && l.dev.id == id_of(2)));
+    assert!(matches!(ran.messages[..], [Message::Sweep]), "{:?}", ran.messages);
+    let _ = app.apply(Message::Sweep);
+    assert_eq!(app.shown.len(), 1);
+    assert_eq!(app.shown[0].dev.id, id_of(1));
+}
+
+#[test]
+fn a_code_answered_with_a_match_waits_and_a_no_does_not() {
+    let (mut app, mut rx) = running("answer");
+    let _ = app.apply(Message::Send(Command::Answer {
+        code: 7,
+        matches: false,
+    }));
+    assert_eq!(app.answered, None);
+    let _ = app.apply(Message::Send(Command::Answer { code: 7, matches: true }));
+    assert_eq!(app.answered, Some(7));
+    assert_eq!(sent(&mut rx).len(), 2, "both reach the controller");
+    let pairing = AppState {
+        phase: Phase::Pairing {
+            peer: "p".into(),
+            code: 7,
+        },
+        ..state_of(&app).clone()
+    };
+    let _ = app.apply(Message::State(pairing));
+    assert_eq!(app.answered, Some(7), "still pairing: still waiting");
+    let _ = app.apply(Message::State(AppState::new("Me".into(), Os::MacOs)));
+    assert_eq!(app.answered, None);
+}
+
+#[test]
+fn connect_sends_what_was_typed_with_the_chosen_side_and_nothing_to_hold_it_to() {
+    let (mut app, mut rx) = running("connect");
+    app.form.address = "10.0.0.7".into();
+    let _ = app.apply(Message::Side(Side::Left));
+    let _ = app.apply(Message::Connect);
+    assert_eq!(
+        sent(&mut rx),
+        [Command::Connect {
+            address: "10.0.0.7:24801".parse().unwrap(),
+            side: Some(Side::Left),
+            expect: None
+        }]
+    );
+    app.form.address = "not an address".into();
+    let _ = app.apply(Message::Connect);
+    app.form.address = "  ".into();
+    let _ = app.apply(Message::Connect);
+    assert!(
+        sent(&mut rx).is_empty(),
+        "no extension: text the app cannot read goes nowhere"
+    );
+    // A message of the extension's screens, with no extension to take it, is dropped.
+    #[derive(Debug)]
+    struct Ping;
+    impl ExtMsg for Ping {}
+    let _ = app.apply(Message::Ext(Arc::new(Ping)));
+    assert!(sent(&mut rx).is_empty());
+}
+
+#[test]
+fn commands_reach_the_controller_only_while_it_runs() {
+    let mut app = app("send");
+    app.send(Command::Disconnect); // nothing runs yet: dropped, not queued
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.screen = Screen::Running {
+        commands,
+        state: AppState::new("Me".into(), Os::MacOs),
+    };
+    assert!(sent(&mut rx).is_empty());
+    let _ = app.apply(Message::Send(Command::Disconnect));
+    assert_eq!(sent(&mut rx), [Command::Disconnect]);
+}
+
+#[test]
+fn without_an_edition_activation_does_nothing_and_a_result_is_kept() {
+    let mut app = app("licence");
+    assert_eq!(app.apply(Message::Activate).units(), 0);
+    let _ = app.apply(Message::CancelActivate);
+    let _ = app.apply(Message::Activated(Err("no licence".into())));
+    assert!(matches!(&app.licence, form::Activation::Failed(e) if e == "no licence"));
+    let _ = app.apply(Message::Activated(Ok("a@b.c".into())));
+    assert!(matches!(&app.licence, form::Activation::Activated(e) if e == "a@b.c"));
+    assert!(!app.pro, "the open edition has no Pro to switch on");
+}
+
+#[test]
+fn a_relaunch_that_fails_keeps_the_app_and_brings_the_notice_forward() {
+    let mut app = app("relaunch");
+    let task = app.relaunch_failed(&std::io::Error::other("no such program"));
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Couldn't restart Overdesk. Quit and open it again.")
+    );
+    assert!(matches!(
+        run(task).messages[..],
+        [Message::Host(HostMsg::Tray(tray::Action::Show))]
+    ));
+}
+
+#[test]
+fn what_the_app_follows_depends_on_the_screen() {
+    let mut app = app("subs");
+    let base = app.subscription().units();
+    assert_eq!(base, 6, "close, tray, second launch, theme, Tab and focus");
+    app.screen = Screen::Permissions {
+        input_monitoring: false,
+        accessibility: false,
+    };
+    assert_eq!(app.subscription().units(), base + 1, "polls while waiting for a grant");
+    app.late_start = true;
+    assert_eq!(app.subscription().units(), base, "not after a failed start");
+    let (mut app, _rx) = running("subs-running");
+    assert_eq!(app.subscription().units(), base + 1, "the controller's state");
+    app.focused = true;
+    assert_eq!(
+        app.subscription().units(),
+        base + 2,
+        "and the pairing renewal while wanted"
+    );
+    let away = AppState {
+        phase: Phase::Connected {
+            peer: PeerView {
+                id: id_of(1),
+                name: "PC".into(),
+                os: Os::Windows,
+                features: 0,
+            },
+            mode: Mode::Driving,
+        },
+        ..state_of(&app).clone()
+    };
+    let _ = app.apply(Message::State(away));
+    app.visible = true;
+    let frames = usize::from(!motion::reduced());
+    assert_eq!(
+        app.subscription().units(),
+        base + 1 + frames,
+        "the ribbon moves only while in use"
+    );
+    app.visible = false;
+    assert_eq!(app.subscription().units(), base + 1, "not while hidden");
+}
+
+#[test]
+fn tab_moves_the_focus_unless_a_field_took_the_key() {
+    use iced::keyboard::{Event, Key, Modifiers, key::Named};
+    let tab = |modifiers| {
+        iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Named(Named::Tab),
+            modified_key: Key::Named(Named::Tab),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Tab),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let id = iced::window::Id::unique();
+    let key = |event, status| tab_key(event, status, id);
+    assert!(matches!(
+        key(tab(Modifiers::empty()), iced::event::Status::Ignored),
+        Some(Message::Tab(false))
+    ));
+    assert!(matches!(
+        key(tab(Modifiers::SHIFT), iced::event::Status::Ignored),
+        Some(Message::Tab(true))
+    ));
+    assert!(key(tab(Modifiers::empty()), iced::event::Status::Captured).is_none());
+    assert!(
+        key(
+            iced::Event::Window(iced::window::Event::Opened {
+                position: None,
+                size: iced::Size::ZERO
+            }),
+            iced::event::Status::Ignored
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        focus_change(&iced::window::Event::Focused),
+        Some(Message::Focus(true))
+    ));
+    assert!(matches!(
+        focus_change(&iced::window::Event::Unfocused),
+        Some(Message::Focus(false))
+    ));
+    assert!(focus_change(&iced::window::Event::CloseRequested).is_none());
+}
+
+#[test]
+fn the_controller_state_streams_to_the_app_and_its_end_shows_the_failed_screen() {
+    use iced::futures::StreamExt;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
+    *STATE.lock().unwrap() = Some(rx);
+    rt.block_on(async {
+        let mut stream = Box::pin(watch_state());
+        let next = async {
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+        };
+        tx.send_modify(|s| s.name = "Renamed".into());
+        assert!(matches!(next.await, Some(Message::State(s)) if s.name == "Renamed"));
+        drop(tx);
+        let end = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap();
+        assert!(matches!(end, Some(Message::Started(Err(_)))));
+        assert!(stream.next().await.is_none());
+    });
+    assert!(STATE.lock().unwrap().is_none(), "taken once per start");
+}
+
+#[test]
+fn what_the_extension_asks_streams_to_the_app_once() {
+    use iced::futures::StreamExt;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (host, rx) = Host::channel();
+    *REQUESTS.lock().unwrap() = Some(rx);
+    rt.block_on(async {
+        let mut stream = Box::pin(host_requests());
+        host.notice("one");
+        host.show_window();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Request::Notice(t)) if t == "one"));
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap();
+        assert!(matches!(second, Some(Request::ShowWindow)));
+        drop(host);
+        assert!(stream.next().await.is_none(), "the extension is gone");
+        // A second subscription finds the receiver already taken and ends at once.
+        assert!(Box::pin(host_requests()).next().await.is_none());
+    });
+}
+/// An extension that counts the states it was given.
+#[derive(Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl Extension for Counting {
+    fn on_state(&self, _: &AppState) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn the_extension_sees_the_first_state_and_adds_its_requests_to_what_the_app_follows() {
+    let counting = Arc::new(Counting::default());
+    let mut app = app("ext-state");
+    app.ext = Some(counting.clone());
+    let base = app.subscription().units();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    assert_eq!(
+        counting.0.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the state it starts with"
+    );
+    let _ = app.apply(Message::State(AppState::new("Me".into(), Os::MacOs)));
+    assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let plain = running("ext-none").0;
+    assert_eq!(
+        app.subscription().units(),
+        plain.subscription().units() + 1,
+        "the extension's requests"
+    );
+    assert_eq!(base, 7);
+}
+
+#[test]
+fn polling_for_permissions_leaves_other_screens_alone() {
+    let mut app = app("poll");
+    assert_eq!(app.apply(Message::PollPermissions).units(), 0);
+    assert!(matches!(app.screen, Screen::Starting));
+}
+
+#[test]
+fn the_reduce_motion_setting_is_read_off_the_ui_thread_as_the_platform_says() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    assert_eq!(rt.block_on(read_reduce_motion()), overdesk_platform::reduce_motion());
+}
+
+#[test]
+fn a_controller_state_goes_nowhere_once_the_app_stopped_listening() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
+    let (mut out, got) = iced::futures::channel::mpsc::channel(1);
+    drop(got);
+    tx.send_modify(|s| s.name = "x".into());
+    // The controller is still alive: only a relay that gave up waits no longer than this.
+    let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), relay(Some(rx), &mut out)).await });
+    assert!(ended.is_ok(), "the relay kept waiting for states nobody reads");
+}

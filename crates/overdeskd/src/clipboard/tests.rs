@@ -1,0 +1,383 @@
+use super::*;
+
+fn some(s: &str) -> Option<String> {
+    Some(s.into())
+}
+
+/// A clipboard whose writes block until released, as when another app holds it.
+struct Held {
+    /// Texts written so far.
+    written: Mutex<Vec<String>>,
+    /// Open while writes may proceed.
+    open: (Mutex<bool>, Condvar),
+    /// How many texts `clipboard_text` returned.
+    reads: std::sync::atomic::AtomicUsize,
+    /// What `clipboard_text` returns.
+    text: String,
+}
+impl Clipboard for Held {
+    fn set_clipboard_text(&self, text: &str) {
+        let (m, c) = &self.open;
+        drop(c.wait_while(m.lock().unwrap(), |open| !*open).unwrap());
+        self.written.lock().unwrap().push(text.into());
+    }
+    fn clipboard_text(&self) -> Option<String> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(self.text.clone())
+    }
+}
+fn held(text: String) -> Arc<Held> {
+    Arc::new(Held {
+        written: Mutex::default(),
+        open: (Mutex::new(false), Condvar::new()),
+        reads: 0.into(),
+        text,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_clipboard_keeps_only_the_newest_pending_text() {
+    let p = held(String::new());
+    let writer = ClipboardWriter::spawn(p.clone());
+    for i in 0..1000 {
+        writer.write(format!("t{i}"));
+    }
+    *p.open.0.lock().unwrap() = true;
+    p.open.1.notify_all();
+    for _ in 0..100 {
+        if p.written.lock().unwrap().last().is_some_and(|t| t == "t999") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let written = p.written.lock().unwrap().clone();
+    assert_eq!(written.last().map(String::as_str), Some("t999"));
+    assert!(written.len() <= 2, "{} writes", written.len());
+}
+
+#[test]
+fn a_copy_too_big_to_send_is_not_read_twice() {
+    let big = "x".repeat(overdesk_proto::MAX_FRAME_LEN);
+    let p = held(big);
+    let got = read_checked_unless(
+        &*p,
+        |q| q.clipboard_text(),
+        |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
+        |_| false,
+    );
+    assert!(got.is_some(), "reported as a copy, so the user can be told");
+    assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A small text with no tokens is still confirmed by a second read.
+    let p = held("ok".into());
+    assert!(read_checked(&*p, |q| q.clipboard_text()).is_some());
+    assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_unchanged_reading_is_not_read_again() {
+    let p = held("same".into());
+    let last = Some(key(&Reading::Text(some("same"))));
+    let got = read_clean(p.clone(), last).await;
+    assert_eq!(got, Some(Reading::Text(some("same"))));
+    assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A different previous reading gets the full stability check.
+    read_clean(p.clone(), Some(key(&Reading::Text(None)))).await;
+    assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_different_reading_does_not_make_the_peers_text_sendable() {
+    let mut sync = ClipboardSync::new(None);
+    sync.received("from peer");
+    // The clipboard reads empty first, then shows the peer's text: still the echo.
+    assert_eq!(sync.local_changed(some("")), None);
+    assert_eq!(sync.local_changed(some("from peer")), None);
+    // Once seen, the echo is spent: copying it again by hand is a real copy.
+    assert_eq!(sync.local_changed(some("other")), some("other"));
+    assert_eq!(sync.local_changed(some("from peer")), some("from peer"));
+}
+
+#[test]
+fn a_read_is_trusted_only_when_clean_and_unchanged() {
+    let t = || some("secret?");
+    // Tokens match and neither check was private: sent.
+    assert_eq!(trusted_read((false, false), (Some(1), Some(1)), t(), None), Some(t()));
+    // Private before or after the read: skipped.
+    assert_eq!(trusted_read((true, false), (Some(1), Some(1)), t(), None), None);
+    assert_eq!(trusted_read((false, true), (Some(1), Some(1)), t(), None), None);
+    // Something was copied during the read: skipped.
+    assert_eq!(trusted_read((false, false), (Some(1), Some(2)), t(), None), None);
+    // No tokens: the immediate re-read must agree.
+    assert_eq!(trusted_read((false, false), (None, None), t(), Some(&t())), Some(t()));
+    assert_eq!(
+        trusted_read((false, false), (None, None), t(), Some(&some("other"))),
+        None
+    );
+    assert_eq!(trusted_read((false, false), (None, None), t(), None), None);
+}
+
+#[test]
+fn polling_reads_only_when_the_counter_moves() {
+    let mut last = None;
+    assert!(clipboard_moved(&mut last, Some(7)));
+    assert!(!clipboard_moved(&mut last, Some(7)));
+    assert!(clipboard_moved(&mut last, Some(8)));
+    // No counter: always read.
+    assert!(clipboard_moved(&mut last, None));
+    assert!(clipboard_moved(&mut last, None));
+}
+
+#[test]
+fn existing_clipboard_is_not_sent_but_later_copies_are() {
+    let mut c = ClipboardSync::new(some("old"));
+    assert_eq!(c.local_changed(some("old")), None);
+    assert_eq!(c.local_changed(some("new")), some("new"));
+    assert_eq!(c.local_changed(some("new")), None, "unchanged text is sent once");
+}
+
+#[test]
+fn an_unreadable_start_takes_the_first_text_as_baseline_without_sending_it() {
+    let mut c = ClipboardSync::unknown();
+    assert_eq!(c.local_changed(None), None, "a skipped read decides nothing");
+    assert_eq!(c.local_changed(some("secret")), None, "baseline, never sent");
+    assert_eq!(c.local_changed(some("secret")), None);
+    assert_eq!(c.local_changed(some("new")), some("new"));
+}
+
+#[test]
+fn peer_text_is_not_echoed_but_a_later_copy_of_it_is() {
+    let mut c = ClipboardSync::new(None);
+    c.received("from peer");
+    assert_eq!(c.local_changed(some("from peer")), None);
+    assert_eq!(c.local_changed(some("mine")), some("mine"));
+    assert_eq!(c.local_changed(some("from peer")), some("from peer"));
+}
+
+#[test]
+fn a_peer_text_replaced_before_it_was_written_is_not_an_echo_later() {
+    let mut c = ClipboardSync::new(None);
+    c.received("a");
+    c.received("b");
+    c.unreceive("a");
+    assert_eq!(c.local_changed(some("b")), None);
+    assert_eq!(
+        c.local_changed(some("a")),
+        some("a"),
+        "never written, so the user's own copy"
+    );
+}
+
+#[test]
+fn writing_over_a_pending_text_reports_the_one_replaced() {
+    // Closed: the thread takes "a" and blocks in the write, so "b" and "c" queue behind it.
+    let p = held(String::new());
+    let writer = ClipboardWriter::spawn(p.clone());
+    assert_eq!(writer.write("a".into()), None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(writer.write("b".into()), None);
+    assert_eq!(writer.write("c".into()).as_deref(), Some("b"));
+    *p.open.0.lock().unwrap() = true;
+    p.open.1.notify_all();
+}
+
+#[test]
+fn texts_from_several_peers_close_together_are_all_recognised_as_echoes() {
+    let mut c = ClipboardSync::new(None);
+    for t in ["a", "b", "c"] {
+        c.received(t);
+    }
+    for t in ["a", "c", "b"] {
+        assert_eq!(c.local_changed(some(t)), None, "{t}");
+    }
+    for t in ["1", "2", "3", "4", "5"] {
+        c.received(t);
+    }
+    assert_eq!(
+        c.local_changed(some("1")),
+        some("1"),
+        "only the newest few are remembered"
+    );
+    assert_eq!(c.local_changed(some("5")), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_peers_text_is_written_at_most_once_per_interval_and_the_newest_wins() {
+    let p = held(String::new());
+    *p.open.0.lock().unwrap() = true;
+    let writer = ClipboardWriter::spawn(p.clone());
+    writer.write("a".into());
+    tokio::time::sleep(WRITE_EVERY / 5).await;
+    for t in ["b", "c", "d"] {
+        writer.write(t.into());
+    }
+    tokio::time::sleep(WRITE_EVERY / 5).await;
+    assert_eq!(*p.written.lock().unwrap(), ["a"], "too soon after the last write");
+    tokio::time::sleep(WRITE_EVERY).await;
+    assert_eq!(*p.written.lock().unwrap(), ["a", "d"]);
+}
+
+#[test]
+fn failed_write_does_not_send_the_old_text() {
+    let mut c = ClipboardSync::new(some("old"));
+    c.received("from peer");
+    assert_eq!(c.local_changed(some("old")), None);
+}
+
+#[test]
+fn empty_and_oversized_text_is_skipped() {
+    let mut c = ClipboardSync::new(None);
+    assert_eq!(c.local_changed(some("")), None);
+    assert_eq!(c.local_changed(None), None);
+    let max = overdesk_proto::MAX_FRAME_LEN - CLIPBOARD_FRAME_OVERHEAD;
+    assert_eq!(c.local_changed(Some("x".repeat(max + 1))), None);
+    assert!(c.local_changed(Some("y".repeat(max))).is_some());
+}
+
+#[test]
+fn an_oversize_reading_is_a_digest_reported_once() {
+    let mut c = ClipboardSync::new(None);
+    let d = (7, 2_000_000);
+    c.local_too_large(d);
+    assert!(c.take_too_large());
+    c.local_too_large(d);
+    assert!(!c.take_too_large(), "the same copy read again is not new");
+    // As the starting clipboard it is a baseline, not news.
+    let mut c = ClipboardSync::unknown();
+    c.local_too_large(d);
+    assert!(!c.take_too_large());
+    assert_eq!(c.local_changed(some("ok")), some("ok"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_read_keeps_a_digest_not_the_text() {
+    let big = "x".repeat(overdesk_proto::MAX_FRAME_LEN);
+    let p = held(big.clone());
+    assert_eq!(read_clean(p, None).await, Some(Reading::TooLarge(digest(&big))));
+}
+
+#[tokio::test]
+async fn the_first_reading_is_the_baseline_even_when_empty_and_never_sent() {
+    let mut notice = |_: String| {};
+    let mut pump = ClipboardPump::start(Arc::new(crate::testing::Silent));
+    assert_eq!(pump.on_reading(Reading::Text(some("old")), &mut notice), None);
+    assert_eq!(pump.on_reading(Reading::Text(some("old")), &mut notice), None);
+    assert_eq!(pump.on_reading(Reading::Text(some("new")), &mut notice), some("new"));
+    // An empty clipboard at the start is a known baseline: the first copy is sent.
+    let mut pump = ClipboardPump::start(Arc::new(crate::testing::Silent));
+    assert_eq!(pump.on_reading(Reading::Text(None), &mut notice), None);
+    assert_eq!(
+        pump.on_reading(Reading::Text(some("first")), &mut notice),
+        some("first")
+    );
+    // An unreadable start may hide a secret: the first text is then the baseline.
+    let mut pump = ClipboardPump::start(Arc::new(crate::testing::Silent));
+    assert_eq!(pump.on_reading(Reading::Unreadable, &mut notice), None);
+    assert_eq!(pump.on_reading(Reading::Text(some("secret")), &mut notice), None);
+    assert_eq!(pump.on_reading(Reading::Text(some("next")), &mut notice), some("next"));
+}
+
+#[tokio::test]
+async fn readings_are_latest_wins_taken_once_and_end_with_the_watcher() {
+    let readings = Arc::<Readings>::default();
+    let (mut pump, _) = (ClipboardPump::start(Arc::new(crate::testing::Silent)), ());
+    pump.readings = readings.clone();
+    let guard = CloseOnDrop(readings.clone());
+    for i in 0..1000 {
+        readings.put(Reading::Text(Some(format!("t{i}"))));
+    }
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(Some("t999".into()))));
+    assert!(readings.slot.relock().is_none(), "taken, not cloned");
+    drop(guard);
+    assert_eq!(pump.next_reading().await, None, "ends with the watcher");
+}
+
+#[test]
+fn text_already_on_the_clipboard_is_not_remembered_as_an_echo() {
+    let mut sync = ClipboardSync::new(some("same"));
+    sync.received("same");
+    assert!(sync.remote.is_empty());
+    sync.received("other");
+    assert_eq!(sync.remote.len(), 1);
+}
+
+#[test]
+fn an_oversized_copy_is_reported_once() {
+    let mut c = ClipboardSync::new(None);
+    let max = overdesk_proto::MAX_FRAME_LEN - CLIPBOARD_FRAME_OVERHEAD;
+    assert_eq!(c.local_changed(Some("x".repeat(max + 1))), None);
+    assert!(c.take_too_large());
+    assert!(!c.take_too_large(), "reported once per copy");
+    // The same text read again is not a new copy.
+    assert_eq!(c.local_changed(Some("x".repeat(max + 1))), None);
+    assert!(!c.take_too_large());
+    // A later small copy clears nothing to report.
+    assert!(c.local_changed(some("ok")).is_some());
+    assert!(!c.take_too_large());
+}
+
+#[test]
+fn starting_over_keeps_what_peers_sent_so_a_late_echo_is_still_an_echo() {
+    let mut sync = ClipboardSync::new(some("old"));
+    sync.received("from peer");
+    sync.rebase(some("fresh"));
+    assert_eq!(sync.local_changed(some("fresh")), None, "the new baseline is private");
+    assert_eq!(sync.local_changed(some("from peer")), None, "the echo is still known");
+    assert_eq!(sync.local_changed(some("mine")), some("mine"));
+    // Unreadable: the first text read becomes the baseline and is never sent.
+    sync.received("again");
+    sync.rebase_unknown();
+    assert_eq!(sync.local_changed(some("secret")), None);
+    assert_eq!(sync.local_changed(some("typed")), some("typed"));
+    assert_eq!(sync.local_changed(some("again")), None, "kept across the restart too");
+}
+
+#[test]
+fn readings_are_told_apart_by_kind_and_text() {
+    let big = Reading::TooLarge(digest("big"));
+    assert_eq!(key(&big), (1, Some(digest("big"))));
+    assert_eq!(key(&Reading::Unreadable), (2, None));
+    assert_eq!(key(&Reading::Text(some("a"))), (0, Some(digest("a"))));
+    assert_ne!(key(&Reading::Text(None)), key(&Reading::Unreadable));
+}
+
+/// A platform with a change counter, so it is polled at the faster rate.
+struct Counted;
+impl Clipboard for Counted {
+    fn clipboard_change_count(&self) -> Option<i64> {
+        Some(1)
+    }
+}
+
+#[test]
+fn a_change_counter_makes_polling_faster() {
+    assert_eq!(poll_interval(&Counted), CLIPBOARD_POLL);
+    assert_eq!(poll_interval(&crate::testing::Silent), CLIPBOARD_POLL_BLIND);
+    assert!(CLIPBOARD_POLL < CLIPBOARD_POLL_BLIND);
+}
+
+#[tokio::test]
+async fn the_pump_tells_of_a_copy_too_big_once_and_never_sends_it() {
+    let mut pump = ClipboardPump::start(Arc::new(crate::testing::Silent));
+    let mut notices = Vec::new();
+    let mut tell = |n: String| notices.push(n);
+    let (first, second) = (digest("first big"), digest("second big"));
+    // The first reading is the baseline, even a too large one.
+    assert_eq!(pump.on_reading(Reading::TooLarge(first), &mut tell), None);
+    assert_eq!(pump.on_reading(Reading::TooLarge(second), &mut tell), None);
+    assert_eq!(pump.on_reading(Reading::TooLarge(second), &mut tell), None);
+    assert_eq!(pump.on_reading(Reading::Unreadable, &mut tell), None);
+    assert_eq!(pump.on_reading(Reading::Text(some("small")), &mut tell), some("small"));
+    assert_eq!(notices, [CLIPBOARD_TOO_LARGE], "told once for the one big copy");
+}
+
+#[tokio::test]
+async fn an_unreadable_first_reading_hides_whatever_was_on_the_clipboard() {
+    let mut pump = ClipboardPump::start(Arc::new(crate::testing::Silent));
+    let mut tell = |_: String| {};
+    assert_eq!(pump.on_reading(Reading::Unreadable, &mut tell), None);
+    assert_eq!(pump.on_reading(Reading::Text(some("was there")), &mut tell), None);
+    assert_eq!(
+        pump.on_reading(Reading::Text(some("copied")), &mut tell),
+        some("copied")
+    );
+}

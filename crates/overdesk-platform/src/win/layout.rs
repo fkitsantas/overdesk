@@ -128,6 +128,25 @@ fn key_state(mods: &Mods) -> [u8; 256] {
     k
 }
 
+impl WinLayout {
+    /// The key a `ToUnicodeEx` result `n` (units written to `buf`; -1 a dead key) stands for.
+    fn decode(&mut self, n: i32, buf: &[u16; 8]) -> Raw {
+        let text = String::from_utf16_lossy(&buf[..usize::try_from(n.unsigned_abs()).unwrap_or(0).min(buf.len())]);
+        match n {
+            // A dead key: `text` is its spacing accent.
+            -1 => match text.chars().next() {
+                Some(accent) => {
+                    self.pending = Some(accent);
+                    Raw::Dead
+                }
+                None => Raw::None,
+            },
+            1.. => Raw::Text(compose_pending(&mut self.pending, text)),
+            _ => Raw::None,
+        }
+    }
+}
+
 impl Layout for WinLayout {
     const OPTION_TYPES: bool = false;
 
@@ -155,19 +174,7 @@ impl Layout for WinLayout {
                 hkl,
             )
         };
-        let text = String::from_utf16_lossy(&buf[..usize::try_from(n.unsigned_abs()).unwrap_or(0).min(buf.len())]);
-        match n {
-            // A dead key: `text` is its spacing accent.
-            -1 => match text.chars().next() {
-                Some(accent) => {
-                    self.pending = Some(accent);
-                    Raw::Dead
-                }
-                None => Raw::None,
-            },
-            1.. => Raw::Text(compose_pending(&mut self.pending, text)),
-            _ => Raw::None,
-        }
+        self.decode(n, &buf)
     }
 
     fn reset(&mut self) {
@@ -196,21 +203,4 @@ impl Layout for WinLayout {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_altgr_level_shows_as_printable_or_dead() {
-        assert!(has_alt_gr_level([(1, u16::from(b'@'))]), "German AltGr+Q");
-        assert!(has_alt_gr_level([(0, 0), (-1, u16::from(b'`'))]), "a dead key counts");
-    }
-
-    #[test]
-    fn control_characters_and_nothing_are_not_an_altgr_level() {
-        assert!(!has_alt_gr_level([]));
-        assert!(
-            !has_alt_gr_level([(1, 0x01), (0, 0), (1, 0x7F), (2, 0x1B)]),
-            "Ctrl+letter only"
-        );
-    }
-}
+mod tests;
