@@ -853,7 +853,7 @@ fn scrolling_the_page_reports_how_far() {
 
 #[test]
 fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
-    use crate::a11y::{Kind, tests::walked};
+    use crate::a11y::{Kind, State, tests::walked};
     let ada = device("Ada's PC", Os::Windows, 5, false);
     let bo = device("Bo's Mac", Os::MacOs, 6, true);
     let mut app = idle(|s| s.nearby = vec![ada, bo]);
@@ -862,14 +862,22 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
     let items = walked(&mut rig, None);
     let said = |kind, label: &str| items.iter().find(|i| i.kind == kind && i.label == label);
     for text in ["Pair a device", "Ada's PC", "Windows", "Bo's Mac", "macOS", "Paired"] {
-        assert!(said(Kind::Text, text).is_some(), "{text:?} is read");
+        assert_eq!(
+            items.iter().filter(|i| i.label == text && i.kind == Kind::Text).count(),
+            1,
+            "{text:?} is read once"
+        );
     }
+    assert!(
+        said(Kind::Text, "W").is_none() && said(Kind::Text, "M").is_none(),
+        "the glyph letters are decoration"
+    );
     for button in [
-        "Pair",
-        "Connect",
-        "Forget",
+        "Pair, Ada's PC",
+        "Connect, Bo's Mac",
+        "Forget Bo's Mac",
         "Enter an address instead",
-        "Open at login: Off",
+        "Open at login",
         "Report a bug…",
         "Save diagnostics file",
     ] {
@@ -878,6 +886,12 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
             "{button:?} is a button"
         );
     }
-    assert_eq!(said(Kind::Button, "On the left").unwrap().selected, Some(false));
-    assert_eq!(said(Kind::Button, "On the right").unwrap().selected, Some(true));
+    assert_eq!(
+        said(Kind::Button, "On the left").unwrap().selected,
+        Some(State::Chosen(false))
+    );
+    assert_eq!(
+        said(Kind::Button, "On the right").unwrap().selected,
+        Some(State::Chosen(true))
+    );
 }

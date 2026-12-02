@@ -13,12 +13,12 @@ use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use accesskit_macos::{QueuedEvents, SubclassingAdapter};
 use iced::futures::SinkExt;
 use iced::window::raw_window_handle::RawWindowHandle;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use super::{ACTIVE, Ask, FOCUSED, Item, ask_of, tree};
 
 /// The pump from the reader to the app: the adapter sends, the app's subscription takes the receiver once.
-type Pump = (UnboundedSender<Ask>, Mutex<Option<UnboundedReceiver<Ask>>>);
+type Pump = (Sender<Ask>, Mutex<Option<Receiver<Ask>>>);
 
 /// The pump, made on first use.
 static ASKS: OnceLock<Pump> = OnceLock::new();
@@ -26,7 +26,7 @@ static ASKS: OnceLock<Pump> = OnceLock::new();
 /// The pump's two ends.
 fn asks() -> &'static Pump {
     ASKS.get_or_init(|| {
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = channel(16);
         (tx, Mutex::new(Some(rx)))
     })
 }
@@ -52,7 +52,7 @@ struct Activation;
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         ACTIVE.store(true, Ordering::Relaxed);
-        let _ = asks().0.send(Ask::Refresh);
+        let _ = asks().0.try_send(Ask::Refresh); // full: the reader is already being served
         None // sent a moment later, once the screen has been walked
     }
 }
@@ -63,7 +63,7 @@ struct Actions;
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
         if let Some(ask) = ask_of(&request) {
-            let _ = asks().0.send(ask);
+            let _ = asks().0.try_send(ask); // full: a reader's action dropped is harmless, it asks again
         }
     }
 }
@@ -79,10 +79,14 @@ thread_local! {
 }
 
 /// Attaches the adapter to the window's view. A failure to attach leaves the app without a screen reader, not without a window.
-pub(super) fn attach(window: &dyn iced::window::Window) {
-    let Ok(handle) = window.window_handle() else { return };
+pub(super) fn attach(window: &dyn iced::window::Window) -> bool {
+    let Ok(handle) = window.window_handle() else {
+        overdesk_proto::log::warn("the screen reader could not be attached: the window has no handle yet");
+        return false;
+    };
     let RawWindowHandle::AppKit(view) = handle.as_raw() else {
-        return;
+        overdesk_proto::log::warn("the screen reader could not be attached: the window is not an AppKit view");
+        return false;
     };
     // The adapter panics if the view is already observed or already has one; the app must outlive that.
     let adapter = catch_unwind(AssertUnwindSafe(|| {
@@ -94,8 +98,14 @@ pub(super) fn attach(window: &dyn iced::window::Window) {
         }
     }));
     match adapter {
-        Ok(adapter) => ADAPTER.with_borrow_mut(|a| *a = Some(adapter)),
-        Err(_) => overdesk_proto::log::warn("the screen reader could not be attached to the window"),
+        Ok(adapter) => {
+            ADAPTER.with_borrow_mut(|a| *a = Some(adapter));
+            true
+        }
+        Err(_) => {
+            overdesk_proto::log::warn("the screen reader could not be attached to the window");
+            false
+        }
     }
 }
 

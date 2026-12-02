@@ -39,8 +39,10 @@ pub struct Button<'a, M> {
     look: Option<Look<'a>>,
     /// The id the keyboard focus can be sent to ([`Host::focus`](crate::Host::focus)).
     id: Option<widget::Id>,
-    /// Whether it is the chosen one of a row of choices, for a screen reader; `None` for a plain button.
-    selected: Option<bool>,
+    /// What its state means to a screen reader; `None` for a plain button.
+    selected: Option<crate::a11y::State>,
+    /// What a screen reader calls it, when the text shown is not the whole of it.
+    named: Option<String>,
 }
 
 /// A button around `content`, not yet pressable.
@@ -51,6 +53,7 @@ pub fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
         look: None,
         id: None,
         selected: None,
+        named: None,
     }
 }
 
@@ -67,9 +70,27 @@ impl<'a, M: 'a> Button<'a, M> {
         self
     }
 
+    /// What a screen reader calls it (the visible text is unchanged): it names the device a button is for, and stays fixed while a toggle's text changes.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.named = Some(name.into());
+        self
+    }
+
     /// Marks it as one choice of several, the chosen one when `on`: a screen reader says so.
     pub fn selected(mut self, on: bool) -> Self {
-        self.selected = Some(on);
+        self.selected = Some(crate::a11y::State::Chosen(on));
+        self
+    }
+
+    /// Marks it as a setting that is on or off: a screen reader reads it as a switch.
+    pub fn switch(mut self, on: bool) -> Self {
+        self.selected = Some(crate::a11y::State::On(on));
+        self
+    }
+
+    /// Marks it as showing or hiding more of the page: a screen reader says expanded or collapsed.
+    pub fn expanded(mut self, open: bool) -> Self {
+        self.selected = Some(crate::a11y::State::Open(open));
         self
     }
 
@@ -102,6 +123,9 @@ impl<'a, M: Clone + 'a> From<Button<'a, M>> for Element<'a, M> {
         let mut fx = Fx::new(b.inner).hover(PILL, b.press.is_some()).button(b.selected);
         if let Some(id) = b.id {
             fx = fx.id(id);
+        }
+        if let Some(name) = b.named {
+            fx = fx.named(name);
         }
         if let Some(look) = b.look {
             fx = fx.light_label(move |t| crate::style::is_light(look(t, widget::button::Status::Active).text_color));
@@ -139,8 +163,18 @@ pub fn named<'a, M: 'a>(os: Option<Os>, name: text::Text<'a>) -> Element<'a, M> 
     marked(Icon::of(os), os.map_or("", os_word), name)
 }
 
+/// [`named`] for a row that also writes the OS in words beside it: a screen reader reads those, not the mark.
+pub fn named_quiet<'a, M: 'a>(os: Option<Os>, name: text::Text<'a>) -> Element<'a, M> {
+    mark_row(Icon::of(os), os.map_or("", os_word), name, false)
+}
+
 /// A name with `icon` before it and `what` in the tooltip of the mark; with no icon the mark's space stays.
 pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>) -> Element<'a, M> {
+    mark_row(icon, what, name, true)
+}
+
+/// [`marked`], and whether a screen reader is told `what`.
+fn mark_row<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>, says: bool) -> Element<'a, M> {
     let mark: Element<'a, M> = match icon {
         Some(icon) => tooltip(
             canvas(Logo(icon)).width(MARK).height(MARK),
@@ -153,7 +187,7 @@ pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>
         None => Space::new().width(MARK).height(MARK).into(),
     };
     // The tooltip is for the mouse; a screen reader is told the same words.
-    let mark = if what.is_empty() {
+    let mark = if what.is_empty() || !says {
         mark
     } else {
         Fx::new(mark).says(what).into()

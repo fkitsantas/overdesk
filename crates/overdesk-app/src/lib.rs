@@ -613,10 +613,14 @@ impl App {
         let before = self.pairing_wanted();
         // A frame changes no words; every other message may.
         let frame = matches!(message, Message::Frame(_));
+        let mut task = Task::none();
         if let Message::Focus(f) = message {
             a11y::set_focused(f);
+            if f {
+                task = a11y::reattach();
+            }
         }
-        let task = self.apply(message);
+        let task = Task::batch([task, self.apply(message)]);
         if self.screen_key() != self.key {
             (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
             self.sync_tray(); // a failed or restarting controller must not leave "Connected" in the menu

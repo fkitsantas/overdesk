@@ -19,7 +19,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
 };
 
-use crate::a11y::Probe;
+use crate::a11y::{Probe, Skip};
 use crate::backdrop;
 use crate::style::{accent, ink};
 
@@ -197,9 +197,13 @@ pub struct Fx<'a, M> {
     /// The id a focus operation finds it by (see `Host::focus`).
     id: Option<Id>,
     /// For a screen reader: set when this is a button, and then whether it is the chosen one of a row of choices.
-    button: Option<Option<bool>>,
+    button: Option<Option<crate::a11y::State>>,
     /// For a screen reader: what the content means in words, when it only shows it (an icon).
     says: Option<&'a str>,
+    /// For a screen reader: what the button is called, when its visible text is not the whole of it.
+    named: Option<String>,
+    /// For a screen reader: the content only decorates, and is skipped.
+    decorative: bool,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -215,11 +219,25 @@ impl<'a, M> Fx<'a, M> {
             id: None,
             button: None,
             says: None,
+            named: None,
+            decorative: false,
         }
     }
 
-    /// Tells a screen reader this is a button, named by the text inside it; `selected` marks the chosen one of a row of choices.
-    pub fn button(mut self, selected: Option<bool>) -> Self {
+    /// Tells a screen reader to skip the content: it only decorates (a letter in a circle).
+    pub fn decorative(mut self) -> Self {
+        self.decorative = true;
+        self
+    }
+
+    /// Tells a screen reader what the button is called, whatever its text shows.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.named = Some(name.into());
+        self
+    }
+
+    /// Tells a screen reader this is a button, named by the text inside it; `selected` says what its state means.
+    pub fn button(mut self, selected: Option<crate::a11y::State>) -> Self {
         self.button = Some(selected);
         self
     }
@@ -300,6 +318,15 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
+        // Tells the screen-reader walk (and no other operation) to pass over what is inside.
+        if self.decorative {
+            op.custom(None, layout.bounds(), &mut Skip(true));
+            self.content
+                .as_widget_mut()
+                .operate(&mut tree.children[0], layout, renderer, op);
+            op.custom(None, layout.bounds(), &mut Skip(false));
+            return;
+        }
         if self.activate.is_some() {
             op.focusable(self.id.as_ref(), layout.bounds(), tree.state.downcast_mut::<State>());
         }
@@ -317,6 +344,8 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
                 enabled: self.activate.is_some(),
                 focused: st.focused,
                 press: false,
+                key: self.id.as_ref().map(crate::a11y::key_of),
+                name: self.named.clone(),
             };
             op.custom(self.id.as_ref(), layout.bounds(), &mut probe);
             st.focused = probe.focused && self.activate.is_some();

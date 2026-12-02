@@ -6,12 +6,15 @@
 //! until a screen reader asks for the tree ([`active`]), and a window at rest never walks: the walk
 //! follows messages, not frames.
 //!
-//! A button's name is the text inside it, and its node id comes from that name (and how many earlier
-//! items have it), so an id outlives a rebuilt tree and the reader keeps its place. The reader's
+//! A button's name is the text inside it (or the name the screen gives it: "Pair, Ada's PC"). Its node
+//! id comes from the widget's own `Id` when it has one, so it outlives a rebuilt tree and a list that
+//! grows above it, and the reader keeps its place; only a button with no `Id` falls back to its name
+//! and how many earlier items share it. The reader's
 //! actions come back as [`Ask`]s: Press sends the message a click sends (the button's own
 //! `activate`), Focus puts the keyboard focus on it.
 
 use std::any::Any;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use accesskit::{Action, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
@@ -29,7 +32,9 @@ mod os {
     use super::Item;
 
     /// No adapter on this system yet.
-    pub(super) fn attach(_: &dyn iced::window::Window) {}
+    pub(super) fn attach(_: &dyn iced::window::Window) -> bool {
+        false
+    }
 
     /// No adapter on this system yet.
     pub(super) fn publish(_: &dyn iced::window::Window, _: Vec<Item>, _: f32) {}
@@ -74,12 +79,14 @@ pub struct Item {
     pub label: String,
     /// Where it is in the window, in points.
     pub bounds: Rectangle,
-    /// For a choice among several: whether this is the chosen one.
-    pub selected: Option<bool>,
+    /// What its state means, if it has one.
+    pub selected: Option<State>,
     /// Whether pressing does anything.
     pub enabled: bool,
     /// Whether the keyboard focus (and so the reader's) is on it.
     pub focused: bool,
+    /// The widget's own id, hashed ([`key_of`]): what keeps its node id as the list around it changes.
+    pub key: Option<u64>,
 }
 
 /// What a reader asks of the app.
@@ -107,17 +114,42 @@ pub fn ask_of(request: &ActionRequest) -> Option<Ask> {
     }
 }
 
+/// What a button's state means to a screen reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum State {
+    /// One choice of several (a radio button), the chosen one when true.
+    Chosen(bool),
+    /// A setting that is on or off (a switch).
+    On(bool),
+    /// A button that shows or hides more of the page, showing it when true.
+    Open(bool),
+}
+
 /// What a button tells the walk about itself, and what the walk tells it to do.
 #[derive(Debug, Default)]
 pub(crate) struct Probe {
-    /// For a choice among several: whether this is the chosen one.
-    pub selected: Option<bool>,
+    /// What its state means, if it has one.
+    pub selected: Option<State>,
     /// Whether pressing does anything.
     pub enabled: bool,
     /// Whether it has the keyboard focus; the walk may move it.
     pub focused: bool,
     /// Set by the walk: press it once at the next event.
     pub press: bool,
+    /// The widget's own id, hashed ([`key_of`]).
+    pub key: Option<u64>,
+    /// What it is called, when that is not the text inside it.
+    pub name: Option<String>,
+}
+
+/// Sent through a walk around decorative content: while `true`, text is not listed.
+pub(crate) struct Skip(pub bool);
+
+/// A widget id as a number, the same for the same id for as long as the app runs.
+pub(crate) fn key_of(id: &Id) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
 }
 
 /// What a walk does besides listing.
@@ -133,10 +165,13 @@ pub(crate) enum Do {
 struct Walk {
     /// What was met, in reading order.
     items: Vec<Item>,
-    /// How far the page is scrolled: what follows the scrollable sits that much higher.
+    /// How far the page's scrollable is scrolled: everything after it is placed that much higher. (The
+    /// page is one scrollable that spans the window, so this is never undone.)
     shift: f32,
     /// A change to make to the button it finds.
     act: Option<Do>,
+    /// Inside decorative content: its text is not listed.
+    skip: bool,
 }
 
 impl Operation<Vec<Item>> for Walk {
@@ -156,7 +191,7 @@ impl Operation<Vec<Item>> for Walk {
     }
 
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
-        if !text.trim().is_empty() {
+        if !self.skip && !text.trim().is_empty() {
             self.items.push(Item {
                 kind: Kind::Text,
                 label: text.trim().to_string(),
@@ -164,12 +199,17 @@ impl Operation<Vec<Item>> for Walk {
                 selected: None,
                 enabled: true,
                 focused: false,
+                key: None,
             });
         }
     }
 
     // A button's content is walked before it reports, so the text just listed inside it is its name.
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+        if let Some(Skip(on)) = state.downcast_ref() {
+            self.skip = *on;
+            return;
+        }
         let Some(probe) = state.downcast_mut::<Probe>() else {
             return;
         };
@@ -184,22 +224,27 @@ impl Operation<Vec<Item>> for Walk {
         words.reverse();
         // The chosen one of a row of choices wears a check mark for the eye; the reader says "selected".
         let label = words.join(" ");
-        let label = label.trim_start_matches('\u{2713}').trim_start().to_string();
-        let id = node_id(&self.items, &label).0;
-        if let Some(act) = self.act {
-            let (Do::Focus(target) | Do::Press(target)) = act;
-            let hit = id == target;
-            probe.focused = hit && probe.enabled;
-            probe.press = hit && probe.enabled && matches!(act, Do::Press(_));
-        }
-        self.items.push(Item {
+        let label = probe
+            .name
+            .take()
+            .unwrap_or_else(|| label.trim_start_matches('\u{2713}').trim_start().to_string());
+        let mut item = Item {
             kind: Kind::Button,
             label,
             bounds,
             selected: probe.selected,
             enabled: probe.enabled,
             focused: probe.focused,
-        });
+            key: probe.key,
+        };
+        if let Some(act) = self.act {
+            let (Do::Focus(target) | Do::Press(target)) = act;
+            let hit = node_id(&self.items, &item).0 == target;
+            probe.focused = hit && probe.enabled;
+            probe.press = hit && probe.enabled && matches!(act, Do::Press(_));
+            item.focused = probe.focused;
+        }
+        self.items.push(item);
     }
 
     fn finish(&self) -> Outcome<Vec<Item>> {
@@ -217,14 +262,31 @@ impl Walk {
     }
 }
 
-/// The node id of an item named `label` after `before`: its name, and how many earlier items share it.
-fn node_id(before: &[Item], label: &str) -> NodeId {
-    let nth = before.iter().filter(|i| i.label == label).count() as u64;
-    let name = label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+/// The node id of `item` after `before`: its widget's own id when it has one, else its name and how many earlier items share it.
+fn node_id(before: &[Item], item: &Item) -> NodeId {
+    let id = item.key.unwrap_or_else(|| {
+        let nth = before
+            .iter()
+            .filter(|i| i.key.is_none() && i.label == item.label)
+            .count() as u64;
+        let name = item.label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        name ^ nth.wrapping_mul(0x9e37_79b9_7f4a_7c15)
     });
     // Odd, so never the window's 0.
-    NodeId((name ^ nth.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1)
+    NodeId(id | 1)
+}
+
+/// What a walk should do for `act`, if there is a button to do it to: a reader asking for a button
+/// that is gone, or does nothing, must not take the keyboard focus off the one that has it.
+fn acting(items: &[Item], act: Do) -> Option<Do> {
+    let (Do::Focus(target) | Do::Press(target)) = act;
+    items
+        .iter()
+        .enumerate()
+        .any(|(i, it)| it.kind == Kind::Button && it.enabled && node_id(&items[..i], it).0 == target)
+        .then_some(act)
 }
 
 /// The tree a reader gets for `items`, at `scale` physical pixels to the point (the adapter wants pixels).
@@ -235,11 +297,14 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
     let mut nodes = Vec::with_capacity(items.len() + 1);
     let mut focus = ROOT;
     for (i, item) in items.iter().enumerate() {
-        let id = node_id(&items[..i], &item.label);
+        let id = node_id(&items[..i], item);
         let mut node = match item.kind {
             Kind::Text => Node::new(Role::Label),
-            Kind::Button if item.selected.is_some() => Node::new(Role::RadioButton),
-            Kind::Button => Node::new(Role::Button),
+            Kind::Button => Node::new(match item.selected {
+                Some(State::Chosen(_)) => Role::RadioButton,
+                Some(State::On(_)) => Role::Switch,
+                _ => Role::Button,
+            }),
         };
         node.set_label(item.label.as_str());
         let b = item.bounds;
@@ -249,8 +314,12 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
             x1: f64::from(b.x + b.width) * scale,
             y1: f64::from(b.y + b.height) * scale,
         });
-        if let Some(on) = item.selected {
-            node.set_toggled(if on { Toggled::True } else { Toggled::False });
+        match item.selected {
+            Some(State::Chosen(on) | State::On(on)) => {
+                node.set_toggled(if on { Toggled::True } else { Toggled::False })
+            }
+            Some(State::Open(open)) => node.set_expanded(open),
+            None => {}
         }
         if item.kind == Kind::Button {
             if item.enabled {
@@ -284,7 +353,13 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
         items: Vec::new(),
         shift: 0.0,
         act,
+        skip: false,
     })
+}
+
+/// [`walk`] doing `act`, but only if the screen has a button for it (see [`acting`]).
+fn walk_to(act: Do) -> Task<Vec<Item>> {
+    walk(None).then(move |items| acting(&items, act).map_or_else(Task::none, |a| walk(Some(a))))
 }
 
 /// Tells the reader what the screen says now: nothing, unless a reader is listening.
@@ -321,15 +396,44 @@ fn beside(on: bool, task: Task<Message>) -> Task<Message> {
     if on { Task::batch([task, listening(on)]) } else { task }
 }
 
-/// Attaches the screen-reader adapter to the window, once, at start. (AccessKit asks for this before the
+/// Whether the adapter is attached to the window.
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+/// Whether the one retry (at the first focus) has been used.
+static RETRIED: AtomicBool = AtomicBool::new(false);
+
+/// Attaches the screen-reader adapter to the window, at start. (AccessKit asks for this before the
 /// view is first shown or observed; if the system got there first the attach is refused and logged, and the app runs without it.)
 pub fn attach() -> Task<Message> {
     if cfg!(not(target_os = "macos")) {
         return Task::none();
     }
     iced::window::oldest()
-        .and_then(|id| iced::window::run(id, os::attach))
+        .then(|id| match id {
+            Some(id) => iced::window::run(id, |w| {
+                if os::attach(w) {
+                    ATTACHED.store(true, Ordering::Relaxed);
+                }
+            }),
+            None => {
+                overdesk_proto::log::warn("the screen reader could not be attached: no window yet");
+                Task::none()
+            }
+        })
         .discard()
+}
+
+/// Whether a retry of the attach is due: not attached, and not tried again yet (`tried` is set by asking).
+fn retry_due(attached: bool, tried: &AtomicBool) -> bool {
+    !attached && !tried.swap(true, Ordering::Relaxed)
+}
+
+/// The window's first focus: the one more try at [`attach`] for when the window was not there at start.
+pub fn reattach() -> Task<Message> {
+    if retry_due(ATTACHED.load(Ordering::Relaxed), &RETRIED) {
+        attach()
+    } else {
+        Task::none()
+    }
 }
 
 /// What the app does with a reader's action.
@@ -337,9 +441,9 @@ pub fn answer(ask: Ask) -> Task<Message> {
     match ask {
         // The next update sends the tree.
         Ask::Refresh => Task::none(),
-        Ask::Focus(id) => after(walk(Some(Do::Focus(id))).discard().chain(focus::reveal())),
+        Ask::Focus(id) => after(walk_to(Do::Focus(id)).discard().chain(focus::reveal())),
         // The press waits in the button until an event reaches it; the message makes that event.
-        Ask::Press(id) => walk(Some(Do::Press(id))).map(|_| Message::A11y(Ask::Refresh)),
+        Ask::Press(id) => walk_to(Do::Press(id)).map(|_| Message::A11y(Ask::Refresh)),
     }
 }
 

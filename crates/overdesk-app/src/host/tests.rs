@@ -336,6 +336,12 @@ fn disconnect_from_the_tray_ends_the_session_and_quit_ends_it_before_leaving() {
 }
 
 #[test]
+fn an_extension_asking_for_a_redraw_is_handled_and_starts_nothing() {
+    let (mut app, _rx) = running("host-refresh");
+    assert_eq!(host(&mut app, HostMsg::Request(Request::Refresh)).units(), 0);
+}
+
+#[test]
 fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
     let (mut app, mut rx) = running("host-requests");
     let ran = run(host(&mut app, HostMsg::Request(Request::ShowWindow)));

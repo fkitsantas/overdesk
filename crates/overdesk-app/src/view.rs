@@ -18,7 +18,8 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, muted, named, os_word, row_fx, small, subtitle, title, wide,
+    Fade, Motion, banner, big, bold, button, cancel, muted, named, named_quiet, os_word, row_fx, small, subtitle,
+    title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -423,6 +424,8 @@ impl App {
             } else {
                 "Open at login: Off"
             })
+            .named("Open at login")
+            .switch(self.login)
             .style(style::segment(self.login))
             .on_press(Message::Host(HostMsg::ToggleLogin))
         ]
@@ -471,7 +474,10 @@ impl App {
             scroll: self.scroll,
         };
         let confirming = self.confirm_forget == Some(d.id) && !l.leaving;
-        let go = button(text(if d.paired { "Connect" } else { "Pair" }))
+        let (verb, key) = (if d.paired { "Connect" } else { "Pair" }, crate::tray::peer_key(&d.id));
+        let go = button(text(verb))
+            .id(format!("{}:{key}", verb.to_lowercase()))
+            .named(format!("{verb}, {}", d.name))
             .padding([8, 20])
             .style(style::primary)
             .on_press_maybe((!l.leaving).then(|| {
@@ -506,10 +512,13 @@ impl App {
         row_fx(
             container(
                 row![
-                    container(text(initial.to_string()).size(15).font(bold()))
-                        .center(38)
-                        .style(style::glyph),
-                    column![named(Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
+                    Motion::new(
+                        container(text(initial.to_string()).size(15).font(bold()))
+                            .center(38)
+                            .style(style::glyph)
+                    )
+                    .decorative(),
+                    column![named_quiet(Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
                     Space::new().width(Fill),
                     forget,
                     // Asking first: the row offers only the answer to the question.
@@ -543,6 +552,8 @@ impl App {
             } else {
                 "Enter an address instead"
             })
+            .named("Enter an address instead")
+            .expanded(self.form.open)
             .style(style::secondary)
             .on_press(Message::ToggleAddress)
         ]
@@ -589,6 +600,8 @@ impl App {
             if self.show_paired { "Hide" } else { "Show" },
             away.len()
         ))
+        .named("Paired devices")
+        .expanded(self.show_paired)
         .style(style::secondary)
         .on_press(Message::TogglePaired);
         let mut section = column![toggle].spacing(8).align_x(Alignment::Center).width(Fill);
@@ -598,7 +611,7 @@ impl App {
                 section = section.push(row_fx(
                     container(
                         row![
-                            named(d.os, text(d.name.as_str()).font(bold())),
+                            named_quiet(d.os, text(d.name.as_str()).font(bold())),
                             text(d.os.map_or("", os_word)).style(muted),
                             Space::new().width(Fill),
                             action
@@ -777,6 +790,7 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
             text(forget_prompt(name)).size(13),
             row![
                 small("Forget")
+                    .named(format!("Forget {name}"))
                     .id(CONFIRM_FORGET)
                     .style(style::primary)
                     .on_press(Message::ConfirmForget),
@@ -790,6 +804,7 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
         .into()
     } else {
         small("Forget")
+            .named(format!("Forget {name}"))
             .id(forget_id(&id))
             .style(style::secondary)
             .on_press(Message::AskForget(id))

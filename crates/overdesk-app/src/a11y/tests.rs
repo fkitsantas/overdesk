@@ -29,6 +29,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
         items: Vec::new(),
         shift: 0.0,
         act,
+        skip: false,
     };
     rig.el
         .as_widget_mut()
@@ -42,7 +43,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
 /// The id the tree gives the item named `label`.
 fn id_of(items: &[Item], label: &str) -> u64 {
     let i = items.iter().position(|i| i.label == label).unwrap();
-    node_id(&items[..i], label).0
+    node_id(&items[..i], &items[i]).0
 }
 
 #[test]
@@ -61,8 +62,8 @@ fn the_screen_is_listed_in_reading_order_with_buttons_named_by_their_text() {
         ],
         "the check mark is the eye's, and a button's text is not read twice"
     );
-    assert_eq!(items[1].selected, Some(true));
-    assert_eq!(items[2].selected, Some(false));
+    assert_eq!(items[1].selected, Some(State::Chosen(true)));
+    assert_eq!(items[2].selected, Some(State::Chosen(false)));
     assert_eq!(items[3].selected, None);
     assert!(items.iter().all(|i| i.bounds.width > 0.0 && i.bounds.height > 0.0));
     assert!(items[1].bounds.y < items[2].bounds.y, "listed top to bottom");
@@ -95,8 +96,28 @@ fn focusing_from_a_reader_puts_the_ring_on_that_one_button_only() {
         .map(|i| i.label.clone())
         .collect();
     assert_eq!(after_tab, ["Pair"], "Tab went on from the reader's button");
-    // The reader asking for a button that is not there leaves no focus.
-    assert!(walked(&mut rig, Some(Do::Focus(7))).iter().all(|i| !i.focused));
+}
+
+#[test]
+fn a_reader_asking_for_a_button_that_is_not_there_leaves_the_focus_alone() {
+    let mut rig = screen();
+    let items = walked(&mut rig, None);
+    let right = id_of(&items, "On the right");
+    walked(&mut rig, Some(Do::Focus(right)));
+    let items = walked(&mut rig, None);
+    assert_eq!(
+        acting(&items, Do::Focus(7)),
+        None,
+        "no such button: no walk, so nothing is cleared"
+    );
+    assert_eq!(
+        acting(&items, Do::Press(id_of(&items, "Forget"))),
+        None,
+        "a button that does nothing"
+    );
+    assert_eq!(acting(&items, Do::Press(right)), Some(Do::Press(right)));
+    let on: Vec<_> = items.iter().filter(|i| i.focused).map(|i| i.label.as_str()).collect();
+    assert_eq!(on, ["On the right"]);
 }
 
 #[test]
@@ -156,30 +177,111 @@ fn item(kind: Kind, label: &str) -> Item {
         selected: None,
         enabled: true,
         focused: false,
+        key: None,
     }
 }
 
 #[test]
-fn ids_survive_a_rebuild_and_tell_equal_names_apart() {
+fn ids_without_a_widget_id_fall_back_to_the_name_and_place() {
     let one = [item(Kind::Button, "Pair"), item(Kind::Button, "Pair")];
-    let a = node_id(&one[..0], "Pair");
-    let b = node_id(&one[..1], "Pair");
+    let a = node_id(&one[..0], &one[0]);
+    let b = node_id(&one[..1], &one[1]);
     assert_ne!(a, b);
     assert_eq!(
         a,
-        node_id(&[], "Pair"),
+        node_id(&[], &one[0]),
         "the same name in the same place is the same id"
     );
-    assert_ne!(a, node_id(&[], "Forget"));
+    assert_ne!(a, node_id(&[], &item(Kind::Button, "Forget")));
     assert!(a.0 % 2 == 1 && b.0 % 2 == 1, "never the window's 0");
+}
+
+/// A screen of `names`, one Pair button each, with ids from the names as the device list gives them.
+fn devices<'a>(names: &[&'a str]) -> Rig<'a, u8> {
+    let rows = names.iter().map(|n| {
+        kit::small("Pair")
+            .named(format!("Pair, {n}"))
+            .id(format!("pair:{n}"))
+            .on_press(1)
+            .into()
+    });
+    Rig::new(column(rows), Size::new(300.0, 400.0))
+}
+
+#[test]
+fn a_button_keeps_its_id_when_a_device_appears_above_it() {
+    let before = walked(&mut devices(&["Bo", "Cy"]), None);
+    let after = walked(&mut devices(&["Ada", "Bo", "Cy"]), None);
+    for name in ["Pair, Bo", "Pair, Cy"] {
+        assert_eq!(id_of(&before, name), id_of(&after, name), "{name}");
+    }
+    assert_ne!(id_of(&after, "Pair, Ada"), id_of(&after, "Pair, Bo"));
+    // The id a reader holds for Bo still presses Bo's button, not the new first one.
+    let mut rig = devices(&["Ada", "Bo", "Cy"]);
+    let held = id_of(&before, "Pair, Bo");
+    let items = walked(&mut rig, Some(Do::Press(held)));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i.focused)
+            .map(|i| i.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Pair, Bo"]
+    );
+}
+
+#[test]
+fn a_button_is_named_for_what_it_is_for_and_its_text_is_unchanged() {
+    let items = walked(&mut devices(&["Ada"]), None);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "Pair, Ada");
+}
+
+#[test]
+fn a_toggle_keeps_its_id_and_name_when_it_is_pressed() {
+    let toggle = |on: bool| {
+        let page = column![
+            kit::small(if on { "Open at login: On" } else { "Open at login: Off" })
+                .named("Open at login")
+                .switch(on)
+                .id("login")
+                .on_press(1)
+        ];
+        Rig::<u8>::new(page, Size::new(300.0, 100.0))
+    };
+    let (off, on) = (walked(&mut toggle(false), None), walked(&mut toggle(true), None));
+    assert_eq!(
+        (off[0].label.as_str(), on[0].label.as_str()),
+        ("Open at login", "Open at login")
+    );
+    assert_eq!(id_of(&off, "Open at login"), id_of(&on, "Open at login"));
+    assert_eq!(
+        (off[0].selected, on[0].selected),
+        (Some(State::On(false)), Some(State::On(true)))
+    );
+}
+
+#[test]
+fn decorative_text_is_not_read() {
+    let page = column![Fx::new(text("M")).decorative(), text("Ada")];
+    let items = walked(&mut Rig::<u8>::new(page, Size::new(100.0, 100.0)), None);
+    assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Ada"]);
+}
+
+#[test]
+fn the_attach_is_retried_once_and_only_while_it_is_missing() {
+    let tried = AtomicBool::new(false);
+    assert!(!retry_due(true, &tried), "attached: nothing to retry");
+    assert!(retry_due(false, &tried));
+    assert!(!retry_due(false, &tried), "once");
 }
 
 #[test]
 fn the_tree_has_a_window_over_every_item_in_order_with_pixels_for_points() {
     let mut chosen = item(Kind::Button, "On the left");
-    (chosen.selected, chosen.focused) = (Some(true), true);
+    (chosen.selected, chosen.focused) = (Some(State::Chosen(true)), true);
     let mut other = item(Kind::Button, "On the right");
-    other.selected = Some(false);
+    other.selected = Some(State::Chosen(false));
     let mut off = item(Kind::Button, "Forget");
     off.enabled = false;
     let items = [
@@ -260,4 +362,18 @@ fn the_answers_to_a_reader() {
     set_focused(true);
     assert!(FOCUSED.load(Ordering::Relaxed));
     set_focused(false);
+}
+
+#[test]
+fn a_setting_reads_as_a_switch_and_a_show_hide_button_as_expanded_or_collapsed() {
+    let mut login = item(Kind::Button, "Open at login");
+    login.selected = Some(State::On(true));
+    let mut paired = item(Kind::Button, "Paired devices");
+    paired.selected = Some(State::Open(false));
+    let update = tree(&[login, paired], 1.0);
+    let (_, switch) = &update.nodes[0];
+    assert_eq!((switch.role(), switch.toggled()), (Role::Switch, Some(Toggled::True)));
+    let (_, shower) = &update.nodes[1];
+    assert_eq!((shower.role(), shower.is_expanded()), (Role::Button, Some(false)));
+    assert_eq!(shower.toggled(), None, "expanded, not checked");
 }
