@@ -447,7 +447,9 @@ impl App {
         page = page.push(Space::new().height(8)).push(settings);
         page = page.extend(self.ext_view(Slot::Settings, state, None));
         page = page.push(self.gestures_section(self.gestures_mac(None)));
-        if let Some(edition) = EDITION.get() {
+        // Previews of the Pro app are for showing Pro in use, so they leave out the licence row.
+        let pro_preview = cfg!(feature = "preview") && self.ext.is_some();
+        if let Some(edition) = EDITION.get().filter(|_| !pro_preview) {
             page = page.push(self.licence_view(edition));
         }
         page.into()
