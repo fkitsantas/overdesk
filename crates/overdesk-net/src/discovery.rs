@@ -504,9 +504,7 @@ impl Pairable {
 /// A fresh random id for a pairing instance; `None` if the system RNG fails (nothing is announced
 /// then, never a weaker id).
 fn random_id() -> Option<PeerId> {
-    let mut id = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id).ok()?;
-    Some(PeerId(id))
+    crate::secrets::random().map(PeerId)
 }
 
 /// The announcements an [`Advertiser`]'s thread keeps registered.

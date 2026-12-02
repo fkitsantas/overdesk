@@ -51,6 +51,18 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
         .max(floor)
 }
 
+/// Opens `window` until `until`, or closes it with `None`, and tells the UI through `state`. Shared
+/// with the Pro controller, which keeps its own state around the same window.
+#[doc(hidden)]
+pub fn set_pairing(window: &PairingWindow, state: &watch::Sender<AppState>, until: Option<Instant>) {
+    window.set(until);
+    state.send_if_modified(|s| {
+        let changed = s.pairing_open != until.is_some();
+        s.pairing_open = until.is_some();
+        changed
+    });
+}
+
 /// The pinned peers of `book`, re-read only when `pins.txt` changed. An unreadable file counts as
 /// no pins (nobody is trusted) and `tell` is handed what to tell the user, once, rather than failing silently.
 #[doc(hidden)]
@@ -194,13 +206,8 @@ impl Shared {
     }
 
     /// Opens pairing until `until`, or closes it with `None`, and tells the UI.
-    pub(super) fn set_pairing(&self, until: Option<tokio::time::Instant>) {
-        self.window.set(until);
-        self.state.send_if_modified(|s| {
-            let changed = s.pairing_open != until.is_some();
-            s.pairing_open = until.is_some();
-            changed
-        });
+    pub(super) fn set_pairing(&self, until: Option<Instant>) {
+        set_pairing(&self.window, &self.state, until);
     }
 
     /// The pinned peers (see [`pins_or_warn`]), except those being forgotten, whose pin may still be

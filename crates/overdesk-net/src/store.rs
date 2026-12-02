@@ -95,7 +95,7 @@ fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-/// Largest `pins.txt` read: some 900 pins, far more than a desk has.
+/// Largest `pins.txt` read: some 500 keyed pins (130 bytes a line), far more than a desk has.
 const MAX_PINS_BYTES: u64 = 64 * 1024;
 
 /// Makes a store folder whose only fault is that others can read it private again: 0700 for the

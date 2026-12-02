@@ -33,7 +33,7 @@ use crate::task::AbortOnDrop;
 use dial::{Auto, Dial};
 use persist::{load_peers, load_side};
 use shared::Shared;
-pub use shared::pins_or_warn;
+pub use shared::{pins_or_warn, set_pairing};
 use trust::{Direction, PinBook};
 
 pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};

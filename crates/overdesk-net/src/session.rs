@@ -5,8 +5,6 @@
 use overdesk_proto::{Control, MAX_SCREEN_SIDE, Os, PROTOCOL_VERSION, Pairing, PeerId};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use ring::rand::{SecureRandom, SystemRandom};
-
 use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, PairKey, peer_id};
 use crate::text::sanitize_name;
 use crate::transport::{CloseReason, Link, NetError, Role};
@@ -89,11 +87,7 @@ const NONCE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 /// Returns [`NetError::Io`] if the system RNG cannot be read; pairing never falls back
 /// to a weaker source.
 fn fresh_nonce() -> Result<Nonce, SessionError> {
-    let mut n = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut n)
-        .map_err(|_| NetError::Io("system RNG unavailable".into()))?;
-    Ok(n)
+    crate::secrets::random().ok_or_else(|| NetError::Io("system RNG unavailable".into()).into())
 }
 
 /// What a confirmed pairing leaves to keep: the peer to pin and the secret only the two devices share.

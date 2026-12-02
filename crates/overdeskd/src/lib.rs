@@ -37,3 +37,5 @@ pub use redact::redact_action;
 pub use run::next_local;
 pub use run::{DISPLAY_EVERY, Ended, Layout, changed_twice, run_with, to_local};
 pub use session::{Admit, AdmitFuture, DaemonError, Introduced, Session, establish, introduce};
+#[doc(hidden)]
+pub use task::AbortOnDrop;
