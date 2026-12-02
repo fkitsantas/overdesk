@@ -625,13 +625,19 @@ fn dial(
 }
 
 /// Dials an address with no device in mind (typed, or from the command line). A paired device only shows
-/// its certificate to a dial that carries its pairing's key, so each keyed pin is tried first (each wrong
-/// one aborts at the first reply); none answering means a new device, dialed plainly to pair.
-async fn typed(node: &Node, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
+/// its certificate to a dial that carries its pairing's key, so every keyed pin is tried at once (a wrong
+/// one aborts at the first reply; a dead address costs one timeout, not one per pin); none answering means
+/// a new device, dialed plainly to pair.
+async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
     let (_, keyed) = shared.pins_and_keys();
+    let mut tries = tokio::task::JoinSet::new();
     for (peer, key) in keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?))) {
-        if let Ok(link) = node.connect_paired(address, peer, Some(key)).await {
-            return Ok(link);
+        let node = node.clone();
+        tries.spawn(async move { node.connect_paired(address, peer, Some(key)).await });
+    }
+    while let Some(tried) = tries.join_next().await {
+        if let Ok(Ok(link)) = tried {
+            return Ok(link); // dropping the set aborts the dials still running
         }
     }
     node.connect(address).await

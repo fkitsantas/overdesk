@@ -331,8 +331,8 @@ impl Acceptor {
 }
 
 /// The local address `incoming` reached: the IP it was sent to (from the packet itself, so right on
-/// a wildcard bind; quinn-udp reads it on Linux, macOS, Windows and the BSDs but not OpenBSD, NetBSD
-/// or Solaris, where the socket's own IP stands in) and the port of the socket. On a wildcard bind
+/// a wildcard bind; quinn-udp reads it everywhere we run except Solaris, where the socket's own IP
+/// stands in) and the port of the socket. On a wildcard bind
 /// without the packet's IP it is unspecified, which no name is made for: only the pairing window opens.
 fn destination(endpoint: &Endpoint, incoming: &quinn::Incoming) -> SocketAddr {
     let bound = endpoint.local_addr().unwrap_or(NO_ADDRESS);
