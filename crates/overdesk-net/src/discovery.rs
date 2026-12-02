@@ -631,6 +631,169 @@ impl Drop for Advertiser {
     }
 }
 
+/// How long a goodbye is held while the device is asked again; a real departure is reported this late.
+const GOODBYE_GRACE: Duration = Duration::from_secs(3);
+/// Most devices remembered as present, oldest forgotten first. Only these can be held, so this also
+/// bounds the held goodbyes: a flood of goodbyes for made-up ids holds nothing and evicts nothing.
+const MAX_SEEN: usize = 128;
+
+/// What [`Holds::hold`] made of a goodbye.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// Never seen present: it removes nothing real, so report it at once.
+    Unknown,
+    /// Newly held: ask the device again.
+    New,
+    /// Already held; the earlier deadline stands.
+    Again,
+}
+
+/// The devices heard present, and the goodbyes for them waiting out [`GOODBYE_GRACE`].
+#[derive(Default)]
+struct Holds {
+    /// Ids of devices that announced, oldest first, at most [`MAX_SEEN`].
+    seen: std::collections::VecDeque<PeerId>,
+    /// Held goodbyes by id, each with the time it falls due.
+    held: BTreeMap<PeerId, Instant>,
+}
+
+impl Holds {
+    /// Notes that `id` announced: it is present, so a goodbye held for it was not its own.
+    fn present(&mut self, id: PeerId) {
+        self.held.remove(&id);
+        self.seen.retain(|s| *s != id);
+        if self.seen.len() == MAX_SEEN {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(id);
+    }
+
+    /// Holds a goodbye for `id` heard at `now`, if the device was seen present (repeating it does not
+    /// postpone the report).
+    fn hold(&mut self, id: PeerId, now: Instant) -> Held {
+        if !self.seen.contains(&id) {
+            return Held::Unknown;
+        }
+        match self.held.entry(id) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(now + GOODBYE_GRACE);
+                Held::New
+            }
+            std::collections::btree_map::Entry::Occupied(_) => Held::Again,
+        }
+    }
+
+    /// Takes the goodbyes due at `now`: nobody answered, so these devices are gone (and no longer seen).
+    fn due(&mut self, now: Instant) -> Vec<PeerId> {
+        let gone: Vec<PeerId> = self
+            .held
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &gone {
+            self.held.remove(id);
+            self.seen.retain(|s| s != id);
+        }
+        gone
+    }
+
+    /// When the earliest held goodbye falls due; `None` with nothing held.
+    fn next(&self) -> Option<Instant> {
+        self.held.values().min().copied()
+    }
+}
+
+/// Runs the thread that turns the browse `events` into changes on `tx`, shared with the Pro browser.
+/// `map` turns an event other than a removal into a change with whether a full queue may drop it;
+/// `is_own` says which ids are this process's own announcements; `lost` makes the change for a gone
+/// device. A goodbye is unsigned and the id public, so any host could forge one: for a device that was
+/// heard present it is held and the daemon browses again (its record is already dropped, and a present
+/// device answers), and the removal is reported only if nobody answers within [`GOODBYE_GRACE`]. One
+/// for a device never heard is reported at once. `quit` says the browser dropped, so no new browse
+/// is started. The thread ends when the stream closes or the receiver drops, and sleeps without
+/// wakeups while nothing is held.
+#[doc(hidden)]
+pub fn forward_browse<T: Send + 'static>(
+    daemon: ServiceDaemon,
+    quit: Arc<AtomicBool>,
+    events: mdns_sd::Receiver<ServiceEvent>,
+    tx: mpsc::SyncSender<T>,
+    is_own: impl Fn(&PeerId) -> bool + Send + 'static,
+    lost: fn(PeerId) -> T,
+    mut map: impl FnMut(ServiceEvent) -> Option<(T, bool)> + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let (mut events, mut stale, mut holds) = (events, None::<mdns_sd::Receiver<ServiceEvent>>, Holds::default());
+        loop {
+            for id in holds.due(Instant::now()) {
+                if !forward_with(&tx, lost(id), false) {
+                    return; // receiver dropped
+                }
+            }
+            // What the replaced stream still holds comes first; then wait for the next event, or for
+            // the next held removal to fall due (nothing held: a plain blocking wait, no wakeups).
+            let event = match stale.as_ref().map(|s| s.try_recv()) {
+                Some(Ok(event)) => event,
+                _ => {
+                    stale = None;
+                    let got = match holds.next() {
+                        None => events.recv().map_err(|_| ()),
+                        Some(at) => match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                            Err(mdns_sd::RecvTimeoutError::Timeout) => continue,
+                            other => other.map_err(|_| ()),
+                        },
+                    };
+                    let Ok(event) = got else { break };
+                    event
+                }
+            };
+            let change = match event {
+                // The instance name is the hex id, so removal needs no cached state.
+                ServiceEvent::ServiceRemoved(_, fullname) => {
+                    let id = fullname
+                        .split('.')
+                        .next()
+                        .and_then(PeerId::from_hex)
+                        .filter(|id| !is_own(id));
+                    match id.map(|id| (id, holds.hold(id, Instant::now()))) {
+                        Some((id, Held::Unknown)) if !forward_with(&tx, lost(id), false) => break,
+                        // A replaced stream is read to its end first. Not after the browser dropped.
+                        Some((_, Held::New)) if !quit.load(SeqCst) => {
+                            if let Ok(next) = daemon.browse(SERVICE) {
+                                stale = Some(std::mem::replace(&mut events, next));
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                }
+                event => {
+                    let heard = match &event {
+                        ServiceEvent::ServiceResolved(svc) => svc
+                            .txt_properties
+                            .iter()
+                            .find(|p| p.key() == "id")
+                            .and_then(|p| PeerId::from_hex(p.val_str())),
+                        _ => None,
+                    };
+                    match heard {
+                        Some(id) if is_own(&id) => None, // dropped before any further work
+                        Some(id) => {
+                            holds.present(id);
+                            map(event)
+                        }
+                        None => map(event),
+                    }
+                }
+            };
+            if change.is_some_and(|(c, lossy)| !forward_with(&tx, c, lossy)) {
+                break; // receiver dropped
+            }
+        }
+    });
+}
+
 /// Listens for other Overdesk devices until dropped.
 pub struct Browser {
     /// The shared mDNS engine; ending the browse ends the event thread.
@@ -642,7 +805,8 @@ pub struct Browser {
 impl Browser {
     /// Starts browsing for [`SERVICE`]. Devices other than this process's own announcements
     /// ([`Mdns::is_own`]) that pass validation are reported on the returned channel under the id they
-    /// announced (see [`rid::Rids`] for mapping it to a paired device). After the `Browser` drops,
+    /// announced (see [`rid::Rids`] for mapping it to a paired device). A goodbye is unsigned, so a removal
+    /// is reported only when the device does not answer a fresh query within a few seconds. After the `Browser` drops,
     /// the channel closes once its network watch ends too: at the next network change, or at once
     /// when the engine shuts down (the last [`Mdns`] clone dropped).
     ///
@@ -667,41 +831,27 @@ impl Browser {
             return Err(e.into());
         }
         let own = mdns.0.own.clone();
-        std::thread::spawn(move || {
-            let mut subnets = (None::<Instant>, Vec::new());
-            while let Ok(event) = events.recv() {
-                let change = match event {
-                    ServiceEvent::ServiceResolved(svc) => {
-                        let txt: Vec<(&str, &str)> =
-                            svc.txt_properties.iter().map(|p| (p.key(), p.val_str())).collect();
-                        let addrs = ipv4_only(svc.addresses.iter().map(|a| a.to_ip_addr()));
-                        // Our own and unidentifiable announcements are dropped before the interface scan.
-                        txt.iter()
-                            .find(|(k, _)| *k == "id")
-                            .and_then(|(_, v)| PeerId::from_hex(v))
-                            .filter(|id| !own.relock().contains(id))
-                            .and_then(|_| {
-                                if subnets.0.is_none_or(|t| t.elapsed() > SUBNET_TTL) {
-                                    subnets = (Some(Instant::now()), own_subnets());
-                                }
-                                parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port)
-                            })
-                            .map(Change::Found)
-                    }
-                    // The instance name is the hex id, so removal needs no cached state.
-                    ServiceEvent::ServiceRemoved(_, fullname) => fullname
-                        .split('.')
-                        .next()
-                        .and_then(PeerId::from_hex)
-                        .filter(|id| !own.relock().contains(id))
-                        .map(Change::Lost),
-                    _ => None,
+        let mut subnets = (None::<Instant>, Vec::new());
+        forward_browse(
+            daemon.clone(),
+            stop.clone(),
+            events,
+            tx,
+            move |id| own.relock().contains(id),
+            Change::Lost,
+            move |event| {
+                let ServiceEvent::ServiceResolved(svc) = event else {
+                    return None;
                 };
-                if change.is_some_and(|c| !forward(&tx, c)) {
-                    break; // receiver dropped
+                let txt: Vec<(&str, &str)> = svc.txt_properties.iter().map(|p| (p.key(), p.val_str())).collect();
+                let addrs = ipv4_only(svc.addresses.iter().map(|a| a.to_ip_addr()));
+                // Our own and unidentifiable announcements are dropped before the interface scan.
+                if subnets.0.is_none_or(|t| t.elapsed() > SUBNET_TTL) {
+                    subnets = (Some(Instant::now()), own_subnets());
                 }
-            }
-        });
+                parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port).map(|n| (Change::Found(n), true))
+            },
+        );
         Ok((
             Self {
                 mdns: mdns.clone(),

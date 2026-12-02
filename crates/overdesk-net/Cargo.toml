@@ -44,6 +44,7 @@ workspace = true
 test-keystore = []
 
 [dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
 
 # This test binary is its own Keychain helper (it needs a `main` that calls `keychain_helper_main` first).

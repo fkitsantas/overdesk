@@ -228,6 +228,11 @@ static ENGINE: Mutex<()> = Mutex::new(());
 
 /// Announces `id` as `name` at `addr` through `mdns`'s daemon, as another device would; the instance name.
 fn announce(mdns: &Mdns, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
+    announce_on(mdns.daemon(), id, name, addr)
+}
+
+/// [`announce`] through any daemon.
+fn announce_on(daemon: &ServiceDaemon, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
     let hex = id.to_hex();
     let txt = [("id", hex.as_str()), ("os", "linux"), ("v", "1"), ("name", name)];
     let info = ServiceInfo::new(
@@ -240,7 +245,7 @@ fn announce(mdns: &Mdns, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
     )
     .unwrap();
     let full = info.get_fullname().to_owned();
-    mdns.daemon().register(info).unwrap();
+    daemon.register(info).unwrap();
     full
 }
 
@@ -502,5 +507,133 @@ fn the_network_watch_ends_once_it_is_told_to_stop() {
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(10)),
         Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn a_goodbye_is_held_until_its_grace_and_dropped_when_the_device_answers() {
+    let (a, b, now) = (PeerId([1; 16]), PeerId([2; 16]), Instant::now());
+    let mut holds = Holds::default();
+    assert_eq!(holds.next(), None, "nothing held, nothing to wake for");
+    assert_eq!(
+        holds.hold(a, now),
+        Held::Unknown,
+        "never heard present: reported at once"
+    );
+    holds.present(a);
+    holds.present(b);
+    assert_eq!(holds.hold(a, now), Held::New);
+    assert_eq!(
+        holds.hold(a, now + GOODBYE_GRACE / 2),
+        Held::Again,
+        "a repeat is not held again"
+    );
+    assert_eq!(holds.hold(b, now), Held::New);
+    assert_eq!(holds.next(), Some(now + GOODBYE_GRACE), "a repeat did not postpone it");
+    holds.present(b);
+    assert!(holds.due(now + GOODBYE_GRACE - Duration::from_millis(1)).is_empty());
+    assert_eq!(
+        holds.due(now + GOODBYE_GRACE),
+        vec![a],
+        "only the unanswered one is reported"
+    );
+    assert_eq!(
+        (holds.due(now + GOODBYE_GRACE * 9), holds.next()),
+        (vec![], None),
+        "reported once"
+    );
+    assert_eq!(holds.hold(a, now), Held::Unknown, "a gone device is no longer held for");
+}
+
+#[test]
+fn a_flood_of_goodbyes_for_unknown_ids_cannot_evict_or_bypass_a_held_device() {
+    let (real, now, mut holds) = (PeerId([0xaa; 16]), Instant::now(), Holds::default());
+    holds.present(real);
+    assert_eq!(holds.hold(real, now), Held::New);
+    for i in 0..1000u16 {
+        let mut id = [0u8; 16];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        assert_eq!(holds.hold(PeerId(id), now), Held::Unknown);
+    }
+    assert_eq!(holds.hold(real, now), Held::Again, "still held, and not reported early");
+    assert!(holds.due(now).is_empty() && holds.held.len() == 1);
+}
+
+#[test]
+fn the_devices_remembered_as_present_are_bounded_oldest_first() {
+    let (now, mut holds) = (Instant::now(), Holds::default());
+    let id = |i: usize| PeerId([(i + 1) as u8; 16]);
+    for i in 0..=MAX_SEEN {
+        holds.present(id(i));
+    }
+    assert_eq!(holds.seen.len(), MAX_SEEN);
+    assert_eq!(holds.hold(id(0), now), Held::Unknown, "the oldest was forgotten");
+    assert_eq!(holds.hold(id(MAX_SEEN), now), Held::New);
+}
+
+/// An unsigned goodbye (a TTL-0 PTR) for `hex`, as any host on the LAN could send it.
+fn forged_goodbye(hex: &str) -> Vec<u8> {
+    let name = |labels: &[&str]| -> Vec<u8> {
+        let mut out: Vec<u8> = labels
+            .iter()
+            .flat_map(|l| [&[l.len() as u8][..], l.as_bytes()].concat())
+            .collect();
+        out.push(0);
+        out
+    };
+    let (owner, target) = (
+        name(&["_overdesk", "_udp", "local"]),
+        name(&[hex, "_overdesk", "_udp", "local"]),
+    );
+    let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    packet.extend(&owner);
+    packet.extend([0, 12, 0, 1, 0, 0, 0, 0]);
+    packet.extend((target.len() as u16).to_be_bytes());
+    packet.extend(target);
+    packet
+}
+
+#[test]
+#[ignore = "needs a LAN, and announces a fake neighbour on it"]
+fn a_forged_goodbye_does_not_remove_a_device_that_is_still_there() {
+    let _one = ENGINE.relock();
+    let &(ours, prefix) = own_subnets()
+        .iter()
+        .find(|(_, p)| *p <= 30)
+        .expect("a LAN with room for a neighbour");
+    let neighbour = Ipv4Addr::from(u32::from(ours) ^ (1 << (31 - prefix)));
+    let mdns = Mdns::start().expect("engine");
+    let (_browser, rx) = Browser::start(&mdns).expect("browse");
+    let other = PeerId([0x6d; 16]);
+    let neighbours = Mdns::start().map(|_| ServiceDaemon::new().unwrap()).unwrap();
+    neighbours.set_multicast_loop_v4(true).unwrap();
+    let full = announce_on(&neighbours, other, "Neighbour", neighbour);
+    let wait = |until: &dyn Fn(&Change) -> bool, secs: u64| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(change) if until(&change) => return Some(change),
+                _ => {}
+            }
+        }
+        None
+    };
+    assert!(wait(&|c| matches!(c, Change::Found(n) if n.id == other), 10).is_some());
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    sock.set_multicast_if_v4(&ours).unwrap();
+    sock.send_to(
+        &forged_goodbye(&other.to_hex()),
+        &SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353).into(),
+    )
+    .unwrap();
+    assert_eq!(
+        wait(&|c| *c == Change::Lost(other), 8),
+        None,
+        "the device answered, so the goodbye was not its own"
+    );
+    neighbours.unregister(&full).unwrap();
+    assert!(
+        wait(&|c| *c == Change::Lost(other), 10).is_some(),
+        "a real goodbye still removes it"
     );
 }
