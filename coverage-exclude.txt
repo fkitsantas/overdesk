@@ -14,3 +14,4 @@ crates/overdesk-platform/src/win/ffi/hooks/thread\.rs$ installs system-wide hook
 crates/overdesk-platform/src/linux/x11\.rs$            X connection, grabs, XTEST injection, clipboard probe
 crates/overdesk-platform/src/linux/layout/live\.rs$    live X keyboard-mapping and XKB requests
 crates/overdesk-platform/src/linux/wayland/portal\.rs$ D-Bus portal sessions and the libei stream
+crates/overdesk-app/src/a11y/os\.rs$         attaches AccessKit to the real window and talks to VoiceOver (needs a screen reader); the tree and actions it carries are tested in a11y.rs

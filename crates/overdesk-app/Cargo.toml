@@ -24,9 +24,15 @@ overdeskd = { path = "../overdeskd" }
 overdesk-platform = { path = "../overdesk-platform" }
 tokio = { version = "1.54.1", features = ["sync", "time", "rt", "net"] }
 png = "0.18.1"
+# What a screen reader is told: roles, names, bounds and actions (src/a11y.rs).
+accesskit = "0.25.2"
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
 tray-icon = "0.27.0"
+
+# VoiceOver attaches to the window iced already made (src/a11y/os.rs); Windows and Linux adapters come later.
+[target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = "0.27.2"
 
 # Linux and the BSDs write the XDG autostart file themselves (src/login.rs): the crate leaves its path unquoted.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

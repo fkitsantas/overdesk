@@ -4,6 +4,7 @@
 //! live in Rust below it, so the UI can never lock anyone out.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
+mod a11y;
 mod backdrop;
 mod desk;
 mod diag;
@@ -413,6 +414,8 @@ enum Message {
     GesturesSaved(bool),
     /// The window gained (`true`) or lost (`false`) focus.
     Focus(bool),
+    /// A screen reader asked for something.
+    A11y(a11y::Ask),
     /// Whether the window is minimised, asked when it loses the focus.
     Minimized(bool),
     /// The address field changed.
@@ -579,6 +582,7 @@ impl App {
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
             Task::perform(read_reduce_motion(), Message::ReduceMotion),
             host::login_at_start(),
+            a11y::attach(),
         ]);
         if background && wayland {
             // `visible: false` is ignored there, so the window is minimised as it opens.
@@ -607,6 +611,11 @@ impl App {
     /// Connection changes happen only by sending controller commands.
     fn update(&mut self, message: Message) -> Task<Message> {
         let before = self.pairing_wanted();
+        // A frame changes no words; every other message may.
+        let frame = matches!(message, Message::Frame(_));
+        if let Message::Focus(f) = message {
+            a11y::set_focused(f);
+        }
         let task = self.apply(message);
         if self.screen_key() != self.key {
             (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
@@ -616,7 +625,7 @@ impl App {
         if before != after {
             self.send(Command::AllowPairing(after));
         }
-        task
+        if frame { task } else { a11y::alongside(task) }
     }
 
     /// Applies a message to the app's state.
@@ -645,6 +654,7 @@ impl App {
                 return Task::perform(start(), Message::Started);
             }
             Message::Quit => return iced::exit(),
+            Message::A11y(ask) => return a11y::answer(ask),
             Message::State(new) => return self.on_state(new),
             Message::PollPermissions => return self.poll_permissions(),
             Message::Theme(mode) => self.theme = mode,
@@ -933,6 +943,8 @@ impl App {
             iced::event::listen_with(tab_key),
             iced::window::events().filter_map(|(_, e)| focus_change(&e)),
         ];
+        #[cfg(target_os = "macos")]
+        subs.push(Subscription::run(a11y::events).map(Message::A11y));
         if self.ext.is_some() {
             subs.push(
                 Subscription::run(host_requests)

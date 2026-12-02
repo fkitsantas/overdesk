@@ -19,6 +19,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
 };
 
+use crate::a11y::Probe;
 use crate::backdrop;
 use crate::style::{accent, ink};
 
@@ -155,6 +156,8 @@ struct State {
     down: bool,
     /// Whether the keyboard has it: Enter and Space press it, and it wears the focus ring.
     focused: bool,
+    /// Whether a screen reader pressed it: the next event sends what Enter would.
+    pressed: bool,
 }
 
 impl Focusable for State {
@@ -193,6 +196,10 @@ pub struct Fx<'a, M> {
     light_label: Option<LightLabel<'a>>,
     /// The id a focus operation finds it by (see `Host::focus`).
     id: Option<Id>,
+    /// For a screen reader: set when this is a button, and then whether it is the chosen one of a row of choices.
+    button: Option<Option<bool>>,
+    /// For a screen reader: what the content means in words, when it only shows it (an icon).
+    says: Option<&'a str>,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -206,7 +213,21 @@ impl<'a, M> Fx<'a, M> {
             activate: None,
             light_label: None,
             id: None,
+            button: None,
+            says: None,
         }
+    }
+
+    /// Tells a screen reader this is a button, named by the text inside it; `selected` marks the chosen one of a row of choices.
+    pub fn button(mut self, selected: Option<bool>) -> Self {
+        self.button = Some(selected);
+        self
+    }
+
+    /// Tells a screen reader what the content means, for content that only shows it.
+    pub fn says(mut self, words: &'a str) -> Self {
+        self.says = Some(words);
+        self
     }
 
     /// Names the control, so the keyboard focus can be sent to it (see `Host::focus`).
@@ -256,6 +277,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             warmth: ease(0.0, HOVER),
             down: false,
             focused: false,
+            pressed: false,
         })
     }
 
@@ -281,9 +303,25 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         if self.activate.is_some() {
             op.focusable(self.id.as_ref(), layout.bounds(), tree.state.downcast_mut::<State>());
         }
+        if let Some(words) = self.says {
+            op.text(None, layout.bounds(), words);
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, op);
+        // After the content, so the walk has met the text that names the button.
+        if let Some(selected) = self.button {
+            let st = tree.state.downcast_mut::<State>();
+            let mut probe = Probe {
+                selected,
+                enabled: self.activate.is_some(),
+                focused: st.focused,
+                press: false,
+            };
+            op.custom(self.id.as_ref(), layout.bounds(), &mut probe);
+            st.focused = probe.focused && self.activate.is_some();
+            st.pressed |= probe.press;
+        }
     }
 
     fn update(
@@ -317,6 +355,11 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             shell.request_redraw();
         }
         let st = tree.state.downcast_mut::<State>();
+        if std::mem::take(&mut st.pressed)
+            && let Some(message) = &self.activate
+        {
+            shell.publish(message());
+        }
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),

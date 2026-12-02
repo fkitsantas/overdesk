@@ -1,0 +1,263 @@
+use super::*;
+use crate::kit;
+use crate::motion::Fx;
+use crate::motion::tests::Rig;
+use accesskit::Toggled;
+use iced::advanced::layout::Layout;
+use iced::advanced::widget::operation::black_box;
+use iced::time::Instant;
+use iced::widget::{column, container, scrollable, space, text};
+use iced::{Element, Event, Length, Size, window};
+
+/// A window with a title, two choices (the first chosen), a button that does something, one that does not, and an icon with a meaning.
+fn screen<'a>() -> Rig<'a, u8> {
+    let page: Element<'a, u8> = column![
+        text("Pair a device"),
+        kit::small("\u{2713} On the left").selected(true).on_press(1),
+        kit::small("On the right").selected(false).on_press(2),
+        kit::small("Pair").on_press(3),
+        kit::small("Forget"),
+        Fx::new(space().width(13).height(13)).says("macOS"),
+    ]
+    .into();
+    Rig::new(page, Size::new(300.0, 400.0))
+}
+
+/// What `act` finds on the screen `rig` shows.
+pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
+    let mut walk = Walk {
+        items: Vec::new(),
+        shift: 0.0,
+        act,
+    };
+    rig.el
+        .as_widget_mut()
+        .operate(&mut rig.tree, Layout::new(&rig.node), &rig.r, &mut black_box(&mut walk));
+    match walk.finish() {
+        Outcome::Some(items) => items,
+        _ => unreachable!("a walk always ends with the list"),
+    }
+}
+
+/// The id the tree gives the item named `label`.
+fn id_of(items: &[Item], label: &str) -> u64 {
+    let i = items.iter().position(|i| i.label == label).unwrap();
+    node_id(&items[..i], label).0
+}
+
+#[test]
+fn the_screen_is_listed_in_reading_order_with_buttons_named_by_their_text() {
+    let items = walked(&mut screen(), None);
+    let seen: Vec<_> = items.iter().map(|i| (i.kind, i.label.as_str(), i.enabled)).collect();
+    assert_eq!(
+        seen,
+        [
+            (Kind::Text, "Pair a device", true),
+            (Kind::Button, "On the left", true),
+            (Kind::Button, "On the right", true),
+            (Kind::Button, "Pair", true),
+            (Kind::Button, "Forget", false),
+            (Kind::Text, "macOS", true),
+        ],
+        "the check mark is the eye's, and a button's text is not read twice"
+    );
+    assert_eq!(items[1].selected, Some(true));
+    assert_eq!(items[2].selected, Some(false));
+    assert_eq!(items[3].selected, None);
+    assert!(items.iter().all(|i| i.bounds.width > 0.0 && i.bounds.height > 0.0));
+    assert!(items[1].bounds.y < items[2].bounds.y, "listed top to bottom");
+}
+
+#[test]
+fn a_walk_moves_nothing_on_its_own() {
+    let mut rig = screen();
+    assert!(walked(&mut rig, None).iter().all(|i| !i.focused));
+    let (redraw, captured) = rig.send(Event::Window(window::Event::RedrawRequested(Instant::now())));
+    assert!(!captured);
+    assert_eq!(redraw, iced::window::RedrawRequest::Wait, "a walk wakes no frame");
+    assert!(rig.msgs.is_empty());
+}
+
+#[test]
+fn focusing_from_a_reader_puts_the_ring_on_that_one_button_only() {
+    let mut rig = screen();
+    let items = walked(&mut rig, None);
+    let right = id_of(&items, "On the right");
+    let items = walked(&mut rig, Some(Do::Focus(right)));
+    let on: Vec<_> = items.iter().filter(|i| i.focused).map(|i| i.label.as_str()).collect();
+    assert_eq!(on, ["On the right"]);
+    // It stays: the keyboard focus is the reader's focus, and Tab goes on from there.
+    assert!(walked(&mut rig, None).iter().filter(|i| i.focused).count() == 1);
+    rig.run(iced::advanced::widget::operation::focusable::focus_next());
+    let after_tab: Vec<_> = walked(&mut rig, None)
+        .iter()
+        .filter(|i| i.focused)
+        .map(|i| i.label.clone())
+        .collect();
+    assert_eq!(after_tab, ["Pair"], "Tab went on from the reader's button");
+    // The reader asking for a button that is not there leaves no focus.
+    assert!(walked(&mut rig, Some(Do::Focus(7))).iter().all(|i| !i.focused));
+}
+
+#[test]
+fn a_reader_cannot_focus_a_button_that_does_nothing() {
+    let mut rig = screen();
+    let id = id_of(&walked(&mut rig, None), "Forget");
+    assert!(walked(&mut rig, Some(Do::Focus(id))).iter().all(|i| !i.focused));
+}
+
+#[test]
+fn pressing_from_a_reader_sends_what_a_click_sends_once() {
+    let mut rig = screen();
+    let id = id_of(&walked(&mut rig, None), "Pair");
+    let items = walked(&mut rig, Some(Do::Press(id)));
+    assert!(items.iter().any(|i| i.label == "Pair" && i.focused));
+    assert!(rig.msgs.is_empty(), "nothing is sent until an event reaches the button");
+    rig.frame(Instant::now());
+    assert_eq!(rig.msgs, [3]);
+    rig.frame(Instant::now());
+    assert_eq!(rig.msgs, [3], "once");
+}
+
+#[test]
+fn a_reader_pressing_a_button_that_does_nothing_sends_nothing() {
+    let mut rig = screen();
+    let id = id_of(&walked(&mut rig, None), "Forget");
+    walked(&mut rig, Some(Do::Press(id)));
+    rig.frame(Instant::now());
+    assert!(rig.msgs.is_empty());
+}
+
+#[test]
+fn a_scrolled_page_reports_where_its_controls_are_seen() {
+    let body: Element<'_, ()> = column![
+        space().height(300),
+        container(kit::small("Down").on_press(())).width(Length::Fill),
+        space().height(600),
+    ]
+    .into();
+    let mut rig = Rig::new(scrollable(body).id("p"), Size::new(200.0, 200.0));
+    let y = walked(&mut rig, None)[0].bounds.y;
+    rig.run(iced::advanced::widget::operation::scrollable::scroll_to(
+        Id::new("p"),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(250.0),
+        },
+    ));
+    assert_eq!(walked(&mut rig, None)[0].bounds.y, y - 250.0);
+}
+
+fn item(kind: Kind, label: &str) -> Item {
+    Item {
+        kind,
+        label: label.into(),
+        bounds: Rectangle::new(iced::Point::new(10.0, 20.0), Size::new(30.0, 40.0)),
+        selected: None,
+        enabled: true,
+        focused: false,
+    }
+}
+
+#[test]
+fn ids_survive_a_rebuild_and_tell_equal_names_apart() {
+    let one = [item(Kind::Button, "Pair"), item(Kind::Button, "Pair")];
+    let a = node_id(&one[..0], "Pair");
+    let b = node_id(&one[..1], "Pair");
+    assert_ne!(a, b);
+    assert_eq!(
+        a,
+        node_id(&[], "Pair"),
+        "the same name in the same place is the same id"
+    );
+    assert_ne!(a, node_id(&[], "Forget"));
+    assert!(a.0 % 2 == 1 && b.0 % 2 == 1, "never the window's 0");
+}
+
+#[test]
+fn the_tree_has_a_window_over_every_item_in_order_with_pixels_for_points() {
+    let mut chosen = item(Kind::Button, "On the left");
+    (chosen.selected, chosen.focused) = (Some(true), true);
+    let mut other = item(Kind::Button, "On the right");
+    other.selected = Some(false);
+    let mut off = item(Kind::Button, "Forget");
+    off.enabled = false;
+    let items = [
+        item(Kind::Text, "Pair a device"),
+        chosen,
+        other,
+        off,
+        item(Kind::Button, "Pair"),
+    ];
+    let update = tree(&items, 2.0);
+
+    assert_eq!(update.tree_id, TreeId::ROOT);
+    assert_eq!(update.tree.as_ref().map(|t| t.root), Some(ROOT));
+    assert_eq!(update.nodes.len(), 6);
+    let (window_id, window) = update.nodes.last().unwrap();
+    assert_eq!((*window_id, window.role()), (ROOT, Role::Window));
+    let ids: Vec<_> = update.nodes[..5].iter().map(|(id, _)| *id).collect();
+    assert_eq!(window.children(), ids);
+
+    let node = |i: usize| &update.nodes[i].1;
+    assert_eq!((node(0).role(), node(0).label()), (Role::Label, Some("Pair a device")));
+    assert_eq!(node(1).role(), Role::RadioButton);
+    assert_eq!(node(1).toggled(), Some(Toggled::True));
+    assert_eq!(node(2).toggled(), Some(Toggled::False));
+    assert_eq!(node(4).role(), Role::Button);
+    assert_eq!(node(4).toggled(), None);
+    assert!(node(3).is_disabled() && !node(3).supports_action(Action::Click));
+    assert!(node(4).supports_action(Action::Click) && node(4).supports_action(Action::Focus));
+    assert!(!node(0).supports_action(Action::Click), "text is only read");
+    assert_eq!(
+        node(0).bounds(),
+        Some(Rect {
+            x0: 20.0,
+            y0: 40.0,
+            x1: 80.0,
+            y1: 120.0
+        })
+    );
+    assert_eq!(update.focus, ids[1], "the reader follows the keyboard focus");
+}
+
+#[test]
+fn with_nothing_focused_the_focus_is_the_window() {
+    assert_eq!(tree(&[item(Kind::Button, "Pair")], 1.0).focus, ROOT);
+    let empty = tree(&[], 1.0);
+    assert_eq!((empty.nodes.len(), empty.focus), (1, ROOT));
+}
+
+#[test]
+fn the_readers_actions_become_the_apps_and_the_rest_are_ignored() {
+    let req = |action, node: u64| ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: NodeId(node),
+        data: None,
+    };
+    assert_eq!(ask_of(&req(Action::Click, 9)), Some(Ask::Press(9)));
+    assert_eq!(ask_of(&req(Action::Focus, 9)), Some(Ask::Focus(9)));
+    assert_eq!(ask_of(&req(Action::Click, 0)), None, "the window itself");
+    assert_eq!(ask_of(&req(Action::ScrollDown, 9)), None);
+}
+
+#[test]
+fn nothing_is_walked_until_a_reader_listens() {
+    assert!(!active(), "no test starts a reader");
+    assert_eq!(listening(false).units(), 0);
+    assert_eq!(beside(false, Task::none()).units(), 0);
+    assert_eq!(snapshot().units(), 0);
+    assert_eq!(listening(true).units(), 1, "ask for the window, then walk it");
+    assert_eq!(beside(true, Task::none()).units(), 1);
+}
+
+#[test]
+fn the_answers_to_a_reader() {
+    assert_eq!(answer(Ask::Refresh).units(), 0);
+    assert_eq!(answer(Ask::Press(1)).units(), 1);
+    assert!(answer(Ask::Focus(1)).units() >= 2, "focus, then scroll it into view");
+    set_focused(true);
+    assert!(FOCUSED.load(Ordering::Relaxed));
+    set_focused(false);
+}

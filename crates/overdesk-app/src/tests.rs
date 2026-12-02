@@ -308,9 +308,12 @@ fn booting_starts_the_controller_only_once_both_permissions_are_granted() {
     let (app, task) = App::boot();
     let granted = permissions() == (true, true);
     assert_eq!(matches!(app.screen, Screen::Starting), granted);
-    // The system theme, the tray, the reduce-motion setting and the login item; then the start.
+    // The system theme, the tray, the reduce-motion setting, the login item and (on a Mac) the screen reader; then the start.
     let wayland_hide = usize::from(background() && wayland());
-    assert_eq!(task.units(), 4 + wayland_hide + usize::from(granted));
+    assert_eq!(
+        task.units(),
+        4 + usize::from(cfg!(target_os = "macos")) + wayland_hide + usize::from(granted)
+    );
     assert!(!app.late_start);
 }
 
@@ -695,7 +698,11 @@ fn a_relaunch_that_fails_keeps_the_app_and_brings_the_notice_forward() {
 fn what_the_app_follows_depends_on_the_screen() {
     let mut app = app("subs");
     let base = app.subscription().units();
-    assert_eq!(base, 6, "close, tray, second launch, theme, Tab and focus");
+    assert_eq!(
+        base,
+        6 + usize::from(cfg!(target_os = "macos")),
+        "close, tray, second launch, theme, Tab, focus and (on a Mac) the screen reader"
+    );
     app.screen = Screen::Permissions {
         input_monitoring: false,
         accessibility: false,
@@ -867,7 +874,7 @@ fn the_extension_sees_the_first_state_and_adds_its_requests_to_what_the_app_foll
         plain.subscription().units() + 1,
         "the extension's requests"
     );
-    assert_eq!(base, 7);
+    assert_eq!(base, 7 + usize::from(cfg!(target_os = "macos")));
 }
 
 #[test]

@@ -18,7 +18,12 @@ const MARGIN: f32 = 16.0;
 /// Moves the focus to the next (or, `back`, the previous) control, then scrolls it into view.
 pub fn step(back: bool) -> Task<Message> {
     let focus = if back { focus_previous() } else { focus_next() };
-    focus.chain(operate(Reveal { page: None, to: None }).then(scroll))
+    crate::a11y::after(focus.chain(reveal()))
+}
+
+/// Scrolls the page so the focused control shows.
+pub fn reveal() -> Task<Message> {
+    operate(Reveal { page: None, to: None }).then(scroll)
 }
 
 /// Scrolls the page to `to`, if the focused control needs it.
@@ -32,7 +37,7 @@ fn scroll(to: Option<f32>) -> Task<Message> {
 /// Puts the keyboard focus on the control named `id` (see [`crate::kit::Button::id`]), for when a control
 /// was swapped for another and the new one would otherwise start unfocused, sending Tab back to the top.
 pub fn to(id: impl Into<Id>) -> Task<Message> {
-    focus(id.into())
+    crate::a11y::after(focus(id.into()))
 }
 
 /// Finds the focused control and works out where the page must scroll for it to show.

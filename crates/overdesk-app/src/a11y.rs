@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What a screen reader is told about the window. After a message changes the screen, an iced
+//! operation walks the laid-out widgets once ([`Walk`]): the kit's buttons say what they are
+//! ([`Probe`], from `Fx`) and every `text` widget says what it reads. That list ([`Item`]) becomes an
+//! `accesskit` tree ([`tree`]) and goes to the OS adapter (`os.rs`, macOS only so far). Nothing runs
+//! until a screen reader asks for the tree ([`active`]), and a window at rest never walks: the walk
+//! follows messages, not frames.
+//!
+//! A button's name is the text inside it, and its node id comes from that name (and how many earlier
+//! items have it), so an id outlives a rebuilt tree and the reader keeps its place. The reader's
+//! actions come back as [`Ask`]s: Press sends the message a click sends (the button's own
+//! `activate`), Focus puts the keyboard focus on it.
+
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use accesskit::{Action, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
+use iced::advanced::widget::operation::Outcome;
+use iced::advanced::widget::{Id, Operation, operate};
+use iced::{Rectangle, Task, Vector};
+
+use crate::{Message, focus};
+
+#[cfg(target_os = "macos")]
+mod os;
+/// The screen-reader adapters of the other systems come later: until then nothing is attached or published.
+#[cfg(not(target_os = "macos"))]
+mod os {
+    use super::Item;
+
+    /// No adapter on this system yet.
+    pub(super) fn attach(_: &dyn iced::window::Window) {}
+
+    /// No adapter on this system yet.
+    pub(super) fn publish(_: &dyn iced::window::Window, _: Vec<Item>, _: f32) {}
+}
+#[cfg(target_os = "macos")]
+pub use os::events;
+
+/// Whether a screen reader has asked for the tree: set by the adapter, never cleared.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether the window has the keyboard focus, for the adapter.
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a screen reader is listening: until it is, nothing is walked or built.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Records whether the window has the focus.
+pub fn set_focused(on: bool) {
+    FOCUSED.store(on, Ordering::Relaxed);
+}
+
+/// The window's own node; items count from 1 (their ids are odd).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
+const ROOT: NodeId = NodeId(0);
+
+/// What a node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Text to read.
+    Text,
+    /// Something to press.
+    Button,
+}
+
+/// One thing the reader can land on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// Text or button.
+    pub kind: Kind,
+    /// What it reads: the text itself, or the button's name.
+    pub label: String,
+    /// Where it is in the window, in points.
+    pub bounds: Rectangle,
+    /// For a choice among several: whether this is the chosen one.
+    pub selected: Option<bool>,
+    /// Whether pressing does anything.
+    pub enabled: bool,
+    /// Whether the keyboard focus (and so the reader's) is on it.
+    pub focused: bool,
+}
+
+/// What a reader asks of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
+pub enum Ask {
+    /// Press the button with this node id, as a click would.
+    Press(u64),
+    /// Put the keyboard focus on the button with this node id.
+    Focus(u64),
+    /// A reader just woke: send it the tree.
+    Refresh,
+}
+
+/// The app's answer to a reader's action, if it is one the app has.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
+pub fn ask_of(request: &ActionRequest) -> Option<Ask> {
+    if request.target_node == ROOT {
+        return None;
+    }
+    match request.action {
+        Action::Click => Some(Ask::Press(request.target_node.0)),
+        Action::Focus => Some(Ask::Focus(request.target_node.0)),
+        _ => None,
+    }
+}
+
+/// What a button tells the walk about itself, and what the walk tells it to do.
+#[derive(Debug, Default)]
+pub(crate) struct Probe {
+    /// For a choice among several: whether this is the chosen one.
+    pub selected: Option<bool>,
+    /// Whether pressing does anything.
+    pub enabled: bool,
+    /// Whether it has the keyboard focus; the walk may move it.
+    pub focused: bool,
+    /// Set by the walk: press it once at the next event.
+    pub press: bool,
+}
+
+/// What a walk does besides listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Do {
+    /// Focus the button with this id and no other.
+    Focus(u64),
+    /// Press the button with this id, and focus it.
+    Press(u64),
+}
+
+/// The operation that lists the screen. See the module docs.
+struct Walk {
+    /// What was met, in reading order.
+    items: Vec<Item>,
+    /// How far the page is scrolled: what follows the scrollable sits that much higher.
+    shift: f32,
+    /// A change to make to the button it finds.
+    act: Option<Do>,
+}
+
+impl Operation<Vec<Item>> for Walk {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Vec<Item>>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _content: Rectangle,
+        translation: Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.shift = translation.y;
+    }
+
+    fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+        if !text.trim().is_empty() {
+            self.items.push(Item {
+                kind: Kind::Text,
+                label: text.trim().to_string(),
+                bounds: self.placed(bounds),
+                selected: None,
+                enabled: true,
+                focused: false,
+            });
+        }
+    }
+
+    // A button's content is walked before it reports, so the text just listed inside it is its name.
+    fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+        let Some(probe) = state.downcast_mut::<Probe>() else {
+            return;
+        };
+        let bounds = self.placed(bounds);
+        let mut words = Vec::new();
+        while let Some(t) = self
+            .items
+            .pop_if(|t| t.kind == Kind::Text && bounds.contains(t.bounds.center()))
+        {
+            words.push(t.label);
+        }
+        words.reverse();
+        // The chosen one of a row of choices wears a check mark for the eye; the reader says "selected".
+        let label = words.join(" ");
+        let label = label.trim_start_matches('\u{2713}').trim_start().to_string();
+        let id = node_id(&self.items, &label).0;
+        if let Some(act) = self.act {
+            let (Do::Focus(target) | Do::Press(target)) = act;
+            let hit = id == target;
+            probe.focused = hit && probe.enabled;
+            probe.press = hit && probe.enabled && matches!(act, Do::Press(_));
+        }
+        self.items.push(Item {
+            kind: Kind::Button,
+            label,
+            bounds,
+            selected: probe.selected,
+            enabled: probe.enabled,
+            focused: probe.focused,
+        });
+    }
+
+    fn finish(&self) -> Outcome<Vec<Item>> {
+        Outcome::Some(self.items.clone())
+    }
+}
+
+impl Walk {
+    /// `bounds` where the page shows it.
+    fn placed(&self, bounds: Rectangle) -> Rectangle {
+        Rectangle {
+            y: bounds.y - self.shift,
+            ..bounds
+        }
+    }
+}
+
+/// The node id of an item named `label` after `before`: its name, and how many earlier items share it.
+fn node_id(before: &[Item], label: &str) -> NodeId {
+    let nth = before.iter().filter(|i| i.label == label).count() as u64;
+    let name = label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    // Odd, so never the window's 0.
+    NodeId((name ^ nth.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1)
+}
+
+/// The tree a reader gets for `items`, at `scale` physical pixels to the point (the adapter wants pixels).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
+pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
+    let scale = f64::from(scale);
+    let mut ids = Vec::with_capacity(items.len());
+    let mut nodes = Vec::with_capacity(items.len() + 1);
+    let mut focus = ROOT;
+    for (i, item) in items.iter().enumerate() {
+        let id = node_id(&items[..i], &item.label);
+        let mut node = match item.kind {
+            Kind::Text => Node::new(Role::Label),
+            Kind::Button if item.selected.is_some() => Node::new(Role::RadioButton),
+            Kind::Button => Node::new(Role::Button),
+        };
+        node.set_label(item.label.as_str());
+        let b = item.bounds;
+        node.set_bounds(Rect {
+            x0: f64::from(b.x) * scale,
+            y0: f64::from(b.y) * scale,
+            x1: f64::from(b.x + b.width) * scale,
+            y1: f64::from(b.y + b.height) * scale,
+        });
+        if let Some(on) = item.selected {
+            node.set_toggled(if on { Toggled::True } else { Toggled::False });
+        }
+        if item.kind == Kind::Button {
+            if item.enabled {
+                node.add_action(Action::Click);
+                node.add_action(Action::Focus);
+            } else {
+                node.set_disabled();
+            }
+        }
+        if item.focused {
+            focus = id;
+        }
+        ids.push(id);
+        nodes.push((id, node));
+    }
+    let mut window = Node::new(Role::Window);
+    window.set_label("Overdesk");
+    window.set_children(ids);
+    nodes.push((ROOT, window));
+    TreeUpdate {
+        nodes,
+        tree: Some(TreeInfo::new(ROOT)),
+        tree_id: TreeId::ROOT,
+        focus,
+    }
+}
+
+/// Lists the screen, and does `act` to the button it names.
+fn walk(act: Option<Do>) -> Task<Vec<Item>> {
+    operate(Walk {
+        items: Vec::new(),
+        shift: 0.0,
+        act,
+    })
+}
+
+/// Tells the reader what the screen says now: nothing, unless a reader is listening.
+pub fn snapshot() -> Task<Message> {
+    listening(active())
+}
+
+/// [`snapshot`] when `on`, which is [`active`] in the app.
+fn listening(on: bool) -> Task<Message> {
+    if !on {
+        return Task::none();
+    }
+    iced::window::oldest()
+        .and_then(|id| {
+            iced::window::scale_factor(id).then(move |scale| {
+                walk(None).then(move |items| iced::window::run(id, move |w| os::publish(w, items, scale)))
+            })
+        })
+        .discard()
+}
+
+/// `task`, then a fresh snapshot of the screen it left: for the short focus tasks, whose result the snapshot must see.
+pub fn after(task: Task<Message>) -> Task<Message> {
+    task.chain(snapshot())
+}
+
+/// `task`, with a snapshot of the screen beside it: what every message does while a reader listens.
+pub fn alongside(task: Task<Message>) -> Task<Message> {
+    beside(active(), task)
+}
+
+/// [`alongside`] when `on`, which is [`active`] in the app.
+fn beside(on: bool, task: Task<Message>) -> Task<Message> {
+    if on { Task::batch([task, listening(on)]) } else { task }
+}
+
+/// Attaches the screen-reader adapter to the window, once, at start. (AccessKit asks for this before the
+/// view is first shown or observed; if the system got there first the attach is refused and logged, and the app runs without it.)
+pub fn attach() -> Task<Message> {
+    if cfg!(not(target_os = "macos")) {
+        return Task::none();
+    }
+    iced::window::oldest()
+        .and_then(|id| iced::window::run(id, os::attach))
+        .discard()
+}
+
+/// What the app does with a reader's action.
+pub fn answer(ask: Ask) -> Task<Message> {
+    match ask {
+        // The next update sends the tree.
+        Ask::Refresh => Task::none(),
+        Ask::Focus(id) => after(walk(Some(Do::Focus(id))).discard().chain(focus::reveal())),
+        // The press waits in the button until an event reaches it; the message makes that event.
+        Ask::Press(id) => walk(Some(Do::Press(id))).map(|_| Message::A11y(Ask::Refresh)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -39,6 +39,8 @@ pub struct Button<'a, M> {
     look: Option<Look<'a>>,
     /// The id the keyboard focus can be sent to ([`Host::focus`](crate::Host::focus)).
     id: Option<widget::Id>,
+    /// Whether it is the chosen one of a row of choices, for a screen reader; `None` for a plain button.
+    selected: Option<bool>,
 }
 
 /// A button around `content`, not yet pressable.
@@ -48,6 +50,7 @@ pub fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
         press: None,
         look: None,
         id: None,
+        selected: None,
     }
 }
 
@@ -61,6 +64,12 @@ impl<'a, M: 'a> Button<'a, M> {
     /// Names the button, so the app can put the keyboard focus on it ([`Host::focus`](crate::Host::focus)).
     pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Marks it as one choice of several, the chosen one when `on`: a screen reader says so.
+    pub fn selected(mut self, on: bool) -> Self {
+        self.selected = Some(on);
         self
     }
 
@@ -90,7 +99,7 @@ impl<'a, M: Clone + 'a> Button<'a, M> {
 
 impl<'a, M: Clone + 'a> From<Button<'a, M>> for Element<'a, M> {
     fn from(b: Button<'a, M>) -> Self {
-        let mut fx = Fx::new(b.inner).hover(PILL, b.press.is_some());
+        let mut fx = Fx::new(b.inner).hover(PILL, b.press.is_some()).button(b.selected);
         if let Some(id) = b.id {
             fx = fx.id(id);
         }
@@ -142,6 +151,12 @@ pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>
         )
         .into(),
         None => Space::new().width(MARK).height(MARK).into(),
+    };
+    // The tooltip is for the mouse; a screen reader is told the same words.
+    let mark = if what.is_empty() {
+        mark
+    } else {
+        Fx::new(mark).says(what).into()
     };
     row![mark, name].spacing(6).align_y(Alignment::Center).into()
 }

@@ -850,3 +850,34 @@ fn scrolling_the_page_reports_how_far() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
+    use crate::a11y::{Kind, tests::walked};
+    let ada = device("Ada's PC", Os::Windows, 5, false);
+    let bo = device("Bo's Mac", Os::MacOs, 6, true);
+    let mut app = idle(|s| s.nearby = vec![ada, bo]);
+    app.form.side = Side::Right;
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    let items = walked(&mut rig, None);
+    let said = |kind, label: &str| items.iter().find(|i| i.kind == kind && i.label == label);
+    for text in ["Pair a device", "Ada's PC", "Windows", "Bo's Mac", "macOS", "Paired"] {
+        assert!(said(Kind::Text, text).is_some(), "{text:?} is read");
+    }
+    for button in [
+        "Pair",
+        "Connect",
+        "Forget",
+        "Enter an address instead",
+        "Open at login: Off",
+        "Report a bug…",
+        "Save diagnostics file",
+    ] {
+        assert!(
+            said(Kind::Button, button).is_some_and(|b| b.enabled),
+            "{button:?} is a button"
+        );
+    }
+    assert_eq!(said(Kind::Button, "On the left").unwrap().selected, Some(false));
+    assert_eq!(said(Kind::Button, "On the right").unwrap().selected, Some(true));
+}

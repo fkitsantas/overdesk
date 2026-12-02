@@ -374,6 +374,7 @@ impl App {
             }))
             .padding([8, 20])
             .style(style::segment(self.form.side == s))
+            .selected(self.form.side == s)
             .on_press(Message::Side(s))
         };
         let mut page = column![
