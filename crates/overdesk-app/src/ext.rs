@@ -49,6 +49,8 @@ pub(crate) enum Request {
     Focus(String),
     /// The extension's own state, lent to its views as [`Ctx::ext`].
     State(Opaque),
+    /// Draw the window again: something the views read changed off the UI thread.
+    Refresh,
 }
 
 /// What an extension keeps in the app: opaque to the app, which only hands it back to the extension's views.
@@ -101,6 +103,12 @@ impl Host {
     /// control is swapped for another (a Forget button for its confirmation), or Tab restarts from the page's top.
     pub fn focus(&self, id: impl Into<String>) {
         let _ = self.0.send(Request::Focus(id.into()));
+    }
+
+    /// Draws the window again. Call it when state the extension's views read changed on another thread
+    /// (a save finished), so the window shows it without waiting for the next unrelated message.
+    pub fn refresh(&self) {
+        let _ = self.0.send(Request::Refresh);
     }
 
     /// Ends any session and starts the app again, so a replaced binary runs.

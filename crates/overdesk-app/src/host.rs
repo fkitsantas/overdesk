@@ -268,6 +268,7 @@ impl App {
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
             Request::Focus(id) => return crate::focus::to(id),
+            Request::Refresh => {} // handling any message redraws the window
             Request::Restart => {
                 self.send(Command::Disconnect);
                 // Let the controller send its goodbye before the process is replaced.
