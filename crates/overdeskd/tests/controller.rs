@@ -19,7 +19,7 @@ use overdesk_platform::input::Captured;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
 use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, StartError, spawn};
-use overdeskd::testing::Silent;
+use overdeskd::testing::{Display, Silent};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side};
 use tokio::sync::watch;
 
@@ -741,26 +741,12 @@ async fn a_paired_computers_name_is_saved_and_survives_a_restart() {
     assert_eq!((listed[0].id, listed[0].name.as_str()), (id_of("nm-b").await, "nm-b"));
 }
 
-/// A platform whose display size can be changed between sessions.
-#[derive(Clone)]
-struct Resizable(Arc<std::sync::atomic::AtomicU32>);
-
-impl Clipboard for Resizable {}
-
-impl Platform for Resizable {
-    fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: Inject) {}
-    fn display_size(&self) -> Option<(u32, u32)> {
-        Some((self.0.load(Ordering::SeqCst), 900))
-    }
-}
-
 #[tokio::test]
 async fn a_display_change_reaches_the_peer_at_the_next_session() {
-    let width = Arc::new(std::sync::atomic::AtomicU32::new(1440));
-    let (a_cmd, mut a) = spawn(config("rs-a", Os::MacOs, 1, 1), Resizable(width.clone()))
-        .await
-        .unwrap();
+    // The display's size changes between sessions.
+    let display = Display::new(1440, 900);
+    let width = display.width.clone();
+    let (a_cmd, mut a) = spawn(config("rs-a", Os::MacOs, 1, 1), display).await.unwrap();
     let (b_cmd, mut b) = spawn(config("rs-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
     let mine = |s: &AppState| s.desk.as_ref().map(|d| d.me.w);

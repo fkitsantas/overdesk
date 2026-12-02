@@ -904,3 +904,94 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
         Some(State::Chosen(true))
     );
 }
+
+#[test]
+fn the_outcome_of_connect_is_a_status_line_a_reader_says() {
+    use crate::a11y::{Kind, tests::walked};
+    let peer = PeerView {
+        id: id_of(5),
+        name: "Ada's PC".into(),
+        os: Os::Windows,
+        features: 0,
+    };
+    let mut pairing = running(
+        Phase::Pairing {
+            peer: "192.168.1.9".into(),
+            code: 123_456,
+        },
+        |_| {},
+    );
+    pairing.answered = Some(123_456);
+    let pages = [
+        (
+            running(
+                Phase::Connecting {
+                    host: "192.168.1.9".into(),
+                },
+                |_| {},
+            ),
+            vec!["Waiting for the other computer to answer."],
+        ),
+        (
+            running(
+                Phase::Lost {
+                    peer: "Ada's PC".into(),
+                },
+                |_| {},
+            ),
+            vec!["Lost connection to Ada's PC"],
+        ),
+        (
+            running(Phase::Error("The other computer said no.".into()), |_| {}),
+            vec!["That didn't work", "The other computer said no."],
+        ),
+        (
+            running(
+                Phase::Connected {
+                    peer,
+                    mode: Mode::Driving,
+                },
+                |_| {},
+            ),
+            vec!["Cursor is on Ada's PC"],
+        ),
+        (
+            pairing,
+            vec!["Waiting for the other computer (192.168.1.9) to confirm…"],
+        ),
+    ];
+    for (app, lines) in pages {
+        let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+        let items = walked(&mut rig, None);
+        for line in lines {
+            assert!(
+                items.iter().any(|i| i.kind == Kind::Status && i.label == line),
+                "{line:?} is said when it appears: {items:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn with_an_extension_any_typed_text_can_be_connected_and_the_ipv4_hint_waits_for_a_refusal() {
+    let mut app = idle(|_| {});
+    app.ext = Some(Arc::new(Words));
+    app.form.open = true;
+    app.form.address = "fe80::1".into();
+    let mut ui = page(&app);
+    assert!(
+        !has(&mut ui, "Type an IPv4 address like 192.168.1.50"),
+        "the extension may read it"
+    );
+    ui.click("Connect").unwrap();
+    assert!(matches!(
+        ui.into_messages().collect::<Vec<_>>().as_slice(),
+        [Message::Connect]
+    ));
+
+    app.form.declined = true;
+    assert!(
+        has(&mut page(&app), "Type an IPv4 address like 192.168.1.50"),
+        "it did not"
+    );
+}

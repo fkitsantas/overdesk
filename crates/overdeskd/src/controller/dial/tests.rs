@@ -77,7 +77,7 @@ fn only_a_version_mismatch_tells_the_user_to_update() {
     assert!(setup_text(&DaemonError::NeedsPro).starts_with("Couldn't connect"));
 }
 
-use crate::testing::Silent;
+use crate::testing::{Display, Silent};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
 use overdesk_net::transport::{Identity, Node};
@@ -98,8 +98,7 @@ async fn linked() -> (Link, Link) {
 
 /// A [`Shared`] on a fresh folder, and a receiver of what it publishes.
 fn shared(name: &str, platform: impl Platform + Sync) -> (Arc<Shared>, watch::Receiver<AppState>, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("overdesk-dial-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::scratch(&format!("dial-{name}"));
     let store = Store::open(&dir).unwrap();
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
     let me = Me {
@@ -370,22 +369,14 @@ async fn a_forget_during_setup_stops_the_connection_before_it_starts() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A platform whose display cannot be read in time.
-#[derive(Clone)]
-struct Hung;
-impl crate::Clipboard for Hung {}
-impl Platform for Hung {
-    fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: overdesk_core::engine::Inject) {}
-    fn display_size(&self) -> Option<(u32, u32)> {
-        std::thread::sleep(SETUP_TIMEOUT + Duration::from_millis(500));
-        Some((1, 1))
-    }
-}
-
 #[tokio::test]
 async fn a_display_that_cannot_be_read_in_time_announces_the_starting_size() {
-    let (_, _, heard) = attempt_on("hung", Hung, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
+    // A display that cannot be read in time.
+    let hung = Display {
+        delay: SETUP_TIMEOUT + Duration::from_millis(500),
+        ..Display::new(1, 1)
+    };
+    let (_, _, heard) = attempt_on("hung", hung, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
     // Not the 1x1 the hung platform would say.
     assert!(
         matches!(

@@ -123,7 +123,8 @@ pub struct NearbyDevice {
 pub struct PairedDevice {
     /// The device's id; pass it to [`Command::Forget`].
     pub id: PeerId,
-    /// Its name as last heard, or the start of its id if it has not been heard since this run began.
+    /// Its name as last heard, or "A paired computer" ("A paired Mac" when its system is known) if
+    /// it has not been heard since this run began.
     pub name: String,
     /// Whether it is in the nearby list now.
     pub online: bool,

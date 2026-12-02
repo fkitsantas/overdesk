@@ -11,7 +11,12 @@ use iced::{Element, Event, Length, Size, window};
 
 /// A window with a title, two choices (the first chosen), a button that does something, one that does not, and an icon with a meaning.
 fn screen<'a>() -> Rig<'a, u8> {
-    let page: Element<'a, u8> = column![
+    Rig::new(page(), Size::new(300.0, 400.0))
+}
+
+/// The page [`screen`] shows.
+fn page<'a>() -> Element<'a, u8> {
+    column![
         text("Pair a device"),
         kit::small("\u{2713} On the left").selected(true).on_press(1),
         kit::small("On the right").selected(false).on_press(2),
@@ -19,8 +24,21 @@ fn screen<'a>() -> Rig<'a, u8> {
         kit::small("Forget"),
         Fx::new(space().width(13).height(13)).says("macOS"),
     ]
-    .into();
-    Rig::new(page, Size::new(300.0, 400.0))
+    .into()
+}
+
+#[test]
+fn the_reading_other_crates_test_with_is_the_walk_the_app_makes() {
+    let theirs: Vec<_> = reading(page(), Size::new(300.0, 400.0))
+        .into_iter()
+        .map(|i| (i.kind, i.label, i.enabled))
+        .collect();
+    let ours: Vec<_> = walked(&mut screen(), None)
+        .into_iter()
+        .map(|i| (i.kind, i.label, i.enabled))
+        .collect();
+    assert!(!ours.is_empty());
+    assert_eq!(theirs, ours);
 }
 
 /// What `act` finds on the screen `rig` shows.
@@ -31,6 +49,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
         act,
         skip: false,
         live: false,
+        blank: false,
     };
     rig.el
         .as_widget_mut()
@@ -180,6 +199,7 @@ fn item(kind: Kind, label: &str) -> Item {
         focused: false,
         key: None,
         value: None,
+        placeholder: None,
     }
 }
 
@@ -456,4 +476,60 @@ fn focusing_a_field_from_a_reader_moves_the_keyboard_there_and_off_the_button() 
         .map(|i| i.label.clone())
         .collect();
     assert_eq!(on, ["Proxy address"], "it stays");
+}
+
+/// A field that holds `typed` (or nothing), with `above` printed above it, wrapped as the app wraps its fields.
+fn typed<'a>(above: &'a str, typed: &str, secure: bool) -> Rig<'a, u8> {
+    let input = iced::widget::text_input("hint", typed).secure(secure).on_input(|_| 1);
+    let page: Element<'a, u8> = column![text(above), kit::field(input, typed)].into();
+    Rig::new(page, Size::new(300.0, 400.0))
+}
+
+#[test]
+fn an_empty_field_reads_as_empty_with_its_hint_and_a_typed_one_reads_what_was_typed() {
+    let items = walked(&mut typed("Address", "", false), None);
+    assert_eq!(items[0].value.as_deref(), Some(""), "the placeholder is not a value");
+    assert_eq!(items[0].placeholder.as_deref(), Some("hint"));
+    let node = tree(&items, 1.0)
+        .nodes
+        .into_iter()
+        .find(|(_, n)| n.label() == Some("Address"))
+        .unwrap()
+        .1;
+    assert_eq!((node.value(), node.placeholder()), (Some(""), Some("hint")));
+    let items = walked(&mut typed("Address", "10.0.0.1", false), None);
+    assert_eq!(
+        (items[0].value.as_deref(), items[0].placeholder.as_deref()),
+        (Some("10.0.0.1"), None)
+    );
+    let items = walked(&mut typed("Password", "hunter2", true), None);
+    assert_eq!(
+        items[0].value.as_deref(),
+        Some("\u{2022}".repeat(7).as_str()),
+        "still masked"
+    );
+}
+
+#[test]
+fn a_field_takes_only_a_label_that_sits_just_above_or_left_of_it() {
+    let r = |x, y, w, h| Rectangle::new(iced::Point::new(x, y), iced::Size::new(w, h));
+    let field = r(10.0, 100.0, 100.0, 30.0);
+    assert!(labels(r(10.0, 80.0, 60.0, 16.0), field), "above");
+    assert!(labels(r(0.0, 105.0, 8.0, 16.0), field), "left");
+    assert!(!labels(r(10.0, 20.0, 60.0, 16.0), field), "far above");
+    assert!(!labels(r(300.0, 80.0, 60.0, 16.0), field), "above but elsewhere");
+    assert!(!labels(r(10.0, 140.0, 60.0, 16.0), field), "below");
+    let page: Element<'_, u8> = column![
+        text("A paragraph."),
+        iced::widget::space().height(60),
+        iced::widget::text_input("hint", "x").on_input(|_| 1),
+    ]
+    .into();
+    let items = walked(&mut Rig::new(page, Size::new(300.0, 400.0)), None);
+    let seen: Vec<_> = items.iter().map(|i| (i.kind, i.label.as_str())).collect();
+    assert_eq!(
+        seen,
+        [(Kind::Text, "A paragraph."), (Kind::Field, "")],
+        "kept, not stolen"
+    );
 }

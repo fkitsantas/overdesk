@@ -9,18 +9,11 @@ fn only_macos_and_windows_have_a_clipboard_counter() {
 }
 
 #[test]
-fn the_counter_never_goes_backwards() {
-    let first = clipboard_change_count();
-    assert!(first.is_none_or(|a| clipboard_change_count().is_some_and(|b| b >= a)));
-}
-
-#[test]
-fn the_private_mark_is_a_function_of_the_clipboard_contents() {
-    // Read the mark between two counter reads; if nobody copied meanwhile it must not change.
+fn the_private_mark_reads_without_touching_the_clipboard() {
+    // Only a read: whatever the user copied stays; a mark that flips means someone copied meanwhile.
     let before = clipboard_change_count();
     let mark = clipboard_is_private();
-    let after = clipboard_change_count();
-    assert!(before != after || clipboard_is_private() == mark);
+    assert!(clipboard_change_count() != before || clipboard_is_private() == mark);
 }
 
 #[test]

@@ -18,8 +18,8 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, forget_prompt, live, muted, named, named_quiet, os_word, row_fx,
-    small, subtitle, title, wide,
+    Fade, Motion, banner, big, bold, button, cancel, field, forget_prompt, live, muted, named, named_quiet, os_word,
+    row_fx, small, subtitle, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -165,8 +165,14 @@ impl App {
         match &state.phase {
             Phase::Idle => self.idle_view(state),
             Phase::Connecting { host } => column![
-                title(format!("Connecting to {}…", who(state, host))),
-                subtitle("Waiting for the other computer to answer."),
+                live(
+                    column![
+                        title(format!("Connecting to {}…", who(state, host))),
+                        subtitle("Waiting for the other computer to answer."),
+                    ]
+                    .spacing(8)
+                    .align_x(Alignment::Center)
+                ),
                 Space::new().height(18),
                 cancel(big("Cancel")),
             ]
@@ -177,10 +183,16 @@ impl App {
             Phase::Pairing { peer, code } => self.pairing_view(&format!("the other computer ({peer})"), *code),
             Phase::Connected { peer, mode } => self.connected_view(state, peer, *mode),
             Phase::Lost { peer } => column![
-                title(format!("Lost connection to {peer}")),
-                subtitle(format!(
-                    "Your keyboard and mouse are back on {me}. Overdesk will keep trying."
-                )),
+                live(
+                    column![
+                        title(format!("Lost connection to {peer}")),
+                        subtitle(format!(
+                            "Your keyboard and mouse are back on {me}. Overdesk will keep trying."
+                        )),
+                    ]
+                    .spacing(8)
+                    .align_x(Alignment::Center)
+                ),
                 Space::new().height(18),
                 cancel(big("Done")),
             ]
@@ -188,8 +200,11 @@ impl App {
             .align_x(Alignment::Center)
             .into(),
             Phase::Error(message) => column![
-                title("That didn't work"),
-                subtitle(message.as_str()),
+                live(
+                    column![title("That didn't work"), subtitle(message.as_str())]
+                        .spacing(8)
+                        .align_x(Alignment::Center)
+                ),
                 Space::new().height(18),
                 big("OK")
                     .style(style::primary)
@@ -230,7 +245,7 @@ impl App {
                 // Cancel stays: the other person may never answer.
                 Element::from(
                     column![
-                        subtitle(format!("Waiting for {peer} to confirm…")),
+                        live(subtitle(format!("Waiting for {peer} to confirm…"))),
                         cancel(wide("Cancel")),
                     ]
                     .spacing(10)
@@ -270,7 +285,7 @@ impl App {
             .padding(6)
             .style(style::panel),
             Space::new().height(16),
-            text(status).size(17).font(bold()),
+            live(text(status).size(17).font(bold())),
             text(hint).style(muted),
             Space::new().height(12),
             self.gestures_section(mac),
@@ -545,7 +560,10 @@ impl App {
     /// The collapsed "Enter an address instead" fallback and, when open, the address field.
     fn address_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         let connect = button(text("Connect")).padding([9, 22]).style(style::primary);
-        let connect = if self.form.target().is_some() {
+        let typed = !self.form.address.trim().is_empty();
+        // An extension may read more than this app does (it is asked on Connect), so any text enables it.
+        let readable = self.form.target().is_some() || (typed && self.ext_ui().is_some());
+        let connect = if readable {
             connect.on_press(Message::Connect)
         } else {
             connect
@@ -570,18 +588,21 @@ impl App {
             fallback = fallback.push(text("Address of the other computer").size(13).style(muted));
             fallback = fallback.push(
                 row![
-                    text_input("192.168.1.50", &self.form.address)
-                        .on_input(Message::Address)
-                        .on_submit(Message::Connect)
-                        .padding(10)
-                        .style(style::field),
+                    field(
+                        text_input("192.168.1.50", &self.form.address)
+                            .on_input(Message::Address)
+                            .on_submit(Message::Connect)
+                            .padding(10)
+                            .style(style::field),
+                        &self.form.address
+                    ),
                     connect
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
-            // Connect stays disabled for text that is not an address: say what is expected.
-            if !self.form.address.trim().is_empty() && self.form.target().is_none() {
+            // Text that is not an address (and that no extension took): say what is expected.
+            if typed && self.form.target().is_none() && (self.ext_ui().is_none() || self.form.declined) {
                 fallback = fallback.push(live(
                     text("Type an IPv4 address like 192.168.1.50").size(13).style(muted),
                 ));

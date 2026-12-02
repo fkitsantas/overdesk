@@ -19,6 +19,7 @@ const MARKERS: [&str; 7] = [
 
 /// The general pasteboard's change count: it increments on every copy.
 pub fn clipboard_change_count() -> i64 {
+    let _one = crate::clipboard_lock();
     // Worker threads have no autorelease pool.
     objc2::rc::autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as i64)
 }
@@ -26,6 +27,7 @@ pub fn clipboard_change_count() -> i64 {
 /// True when the general pasteboard carries a marker (see `MARKERS`). Such a copy must never
 /// leave this machine.
 pub fn clipboard_is_private() -> bool {
+    let _one = crate::clipboard_lock();
     // Worker threads have no autorelease pool, so the array and strings would pile up.
     objc2::rc::autoreleasepool(|_| is_marked(&NSPasteboard::generalPasteboard()))
 }

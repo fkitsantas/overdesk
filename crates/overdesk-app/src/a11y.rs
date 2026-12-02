@@ -93,10 +93,12 @@ pub struct Item {
     pub enabled: bool,
     /// Whether the keyboard focus (and so the reader's) is on it.
     pub focused: bool,
-    /// The widget's own id, hashed ([`key_of`]): what keeps its node id as the list around it changes.
+    /// The widget's own id, hashed (`key_of`): what keeps its node id as the list around it changes.
     pub key: Option<u64>,
-    /// A field's text: what was typed, or its placeholder while empty (a password field's is masked).
+    /// A field's text: what was typed (a password field's is masked), empty while nothing is typed.
     pub value: Option<String>,
+    /// A field's hint, shown while it is empty.
+    pub placeholder: Option<String>,
 }
 
 /// What a reader asks of the app.
@@ -158,6 +160,10 @@ pub(crate) struct Skip(pub bool);
 /// Sent through a walk around a status line: while `true`, its text is listed as [`Kind::Status`].
 pub(crate) struct Live(pub bool);
 
+/// Sent through a walk around a text field: while `true`, the field has nothing typed, so what iced
+/// reports as its text is the placeholder.
+pub(crate) struct Blank(pub bool);
+
 /// A widget id as a number, the same for the same id for as long as the app runs.
 pub(crate) fn key_of(id: &Id) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -187,6 +193,8 @@ struct Walk {
     skip: bool,
     /// Inside a status line: its text is [`Kind::Status`].
     live: bool,
+    /// Inside a field with nothing typed: its reported text is its placeholder.
+    blank: bool,
 }
 
 impl Operation<Vec<Item>> for Walk {
@@ -216,31 +224,39 @@ impl Operation<Vec<Item>> for Walk {
                 focused: false,
                 key: None,
                 value: None,
+                placeholder: None,
             });
         }
     }
 
-    // A field is named by the label just above it, which it takes over so it is not read twice.
+    // A field is named by the label just above or left of it, which it takes over so it is not read twice.
     fn text_input(
         &mut self,
         id: Option<&Id>,
         bounds: Rectangle,
         state: &mut dyn iced::advanced::widget::operation::TextInput,
     ) {
+        let bounds = self.placed(bounds);
         let label = self
             .items
-            .pop_if(|t| t.kind == Kind::Text)
+            .pop_if(|t| t.kind == Kind::Text && labels(t.bounds, bounds))
             .map(|t| t.label)
             .unwrap_or_default();
+        let (value, placeholder) = if self.blank {
+            (String::new(), Some(state.text().to_string()))
+        } else {
+            (state.text().to_string(), None)
+        };
         self.items.push(Item {
             kind: Kind::Field,
             label,
-            bounds: self.placed(bounds),
+            bounds,
             selected: None,
             enabled: true,
             focused: false,
             key: id.map(key_of),
-            value: Some(state.text().to_string()),
+            value: Some(value),
+            placeholder,
         });
     }
 
@@ -275,6 +291,10 @@ impl Operation<Vec<Item>> for Walk {
             self.skip = *on;
             return;
         }
+        if let Some(Blank(on)) = state.downcast_ref() {
+            self.blank = *on;
+            return;
+        }
         if let Some(Live(on)) = state.downcast_ref() {
             self.live = *on;
             return;
@@ -306,6 +326,7 @@ impl Operation<Vec<Item>> for Walk {
             focused: probe.focused,
             key: probe.key,
             value: None,
+            placeholder: None,
         };
         if let Some(act) = self.act {
             let (Do::Focus(target) | Do::Press(target)) = act;
@@ -330,6 +351,16 @@ impl Walk {
             ..bounds
         }
     }
+}
+
+/// Whether text at `text` can be the label of a field at `field`: it sits just above it or just to its left.
+fn labels(text: Rectangle, field: Rectangle) -> bool {
+    const GAP: f32 = 24.0;
+    let across = text.x < field.x + field.width && field.x < text.x + text.width;
+    let down = text.y < field.y + field.height && field.y < text.y + text.height;
+    let above = across && (0.0..=GAP).contains(&(field.y - (text.y + text.height)));
+    let left = down && (0.0..=GAP).contains(&(field.x - (text.x + text.width)));
+    above || left
 }
 
 /// The node id of `item` after `before`: its widget's own id when it has one, else its name and how many earlier items share it.
@@ -380,6 +411,9 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
             Kind::Field => {
                 let mut n = Node::new(Role::TextInput);
                 n.set_value(item.value.as_deref().unwrap_or_default());
+                if let Some(hint) = item.placeholder.as_deref().filter(|h| !h.is_empty()) {
+                    n.set_placeholder(hint);
+                }
                 n
             }
             Kind::Button => Node::new(match item.selected {
@@ -432,6 +466,42 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
     }
 }
 
+/// What a screen reader is told about `page` laid out in `size`: for the tests of crates that build
+/// screens on this one. Not in release builds.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn reading<'a, M>(page: impl Into<iced::Element<'a, M>>, size: iced::Size) -> Vec<Item> {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{Tree, operation::black_box};
+    use iced::advanced::{Layout, layout};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    let renderer = rt
+        .block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            None,
+        ))
+        .expect("a headless renderer");
+    let mut page = page.into();
+    let mut tree = Tree::new(&page);
+    let node = page
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &layout::Limits::new(iced::Size::ZERO, size));
+    let mut walk = Walk {
+        items: Vec::new(),
+        shift: 0.0,
+        act: None,
+        skip: false,
+        live: false,
+        blank: false,
+    };
+    page.as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut black_box(&mut walk));
+    walk.items
+}
+
 /// Lists the screen, and does `act` to the button it names.
 fn walk(act: Option<Do>) -> Task<Vec<Item>> {
     operate(Walk {
@@ -440,6 +510,7 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
         act,
         skip: false,
         live: false,
+        blank: false,
     })
 }
 

@@ -3,7 +3,9 @@
 //! it calls is tested on its own; this file only wires the pieces and runs the event loop, which
 //! no test can do.
 
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
+
+use overdesk_net::sync::Relock;
 
 use super::{
     App, EDITION, EXTENSION, Executor, Extension, HOST, Host, INTER, REQUESTS, SPAWN, Spawn, free_report, log_panics,
@@ -51,7 +53,7 @@ pub fn run(spawn: Spawn) -> iced::Result {
     let _ = SPAWN.set(spawn);
     if let Some(extension) = EXTENSION.get() {
         let (host, requests) = Host::channel();
-        *REQUESTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(requests);
+        *REQUESTS.relock() = Some(requests);
         let _ = HOST.set(host.clone());
         extension.startup(host); // may end the process
     }

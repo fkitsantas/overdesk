@@ -136,17 +136,18 @@ pub struct NativePlatform {
     board: Arc<Mutex<Option<arboard::Clipboard>>>,
 }
 
-/// How many moves may wait for the injector thread; more are dropped.
+/// How many moves, scrolls and gestures may wait for the injector thread; more are dropped.
 const INJECT_QUEUE: usize = 1024;
 
 /// The injector thread's queue. Never blocks the caller (the session loop, which must stay free to
-/// hand control back): only moves are capped, since positions are absolute and the next supersedes
-/// a dropped one; a key, a button or a release is never lost (they come at human speed).
+/// hand control back). Moves, scrolls and gestures are capped: a peer can send them faster than the
+/// OS takes them, a dropped move is superseded by the next and a dropped scroll step only shortens
+/// one. A key, a button, a release or a scroll's begin or end is never dropped, so nothing is left held.
 #[derive(Clone)]
 struct InjectQueue {
     /// The channel to the injector thread.
     tx: Sender<Inject>,
-    /// Moves sent and not yet taken by the injector thread.
+    /// Moves, scrolls and gestures sent and not yet taken by the injector thread.
     moves: Arc<AtomicUsize>,
 }
 
@@ -164,9 +165,22 @@ impl InjectQueue {
     }
 }
 
+/// Whether `action` counts against [`INJECT_QUEUE`] and may be dropped past it: a move, or a
+/// scroll or gesture step in the middle of one (a begin or end is kept, so none is left half-done).
+fn droppable(action: &Inject) -> bool {
+    use overdesk_proto::Phase;
+    match action {
+        Inject::Move { .. } => true,
+        Inject::Scroll { phase, .. } | Inject::Gesture { phase, .. } => {
+            matches!(phase, Phase::None | Phase::Changed | Phase::Momentum)
+        }
+        _ => false,
+    }
+}
+
 /// Queues `action` for the injector thread; false when that thread has ended.
 fn queue_inject(q: &InjectQueue, action: Inject) -> bool {
-    if matches!(action, Inject::Move { .. }) && q.moves.fetch_add(1, Ordering::AcqRel) >= INJECT_QUEUE {
+    if droppable(&action) && q.moves.fetch_add(1, Ordering::AcqRel) >= INJECT_QUEUE {
         q.moves.fetch_sub(1, Ordering::AcqRel);
         return true;
     }
@@ -263,10 +277,7 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
         // of a run of moves matters (each is an absolute position).
         batch.push(first);
         batch.extend(actions.try_iter());
-        moves.fetch_sub(
-            batch.iter().filter(|a| matches!(a, Inject::Move { .. })).count(),
-            Ordering::AcqRel,
-        );
+        moves.fetch_sub(batch.iter().filter(|a| droppable(a)).count(), Ordering::AcqRel);
         for a in coalesce_moves(&mut batch) {
             match a {
                 Inject::Move { x, y } => injector.pointer(x as f64, y as f64),
@@ -413,7 +424,10 @@ impl NativePlatform {
             r
         }
         #[cfg(not(free_unix))]
-        f(&mut arboard::Clipboard::new()?)
+        {
+            let _one = overdesk_platform::clipboard_lock();
+            f(&mut arboard::Clipboard::new()?)
+        }
     }
 }
 

@@ -447,8 +447,12 @@ pub(super) fn parse_address(s: &str) -> Option<SocketAddrV4> {
 }
 
 /// This computer's address on the local network, as the route to a public address would use
-/// it. A UDP `connect` sends nothing; it only makes the OS pick the interface.
+/// it. A UDP `connect` sends nothing; it only makes the OS pick the interface. `None` while a VPN
+/// is up: the route would then be the tunnel's, an address no one on the LAN can reach.
 pub(super) fn lan_ip() -> Option<Ipv4Addr> {
+    if overdeskd::vpn_active() {
+        return None;
+    }
     let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?; // TEST-NET-1: never routed, so nothing leaves
     routable(socket.local_addr().ok()?)

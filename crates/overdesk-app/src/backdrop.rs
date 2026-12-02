@@ -5,12 +5,13 @@
 //! re-rasterising 144 translucent circles on every repaint.
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use iced::advanced::image::{Handle, Image};
 use iced::mouse::Cursor;
 use iced::widget::canvas::{Cache, Geometry, Program};
 use iced::{Color, Point, Rectangle, Renderer, Theme};
+use overdesk_net::sync::Relock;
 
 use crate::style::{INDIGO, INK, PAPER, TEAL, VIOLET, is_dark};
 
@@ -29,7 +30,7 @@ static CURRENT: Mutex<Option<Strips>> = Mutex::new(None);
 
 /// The backdrop as last drawn, if it has been drawn.
 pub fn current() -> Option<Strips> {
-    CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    CURRENT.relock().clone()
 }
 
 /// The backdrop widget; its drawing is cached in [`BackdropState`].
@@ -152,7 +153,7 @@ impl<Message> Program<Message> for Backdrop {
             for (rect, handle) in strips.iter() {
                 frame.draw_image(*rect, Image::new(handle.clone()));
             }
-            *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(strips);
+            *CURRENT.relock() = Some(strips);
         })]
     }
 }

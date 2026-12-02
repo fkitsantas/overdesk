@@ -24,7 +24,7 @@ fn store_dir_prefers_the_override_and_never_falls_back_to_a_shared_folder() {
 
 #[test]
 fn an_older_windows_store_is_kept_until_the_new_one_exists() {
-    let root = std::env::temp_dir().join(format!("overdesk-env-{}", std::process::id()));
+    let root = crate::testing::scratch("env");
     let (new, old) = (root.join("new"), root.join("old"));
     std::fs::create_dir_all(&old).unwrap();
     assert_eq!(
@@ -62,7 +62,7 @@ fn each_os_keeps_its_store_in_its_own_place() {
 
 #[test]
 fn windows_adopts_the_older_folder_that_holds_an_identity() {
-    let root = std::env::temp_dir().join(format!("overdesk-env-old-{}", std::process::id()));
+    let root = crate::testing::scratch("env-old");
     std::fs::create_dir_all(root.join("Overdesk")).unwrap();
     std::fs::write(root.join("Overdesk/cert.der"), b"x").unwrap();
     let got = store_dir_from(

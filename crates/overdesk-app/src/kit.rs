@@ -270,6 +270,13 @@ pub fn live<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     Fx::new(content).live().into()
 }
 
+/// The text field `input`, which holds `typed`: a screen reader reads an empty field as empty (its
+/// placeholder is a hint, not a value). Wrap every field in it.
+pub fn field<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Element<'a, M> {
+    let fx = Fx::new(input);
+    if typed.is_empty() { fx.blank().into() } else { fx.into() }
+}
+
 /// A dismissible notice strip above the current screen; `dismiss` is what pressing Dismiss sends.
 pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     container(
@@ -284,6 +291,10 @@ pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     .style(style::panel)
     .into()
 }
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use crate::a11y::{Item, Kind, State, reading};
 
 #[cfg(test)]
 mod tests;

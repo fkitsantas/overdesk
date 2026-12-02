@@ -642,8 +642,9 @@ pub struct Browser {
 impl Browser {
     /// Starts browsing for [`SERVICE`]. Devices other than this process's own announcements
     /// ([`Mdns::is_own`]) that pass validation are reported on the returned channel under the id they
-    /// announced (see [`rid::Rids`] for mapping it to a paired device); the channel closes when the
-    /// `Browser` drops.
+    /// announced (see [`rid::Rids`] for mapping it to a paired device). After the `Browser` drops,
+    /// the channel closes once its network watch ends too: at the next network change, or at once
+    /// when the engine shuts down (the last [`Mdns`] clone dropped).
     ///
     /// # Errors
     ///

@@ -46,8 +46,7 @@ fn forgetting_ends_only_what_may_involve_that_peer() {
 
 /// A [`Shared`] on a fresh folder, and a receiver of what it publishes.
 fn shared(name: &str) -> (Shared, watch::Receiver<AppState>) {
-    let dir = std::env::temp_dir().join(format!("overdesk-ctl-unit-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::scratch(&format!("ctl-unit-{name}"));
     let store = Store::open(&dir).expect("store");
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
     let mut shared = Shared::new(

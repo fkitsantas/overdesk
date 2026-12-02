@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::keymap::code_to_scan;
-use crate::text::{Layout, Mods, OsMods, Raw, compose_pending};
+use crate::text::{Layout, Mods, OsMods, Raw, compose_pending, press_dead};
 
 /// `MAPVK_VSC_TO_VK_EX`: scan code to a left/right-aware virtual key.
 const MAPVK_VSC_TO_VK_EX: u32 = 3;
@@ -104,7 +104,8 @@ pub(crate) fn os_mods() -> OsMods {
     let alt_gr = down(VK_RMENU);
     OsMods {
         shift: down(VK_SHIFT as i32),
-        ctrl: down(VK_CONTROL as i32),
+        // AltGr is reported as Ctrl too, and that Ctrl's release never reaches the typist: not a Ctrl.
+        ctrl: down(VK_CONTROL as i32) && !alt_gr,
         alt: down(VK_MENU as i32) && !alt_gr,
         alt_gr,
         gui: down(0x5B) || down(0x5C), // VK_LWIN, VK_RWIN
@@ -135,10 +136,7 @@ impl WinLayout {
         match n {
             // A dead key: `text` is its spacing accent.
             -1 => match text.chars().next() {
-                Some(accent) => {
-                    self.pending = Some(accent);
-                    Raw::Dead
-                }
+                Some(accent) => press_dead(&mut self.pending, accent),
                 None => Raw::None,
             },
             1.. => Raw::Text(compose_pending(&mut self.pending, text)),

@@ -19,8 +19,7 @@ fn settings_round_trip_and_unknown_lines_keep_their_defaults() {
 
 #[test]
 fn settings_save_to_the_store() {
-    let dir = std::env::temp_dir().join(format!("overdesk-gestures-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::testing::scratch("gestures");
     let mut s = Settings::default();
     s.map.set(Trigger::SwipeRight, GestureAction::Forward);
     s.save(&dir).unwrap();

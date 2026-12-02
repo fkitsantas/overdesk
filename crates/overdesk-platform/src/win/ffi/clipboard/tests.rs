@@ -45,8 +45,21 @@ fn a_clipboard_update_message_runs_the_callback_and_other_messages_do_not() {
 }
 
 #[test]
-fn a_watcher_starts_and_stops_with_its_guard() {
-    let watch = watch_clipboard(Box::new(|| {}));
-    assert!(watch.is_some());
+fn a_watcher_calls_back_when_its_window_hears_of_a_change_and_stops_with_its_guard() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE, SendMessageW};
+    let called = Arc::new(AtomicUsize::new(0));
+    let hits = called.clone();
+    let watch = watch_clipboard(Box::new(move || _ = hits.fetch_add(1, Ordering::SeqCst))).expect("a watcher");
+    // Tell the watcher's window of a change, as Windows would, without touching the user's clipboard.
+    // Another test's watcher may share the class: try each window until ours has called back.
+    let class = wide("OverdeskClipboard");
+    let mut window = null_mut();
+    while called.load(Ordering::SeqCst) == 0 {
+        // SAFETY: the class name is NUL-terminated and outlives the call; `window` is null or from the last call.
+        window = unsafe { FindWindowExW(HWND_MESSAGE, window, class.as_ptr(), std::ptr::null()) };
+        assert!(!window.is_null(), "no watcher window called back");
+        // SAFETY: the window belongs to a live watcher thread, which handles the message in its own procedure.
+        unsafe { SendMessageW(window, WM_CLIPBOARDUPDATE, 0, 0) };
+    }
     drop(watch);
 }

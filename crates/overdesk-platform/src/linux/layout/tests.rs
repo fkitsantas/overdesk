@@ -40,6 +40,18 @@ fn keysyms_become_text_dead_keys_or_nothing_and_a_dead_key_composes_with_the_nex
 }
 
 #[test]
+fn the_same_dead_key_twice_types_its_accent_and_a_different_one_waits_instead() {
+    let mut pending = None;
+    assert_eq!(key_for(&mut pending, 0xFE51), Raw::Dead);
+    assert_eq!(key_for(&mut pending, 0xFE51), Raw::Text("\u{b4}".into()), "´ ´ types ´");
+    assert_eq!(pending, None, "and the next letter is plain");
+    assert_eq!(key_for(&mut pending, 0x61), Raw::Text("a".into()));
+    assert_eq!(key_for(&mut pending, 0xFE51), Raw::Dead);
+    assert_eq!(key_for(&mut pending, 0xFE52), Raw::Dead, "another accent replaces it");
+    assert_eq!(pending, Some('^'));
+}
+
+#[test]
 fn without_a_server_a_lookup_answers_nothing_and_reset_forgets_the_accent() {
     let mut l = X11Layout {
         pending: Some('^'),

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::ffi::session_is_x11;
 use super::keymap::x11_code_to_keycode as code_to_keycode;
 use super::keysym::{Sym, classify, mods_from_xkb, pick};
-use crate::text::{Layout, Mods, OsMods, Raw, compose_pending};
+use crate::text::{Layout, Mods, OsMods, Raw, compose_pending, press_dead};
 
 mod live;
 
@@ -45,10 +45,7 @@ fn backing_off(retry_at: Option<Instant>, now: Instant) -> bool {
 fn key_for(pending: &mut Option<char>, sym: u32) -> Raw {
     match classify(sym) {
         Sym::None => Raw::None,
-        Sym::Dead(accent) => {
-            *pending = Some(accent);
-            Raw::Dead
-        }
+        Sym::Dead(accent) => press_dead(pending, accent),
         Sym::Char(c) => Raw::Text(compose_pending(pending, c.to_string())),
     }
 }

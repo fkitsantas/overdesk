@@ -186,6 +186,7 @@ fn two_starts_share_one_engine() {
 }
 
 #[test]
+#[ignore = "announces on the real LAN"]
 fn an_advertiser_announces_one_instance_per_paired_peer_and_a_random_one_while_pairable() {
     let _one = ENGINE.relock();
     let (a, key) = ([1; 32], PairKey::from_bytes([9; 32]));
@@ -244,12 +245,13 @@ fn announce(mdns: &Mdns, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
 }
 
 #[test]
+#[ignore = "needs a LAN, and announces a fake neighbour on it"]
 fn a_browser_reports_a_neighbour_and_its_removal_but_never_our_own_announcements() {
     let _one = ENGINE.relock();
-    // A host with no LAN has no neighbours to hear.
-    let Some(&(ours, prefix)) = own_subnets().iter().find(|(_, p)| *p <= 30) else {
-        return;
-    };
+    let &(ours, prefix) = own_subnets()
+        .iter()
+        .find(|(_, p)| *p <= 30)
+        .expect("a LAN with room for a neighbour");
     let neighbour = Ipv4Addr::from(u32::from(ours) ^ (1 << (31 - prefix)));
     let mdns = Mdns::start().expect("engine");
     let (browser, rx) = Browser::start(&mdns).expect("browse");
@@ -489,6 +491,7 @@ fn a_browser_cannot_start_on_a_daemon_that_is_shut_down_and_frees_its_slot() {
 }
 
 #[test]
+#[ignore = "announces on the real LAN"]
 fn the_network_watch_ends_once_it_is_told_to_stop() {
     let _one = ENGINE.relock();
     let mdns = Mdns::start().expect("engine");

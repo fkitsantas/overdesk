@@ -237,9 +237,6 @@ impl Supervisor {
     fn auto_dial(&mut self, my_id: PeerId) {
         let picked = {
             let state = self.shared.state.borrow();
-            if matches!(state.phase, Phase::Connected { .. }) {
-                return;
-            }
             // An error screen waits for the user, but the computers already paired keep reconnecting behind it.
             if self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. } | Phase::Error(_)) {
                 return;

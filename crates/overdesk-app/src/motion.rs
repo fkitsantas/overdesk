@@ -19,7 +19,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
 };
 
-use crate::a11y::{Live, Probe, Skip};
+use crate::a11y::{Blank, Live, Probe, Skip};
 use crate::backdrop;
 use crate::style::{accent, ink};
 
@@ -206,6 +206,8 @@ pub struct Fx<'a, M> {
     decorative: bool,
     /// For a screen reader: the content is a status line, said when it changes.
     live: bool,
+    /// For a screen reader: the content is a text field with nothing typed.
+    blank: bool,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -224,6 +226,7 @@ impl<'a, M> Fx<'a, M> {
             named: None,
             decorative: false,
             live: false,
+            blank: false,
         }
     }
 
@@ -236,6 +239,13 @@ impl<'a, M> Fx<'a, M> {
     /// Tells a screen reader the content is a status line (a notice, an error, a hint): it is said when it changes.
     pub fn live(mut self) -> Self {
         self.live = true;
+        self
+    }
+
+    /// Tells a screen reader the content is a text field with nothing typed, so it reads as empty
+    /// (iced reports the placeholder as the text of an empty field).
+    pub fn blank(mut self) -> Self {
+        self.blank = true;
         self
     }
 
@@ -339,6 +349,14 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
                 .as_widget_mut()
                 .operate(&mut tree.children[0], layout, renderer, op);
             op.custom(None, layout.bounds(), off);
+            return;
+        }
+        if self.blank {
+            op.custom(None, layout.bounds(), &mut Blank(true));
+            self.content
+                .as_widget_mut()
+                .operate(&mut tree.children[0], layout, renderer, op);
+            op.custom(None, layout.bounds(), &mut Blank(false));
             return;
         }
         if self.activate.is_some() {

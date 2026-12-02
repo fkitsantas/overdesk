@@ -113,3 +113,29 @@ fn only_a_missing_permission_is_a_denial() {
     assert!(denied(&MacError::NoListenPermission));
     assert!(denied(&MacError::NoPostPermission));
 }
+
+#[test]
+fn a_flood_of_scroll_steps_is_capped_but_a_scrolls_begin_and_end_always_get_through() {
+    let (q, rx) = InjectQueue::new();
+    let scroll = |phase| Inject::Scroll {
+        dx: 0,
+        dy: 1,
+        unit: overdesk_proto::ScrollUnit::Pixel,
+        phase,
+    };
+    assert!(queue_inject(&q, scroll(overdesk_proto::Phase::Began)));
+    for _ in 0..INJECT_QUEUE + 5 {
+        assert!(
+            queue_inject(&q, scroll(overdesk_proto::Phase::Changed)),
+            "a dropped step is not an error"
+        );
+    }
+    assert!(queue_inject(&q, scroll(overdesk_proto::Phase::Ended)));
+    let got: Vec<Inject> = rx.try_iter().collect();
+    assert_eq!(
+        got.len(),
+        INJECT_QUEUE + 2,
+        "steps past the cap are dropped; begin and end are not"
+    );
+    assert_eq!(got.last(), Some(&scroll(overdesk_proto::Phase::Ended)));
+}

@@ -1,12 +1,6 @@
 use super::*;
 
-/// A fresh, empty folder for one test, named for it and this process.
-fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("overdesk-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use crate::testing::scratch;
 
 #[test]
 fn peers_round_trip_and_survive_hostile_input() {

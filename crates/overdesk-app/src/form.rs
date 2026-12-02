@@ -21,6 +21,8 @@ pub(super) struct AddressForm {
     pub(super) open: bool,
     /// This computer's address on the local network, read when the fallback opens.
     pub(super) lan_ip: Option<Ipv4Addr>,
+    /// Whether an extension declined the text as typed; cleared by the next edit.
+    pub(super) declined: bool,
 }
 
 impl AddressForm {
@@ -32,6 +34,7 @@ impl AddressForm {
             picked: false,
             open: false,
             lan_ip: None,
+            declined: false,
         }
     }
 

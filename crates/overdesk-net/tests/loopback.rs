@@ -2,6 +2,8 @@
 //! Two real QUIC peers over 127.0.0.1.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -491,18 +493,28 @@ async fn a_32_mib_transfer_does_not_starve_control() {
         }
         w.shutdown().await.unwrap();
     });
-    let receiver = tokio::spawn(async move {
-        let (got, mut r) = incoming.accept().await.unwrap();
-        let mut all = Vec::new();
-        r.read_to_end(&mut all).await.unwrap();
-        (got, all)
+    let total = Arc::new(AtomicUsize::new(0));
+    let receiver = tokio::spawn({
+        let total = total.clone();
+        async move {
+            let (got, mut r) = incoming.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = r.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return got;
+                }
+                assert!(buf[..n].iter().all(|b| *b == 0xA5));
+                total.fetch_add(n, Ordering::SeqCst);
+            }
+        }
     });
     // Control keeps flowing while the bytes move. Bounded at 60 s, so a stall fails instead of hanging.
     let started = Instant::now();
-    let (mut slowest, mut hops) = (Duration::ZERO, 0u32);
+    let (mut slowest, mut during) = (Duration::ZERO, 0u32);
     while !sender.is_finished() {
         assert!(started.elapsed() < Duration::from_secs(60), "transfer did not finish");
-        let t = Instant::now();
+        let (t, before) = (Instant::now(), total.load(Ordering::SeqCst));
         dtx.send_control(&Control::Key { code: 4, pressed: true })
             .await
             .unwrap();
@@ -511,22 +523,20 @@ async fn a_32_mib_transfer_does_not_starve_control() {
             Control::Key { code: 4, pressed: true }
         );
         slowest = slowest.max(t.elapsed());
-        hops += 1;
+        // Only a hop that began and ended with bytes still to come was made while the transfer ran.
+        during += u32::from(before > 0 && total.load(Ordering::SeqCst) < TOTAL);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // A hop completing at all while the stream runs is the proof; the bound only catches a stall
-    // of seconds, which a loaded machine does not cause.
     assert!(
-        hops > 0 && slowest < Duration::from_secs(5),
-        "{hops} hops, slowest {slowest:?}"
+        during >= 3 && slowest < Duration::from_millis(500),
+        "{during} hops during the transfer, slowest {slowest:?}"
     );
     let (sent, received) = tokio::time::timeout(Duration::from_secs(60), async { (sender.await, receiver.await) })
         .await
         .expect("transfer timed out");
     sent.unwrap();
-    let (got, all) = received.unwrap();
-    assert_eq!((got, all.len()), (id, TOTAL));
-    assert!(all.iter().all(|b| *b == 0xA5));
+    assert_eq!(received.unwrap(), id);
+    assert_eq!(total.load(Ordering::SeqCst), TOTAL);
     println!("32 MiB in {:?}, slowest control hop {slowest:?}", started.elapsed());
 }
 

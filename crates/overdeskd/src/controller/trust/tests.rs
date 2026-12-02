@@ -25,8 +25,7 @@ fn backoff_blocks_only_until_its_deadline() {
 
 /// A pin book on a fresh folder.
 fn book(name: &str) -> (PinBook, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("overdesk-trust-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::scratch(&format!("trust-{name}"));
     let store = Store::open(&dir).expect("store");
     (PinBook::new(dir.clone(), Arc::new(store)), dir)
 }

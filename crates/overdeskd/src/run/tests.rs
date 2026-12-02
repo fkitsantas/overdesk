@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::Display;
 use tokio::sync::mpsc::unbounded_channel;
 
 /// A platform that records what it was asked to do.
@@ -108,28 +109,19 @@ async fn a_carried_move_is_merged_with_the_moves_behind_it() {
     assert_eq!(next_local(&mut rx, &mut carry).await, Some(mv(5, 0, 20, 5)));
 }
 
-/// A platform whose display is slow to read and has the width in `.0`.
-struct Slow(std::sync::atomic::AtomicU32);
-impl crate::Clipboard for Slow {}
-impl Platform for Slow {
-    fn swallow(&self, _: bool) {}
-    fn inject(&self, _: Inject) {}
-    fn display_size(&self) -> Option<(u32, u32)> {
-        std::thread::sleep(Duration::from_millis(30));
-        Some((self.0.load(std::sync::atomic::Ordering::SeqCst), 1080))
-    }
-}
-
 #[tokio::test]
 async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
-    let platform = Arc::new(Slow(1920.into()));
+    let platform = Arc::new(Display {
+        delay: Duration::from_millis(30),
+        ..Display::new(1920, 1080)
+    });
     let base = Layout::read_now(&*platform);
     let (tx, mut rx) = oneshot::channel();
     let _watch = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), base, tx)));
     // The slow reads never reach the caller: this task stays free while they run.
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(rx.try_recv().is_err(), "no change, no report");
-    platform.0.store(2560, std::sync::atomic::Ordering::SeqCst);
+    platform.width.store(2560, std::sync::atomic::Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(5), rx)
         .await
         .expect("reported")
@@ -240,21 +232,9 @@ async fn a_display_read_that_panics_does_not_end_the_watching() {
         .expect("reported");
 }
 
-/// A platform with a 1280x800 screen made of one monitor.
-#[derive(Clone)]
-struct Screen;
-impl crate::Clipboard for Screen {}
-impl Platform for Screen {
-    fn swallow(&self, _: bool) {}
-    fn inject(&self, _: Inject) {}
-    fn display_size(&self) -> Option<(u32, u32)> {
-        Some((1280, 800))
-    }
-}
-
 #[tokio::test]
 async fn the_layout_is_read_off_the_async_threads_as_the_platform_reports_it() {
-    let layout = Layout::read(&Screen).await;
+    let layout = Layout::read(&Display::new(1280, 800)).await;
     assert_eq!((layout.size, layout.monitors.len()), (Some((1280, 800)), 0));
 }
 

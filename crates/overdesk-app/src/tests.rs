@@ -970,3 +970,30 @@ fn the_session_and_the_command_line_say_whether_to_hide_in_the_tray_or_minimise(
     assert!(!is_pro(None));
     assert!(is_pro(Some(&edition())));
 }
+
+/// An extension that reads only "tv" as an address.
+struct ReadsTv;
+
+impl Extension for ReadsTv {
+    fn ui(&self) -> Option<&dyn crate::ext::ProUi> {
+        Some(self)
+    }
+}
+
+impl crate::ext::ProUi for ReadsTv {
+    fn connect_text(&self, text: &str, _: Side) -> bool {
+        text == "tv"
+    }
+}
+
+#[test]
+fn text_the_extension_declines_is_marked_until_the_next_edit() {
+    let mut app = app("ext-declines");
+    app.ext = Some(Arc::new(ReadsTv));
+    for (typed, declined) in [("banana", true), ("tv", false)] {
+        let _ = app.apply(Message::Address(typed.into()));
+        assert!(!app.form.declined, "an edit clears it");
+        let _ = app.apply(Message::Connect);
+        assert_eq!(app.form.declined, declined, "{typed}");
+    }
+}

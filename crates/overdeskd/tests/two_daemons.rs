@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Two daemon sessions over real loopback QUIC, each on a fake platform.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use overdesk_net::transport::{CloseReason, Link};
 use overdesk_net::transport::{Identity, Node};
 use overdesk_platform::input::Captured;
 use overdesk_proto::{ClipItem, ClipKind, Control, Os};
-use overdeskd::testing::{Recording, wait_for};
+use overdeskd::testing::{Display, Recording, wait_for};
 use overdeskd::{
     Admit, AdmitFuture, Clipboard, DaemonError, Ended, Introduced, Layout, Mode, Platform, Session, Side, establish,
     run_with,
@@ -122,8 +123,11 @@ async fn clipboard_text_follows_copies_without_echo() {
     let _a = tokio::spawn(run(a, a_capture, a_fake.clone(), |_| {}));
     let _b = tokio::spawn(run(b, b_capture, b_fake.clone(), |_| {}));
 
-    // Let both sessions take their baseline reading before the first in-session copy.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Both sessions must take their baseline reading before the first in-session copy.
+    wait_for("both baselines", || {
+        a_fake.reads.load(Ordering::SeqCst) > 0 && b_fake.reads.load(Ordering::SeqCst) > 0
+    })
+    .await;
     *a_fake.clipboard.lock().unwrap() = Some("hello".into());
     let b_clip = b_fake.clipboard.clone();
     wait_for("B to receive the text", || {
@@ -263,7 +267,8 @@ async fn aborting_a_session_still_hands_input_back() {
     *fake.swallowing.lock().unwrap() = true; // as if the cursor were on the peer when it dies
     let (_local, capture) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(run(b, capture, fake.clone(), |_| {}));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A session that has not started has nothing to hand back; its first act is publishing the monitors.
+    wait_for("the session to start", || fake.move_filter.lock().unwrap().is_some()).await;
     task.abort();
     let _ = task.await;
     assert!(!*fake.swallowing.lock().unwrap());
@@ -462,26 +467,13 @@ async fn plain_moves_are_filtered_only_while_the_engine_is_local() {
     wait_for("the filter back in Local", || filter.lock().unwrap().is_some()).await;
 }
 
-/// A platform whose screen width can change under a running session.
-#[derive(Clone)]
-struct Resizing(Arc<std::sync::atomic::AtomicU32>);
-
-impl Clipboard for Resizing {}
-
-impl Platform for Resizing {
-    fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: Inject) {}
-    fn display_size(&self) -> Option<(u32, u32)> {
-        Some((self.0.load(std::sync::atomic::Ordering::SeqCst), 900))
-    }
-}
-
 #[tokio::test]
 async fn a_display_change_ends_the_session_as_its_own_ending_not_a_loss() {
     let (a, _b) = pair_sessions().await;
-    let width = Arc::new(std::sync::atomic::AtomicU32::new(1440));
+    // The screen width changes under the running session.
+    let platform = Display::new(1440, 900);
+    let width = platform.width.clone();
     let (_local, capture) = tokio::sync::mpsc::unbounded_channel();
-    let platform = Resizing(width.clone());
     // The starting layout is read here, before the width changes, not whenever the task first runs.
     let layout = Layout::read_now(&platform);
     let task = tokio::spawn(run_with(a, capture, platform, layout, |_| {}, |_| {}));

@@ -266,3 +266,14 @@ fn right_alt_is_a_shortcut_only_without_an_altgr_level() {
     assert!(!m.shortcut(false, true), "Ctrl+AltGr is how Windows sends AltGr");
     assert!(m.shortcut(false, false));
 }
+
+#[test]
+fn a_dead_key_pressed_twice_types_its_accent_and_another_accent_replaces_it() {
+    let mut pending = None;
+    assert_eq!(press_dead(&mut pending, '\u{b4}'), Raw::Dead);
+    assert_eq!(press_dead(&mut pending, '\u{b4}'), Raw::Text("\u{b4}".into()));
+    assert_eq!(pending, None);
+    assert_eq!(press_dead(&mut pending, '\u{b4}'), Raw::Dead);
+    assert_eq!(press_dead(&mut pending, '^'), Raw::Dead);
+    assert_eq!(pending, Some('^'));
+}

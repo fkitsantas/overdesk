@@ -64,7 +64,7 @@ fn light_is_lighter_than_dark_and_both_keep_their_base_away_from_the_glows() {
 #[test]
 fn drawing_keeps_the_strips_for_fades_and_redoes_them_only_when_the_size_or_theme_changes() {
     use crate::motion::tests::{BACKDROP, Rig, brand_dark, brand_light};
-    let _lock = BACKDROP.lock().unwrap_or_else(PoisonError::into_inner);
+    let _lock = BACKDROP.relock();
     let (dark, light) = (brand_dark(), brand_light());
     let size = iced::Size::new(160.0, 96.0);
     let mut rig = Rig::<()>::new(

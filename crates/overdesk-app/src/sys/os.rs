@@ -4,7 +4,7 @@
 //! and ending the process. Each is a thin wrapper around something that is tested on its own
 //! (`controller_config`, `settings_url`, `single_instance_in`, `serve`, `relaunch_command`).
 
-use std::sync::PoisonError;
+use overdesk_net::sync::Relock;
 
 use overdeskd::controller::{AppState, Command, StartError};
 use overdeskd::native::{self, NativePlatform};
@@ -42,7 +42,7 @@ pub(crate) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;
     let now = state.borrow().clone();
     // The subscription takes the state from here, once per start.
-    *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+    *STATE.relock() = Some(state);
     Ok((commands, now))
 }
 

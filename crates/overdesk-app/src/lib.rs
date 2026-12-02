@@ -34,12 +34,13 @@ use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
 use iced::theme::Mode as ThemeMode;
 use iced::{Font, Subscription, Task, Theme};
+use overdesk_net::sync::Relock;
 use overdesk_proto::PeerId;
 use overdeskd::controller::{self, AppState, Command, PairedDevice, Phase, StartError};
 use overdeskd::gestures::Trigger;
@@ -729,7 +730,7 @@ impl App {
                     self.send(Command::AllowPairing(true));
                 }
             }
-            Message::Address(a) => self.form.address = a,
+            Message::Address(a) => (self.form.address, self.form.declined) = (a, false),
             Message::Side(s) => (self.form.side, self.form.picked) = (s, true),
             Message::Connect => {
                 let side = self.form.side;
@@ -743,7 +744,7 @@ impl App {
                     // Not an address this app reads: only an extension may.
                     let text = self.form.address.trim().to_owned();
                     if let Some(ui) = self.ext_ui() {
-                        ui.connect_text(&text, side);
+                        self.form.declined = !ui.connect_text(&text, side);
                     }
                 }
             }
@@ -1046,7 +1047,7 @@ fn save_newest(
     settings: &overdeskd::gestures::Settings,
     store: &std::path::Path,
 ) -> Result<(), overdesk_net::transport::NetError> {
-    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = last.relock();
     if seq < *last {
         return Ok(());
     }
@@ -1064,7 +1065,7 @@ async fn read_reduce_motion() -> bool {
 /// Streams what the extension asks for as [`HostMsg::Request`].
 fn host_requests() -> impl iced::futures::Stream<Item = Request> {
     iced::stream::channel(16, async |mut out: iced::futures::channel::mpsc::Sender<Request>| {
-        let taken = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let taken = REQUESTS.relock().take();
         let Some(mut rx) = taken else { return };
         while let Some(request) = rx.recv().await {
             if out.send(request).await.is_err() {
@@ -1078,7 +1079,7 @@ fn host_requests() -> impl iced::futures::Stream<Item = Request> {
 /// (or panics), a [`Message::Started`] error, so the window shows Retry instead of a frozen state.
 fn watch_state() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(16, async |mut out: iced::futures::channel::mpsc::Sender<Message>| {
-        let rx = STATE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let rx = STATE.relock().take();
         relay(rx, &mut out).await;
     })
 }

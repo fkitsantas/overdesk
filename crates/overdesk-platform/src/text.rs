@@ -334,5 +334,17 @@ pub fn compose_pending(pending: &mut Option<char>, text: String) -> String {
     first + chars.as_str()
 }
 
+/// A dead key `accent` pressed after `pending`: the same accent twice types the accent itself (as
+/// macOS does on its own); else it is remembered for the next key.
+pub fn press_dead(pending: &mut Option<char>, accent: char) -> Raw {
+    if *pending == Some(accent) {
+        *pending = None;
+        Raw::Text(accent.to_string())
+    } else {
+        *pending = Some(accent);
+        Raw::Dead
+    }
+}
+
 #[cfg(test)]
 mod tests;

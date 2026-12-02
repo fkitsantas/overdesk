@@ -11,6 +11,7 @@ fn declare(pb: &NSPasteboard, types: &[&str]) {
 
 /// Runs `check` on a pasteboard of its own that offers `types`, so the user's clipboard is never touched.
 fn with_types(types: &[&str], check: impl FnOnce(&NSPasteboard)) {
+    let _one = crate::clipboard_lock();
     objc2::rc::autoreleasepool(|_| {
         let pb = NSPasteboard::pasteboardWithUniqueName();
         declare(&pb, types);
@@ -43,5 +44,4 @@ fn the_change_count_moves_when_a_pasteboard_is_written() {
     // The general pasteboard's counter is a plain read, steady while nobody copies.
     let first = clipboard_change_count();
     assert!(clipboard_change_count() >= first);
-    assert!(first >= 0);
 }

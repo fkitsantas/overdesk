@@ -2,8 +2,7 @@ use super::*;
 
 #[test]
 fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
-    let dir = std::env::temp_dir().join(format!("overdesk-shared-unreadable-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::scratch("shared-unreadable");
     let store = Arc::new(overdesk_net::store::Store::open(&dir).unwrap());
     let (fp, id) = ([4u8; 32], PeerId([4; 16]));
     store.pin(fp).unwrap();
@@ -72,8 +71,7 @@ fn fresh(
     PathBuf,
     Arc<overdesk_net::store::Store>,
 ) {
-    let dir = std::env::temp_dir().join(format!("overdesk-shared-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::scratch(&format!("shared-{name}"));
     let store = Arc::new(overdesk_net::store::Store::open(&dir).unwrap());
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
     let me = Me {

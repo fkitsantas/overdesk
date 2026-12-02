@@ -7,12 +7,13 @@
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use accesskit_macos::{QueuedEvents, SubclassingAdapter};
 use iced::futures::SinkExt;
 use iced::window::raw_window_handle::RawWindowHandle;
+use overdesk_net::sync::Relock;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use super::{ACTIVE, Ask, FOCUSED, Item, ask_of, tree};
@@ -35,7 +36,7 @@ fn asks() -> &'static Pump {
 /// when the reader does something: no polling.
 pub fn events() -> impl iced::futures::Stream<Item = Ask> {
     iced::stream::channel(8, async |mut out: iced::futures::channel::mpsc::Sender<Ask>| {
-        let Some(mut rx) = asks().1.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        let Some(mut rx) = asks().1.relock().take() else {
             return;
         };
         while let Some(ask) = rx.recv().await {

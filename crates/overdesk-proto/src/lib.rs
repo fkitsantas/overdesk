@@ -528,8 +528,8 @@ pub struct Desk {
     pub screens: Vec<DeskScreen>,
 }
 
-/// Pre-trust handshake (ARCHITECTURE §7). Its own type, so an unpaired peer cannot
-/// send `Control` at all: those bytes never decode as pairing messages.
+/// Pre-trust handshake (ARCHITECTURE §7). Its own type, and the only one decoded before trust, so
+/// whatever an unpaired peer sends is at most a pairing message, never a `Control`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pairing {
     /// Dialer commits to its nonce before seeing the listener's.
