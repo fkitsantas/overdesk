@@ -14,7 +14,9 @@ use zeroize::Zeroizing;
 use super::error::{NetError, tls};
 use crate::pairing::{Fingerprint, fingerprint};
 
-/// TLS server name; certificates are pinned by fingerprint, never matched by name.
+/// TLS server name of a dial that proves nothing (first pairing); certificates are pinned by
+/// fingerprint, never matched by name. A dial to a paired device sends a keyed name instead (see
+/// [`super::gate::dial_name`]).
 pub(super) const SERVER_NAME: &str = "overdesk";
 
 /// This device's long-lived certificate and private key.
@@ -22,7 +24,7 @@ pub(super) const SERVER_NAME: &str = "overdesk";
 /// The certificate is self-signed; peers trust it only through the fingerprint pinned
 /// at pairing time. The private key never leaves this struct except via the store.
 pub struct Identity {
-    /// Self-signed X.509 certificate in DER form, presented to every peer.
+    /// Self-signed X.509 certificate in DER form, presented to the peers the node's gate allows.
     pub(super) cert: CertificateDer<'static>,
     /// PKCS#8 private key matching `cert`; it signs the TLS handshake, which proves to
     /// the peer that this device owns the certificate. Wiped on drop.
@@ -117,6 +119,11 @@ impl Identity {
 #[derive(Debug)]
 pub(super) struct PinLater(pub(super) Arc<CryptoProvider>);
 
+/// [`PinLater`] for a dial to a paired device: the server's certificate must be the pinned one, or the
+/// handshake aborts before our client certificate is sent.
+#[derive(Debug)]
+pub(super) struct Expect(pub(super) PinLater, pub(super) Fingerprint);
+
 /// The signature half of both verifier traits, which are identical for the server and client side.
 macro_rules! signature_methods {
     () => {
@@ -161,6 +168,42 @@ impl PinLater {
     fn schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ECDSA_NISTP256_SHA256]
     }
+}
+
+impl Expect {
+    /// [`PinLater::verify_signature`].
+    fn verify_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_signature(message, cert, dss)
+    }
+
+    /// [`PinLater::schemes`].
+    fn schemes(&self) -> Vec<SignatureScheme> {
+        self.0.schemes()
+    }
+}
+
+impl ServerCertVerifier for Expect {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if fingerprint(end_entity) == self.1 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the paired device".into()))
+        }
+    }
+
+    signature_methods!();
 }
 
 impl ServerCertVerifier for PinLater {

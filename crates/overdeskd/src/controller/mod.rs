@@ -14,11 +14,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use overdesk_net::discovery::rid::today;
 use overdesk_net::discovery::{Advertiser, Browser, Mdns};
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
-use overdesk_net::transport::{CloseReason, Link, Node};
+use overdesk_net::transport::{CloseReason, DialNames, Link, NetError, Node};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
 use tokio::sync::mpsc::error::TrySendError;
@@ -85,6 +86,14 @@ pub async fn spawn<P: Platform + Clone + Sync>(
         config.admit,
         platform,
     ));
+    // The real certificate goes to a paired device that proves its key and to anyone while pairing is
+    // open; every other dialer gets a throwaway one, so the permanent id stays hidden.
+    {
+        let (shared, local, names) = (shared.clone(), identity.fingerprint(), Mutex::new(DialNames::default()));
+        node.set_gate(move |name| {
+            shared.window.allowed() || names.relock().knows(today(), &local, &shared.pins_and_keys().1, name)
+        });
+    }
     // Devices paired in an earlier run are listed before anything is heard.
     shared.refresh_nearby();
     // A device that cannot use mDNS (no interface) has no nearby list; it is told so.
@@ -208,7 +217,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
     }
 
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
-    /// session runs, the user disconnected or the phase is not idle.
+    /// session runs or pairing or connecting is under way, or after the user disconnected; it also dials from Idle, Lost and Error.
     fn auto_dial(&mut self, my_id: PeerId) {
         let picked = {
             let state = self.shared.state.borrow();
@@ -277,7 +286,7 @@ impl<P: Platform + Clone + Sync> Supervisor<P> {
                 shared.reset_backoff(expect);
                 self.aimed = expect;
                 self.stranger = false;
-                self.active = Some(AbortOnDrop(dial(&self.node, shared, address, Some(side), expect, None)));
+                self.active = Some(AbortOnDrop(dial(&self.node, shared, address, side, expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
@@ -595,7 +604,11 @@ fn dial<P: Platform + Clone + Sync>(
             }
             (None, None) => Side::Right,
         };
-        let link = node.connect(address).await;
+        // A paired device's certificate is checked in the handshake, before ours is sent.
+        let link = match expect.and_then(|id| task_shared.pin_of(id)) {
+            Some((peer, key)) => node.connect_paired(address, peer, key).await,
+            None => typed(&node, &task_shared, address).await,
+        };
         if auto.is_some() && link.is_ok() {
             task_shared.set(generation, Phase::Connecting { host }, None);
         }
@@ -603,6 +616,23 @@ fn dial<P: Platform + Clone + Sync>(
             .run(link, side, Direction::Outbound, expect)
             .await;
     })
+}
+
+/// Dials an address with no device in mind (typed, or from the command line). A paired device only shows
+/// its certificate to a dial that carries its pairing's key, so each keyed pin is tried first (each wrong
+/// one aborts at the first reply); none answering means a new device, dialed plainly to pair.
+async fn typed<P: Platform + Clone + Sync>(
+    node: &Node,
+    shared: &Shared<P>,
+    address: SocketAddrV4,
+) -> Result<Link, NetError> {
+    let (_, keyed) = shared.pins_and_keys();
+    for (peer, key) in keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?))) {
+        if let Ok(link) = node.connect_paired(address, peer, Some(key)).await {
+            return Ok(link);
+        }
+    }
+    node.connect(address).await
 }
 
 /// Runs a session future under a supervisor: if it panics, the UI gets an error screen
@@ -907,7 +937,7 @@ mod tests {
         let old = running(&mut sup);
         sup.command(Command::Connect {
             address: "127.0.0.1:9".parse().unwrap(),
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: None,
         });
         tokio::task::yield_now().await;

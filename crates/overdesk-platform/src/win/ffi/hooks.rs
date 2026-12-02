@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY,
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_SWITCHDESKTOP, OpenInputDesktop};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, MapVirtualKeyW};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK,
     RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -795,7 +795,8 @@ fn recheck(
 
 /// Forgets what the hooks could not have seen while one was gone: key edges missed in that gap
 /// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
-/// harmless, while clearing it could leave a local key stuck down.
+/// harmless, while clearing it could leave a local key stuck down (keys down at install are
+/// added by [`seed_down_keys`]).
 fn forget_held() {
     CTX.with_borrow_mut(|c| {
         if let Some(ctx) = c {
@@ -879,6 +880,7 @@ fn sync_listeners(kb: &mut Option<HookGuard>, window: HWND, want: bool) {
     if want {
         if kb.is_none() {
             forget_held(); // the hook was off or its install failed: keys went unseen meanwhile
+            seed_down_keys(); // keys already down must still release locally
             seed_caps(); // and so may Caps Lock; no hook runs yet, so nothing changes it before this
         }
         if !RAW_ON.get() {
@@ -948,6 +950,30 @@ fn install_ctx(tx: Sink, swallow: Arc<AtomicBool>) {
             caps: CapsTracker::new(false), // seeded by `seed_caps`, once the thread has a message queue
             pinned: None,
         })
+    });
+}
+
+/// Records the keys physically down now as pressed locally: their presses predate the hook, and
+/// without this their release, arriving while swallowing, would be hidden and leave Ctrl or Shift
+/// down on this PC. Called while no keyboard hook is installed.
+fn seed_down_keys() {
+    /// `MAPVK_VK_TO_VSC_EX`: virtual key to scan code, `0xE0` in the high byte when extended.
+    const MAPVK_VK_TO_VSC_EX: u32 = 4;
+    CTX.with_borrow_mut(|c| {
+        let Some(ctx) = c else { return };
+        // 0x08..=0xFE less the generic Shift/Ctrl/Alt (0x10..=0x12): the left/right keys cover them.
+        for vk in (0x08u32..=0xFE).filter(|vk| !(0x10..=0x12).contains(vk)) {
+            // SAFETY: plain queries by virtual-key code; no pointers involved.
+            let (down, scan) = unsafe {
+                (
+                    GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0,
+                    MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX),
+                )
+            };
+            if down && let Some(code) = u16::try_from(scan).ok().and_then(scan_to_code) {
+                ctx.local.seed(Held::Key(code));
+            }
+        }
     });
 }
 

@@ -53,6 +53,20 @@ pub struct Link {
     held: Option<Box<dyn Send>>,
 }
 
+/// The fingerprint of the certificate the peer of `conn` presented in the handshake.
+///
+/// # Errors
+///
+/// [`NetError::Tls`] if it presented none.
+pub(super) fn peer_fingerprint(conn: &Connection) -> Result<Fingerprint, NetError> {
+    let certs = conn
+        .peer_identity()
+        .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .ok_or_else(|| tls("peer presented no certificate"))?;
+    let leaf = certs.first().ok_or_else(|| tls("empty certificate chain"))?;
+    Ok(fingerprint(leaf))
+}
+
 impl Link {
     /// Resolves once the connection has closed (cancel-safe): lets a prompt end when the peer leaves.
     pub(crate) fn gone(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -102,13 +116,8 @@ impl Link {
                 (send, recv)
             }
         };
-        let certs = conn
-            .peer_identity()
-            .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .ok_or_else(|| tls("peer presented no certificate"))?;
-        let leaf = certs.first().ok_or_else(|| tls("empty certificate chain"))?;
         Ok(Self {
-            peer: fingerprint(leaf),
+            peer: peer_fingerprint(&conn)?,
             local,
             role,
             trusted: false,

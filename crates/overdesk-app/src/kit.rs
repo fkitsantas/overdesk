@@ -37,6 +37,8 @@ pub struct Button<'a, M> {
     press: Option<M>,
     /// The look at rest, kept so the wash knows whether the label is light.
     look: Option<Look<'a>>,
+    /// The id the keyboard focus can be sent to ([`Host::focus`](crate::Host::focus)).
+    id: Option<widget::Id>,
 }
 
 /// A button around `content`, not yet pressable.
@@ -45,6 +47,7 @@ pub fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
         inner: widget::button(content),
         press: None,
         look: None,
+        id: None,
     }
 }
 
@@ -52,6 +55,12 @@ impl<'a, M: 'a> Button<'a, M> {
     /// The space between the button's edge and its content.
     pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
         self.inner = self.inner.padding(padding);
+        self
+    }
+
+    /// Names the button, so the app can put the keyboard focus on it ([`Host::focus`](crate::Host::focus)).
+    pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
@@ -82,6 +91,9 @@ impl<'a, M: Clone + 'a> Button<'a, M> {
 impl<'a, M: Clone + 'a> From<Button<'a, M>> for Element<'a, M> {
     fn from(b: Button<'a, M>) -> Self {
         let mut fx = Fx::new(b.inner).hover(PILL, b.press.is_some());
+        if let Some(id) = b.id {
+            fx = fx.id(id);
+        }
         if let Some(look) = b.look {
             fx = fx.light_label(move |t| crate::style::is_light(look(t, widget::button::Status::Active).text_color));
         }
@@ -134,6 +146,26 @@ pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>
     row![mark, name].spacing(6).align_y(Alignment::Center).into()
 }
 
+/// What the connected page says about the cursor: the status line and the hint under it, for
+/// the peer `peer` on the computer `me`, whose take-back chord is `escape`. Shared so every build words it alike.
+pub fn status_lines(me: &str, peer: &str, mode: overdeskd::Mode, escape: &str) -> (String, String) {
+    use overdeskd::Mode;
+    match mode {
+        Mode::Local => (
+            format!("Cursor is on {me}"),
+            format!("Move the cursor across the screen edge to use {peer}."),
+        ),
+        Mode::Driving => (
+            format!("Cursor is on {peer}"),
+            format!("Press {escape} to take back control at any time."),
+        ),
+        Mode::Driven => (
+            format!("{peer} is using {me}"),
+            "Move this computer's mouse to take control back.".into(),
+        ),
+    }
+}
+
 /// A screen title: large and semibold.
 pub fn title<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(s).size(29).font(bold()).align_x(Alignment::Center)
@@ -154,13 +186,8 @@ pub fn wide<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
     button(text(label)).padding([11, 26])
 }
 
-/// A button for a side action: small label, the style and action left to the caller.
+/// A button for a side action, a row of options or a banner: small label, the style and action left to the caller.
 pub fn small<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
-    button(text(label).size(13)).padding([6, 12])
-}
-
-/// The smallest button, for rows of options and banners.
-pub fn tiny<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
     button(text(label).size(13)).padding([6, 12])
 }
 
@@ -189,7 +216,7 @@ pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     container(
         row![
             text(text_).size(13).style(muted).width(Fill),
-            tiny("Dismiss").style(style::secondary).on_press(dismiss),
+            small("Dismiss").style(style::secondary).on_press(dismiss),
         ]
         .spacing(10)
         .align_y(Alignment::Center),

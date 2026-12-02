@@ -30,7 +30,7 @@ pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 5000;
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
 /// Local motion is summed over windows this long, so sparse sensor noise never adds up.
 pub(crate) const TAKEOVER_WINDOW_MS: u64 = 500;
-/// A held local button with no button event for this long is taken as a lost release.
+/// A held local button with no button event and no motion for this long is taken as a lost release.
 pub(crate) const BUTTON_STALE_MS: u64 = 5000;
 
 /// Input from this device's own hardware, as the daemon captured it.

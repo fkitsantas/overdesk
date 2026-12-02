@@ -181,6 +181,11 @@ pub fn flush() {
 
 /// Writes one line, unless it repeats the one before (see [`Collapse`]).
 fn line(level: &'static str, what: &str) {
+    // Only the written part is kept for the repeat check: a 1 MiB peer-sent name must not stay in `LAST`.
+    let what = what
+        .char_indices()
+        .nth(MAX_LINE_CHARS)
+        .map_or(what, |(end, _)| &what[..end]);
     let mut late = String::new();
     {
         let mut st = LAST.lock().unwrap_or_else(PoisonError::into_inner);

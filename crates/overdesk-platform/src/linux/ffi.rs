@@ -58,7 +58,7 @@ pub(super) fn session_is_x11() -> bool {
     kind() == SessionKind::X11
 }
 
-/// Primary display size in pixels; `(0, 0)` when none is reachable. On Wayland it is known
+/// Size in pixels of the whole desk (every monitor's box); `(0, 0)` when none is reachable. On Wayland it is known
 /// once [`Capture::start_with`] has read the portal zones.
 pub fn main_display_size() -> (u32, u32) {
     match kind() {
@@ -180,7 +180,7 @@ pub enum Injector {
 }
 
 impl Injector {
-    /// Creates an injector for the primary display. On Wayland the portal's restore token
+    /// Creates an injector for the whole desk. On Wayland the portal's restore token
     /// lives in `token_dir` (the store folder), so the consent dialog shows once. Later
     /// trouble on Wayland is reported to `warnings`.
     pub fn new(token_dir: &Path, warnings: Warnings) -> Result<Self, LinuxError> {
@@ -207,7 +207,7 @@ impl Injector {
         }
     }
 
-    /// Moves the pointer to primary-screen pixel coordinates.
+    /// Moves the pointer to desk pixel coordinates.
     pub fn pointer(&mut self, x: f64, y: f64) {
         dispatch!(self, pointer(x, y))
     }

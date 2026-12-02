@@ -119,11 +119,17 @@ impl LocalGuard {
         self.local_buttons.clear();
     }
 
-    /// A local move arrived. A drag in motion is a live hold, not a lost release; `at_mouse`
-    /// (a real move while this device is `Local`) counts as the user being there.
+    /// A local move arrived. A drag in motion is a live hold; a button that has been down with
+    /// neither a button event nor motion for [`BUTTON_STALE_MS`] lost its release and is forgotten,
+    /// so moving again can cross to the peer. `at_mouse` (a real move while this device is `Local`)
+    /// counts as the user being there.
     pub fn note_move(&mut self, now_ms: u64, at_mouse: bool) {
         if !self.local_buttons.is_empty() {
-            self.last_button_ms = now_ms;
+            if self.button_held(now_ms) {
+                self.last_button_ms = now_ms;
+            } else {
+                self.local_buttons.clear();
+            }
         }
         if at_mouse {
             self.last_local_ms = Some(now_ms);

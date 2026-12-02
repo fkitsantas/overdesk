@@ -8,13 +8,18 @@ use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
+use rustls::sign::SingleCertAndKey;
 
 use overdesk_proto::{LEN_PREFIX, MAX_FRAME_LEN};
 
 use super::error::{CloseReason, NetError, closed, io, tls};
-use super::identity::{Identity, PinLater, SERVER_NAME};
-use super::link::{Link, Role};
-use crate::pairing::Fingerprint;
+use super::gate::{Gate, Gated, dial_name};
+use super::identity::{Expect, Identity, PinLater, SERVER_NAME};
+use super::link::{Link, Role, peer_fingerprint};
+use crate::discovery::rid::today;
+use crate::pairing::{Fingerprint, PairKey};
 use crate::sync::Relock;
 
 /// ALPN protocol identifier negotiated in the TLS handshake. Both sides offer only this
@@ -33,6 +38,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const STREAM_PREAMBLE: u8 = 1;
 /// A peer that connects but never opens its control stream is dropped after this.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a peer that is not pinned has, once its handshake is done, to open its control stream: it
+/// is charged to the unpaired pool meanwhile, and a real dialer writes at once.
+#[doc(hidden)]
+pub const UNPAIRED_SETUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// A peer that has not completed the QUIC and TLS handshake after this is dropped, well before
 /// [`SETUP_TIMEOUT`]: stalled handshakes hold shared slots ([`MAX_HANDSHAKES`]) and a host with a
 /// few addresses could otherwise keep paired peers out for the whole setup time.
@@ -107,13 +116,19 @@ pub(super) fn trusted_window(transfers: bool) -> u32 {
 /// A bound QUIC endpoint that can both dial and accept.
 ///
 /// Every connection, in either direction, uses mutual TLS 1.3 with this device's
-/// [`Identity`]; the peer's certificate is accepted at the TLS layer and only trusted
-/// later, by fingerprint, through [`Link::trust`].
+/// [`Identity`]. A dial to a paired device ([`Node::connect_paired`]) checks the pinned fingerprint
+/// in the handshake; any other peer's certificate is accepted at the TLS layer and only trusted
+/// later, through [`Link::trust`]. Until [`Node::set_gate`], the node shows its certificate to every
+/// dialer.
 pub struct Node {
     /// The underlying quinn endpoint, configured as both server and client.
     endpoint: Endpoint,
     /// This device's certificate fingerprint, copied into every [`Link`].
     local: Fingerprint,
+    /// The TLS pieces of the endpoint, kept for the client configuration of each dial to a paired device.
+    tls: (Arc<CryptoProvider>, Arc<SingleCertAndKey>),
+    /// Who is served the real certificate (see [`Node::set_gate`]).
+    gate: Arc<Gate>,
     /// Counts handshakes in flight, overall and per source address.
     admission: Arc<Admission<Ipv4Addr>>,
     /// Counts links of unpinned peers waiting to be trusted, overall and per source address.
@@ -199,7 +214,8 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
 /// The server and client sides of the QUIC endpoint for `identity`: mutual TLS 1.3 only, client
 /// certificates mandatory, only the [`ALPN`] protocol, no session tickets, and the transport
 /// settings and incoming-connection bound of [`Node`]. With `transfers` the peer may also open one
-/// transfer stream.
+/// transfer stream. The server hands its certificate to every dialer; [`endpoint_configs_gated`]
+/// can withhold it.
 ///
 /// Not part of the stable API: it is the one piece of TLS and transport setup that an endpoint of
 /// another address family (Overdesk Pro's) shares with [`Node`], and it chooses no address.
@@ -213,17 +229,44 @@ pub fn endpoint_configs(
     identity: &Identity,
     transfers: bool,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PinLater(provider.clone()));
-    let resolver = identity.resolver()?; // one signing key for both sides
+    endpoint_configs_gated(identity, transfers, Arc::default())
+}
 
+/// [`endpoint_configs`], whose server hands the real certificate only to the dialers `gate` allows
+/// and a throwaway one to the rest.
+///
+/// Not part of the stable API.
+///
+/// # Errors
+///
+/// As [`endpoint_configs`].
+#[doc(hidden)]
+pub fn endpoint_configs_gated(
+    identity: &Identity,
+    transfers: bool,
+    gate: Arc<Gate>,
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let resolver = identity.resolver()?; // one signing key for both sides
+    configs(&provider, &resolver, transfers, gate)
+}
+
+/// [`endpoint_configs_gated`] over a provider and resolver the caller keeps, for the dials that need a
+/// client configuration of their own.
+fn configs(
+    provider: &Arc<CryptoProvider>,
+    resolver: &Arc<SingleCertAndKey>,
+    transfers: bool,
+    gate: Arc<Gate>,
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+    let verifier = Arc::new(PinLater(provider.clone()));
     let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls)?
         .with_client_cert_verifier(verifier.clone())
-        .with_cert_resolver(resolver.clone());
+        .with_cert_resolver(Arc::new(Gated::new(resolver.clone(), gate)));
     server.alpn_protocols = vec![ALPN.to_vec()];
-    // Every dial uses one server name for different peers, so tickets could never resume
+    // Dialers of different peers send different server names, so tickets could never resume
     // the right one: keep no session state.
     server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     server.send_tls13_tickets = 0;
@@ -237,19 +280,28 @@ pub fn endpoint_configs(
     server
         .incoming_buffer_size(INCOMING_BUFFER)
         .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
+    // Chain validation is replaced by fingerprint pinning; see `PinLater`.
+    Ok((server, client_config(provider, verifier, resolver, transfers)?))
+}
 
-    let mut client = rustls::ClientConfig::builder_with_provider(provider)
+/// The client side: mutual TLS 1.3 with `resolver`'s certificate, the server checked by `verifier`.
+fn client_config(
+    provider: &Arc<CryptoProvider>,
+    verifier: Arc<dyn ServerCertVerifier>,
+    resolver: &Arc<SingleCertAndKey>,
+    transfers: bool,
+) -> Result<quinn::ClientConfig, NetError> {
+    let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls)?
-        // Chain validation is replaced by fingerprint pinning; see `PinLater`.
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_client_cert_resolver(resolver);
+        .with_client_cert_resolver(resolver.clone());
     client.alpn_protocols = vec![ALPN.to_vec()];
     client.resumption = rustls::client::Resumption::disabled();
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
     client.transport_config(transport(transfers));
-    Ok((server, client))
+    Ok(client)
 }
 
 /// A QUIC endpoint on `socket` that accepts and dials with `identity` (see [`endpoint_configs`]).
@@ -263,6 +315,15 @@ pub fn endpoint_configs(
 #[doc(hidden)]
 pub fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> Result<Endpoint, NetError> {
     let (server, client) = endpoint_configs(identity, transfers)?;
+    endpoint_with(server, client, socket)
+}
+
+/// An endpoint on `socket` with the given configurations.
+fn endpoint_with(
+    server: quinn::ServerConfig,
+    client: quinn::ClientConfig,
+    socket: UdpSocket,
+) -> Result<Endpoint, NetError> {
     let mut endpoint =
         Endpoint::new(EndpointConfig::default(), Some(server), socket, Arc::new(TokioRuntime)).map_err(io)?;
     endpoint.set_default_client_config(client);
@@ -289,14 +350,100 @@ pub async fn connect_on(
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
+    dial_on(endpoint, None, SERVER_NAME, addr, local, transfers, setup_timeout).await
+}
+
+/// [`connect_on`] with a client configuration of its own (`None`: the endpoint's) and the TLS server
+/// `name` to send.
+async fn dial_on(
+    endpoint: &Endpoint,
+    client: Option<quinn::ClientConfig>,
+    name: &str,
+    addr: SocketAddr,
+    local: Fingerprint,
+    transfers: bool,
+    setup_timeout: Duration,
+) -> Result<Link, NetError> {
     let setup = async {
-        let conn = endpoint.connect(addr, SERVER_NAME).map_err(io)?.await.map_err(closed)?;
+        let connecting = match client {
+            Some(client) => endpoint.connect_with(client, addr, name),
+            None => endpoint.connect(addr, name),
+        };
+        let conn = connecting.map_err(io)?.await.map_err(closed)?;
         Link::from_connection(conn, local, Role::Dialer, transfers).await
     };
     // A peer that stalls at any step must not hang the caller; dropping closes the connection.
     tokio::time::timeout(setup_timeout, setup)
         .await
         .map_err(|_| closed("setup timed out"))?
+}
+
+/// [`Node::connect_paired`] on an endpoint of [`endpoint_on`]: dials the paired device with certificate
+/// fingerprint `peer` at `addr` (either family) as `identity`, checking its certificate before ours is sent.
+///
+/// Not part of the stable API.
+///
+/// # Errors
+///
+/// As [`connect_on`], and [`NetError::Tls`] if the dial's TLS configuration cannot be built.
+#[doc(hidden)]
+pub async fn connect_paired_on(
+    endpoint: &Endpoint,
+    identity: &Identity,
+    addr: SocketAddr,
+    peer: Fingerprint,
+    key: Option<PairKey>,
+    transfers: bool,
+    setup_timeout: Duration,
+) -> Result<Link, NetError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let resolver = identity.resolver()?;
+    let to = Paired {
+        addr,
+        peer,
+        key,
+        day: today(),
+    };
+    paired_on(
+        endpoint,
+        &provider,
+        &resolver,
+        to,
+        identity.fingerprint(),
+        transfers,
+        setup_timeout,
+    )
+    .await
+}
+
+/// Where a paired dial goes: the address, the device's fingerprint, the pairing's key, and the UTC day its name is for.
+struct Paired {
+    /// The device's address.
+    addr: SocketAddr,
+    /// Its pinned certificate fingerprint.
+    peer: Fingerprint,
+    /// The pairing's key, if the pin has one.
+    key: Option<PairKey>,
+    /// The UTC day the dial name is for.
+    day: u32,
+}
+
+/// A paired dial: the [`Expect`] verifier and the keyed server name.
+async fn paired_on(
+    endpoint: &Endpoint,
+    provider: &Arc<CryptoProvider>,
+    resolver: &Arc<SingleCertAndKey>,
+    to: Paired,
+    local: Fingerprint,
+    transfers: bool,
+    setup_timeout: Duration,
+) -> Result<Link, NetError> {
+    let verifier = Arc::new(Expect(PinLater(provider.clone()), to.peer));
+    let client = client_config(provider, verifier, resolver, transfers)?;
+    let name = to
+        .key
+        .map_or_else(|| SERVER_NAME.to_owned(), |key| dial_name(&key, &to.peer, to.day));
+    dial_on(endpoint, Some(client), &name, to.addr, local, transfers, setup_timeout).await
 }
 
 /// The next incoming connection of `endpoint` whose source address is validated (QUIC Retry, so
@@ -321,35 +468,15 @@ pub async fn accept_admitted<S>(
     }
 }
 
-/// Finishes an admitted connection as a listener: the handshake within `handshake_timeout` and the
-/// whole setup within `setup_timeout`. Dropping it drops the connection, which closes it.
-///
-/// # Errors
-///
-/// [`NetError::Closed`] if either limit passes or the handshake or stream setup fails.
-#[doc(hidden)]
-pub async fn setup_incoming(
-    incoming: quinn::Incoming,
-    local: Fingerprint,
-    transfers: bool,
-    setup_timeout: Duration,
-    handshake_timeout: Duration,
-) -> Result<Link, NetError> {
-    tokio::time::timeout(setup_timeout, async {
-        let conn = tokio::time::timeout(handshake_timeout, incoming)
-            .await
-            .map_err(|_| closed("handshake timed out"))?
-            .map_err(closed)?;
-        Link::from_connection(conn, local, Role::Listener, transfers).await
-    })
-    .await
-    .map_err(|_| closed("setup timed out"))?
-}
-
-/// Finishes an admitted connection and sorts it: [`setup_incoming`] under `(setup, handshake)`
-/// timeouts, then the handshake `slot` is released; a link whose peer `pinned` accepts is returned
-/// free, any other is charged to the unpaired pool by `charge` and held until trusted or dropped,
-/// or closed as busy when `charge` finds no room. `(local, transfers)` are as in [`setup_incoming`].
+/// Finishes an admitted connection and sorts it, as soon as its handshake is done: the handshake
+/// `slot` is released then, and the peer's certificate (already checked by the handshake) tells
+/// `pinned` whether it is a paired device. A pinned peer is never charged; any other is charged to the
+/// unpaired pool by `charge` before the wait for its control stream and has only
+/// [`UNPAIRED_SETUP_TIMEOUT`] for it, or the connection is closed as busy when `charge` finds no
+/// room. So a host that completes TLS and then stalls never holds a handshake slot a paired device
+/// needs. The whole is bounded by `setup_timeout` and the handshake alone by `handshake_timeout`;
+/// `local` is this device's fingerprint and `transfers` as in [`Node::bind_with_transfers`]. An unpaired link stays charged until trusted or
+/// dropped.
 ///
 /// Not part of the stable API: [`Node`] and Overdesk Pro's endpoint share it, each with its own
 /// source key and `charge` (usually [`Admission::enter`] on its unpaired pool with `MAX_UNPAIRED`
@@ -357,7 +484,7 @@ pub async fn setup_incoming(
 ///
 /// # Errors
 ///
-/// As [`setup_incoming`], and [`NetError::Closed`] when the unpaired pool is full.
+/// [`NetError::Closed`] if a limit passes, the handshake or stream setup fails or the unpaired pool is full.
 #[doc(hidden)]
 pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'static>(
     incoming: quinn::Incoming,
@@ -367,18 +494,32 @@ pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'sta
     pinned: impl FnOnce(&Fingerprint) -> bool,
     charge: impl FnOnce() -> Option<Slot<K>>,
 ) -> Result<Link, NetError> {
-    let link = setup_incoming(incoming, local, transfers, setup_timeout, handshake_timeout).await?;
-    drop(slot); // setup is over; only unpinned peers stay charged, to the unpaired caps
-    if pinned(&link.peer_fingerprint()) {
-        return Ok(link);
-    }
-    match charge() {
-        Some(held) => Ok(link.hold(held)),
-        None => {
-            link.close(CloseReason::Busy);
-            Err(closed("too many unpaired links"))
-        }
-    }
+    tokio::time::timeout(setup_timeout, async {
+        let conn = tokio::time::timeout(handshake_timeout, incoming)
+            .await
+            .map_err(|_| closed("handshake timed out"))?
+            .map_err(closed)?;
+        let peer = peer_fingerprint(&conn)?;
+        drop(slot); // only unpinned peers stay charged, to the unpaired caps
+        let (held, wait) = if pinned(&peer) {
+            (None, setup_timeout)
+        } else {
+            let Some(held) = charge() else {
+                CloseReason::Busy.close(&conn);
+                return Err(closed("too many unpaired links"));
+            };
+            (Some(held), UNPAIRED_SETUP_TIMEOUT)
+        };
+        let link = tokio::time::timeout(wait, Link::from_connection(conn, local, Role::Listener, transfers))
+            .await
+            .map_err(|_| closed("setup timed out"))??;
+        Ok(match held {
+            Some(held) => link.hold(held),
+            None => link,
+        })
+    })
+    .await
+    .map_err(|_| closed("setup timed out"))?
 }
 
 impl Node {
@@ -403,9 +544,15 @@ impl Node {
     ///
     /// Same as [`Node::bind`].
     pub fn bind_with_transfers(identity: &Identity, addr: SocketAddrV4, transfers: bool) -> Result<Self, NetError> {
-        let endpoint = endpoint_on(identity, UdpSocket::bind(addr).map_err(io)?, transfers)?;
+        let socket = UdpSocket::bind(addr).map_err(io)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let resolver = identity.resolver()?;
+        let gate = Arc::<Gate>::default();
+        let (server, client) = configs(&provider, &resolver, transfers, gate.clone())?;
         Ok(Self {
-            endpoint,
+            endpoint: endpoint_with(server, client, socket)?,
+            tls: (provider, resolver),
+            gate,
             local: identity.fingerprint(),
             admission: Arc::default(),
             unpaired: Arc::default(),
@@ -432,6 +579,60 @@ impl Node {
     /// shutdown so peers see an immediate close, not an idle timeout.
     pub fn close(&self) {
         close_endpoint(&self.endpoint);
+    }
+
+    /// Limits the real certificate to the dialers `allows` accepts, given the TLS server name each sent
+    /// (a [`dial_name`] of a paired device, or the plain name of a first pairing); every other dialer is
+    /// served a throwaway certificate, so it learns nothing of this device and cannot pair. `allows`
+    /// runs for each handshake, so it must be cheap: the embedder opens it for a paired device's
+    /// name and while pairing is open. Set once; `false` if a gate was set already.
+    pub fn set_gate(&self, allows: impl Fn(&str) -> bool + Send + Sync + 'static) -> bool {
+        self.gate.set(allows)
+    }
+
+    /// Dials the paired device with certificate fingerprint `peer` at `addr` and opens the control
+    /// stream. The handshake aborts, before this device's certificate is sent, unless the server
+    /// presents that certificate. With `key` (the [`PairKey`] of the pairing) the dial also proves
+    /// to a gated listener that it is paired; without one the listener serves it only while its
+    /// pairing is open.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::connect`]; [`NetError::Closed`] too when the server is someone else.
+    pub async fn connect_paired(
+        &self,
+        addr: SocketAddrV4,
+        peer: Fingerprint,
+        key: Option<PairKey>,
+    ) -> Result<Link, NetError> {
+        self.connect_paired_on(addr, peer, key, today()).await
+    }
+
+    /// [`Node::connect_paired`] on UTC `day`.
+    async fn connect_paired_on(
+        &self,
+        addr: SocketAddrV4,
+        peer: Fingerprint,
+        key: Option<PairKey>,
+        day: u32,
+    ) -> Result<Link, NetError> {
+        let (provider, resolver) = &self.tls;
+        let to = Paired {
+            addr: addr.into(),
+            peer,
+            key,
+            day,
+        };
+        paired_on(
+            &self.endpoint,
+            provider,
+            resolver,
+            to,
+            self.local,
+            self.transfers,
+            self.setup_timeout,
+        )
+        .await
     }
 
     /// Dials `addr` and opens the control stream.
@@ -463,12 +664,12 @@ impl Node {
     /// Waits for the next incoming connection and returns its setup as a separate
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
     /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 4 s.
-    /// At most 16 setups are in flight per node and 4 per source IP (no per-subnet limit: the user's own devices share the attacker's LAN subnet); the excess is refused
-    /// outright, and the slot is released as soon as setup ends. A link whose peer `pinned`
-    /// does not accept then holds one of 8 unpaired slots (2 per source IP) until
-    /// [`Link::trust`] succeeds or it drops, and is closed with `Err` if none is free; a pinned
-    /// peer is never charged, so strangers cannot refuse it. Spawn the future promptly and
-    /// trust or drop each link. `None` once the endpoint is closed.
+    /// At most 16 handshakes are in flight per node and 4 per source IP (no per-subnet limit: the user's own devices share the attacker's LAN subnet); the excess is refused
+    /// outright, and the slot is released as soon as the handshake ends. A peer `pinned` does not
+    /// accept is then charged to one of 8 unpaired slots (2 per source IP), has one second to open its
+    /// control stream, and holds the slot until [`Link::trust`] succeeds or it drops; the future is
+    /// `Err` if none is free. A pinned peer is never charged, so strangers cannot refuse it. Spawn
+    /// the future promptly and trust or drop each link. `None` once the endpoint is closed.
     pub async fn accept_with<P: Fn(&Fingerprint) -> bool + Send + 'static>(
         &self,
         pinned: P,
@@ -505,10 +706,16 @@ pub(super) fn node() -> (Identity, Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pairing::PairKey;
 
     /// Accepts the next connection and runs its setup in the background, as a real caller does.
     async fn spawn_next_setup(server: &Node) -> tokio::task::JoinHandle<Result<Link, NetError>> {
         tokio::spawn(server.accept().await.unwrap())
+    }
+
+    /// [`spawn_next_setup`] for a peer the node treats as paired.
+    async fn spawn_next_pinned(server: &Node) -> tokio::task::JoinHandle<Result<Link, NetError>> {
+        tokio::spawn(server.accept_with(|_| true).await.unwrap())
     }
 
     /// Completes TLS but never opens the control stream.
@@ -571,8 +778,7 @@ mod tests {
         }
         // The loopback source is at its per-IP cap: another stranger is refused...
         let (_, c) = node();
-        let (d, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
-        d.unwrap();
+        let (_dialed, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
         assert!(matches!(l, Err(NetError::Closed(_))), "stranger over the cap");
         // ...but the pinned peer gets in.
         let (d, l) = tokio::join!(paired.connect(addr), async {
@@ -588,8 +794,9 @@ mod tests {
         // Long, so the stalled setup cannot end by timing out and let the second peer through.
         server.setup_timeout = Duration::from_secs(60);
         let addr = server.local_addr().unwrap();
-        // Spawned like a real caller would: the handshake runs, the stream never comes.
-        let (stalled_setup, (_slow_node, _slow_conn)) = tokio::join!(spawn_next_setup(&server), stalled_peer(addr));
+        // Spawned like a real caller would: the handshake runs, the stream never comes. A pinned peer, so the
+        // short wait of a stranger does not end it.
+        let (stalled_setup, (_slow_node, _slow_conn)) = tokio::join!(spawn_next_pinned(&server), stalled_peer(addr));
         let (fast_id, fast) = node();
         let (dialed, link) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(fast.connect(addr), async { server.accept().await.unwrap().await })
@@ -600,6 +807,113 @@ mod tests {
         assert_eq!(link.unwrap().peer_fingerprint(), fast_id.fingerprint());
         assert!(!stalled_setup.is_finished());
         stalled_setup.abort();
+    }
+
+    #[tokio::test]
+    async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinned_peer() {
+        let (_, server) = node();
+        let addr = server.local_addr().unwrap();
+        let (paired_id, paired) = node();
+        let pin = paired_id.fingerprint();
+        // As many strangers as one source may have handshakes in flight: each completes TLS and stalls.
+        let mut strangers = Vec::new();
+        for _ in 0..MAX_HANDSHAKES_PER_IP {
+            let (setup, peer) = tokio::join!(spawn_next_setup(&server), stalled_peer(addr));
+            strangers.push((setup, peer));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await; // their handshakes end on our side too
+        assert!(
+            server.admission.in_flight.relock().is_empty(),
+            "no handshake slot is held"
+        );
+        let (d, l) = tokio::time::timeout(Duration::from_millis(900), async {
+            tokio::join!(paired.connect(addr), async {
+                server.accept_with(move |f| *f == pin).await.unwrap().await
+            })
+        })
+        .await
+        .expect("the pinned peer was held up");
+        d.unwrap();
+        assert_eq!(l.unwrap().peer_fingerprint(), pin);
+        // The strangers wait a second for their control stream, not the whole setup time.
+        for (setup, _peer) in strangers {
+            let ended = tokio::time::timeout(Duration::from_secs(3), setup).await;
+            assert!(matches!(ended.unwrap().unwrap(), Err(NetError::Closed(_))));
+        }
+        assert!(server.unpaired.in_flight.relock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stranger_never_learns_the_real_fingerprint_while_pairing_is_closed() {
+        let (server_id, server) = node();
+        assert!(server.set_gate(|_| false));
+        let addr = server.local_addr().unwrap();
+        let (_, stranger) = node();
+        let (dialed, _) = tokio::join!(stranger.connect(addr), async { server.accept().await.unwrap().await });
+        let seen = dialed.unwrap().peer_fingerprint();
+        assert_ne!(seen, server_id.fingerprint(), "the throwaway certificate, not ours");
+    }
+
+    #[tokio::test]
+    async fn pairing_still_works_while_the_window_is_open() {
+        let (server_id, server) = node();
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = open.clone();
+        server.set_gate(move |_| gate.load(std::sync::atomic::Ordering::SeqCst));
+        let addr = server.local_addr().unwrap();
+        let (_, stranger) = node();
+        let (closed_dial, _) = tokio::join!(stranger.connect(addr), async { server.accept().await.unwrap().await });
+        assert_ne!(closed_dial.unwrap().peer_fingerprint(), server_id.fingerprint());
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (dialed, listened) = tokio::join!(stranger.connect(addr), async { server.accept().await.unwrap().await });
+        assert_eq!(dialed.unwrap().peer_fingerprint(), server_id.fingerprint());
+        listened.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paired_peer_connects_through_a_closed_gate_a_day_either_side() {
+        let (server_id, server) = node();
+        let (client_id, client) = node();
+        let key = PairKey::from_bytes([5; 32]);
+        let pins = crate::store::PinMap::from([(client_id.fingerprint(), Some(key))]);
+        let (local, names) = (
+            server_id.fingerprint(),
+            Mutex::new(crate::transport::DialNames::default()),
+        );
+        // The listener's clock says day 100.
+        server.set_gate(move |name| names.relock().knows(100, &local, &pins, name));
+        let addr = server.local_addr().unwrap();
+        let (sfp, cfp, client, server) = (server_id.fingerprint(), client_id.fingerprint(), &client, &server);
+        let dial = |day: u32| async move {
+            tokio::join!(client.connect_paired_on(addr, sfp, Some(key), day), async {
+                server.accept_with(move |f| *f == cfp).await.unwrap().await
+            })
+        };
+        for day in [99, 100, 101] {
+            let (dialed, listened) = dial(day).await;
+            assert_eq!(dialed.unwrap().peer_fingerprint(), sfp, "day {day}");
+            listened.unwrap();
+        }
+        let (dialed, _) = dial(102).await;
+        assert!(dialed.is_err(), "two days off is a stranger");
+        let (dialed, _) = dial(100).await;
+        assert!(dialed.is_ok(), "and the next dial still works");
+    }
+
+    #[tokio::test]
+    async fn a_dial_to_a_paired_device_aborts_when_another_certificate_answers() {
+        let (_, impostor) = node();
+        let (_, client) = node();
+        let addr = impostor.local_addr().unwrap();
+        let expected = Identity::generate().unwrap().fingerprint();
+        let (dialed, listened) = tokio::join!(client.connect_paired(addr, expected, None), async {
+            impostor.accept().await.unwrap().await
+        });
+        assert!(dialed.is_err());
+        assert!(
+            listened.is_err(),
+            "the handshake never completed, so no client certificate arrived"
+        );
     }
 
     /// A setup timeout short enough for tests.

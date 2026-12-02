@@ -18,7 +18,7 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, muted, named, os_word, row_fx, small, subtitle, tiny, title, wide,
+    Fade, Motion, banner, big, bold, button, cancel, muted, named, os_word, row_fx, small, subtitle, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -223,9 +223,7 @@ impl App {
             title("Check the code"),
             subtitle(format!("Make sure {peer} shows the same code before you continue.")),
             Space::new().height(18),
-            text(format!("{:03} {:03}", code / 1000, code % 1000))
-                .size(56)
-                .font(bold()),
+            text(code_text(code)).size(56).font(bold()),
             Space::new().height(18),
             if self.answered == Some(code) {
                 // Cancel stays: the other person may never answer.
@@ -255,19 +253,7 @@ impl App {
     fn connected_view<'a>(&'a self, state: &'a AppState, peer: &'a PeerView, mode: Mode) -> Element<'a, Message> {
         let me = mid(&state.name);
         let name = peer.name.as_str();
-        let status = match mode {
-            Mode::Local => format!("Cursor is on {me}"),
-            Mode::Driving => format!("Cursor is on {name}"),
-            Mode::Driven => format!("{name} is using {me}"),
-        };
-        let hint = match mode {
-            Mode::Driving => format!(
-                "Press {} to take back control at any time.",
-                overdeskd::escape_chord(state.os)
-            ),
-            Mode::Driven => "Move this computer's mouse to take control back.".to_owned(),
-            Mode::Local => format!("Move the cursor across the screen edge to use {name}."),
-        };
+        let (status, hint) = crate::kit::status_lines(me, name, mode, overdeskd::escape_chord(state.os));
         let mac = self.gestures_mac(Some(peer));
         column![
             container(
@@ -347,7 +333,8 @@ impl App {
             section = section.push(
                 row![
                     text(t.label()).size(13).style(muted).width(170),
-                    tiny(self.gestures.map.get(t, desktop).label(desktop))
+                    small(self.gestures.map.get(t, desktop).label(desktop))
+                        .id(gesture_id(t))
                         .style(style::segment(open))
                         .on_press(Message::PickGesture((!open).then_some(t))),
                 ]
@@ -359,7 +346,7 @@ impl App {
                 let current = self.gestures.map.get(t, desktop);
                 let options = choices.iter().map(|&a| {
                     let label = a.label(desktop);
-                    tiny(if a == current {
+                    small(if a == current {
                         format!("\u{2713} {label}")
                     } else {
                         label.to_owned()
@@ -489,7 +476,11 @@ impl App {
             .on_press_maybe((!l.leaving).then(|| {
                 Message::Send(Command::Connect {
                     address: d.address,
-                    side: self.form.side,
+                    side: if d.paired {
+                        self.form.paired_side()
+                    } else {
+                        Some(self.form.side)
+                    },
                     // Hold a paired device to its pinned identity; a first pairing has none.
                     expect: d.paired.then_some(d.id),
                 })
@@ -784,7 +775,10 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
         column![
             text(forget_prompt(name)).size(13),
             row![
-                small("Forget").style(style::primary).on_press(Message::ConfirmForget),
+                small("Forget")
+                    .id(CONFIRM_FORGET)
+                    .style(style::primary)
+                    .on_press(Message::ConfirmForget),
                 small("Cancel").style(style::secondary).on_press(Message::CancelForget),
             ]
             .spacing(8),
@@ -795,6 +789,7 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
         .into()
     } else {
         small("Forget")
+            .id(forget_id(&id))
             .style(style::secondary)
             .on_press(Message::AskForget(id))
             .into()
@@ -807,6 +802,24 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
     let bound = bound?;
     let ip = if bound.ip().is_unspecified() { lan? } else { *bound.ip() };
     Some(format!("This computer: {}", SocketAddrV4::new(ip, bound.port())))
+}
+
+/// The id of the button that confirms a Forget: there is one question on screen at a time.
+pub(crate) const CONFIRM_FORGET: &str = "forget-confirm";
+
+/// The id of a device's Forget button.
+pub(crate) fn forget_id(id: &PeerId) -> String {
+    format!("forget:{}", crate::tray::peer_key(id))
+}
+
+/// The id of the button that opens a gesture's list of choices.
+pub(crate) fn gesture_id(t: Trigger) -> String {
+    format!("gesture:{}", t.label())
+}
+
+/// A pairing code as the screen and the tray show it: "123 456".
+pub(crate) fn code_text(code: u32) -> String {
+    format!("{:03} {:03}", code / 1000, code % 1000)
 }
 
 /// The question asked before a paired device is forgotten.

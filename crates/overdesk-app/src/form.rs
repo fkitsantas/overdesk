@@ -15,6 +15,8 @@ pub(super) struct AddressForm {
     pub(super) address: String,
     /// The Left / Right choice for the other device's screen.
     pub(super) side: Side,
+    /// Whether the user picked `side`: until then a paired device keeps the side saved for it.
+    pub(super) picked: bool,
     /// Whether the fallback is expanded.
     pub(super) open: bool,
     /// This computer's address on the local network, read when the fallback opens.
@@ -27,9 +29,15 @@ impl AddressForm {
         Self {
             address: String::new(),
             side: Side::Right,
+            picked: false,
             open: false,
             lan_ip: None,
         }
+    }
+
+    /// The side to send when connecting to a paired device: the user's pick, else `None` for its saved side.
+    pub(super) fn paired_side(&self) -> Option<Side> {
+        self.picked.then_some(self.side)
     }
 
     /// Expands or collapses the fallback.

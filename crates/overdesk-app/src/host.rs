@@ -19,6 +19,8 @@ pub(super) enum HostMsg {
     /// [`tray::probe`]). Queued from `boot` so it runs on the main thread inside the event
     /// loop, which macOS requires.
     CreateTray(bool),
+    /// "Open at login" as read at start, on the blocking pool.
+    LoginKnown(bool),
     /// The extension asked for something.
     Request(Request),
     /// The user pressed the button of the extension's status line.
@@ -45,12 +47,34 @@ pub(super) fn show() -> Message {
     Message::Host(HostMsg::Tray(tray::Action::Show))
 }
 
+/// Registers the app to open at login on the first packaged run, then reads whether it is on, off the UI thread.
+pub(super) fn login_at_start() -> Task<Message> {
+    Task::perform(
+        async {
+            tokio::task::spawn_blocking(|| {
+                login::apply_default(&store_dir());
+                login::is_enabled()
+            })
+            .await
+            .unwrap_or(false)
+        },
+        |on| Message::Host(HostMsg::LoginKnown(on)),
+    )
+}
+
 impl App {
     /// Applies the messages about the app's place in the system: the tray, the login item,
-    /// closing the window and the extension's requests; any other message does nothing.
+    /// closing the window and the extension's requests.
     pub(super) fn apply_host(&mut self, message: HostMsg) -> Task<Message> {
         match message {
             HostMsg::CreateTray(host) => self.create_tray(host),
+            HostMsg::LoginKnown(on) => {
+                self.login = on;
+                if let Some(tray) = &self.tray {
+                    tray.set_login(on);
+                }
+                Task::none()
+            }
             HostMsg::CloseRequested(id) => {
                 // With no tray there would be no way back, so closing must quit then.
                 if self.tray.is_some() {
@@ -82,7 +106,7 @@ impl App {
                 {
                     self.send(Command::Connect {
                         address: d.address,
-                        side: self.form.side,
+                        side: self.form.paired_side(),
                         expect: Some(d.id),
                     });
                 }
@@ -132,6 +156,13 @@ impl App {
             HostMsg::Tray(tray::Action::Disconnect) => {
                 self.send(Command::Disconnect);
                 Task::none()
+            }
+            HostMsg::Tray(tray::Action::Answer(matches)) => {
+                // The code the menu showed: the controller ignores it if a newer pairing has replaced it.
+                match self.tray.as_ref().and_then(tray::Tray::shown_code) {
+                    Some(code) => Task::done(Message::Send(Command::Answer { code, matches })),
+                    None => Task::none(),
+                }
             }
             HostMsg::Tray(tray::Action::Quit) => {
                 self.send(Command::Disconnect);
@@ -225,6 +256,7 @@ impl App {
             Request::Notice(text) => self.notice = Some(text),
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
+            Request::Focus(id) => return crate::focus::to(id),
             Request::Restart => {
                 self.send(Command::Disconnect);
                 // Let the controller send its goodbye before the process is replaced.
@@ -298,6 +330,27 @@ mod tests {
         let mut app = crate::App::new(crate::Screen::Starting, crate::ThemeMode::Light);
         app.ext = Some(fake.clone());
         (app, fake)
+    }
+
+    #[test]
+    fn the_tray_answers_only_a_code_its_menu_showed() {
+        let (mut app, _) = app();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = AppState::new("Me".into(), overdesk_proto::Os::MacOs);
+        app.screen = Screen::Running { commands: tx, state };
+        let answer = |app: &mut App| {
+            app.apply(Message::Host(HostMsg::Tray(tray::Action::Answer(true))))
+                .units()
+        };
+        assert_eq!(answer(&mut app), 0, "no code, no answer");
+        if let Screen::Running { state, .. } = &mut app.screen {
+            state.phase = Phase::Pairing {
+                peer: "p".into(),
+                code: 123_456,
+            };
+        }
+        // A code the menu never showed (no tray here) is never answered from it.
+        assert_eq!(answer(&mut app), 0);
     }
 
     #[test]

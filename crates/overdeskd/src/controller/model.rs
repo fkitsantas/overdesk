@@ -217,8 +217,9 @@ pub enum Command {
     Connect {
         /// The other device's address.
         address: SocketAddrV4,
-        /// Where the other device's screen sits relative to this one.
-        side: Side,
+        /// Where the other device's screen sits relative to this one; `None` for the side saved
+        /// for `expect` (the right if nothing is saved).
+        side: Option<Side>,
         /// The device this must turn out to be. The UI sets it when the user picked a
         /// nearby device shown as paired: mDNS is unauthenticated, so the dialed peer's
         /// fingerprint must match this id *and* be pinned, or the link is dropped.

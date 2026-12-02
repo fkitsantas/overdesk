@@ -209,7 +209,7 @@ impl<P> Shared<P> {
     }
 
     /// [`pins`](Self::pins) and the same pins with their pairing keys, from one read of the file.
-    fn pins_and_keys(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
+    pub(super) fn pins_and_keys(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
         let (pins, keyed) = self.book.read();
         warn_if_unreadable(&self.book, |text| self.notify(text));
         let forgetting = self.forgetting.relock();
@@ -222,6 +222,15 @@ impl<P> Shared<P> {
             .map(|(fp, key)| (*fp, *key))
             .collect();
         (Arc::new(keyed.keys().copied().collect()), Arc::new(keyed))
+    }
+
+    /// The pinned peer with permanent id `id` and its pairing key (none for a pin from before keys).
+    pub(super) fn pin_of(&self, id: PeerId) -> Option<(Fingerprint, Option<overdesk_net::pairing::PairKey>)> {
+        let (_, keyed) = self.pins_and_keys();
+        keyed
+            .iter()
+            .find(|(fp, _)| peer_id(fp) == id)
+            .map(|(fp, key)| (*fp, *key))
     }
 
     /// Drops the dial backoff of `id`, or of every peer with `None`: what failed before says

@@ -11,7 +11,7 @@ use std::time::Duration;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::operation::Focusable;
-use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, image, overlay};
 use iced::animation::{Animation, Easing};
 use iced::time::Instant;
@@ -182,6 +182,8 @@ pub struct Fx<'a, M> {
     /// Whether the content's label is light in a theme: then the wash darkens, so hover and press only
     /// ever raise the label's contrast (a light wash under white text would lower it).
     light_label: Option<LightLabel<'a>>,
+    /// The id a focus operation finds it by (see `Host::focus`).
+    id: Option<Id>,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -194,7 +196,14 @@ impl<'a, M> Fx<'a, M> {
             fade: None,
             activate: None,
             light_label: None,
+            id: None,
         }
+    }
+
+    /// Names the control, so the keyboard focus can be sent to it (see `Host::focus`).
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Makes the content reachable with Tab, and pressed by Enter and Space while it is: `message` is what that sends.
@@ -261,7 +270,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
         if self.activate.is_some() {
-            op.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+            op.focusable(self.id.as_ref(), layout.bounds(), tree.state.downcast_mut::<State>());
         }
         self.content
             .as_widget_mut()

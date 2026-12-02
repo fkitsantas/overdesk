@@ -151,7 +151,7 @@ async fn unknown_device_cannot_prompt_unless_pairing_is_open() {
     a_cmd
         .send(Command::Connect {
             address: b_addr,
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: None,
         })
         .unwrap();
@@ -166,7 +166,7 @@ async fn declined_pairings_never_lock_the_open_window() {
     let b_addr = b.borrow().address.unwrap();
     let dial = || Command::Connect {
         address: b_addr,
-        side: Side::Right,
+        side: Some(Side::Right),
         expect: None,
     };
     for _ in 0..3 {
@@ -217,7 +217,7 @@ async fn start_pairing(
     a_cmd
         .send(Command::Connect {
             address: b_addr,
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: None,
         })
         .unwrap();
@@ -267,7 +267,7 @@ async fn expecting_a_different_device_errors_and_never_pairs() {
     a_cmd
         .send(Command::Connect {
             address: b_addr,
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: Some(PeerId([7; 16])),
         })
         .unwrap();
@@ -293,8 +293,28 @@ async fn expecting_the_pinned_device_reconnects() {
     a_cmd
         .send(Command::Connect {
             address: b.borrow().address.unwrap(),
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: Some(id_of("rec-b")),
+        })
+        .unwrap();
+    wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
+}
+
+#[tokio::test]
+async fn a_typed_address_reaches_a_paired_device_with_pairing_closed() {
+    let (a_cmd, mut a) = spawn(config("typ-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("typ-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Disconnect).unwrap();
+    wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
+    wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
+    b_cmd.send(Command::AllowPairing(false)).unwrap();
+    // No device in mind: the dial must find the pairing's key itself, as B shows strangers a stand-in.
+    a_cmd
+        .send(Command::Connect {
+            address: b.borrow().address.unwrap(),
+            side: Some(Side::Right),
+            expect: None,
         })
         .unwrap();
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
@@ -343,7 +363,7 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
     a_cmd
         .send(Command::Connect {
             address: addr,
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: Some(id_of("fd-b")),
         })
         .unwrap();
@@ -374,7 +394,7 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
     a_cmd
         .send(Command::Connect {
             address: addr,
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: None,
         })
         .unwrap();
@@ -461,7 +481,7 @@ async fn connect_while_connected_leaves_the_session_alone() {
     a_cmd
         .send(Command::Connect {
             address: addr,
-            side: Side::Left,
+            side: Some(Side::Left),
             expect: None,
         })
         .unwrap();
@@ -547,7 +567,7 @@ async fn an_answer_to_an_old_code_is_ignored() {
     a_cmd
         .send(Command::Connect {
             address: b_addr,
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: None,
         })
         .unwrap();
@@ -583,7 +603,7 @@ async fn dismissing_an_error_does_not_switch_off_reconnecting() {
     a_cmd
         .send(Command::Connect {
             address: "127.0.0.1:9".parse().unwrap(),
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: None,
         })
         .unwrap();
@@ -683,7 +703,7 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
     a_cmd
         .send(Command::Connect {
             address: b.borrow().address.unwrap(),
-            side: Side::Right,
+            side: Some(Side::Right),
             expect: Some(id_of("rs-b")),
         })
         .unwrap();

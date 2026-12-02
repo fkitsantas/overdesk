@@ -597,7 +597,6 @@ impl App {
                 None => (app, preview::shoot()),
             };
         }
-        login::apply_default(&store_dir());
         let (granted_listen, granted_post) = permissions();
         let screen = if granted_listen && granted_post {
             Screen::Starting
@@ -609,7 +608,6 @@ impl App {
         };
         let starting = matches!(screen, Screen::Starting);
         let app = Self {
-            login: login::is_enabled(),
             ..Self::new(screen, ThemeMode::Light)
         };
         let theme = iced::system::theme().map(Message::Theme);
@@ -617,6 +615,7 @@ impl App {
             theme,
             Task::perform(tray::probe(), |b| Message::Host(HostMsg::CreateTray(b))),
             Task::perform(read_reduce_motion(), Message::ReduceMotion),
+            host::login_at_start(),
         ]);
         if background() && wayland() {
             // `visible: false` is ignored there, so the window is minimised as it opens.
@@ -648,6 +647,7 @@ impl App {
         let task = self.apply(message);
         if self.screen_key() != self.key {
             (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
+            self.sync_tray(); // a failed or restarting controller must not leave "Connected" in the menu
         }
         let after = self.pairing_wanted();
         if before != after {
@@ -693,8 +693,15 @@ impl App {
             }
             Message::ToggleAddress => self.form.toggle(),
             Message::TogglePaired => self.show_paired = !self.show_paired,
-            Message::AskForget(id) => self.confirm_forget = Some(id),
-            Message::CancelForget => self.confirm_forget = None,
+            Message::AskForget(id) => {
+                self.confirm_forget = Some(id);
+                return focus::to(view::CONFIRM_FORGET); // the Forget button is gone: keep Tab where the user is
+            }
+            Message::CancelForget => {
+                if let Some(id) = self.confirm_forget.take() {
+                    return focus::to(view::forget_id(&id));
+                }
+            }
             Message::ConfirmForget => {
                 if let Some(id) = self.confirm_forget.take() {
                     self.send(Command::Forget(id));
@@ -720,14 +727,19 @@ impl App {
                 self.focused &= !m;
             }
             Message::DismissNotice => self.notice = None,
-            Message::PickGesture(t) => self.picking = t,
+            Message::PickGesture(t) => {
+                // Opening or closing a list shifts the controls after it: the toggle keeps the focus by id.
+                let toggle = t.or(self.picking);
+                self.picking = t;
+                return toggle.map_or_else(Task::none, |t| focus::to(view::gesture_id(t)));
+            }
             Message::Tab(back) => return focus::step(back),
             Message::Scrolled(y) => self.scroll = y,
             Message::Gesture(trigger, action) => {
                 self.picking = None;
                 self.gestures.map.set(trigger, action);
                 overdeskd::gestures::set_live(self.gestures.map);
-                return self.save_gestures();
+                return Task::batch([self.save_gestures(), focus::to(view::gesture_id(trigger))]);
             }
             Message::GesturesSaved(saved) => {
                 if !saved {
@@ -741,13 +753,13 @@ impl App {
                 }
             }
             Message::Address(a) => self.form.address = a,
-            Message::Side(s) => self.form.side = s,
+            Message::Side(s) => (self.form.side, self.form.picked) = (s, true),
             Message::Connect => {
                 let side = self.form.side;
                 if let Some(address) = self.form.target() {
                     self.send(Command::Connect {
                         address,
-                        side,
+                        side: Some(side),
                         expect: None, // a typed address has no earlier identity to hold it to
                     });
                 } else if !self.form.address.trim().is_empty() {
@@ -831,14 +843,25 @@ impl App {
         if let Some(ext) = &self.ext {
             ext.on_state(&new);
         }
+        // A side picked by hand is for the attempt it was picked for, not every later device.
+        if !matches!(new.phase, Phase::Idle) {
+            self.form.picked = false;
+        }
         let saving = self.remember_gesture_mac(&new.phase);
         if let Screen::Running { state, .. } = &mut self.screen {
             *state = new;
-            if let Some(tray) = &self.tray {
-                tray.sync(state);
-            }
         }
+        self.sync_tray();
         Task::batch([saving, self.sync_nearby(true)])
+    }
+
+    /// Shows the controller's state in the tray menu: idle while it is not running.
+    fn sync_tray(&self) {
+        let Some(tray) = &self.tray else { return };
+        match &self.screen {
+            Screen::Running { state, .. } => tray.sync(state),
+            _ => tray.sync(&AppState::new(String::new(), overdeskd::this_os())),
+        }
     }
 
     /// Remembers a connected Mac that reports a pointing device, so its gesture choices stay
@@ -961,7 +984,8 @@ impl App {
             subs.push(Subscription::run(host_requests).map(|r| Message::Host(HostMsg::Request(r))));
         }
         // Granting a permission in System Settings sends no event, so poll while waiting.
-        if matches!(self.screen, Screen::Permissions { .. }) {
+        // Not after a start that failed: the screen then waits for a relaunch and polling does nothing.
+        if matches!(self.screen, Screen::Permissions { .. }) && !self.late_start {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PollPermissions));
         }
         if let Screen::Running { state, .. } = &self.screen {
@@ -1131,6 +1155,28 @@ mod tests {
         let _ = app.apply(Message::ConfirmForget);
         assert_eq!(rx.try_recv().unwrap(), Command::Forget(id));
         assert_eq!(app.confirm_forget, None);
+    }
+
+    #[test]
+    fn swapping_the_forget_control_hands_the_focus_on() {
+        let id = id_of(5);
+        let mut app = App::new(Screen::Starting, ThemeMode::Light);
+        assert_eq!(
+            app.apply(Message::CancelForget).units(),
+            0,
+            "nothing was asked: nothing to refocus"
+        );
+        assert_eq!(
+            app.apply(Message::AskForget(id)).units(),
+            1,
+            "the confirm button takes the focus"
+        );
+        assert_eq!(
+            app.apply(Message::CancelForget).units(),
+            1,
+            "the Forget button takes it back"
+        );
+        assert_eq!(app.apply(Message::PickGesture(None)).units(), 0);
     }
 
     #[test]

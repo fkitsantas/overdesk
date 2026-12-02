@@ -40,6 +40,12 @@ const CONNECT: &str = "connect:";
 const CONNECT_AT: usize = 3;
 /// The most Connect items shown; a longer list is for the window.
 const CONNECT_MAX: usize = 8;
+/// Menu item id of "Codes match", the pairing prompt's yes.
+const CODES_MATCH: &str = "codes-match";
+/// Menu item id of "Cancel pairing", the pairing prompt's no.
+const CODES_CANCEL: &str = "codes-cancel";
+/// The longest error shown in the menu, in characters; the window has the rest.
+const ERROR_MAX: usize = 80;
 /// Menu item id of "Disconnect".
 const DISCONNECT: &str = "disconnect";
 /// Menu item id of "Report a bug…".
@@ -68,6 +74,8 @@ pub enum Action {
     SaveDiagnostics,
     /// Flip "Open at login".
     ToggleLogin,
+    /// Answer the pairing prompt: `true` for "Codes match", `false` for "Cancel pairing".
+    Answer(bool),
     /// Disconnect if needed and exit.
     Quit,
 }
@@ -86,6 +94,8 @@ pub struct Tray {
     status: MenuItem,
     /// "Disconnect", enabled while connected or an attempt is live.
     disconnect: MenuItem,
+    /// "Codes match" and "Cancel pairing", enabled while a pairing code waits for an answer.
+    answers: [MenuItem; 2],
     /// The checkable "Open at login".
     login: CheckMenuItem,
     /// The status line, Disconnect state and Connect items (key, label) last shown, so an unchanged state touches nothing.
@@ -93,7 +103,7 @@ pub struct Tray {
 }
 
 /// What the menu shows of the controller's state.
-type Shown = (String, bool, Vec<(String, String)>);
+type Shown = (String, bool, Option<u32>, Vec<(String, String)>);
 
 /// A paired device's id as text, to carry in a menu item's id.
 pub fn peer_key(id: &PeerId) -> String {
@@ -109,6 +119,10 @@ impl Tray {
         }
         let status = MenuItem::new("Not connected", false, None);
         let disconnect = MenuItem::with_id(DISCONNECT, "Disconnect", false, None);
+        let answers = [
+            MenuItem::with_id(CODES_MATCH, "Codes match", false, None),
+            MenuItem::with_id(CODES_CANCEL, "Cancel pairing", false, None),
+        ];
         let login = CheckMenuItem::with_id(LOGIN, "Open at login", true, login, None);
         let extra: Vec<MenuItem> = extra
             .iter()
@@ -124,7 +138,16 @@ impl Tray {
             MenuItem::with_id(QUIT, "Quit Overdesk", true, None),
         );
         let separator = PredefinedMenuItem::separator();
-        let mut items: Vec<&dyn IsMenuItem> = vec![&status, &separator, &pair, &show, &disconnect, &separator];
+        let mut items: Vec<&dyn IsMenuItem> = vec![
+            &status,
+            &separator,
+            &pair,
+            &show,
+            &answers[0],
+            &answers[1],
+            &disconnect,
+            &separator,
+        ];
         items.extend(extra.iter().map(|i| i as &dyn IsMenuItem));
         items.extend(help.iter().map(|i| i as &dyn IsMenuItem));
         items.extend([&login as &dyn IsMenuItem, &quit]);
@@ -145,6 +168,7 @@ impl Tray {
             connects: RefCell::new(Vec::new()),
             status,
             disconnect,
+            answers,
             login,
             shown: RefCell::new(None),
         };
@@ -159,6 +183,12 @@ impl Tray {
         self.login.set_checked(on);
     }
 
+    /// The pairing code the menu shows now, if any: a "Codes match" pick answers this one, so a
+    /// pick made before a newer pairing reached the menu cannot confirm it.
+    pub fn shown_code(&self) -> Option<u32> {
+        self.shown.borrow().as_ref().and_then(|s| s.2)
+    }
+
     /// Reflects the controller's state in the status line, tooltip and Disconnect item.
     pub fn sync(&self, state: &AppState) {
         // Also while an attempt is live, so a stuck Connecting can be ended.
@@ -171,17 +201,21 @@ impl Tray {
             .take(CONNECT_MAX)
             .map(|d| (peer_key(&d.id), format!("Connect to {}", d.name)))
             .collect();
-        let now = (status_text(state), busy, devices);
+        let pairing = match state.phase {
+            Phase::Pairing { code, .. } => Some(code),
+            _ => None,
+        };
+        let now = (status_text(state), busy, pairing, devices);
         let mut shown = self.shown.borrow_mut();
         if shown.as_ref() == Some(&now) {
             return; // every menu call is an OS call: only make them when something changed
         }
-        if shown.as_ref().is_none_or(|s| s.2 != now.2) {
+        if shown.as_ref().is_none_or(|s| s.3 != now.3) {
             let mut items = self.connects.borrow_mut();
             for old in items.drain(..) {
                 let _ = self.menu.remove(&old);
             }
-            for (at, (key, label)) in now.2.iter().enumerate() {
+            for (at, (key, label)) in now.3.iter().enumerate() {
                 let item = MenuItem::with_id(format!("{CONNECT}{key}"), label, true, None);
                 if self.menu.insert(&item, CONNECT_AT + at).is_ok() {
                     items.push(item);
@@ -190,6 +224,9 @@ impl Tray {
         }
         self.status.set_text(&now.0);
         self.disconnect.set_enabled(now.1);
+        for item in &self.answers {
+            item.set_enabled(now.2.is_some());
+        }
         let _ = self.icon.set_tooltip(Some(format!("Overdesk: {}", now.0)));
         *shown = Some(now);
     }
@@ -232,14 +269,18 @@ fn host_present() -> bool {
     rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
 }
 
-/// The status line for a state: "Not connected", "Connecting…", "Pairing…", "Couldn't connect" after an error, "Lost connection
+/// The status line for a state: "Not connected", "Connecting…", "Pairing, code 123 456" (the code to compare), "Couldn't connect: {why}" after an error, "Lost connection
 /// to {peer}", "Connected to {peer}, cursor on {this computer}" or "... cursor on {peer}", or "{peer} is using
 /// {this computer}" while driven. It says where the cursor is because a screen reader user cannot see the Desk map.
 fn status_text(state: &AppState) -> String {
     let Phase::Connected { peer, mode } = &state.phase else {
         return match &state.phase {
             Phase::Connecting { .. } => "Connecting…".into(),
-            Phase::Pairing { .. } => "Pairing…".into(),
+            Phase::Pairing { code, .. } => format!("Pairing, code {}", crate::view::code_text(*code)),
+            Phase::Error(why) if why.chars().count() > ERROR_MAX => {
+                format!("Couldn't connect: {}…", why.chars().take(ERROR_MAX).collect::<String>())
+            }
+            Phase::Error(why) if !why.is_empty() => format!("Couldn't connect: {why}"),
             Phase::Error(_) => "Couldn't connect".into(),
             Phase::Lost { peer } => format!("Lost connection to {peer}"),
             _ => "Not connected".into(),
@@ -279,6 +320,8 @@ pub fn actions() -> impl iced::futures::Stream<Item = Action> {
                 SHOW | PAIR => Action::Show,
                 other if other.starts_with(CONNECT) => Action::Connect(other[CONNECT.len()..].to_owned()),
                 DISCONNECT => Action::Disconnect,
+                CODES_MATCH => Action::Answer(true),
+                CODES_CANCEL => Action::Answer(false),
                 REPORT => Action::Report,
                 DIAGNOSTICS => Action::SaveDiagnostics,
                 LOGIN => Action::ToggleLogin,
@@ -307,7 +350,14 @@ mod tests {
     fn the_status_line_tells_each_phase_apart() {
         let text = |p| status_text(&state(p));
         assert_eq!(text(Phase::Idle), "Not connected");
-        assert_eq!(text(Phase::Error("x".into())), "Couldn't connect");
+        assert_eq!(text(Phase::Error("x".into())), "Couldn't connect: x");
+        assert_eq!(text(Phase::Error(String::new())), "Couldn't connect");
+        let long = text(Phase::Error("e".repeat(500)));
+        assert_eq!(
+            long.chars().count(),
+            "Couldn't connect: ".len() + ERROR_MAX + 1,
+            "kept short"
+        );
         assert_eq!(
             text(Phase::Connecting {
                 host: "10.0.0.1".into()
@@ -317,9 +367,9 @@ mod tests {
         assert_eq!(
             text(Phase::Pairing {
                 peer: "p".into(),
-                code: 1
+                code: 123_456
             }),
-            "Pairing…"
+            "Pairing, code 123 456"
         );
         assert_eq!(text(Phase::Lost { peer: "PC".into() }), "Lost connection to PC");
         let peer = |mode| Phase::Connected {

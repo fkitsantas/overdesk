@@ -4,7 +4,7 @@
 
 use iced::advanced::widget::operation::{Focusable, Outcome};
 use iced::advanced::widget::{Id, Operation, operate};
-use iced::widget::operation::{focus_next, focus_previous, scroll_to};
+use iced::widget::operation::{focus, focus_next, focus_previous, scroll_to};
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Rectangle, Task, Vector};
 
@@ -22,6 +22,12 @@ pub fn step(back: bool) -> Task<Message> {
         Some(y) => scroll_to(Id::new(PAGE), AbsoluteOffset { x: None, y: Some(y) }),
         None => Task::none(),
     }))
+}
+
+/// Puts the keyboard focus on the control named `id` (see [`crate::kit::Button::id`]), for when a control
+/// was swapped for another and the new one would otherwise start unfocused, sending Tab back to the top.
+pub fn to(id: impl Into<Id>) -> Task<Message> {
+    focus(id.into())
 }
 
 /// Finds the focused control and works out where the page must scroll for it to show.

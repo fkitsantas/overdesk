@@ -965,6 +965,17 @@ fn a_held_local_button_refuses_a_refocus_until_its_hold_is_stale() {
 }
 
 #[test]
+fn a_lost_release_stops_guarding_once_the_pointer_rests() {
+    let mut e = engine(PC);
+    e.handle(btn(Button::Left, true), 0);
+    e.handle(mv(1, 0, 100, 100), 100);
+    assert!(e.guard.buttons_down(), "a drag in motion is a live hold");
+    // Still for the stale time with the button "down": its release was lost.
+    e.handle(mv(1, 0, 101, 100), 100 + BUTTON_STALE_MS);
+    assert!(!e.guard.buttons_down(), "the lost release no longer blocks a crossing");
+}
+
+#[test]
 fn a_long_drag_with_motion_refuses_a_refocus_throughout() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 0);

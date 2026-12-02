@@ -395,7 +395,8 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     allow_background_cursor_hiding();
     let _ = ready.send(Ok(RunLoop(run_loop.clone())));
 
-    // Sleeps in the run loop until `Capture::drop` stops it.
+    // Runs the loop in slices (`IDLE_TICK`, 250 ms while swallowing) until `Capture::drop` stops it
+    // or the port goes invalid.
     // A dead port leaves the loop with no sources, so `run` would return at once forever: end
     // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
     // Whether the last look found the tap disabled (a revoked permission keeps it so).

@@ -123,7 +123,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me) -> Re
     if let Some(address) = args.connect {
         send(Command::Connect {
             address,
-            side: args.side,
+            side: Some(args.side),
             expect: None,
         });
     }

@@ -45,6 +45,8 @@ pub(crate) enum Request {
     ShowWindow,
     /// End the session cleanly and start the app again.
     Restart,
+    /// Put the keyboard focus on the button with this id.
+    Focus(String),
     /// The extension's own state, lent to its views as [`Ctx::ext`].
     State(Opaque),
 }
@@ -93,6 +95,12 @@ impl Host {
     /// Hands the app the extension's state for its views: [`Ctx::ext`] lends it back, replacing the last one.
     pub fn set_state(&self, state: Arc<dyn Any + Send + Sync>) {
         let _ = self.0.send(Request::State(Opaque(state)));
+    }
+
+    /// Puts the keyboard focus on the [`kit`](crate::kit) button given this `id` (`Button::id`). Call it when a
+    /// control is swapped for another (a Forget button for its confirmation), or Tab restarts from the page's top.
+    pub fn focus(&self, id: impl Into<String>) {
+        let _ = self.0.send(Request::Focus(id.into()));
     }
 
     /// Ends any session and starts the app again, so a replaced binary runs.

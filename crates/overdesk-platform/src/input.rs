@@ -845,6 +845,12 @@ impl LocalDowns {
         self.1 = Some(held);
     }
 
+    /// Records `held` as already delivered locally: a key down before the hook started, so its
+    /// release passes even while swallowing instead of leaving it stuck down.
+    pub fn seed(&mut self, held: Held) {
+        self.0.set(held, true);
+    }
+
     /// Records one press (`down`) or release edge and returns whether the event should
     /// reach local apps. `swallowing` is `true` while focus is on another peer.
     ///
@@ -894,6 +900,21 @@ mod tests {
         assert!(!local.deliver_locally(esc, false, false), "release");
         assert!(local.deliver_locally(esc, true, false), "a later press is ordinary");
         assert!(local.deliver_locally(esc, false, false));
+    }
+
+    #[test]
+    fn a_seeded_key_releases_locally_while_swallowing_but_an_unseen_one_stays_hidden() {
+        let mut local = LocalDowns::default();
+        local.seed(Held::Key(0xE0));
+        assert!(
+            local.deliver_locally(Held::Key(0xE0), false, true),
+            "held before the hook"
+        );
+        assert!(!local.deliver_locally(Held::Key(0xE0), false, true), "recorded once");
+        assert!(
+            !local.deliver_locally(Held::Key(4), false, true),
+            "the peer's key stays hidden"
+        );
     }
 
     #[cfg(any(target_os = "macos", windows))]

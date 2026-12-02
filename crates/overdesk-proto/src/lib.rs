@@ -322,7 +322,7 @@ fn lease_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Err
 /// 100-file rule, so an offer past that rule is refused politely rather than ending the link.
 pub const MAX_CLIP_ITEMS: usize = 1024;
 
-/// Most screens one [`Desk`] may hold.
+/// Most screens one [`Desk`] may hold: checked on decoding, so a sender must keep to it (the hub does).
 pub const MAX_DESK_SCREENS: usize = 64;
 
 /// Longest [`DeskScreen::name`] in bytes; names are 32-character hex ids in practice.
