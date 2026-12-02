@@ -507,3 +507,44 @@ fn a_disabled_tap_forgets_held_keys_and_hands_swallowed_input_back() {
     recover_after_disable(&ctx);
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn the_tap_runs_only_while_swallowing_or_a_session_listens() {
+    assert!(!tap_wanted(false, true), "idle and local: off");
+    assert!(tap_wanted(false, false), "a session listens");
+    assert!(tap_wanted(true, true), "swallowing needs it whatever the flag says");
+    assert!(tap_wanted(true, false));
+}
+
+#[test]
+fn the_held_list_has_each_key_and_button_reported_down_and_no_caps_lock() {
+    let _flag = crate::mac::keymap::tests::ansi();
+    // kVK: Command 0x37, Shift 0x38, Caps Lock 0x39, A 0x00, 0x7F (no key), 0x7E (a key beyond the table's low range).
+    let keys = |vk: u16| matches!(vk, 0x37 | 0x38 | 0x39 | 0x00 | 0x7F);
+    let held = held_now(keys, |b| matches!(b, 0 | 2 | 4));
+    assert!(
+        held.contains(&Held::Key(0xE7)) || held.contains(&Held::Key(0xE3)),
+        "a Command key"
+    );
+    assert!(
+        held.contains(&Held::Key(0xE1)) || held.contains(&Held::Key(0xE5)),
+        "a Shift key"
+    );
+    assert!(held.contains(&Held::Key(0x04)), "A");
+    assert!(!held.contains(&Held::Key(CAPS_CODE)));
+    assert!(held.contains(&Held::Button(Button::Left)));
+    assert!(held.contains(&Held::Button(Button::Middle)));
+    assert!(held.contains(&Held::Button(Button::Forward)));
+    assert!(!held.contains(&Held::Button(Button::Right)));
+    assert!(held_now(|_| false, |_| false).is_empty());
+}
+
+#[test]
+fn seeding_records_what_is_held_so_its_release_passes_while_swallowing() {
+    let (ctx, _rx) = ctx(true);
+    ctx.local.borrow_mut().seed(Held::Key(0xE3));
+    assert!(ctx.local.borrow_mut().deliver_locally(Held::Key(0xE3), false, true));
+    // The real keyboard state is read, never changed: only that it runs is checked.
+    seed_held(&ctx);
+    forget_missed(&ctx);
+}

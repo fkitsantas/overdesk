@@ -109,8 +109,11 @@ impl Subpixel {
     pub fn feed(&mut self, dx: f64, dy: f64) -> (i32, i32) {
         /// One whole point in the fixed-point scale.
         const ONE: i64 = 1024;
-        self.rx += (dx * ONE as f64).round() as i64;
-        self.ry += (dy * ONE as f64).round() as i64;
+        // A delta comes from the OS or a compositor: infinite or huge must not overflow the sum
+        // (`as` saturates and maps NaN to 0; the clamp keeps the remainder plus the delta in range).
+        const LIMIT: i64 = i32::MAX as i64 * ONE;
+        self.rx += ((dx * ONE as f64).round() as i64).clamp(-LIMIT, LIMIT);
+        self.ry += ((dy * ONE as f64).round() as i64).clamp(-LIMIT, LIMIT);
         // Integer division and `%` both truncate towards zero, so the remainder keeps
         // the sign of the motion and negative moves round the same way as positive ones.
         let (ix, iy) = (self.rx / ONE, self.ry / ONE);
@@ -166,12 +169,9 @@ const MIN_MARGIN: i32 = 8;
 /// the edge itself, so a bigger margin buys nothing.
 const MAX_MARGIN: i32 = 128;
 
-/// Whether a plain local move that left the cursor at `(x, y)` (box-relative, like `monitors`)
-/// can matter to the engine while no peer is driven: when it is within `margin` pixels of an edge
-/// of every monitor, or outside them, [`edge_slack`] is negative. Only a push off an edge can hand
-/// the cursor to a peer; it is decided by where the move ended, so a flick across an edge in one
-/// event still counts. A seam between two monitors counts as an edge (more than needed, always
-/// safe). No monitors: everything matters.
+/// Only a push off an edge can hand the cursor to a peer, and it is decided by where the move
+/// ended, so a flick across an edge in one event still counts. A seam between two monitors counts
+/// as an edge (more than needed, always safe). No monitors: everything matters.
 ///
 /// How many pixels deeper than `margin` the point `(x, y)` sits inside its best-fitting monitor
 /// (negative when it is within the margin of every edge, or no monitor holds it).
@@ -258,14 +258,14 @@ impl MoveFilter {
     }
 
     /// Whether nobody listens (see [`MoveFilter::set_idle`]).
-    #[cfg(any(windows, free_unix, test))]
+    #[cfg(any(windows, free_unix, target_os = "macos", test))]
     pub(crate) fn is_idle(&self) -> bool {
         self.idle.load(Ordering::Acquire)
     }
 
     /// Sets (or with `None` clears) the callback that runs, on the thread that changed it, whenever
     /// the idle flag changes. It must not block or call back into the filter.
-    #[cfg(any(windows, free_unix, test))]
+    #[cfg(any(windows, free_unix, target_os = "macos", test))]
     pub(crate) fn watch_idle(&self, wake: Option<Box<dyn Fn() + Send>>) {
         *self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner) = wake;
     }
@@ -489,7 +489,7 @@ impl Sink {
     }
 
     /// The consumer's [`MoveFilter`], for backends that follow its idle flag.
-    #[cfg(any(windows, free_unix))]
+    #[cfg(any(windows, free_unix, target_os = "macos"))]
     pub(crate) fn filter(&self) -> &Arc<MoveFilter> {
         &self.moves
     }
@@ -511,7 +511,9 @@ impl Sink {
         &self.warnings
     }
 
-    /// A sink feeding a standard channel, and the receiver of what it is given.
+    /// A sink feeding a standard channel, and the receiver of what it is given. The channel is
+    /// unbounded on purpose (a capture callback must never block); only examples and tests use it.
+    #[doc(hidden)]
     pub fn channel() -> (Self, Receiver<Captured>) {
         let (tx, rx) = std::sync::mpsc::channel();
         (Self::new(move |c| tx.send(c).map_err(|e| e.0)), rx)

@@ -180,12 +180,13 @@ impl Capture {
     ///
     /// Input injected through XTest (by [`Injector`] or `xdotool`) is ignored, so a peer
     /// that both injects and captures never loops; set `OVERDESK_X11_CAPTURE_XTEST=1` to
-    /// capture it anyway (for tests).
+    /// capture it anyway (for tests; debug builds only, a release build always keeps the guard).
     pub fn start_with(tx: Sink) -> Result<Self, LinuxError> {
         let (conn, root) = connect()?;
         let conn = Arc::new(conn);
         conn.xinput_xi_query_version(2, 0).map_err(x11)?.reply().map_err(x11)?;
-        let keep_xtest = capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref());
+        let keep_xtest = cfg!(any(test, debug_assertions))
+            && capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref());
         let (ignore, absolute) = device_tables(&conn, keep_xtest)?;
         let screen = screen_size(&conn, root);
         let wake = conn.generate_id().map_err(x11)?;

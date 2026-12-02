@@ -15,13 +15,16 @@ use std::time::{Duration, Instant};
 
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventSubtype, NSEventType};
 use objc2_core_foundation::{CFMachPort, CFRetained};
-use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapProxy, CGEventType};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapProxy, CGEventType, CGMouseButton,
+};
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 use super::display::desktop_bounds;
 use super::{Captured, INJECTED_TAG};
 use crate::input::{
-    EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, passes_unforwarded, to_local,
+    CAPS_CODE, EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, passes_unforwarded,
+    to_local,
 };
 use crate::mac::events::{
     DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, forget_generic_downs, modifier_change, phase_from_cg,
@@ -100,8 +103,8 @@ impl Drop for HiddenCursor {
 
 /// The events the tap listens to, as a `CGEventMask` (bit n set: events of type n are delivered).
 /// One tap serves keys, buttons and moves alike, and macOS cannot narrow a tap's mask while it
-/// runs, so moves cannot be dropped at the source when no session exists; they are filtered in
-/// [`translate`] before anything is sent.
+/// runs. While no session exists and nothing is swallowed the tap is disabled altogether (see
+/// [`tap_wanted`]); while it runs, plain moves are filtered in [`translate`] before anything is sent.
 const TAP_MASK: u64 = {
     const TYPES: [CGEventType; 20] = [
         CGEventType::LeftMouseDown,
@@ -170,6 +173,46 @@ unsafe extern "C-unwind" fn tap_callback(
     })
 }
 
+/// Whether the tap should be enabled: while input is swallowed or a session listens. Otherwise it
+/// is off, so no key, button or move on this Mac runs the callback (idle cost, and nothing seen).
+fn tap_wanted(swallowing: bool, idle: bool) -> bool {
+    swallowing || !idle
+}
+
+/// The keys and buttons that `key_down` and `button_down` report held, as the local record wants
+/// them. A modifier held while the tap was off must release locally even if swallowing has begun.
+/// Caps Lock is a toggle the tap never records as held. Buttons 0 to 4 are left, right, and the
+/// three "other" buttons.
+fn held_now(key_down: impl Fn(u16) -> bool, button_down: impl Fn(u32) -> bool) -> Vec<Held> {
+    let keys = (0u16..0x80)
+        .filter(|&vk| key_down(vk))
+        .filter_map(vk_to_code)
+        .filter(|&code| code != CAPS_CODE)
+        .map(Held::Key);
+    let buttons = (0u32..5).filter(|&b| button_down(b)).filter_map(|b| match b {
+        0 => Some(Button::Left),
+        1 => Some(Button::Right),
+        n => other_button(i64::from(n)),
+    });
+    keys.chain(buttons.map(Held::Button)).collect()
+}
+
+/// Records what is held down now (see [`held_now`]) in the local record and the escape chord, as
+/// the tap that was off could not see it. Call right after enabling the tap, on the tap thread.
+fn seed_held(ctx: &TapCtx) {
+    let state = CGEventSourceStateID::CombinedSessionState;
+    for held in held_now(
+        |vk| CGEventSource::key_state(state, vk),
+        |b| CGEventSource::button_state(state, CGMouseButton(b)),
+    ) {
+        ctx.local.borrow_mut().seed(held);
+        if let Held::Key(code) = held {
+            // Only to know the key is down; a chord completed by held keys is not acted on.
+            let _ = ctx.chord.borrow_mut().key(code, true);
+        }
+    }
+}
+
 /// Whether `enabled` (what the last look found) is a fresh loss: true once when the tap goes from
 /// enabled to disabled, not on every look while it stays so.
 fn went_deaf(deaf: &mut bool, enabled: bool) -> bool {
@@ -178,14 +221,19 @@ fn went_deaf(deaf: &mut bool, enabled: bool) -> bool {
     fresh
 }
 
+/// Forgets the chord, Dock swipe and modifier state the tap cannot have followed while it was off.
+fn forget_missed(ctx: &TapCtx) {
+    *ctx.chord.borrow_mut() = EscapeChord::default();
+    ctx.dock.borrow_mut().reset();
+    forget_generic_downs();
+}
+
 /// Forgets what the tap could not have seen while it was off: key edges missed in that gap
 /// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
 /// harmless, while clearing it could leave a local key stuck down. If input was being swallowed, the peer that has it cannot be trusted to hand it
 /// back, so give it back now and tell the engine.
 fn recover_after_disable(ctx: &TapCtx) {
-    *ctx.chord.borrow_mut() = EscapeChord::default();
-    ctx.dock.borrow_mut().reset();
-    forget_generic_downs();
+    forget_missed(ctx);
     ctx.tx.hand_back(&ctx.swallow);
     // No event may arrive to do it, and a hidden cursor would stay hidden.
     ctx.cursor.set(false);

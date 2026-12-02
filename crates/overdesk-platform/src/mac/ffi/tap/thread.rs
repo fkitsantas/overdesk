@@ -25,8 +25,8 @@ use crate::mac::events::DockSwipe;
 
 use super::super::{MacError, detect_keyboard_layout, permissions};
 use super::{
-    HiddenCursor, SECURE_CHECK_EVERY, TAP_MASK, TapCtx, end_swallow_if_secure, recover_after_disable, tap_callback,
-    went_deaf,
+    HiddenCursor, SECURE_CHECK_EVERY, TAP_MASK, TapCtx, end_swallow_if_secure, forget_missed, recover_after_disable,
+    seed_held, tap_callback, tap_wanted, went_deaf,
 };
 
 /// The callback's real signature: the event is a raw pointer, since it may be null for tap-disabled types.
@@ -36,9 +36,9 @@ type TapCallback = unsafe extern "C-unwind" fn(CGEventTapProxy, CGEventType, *mu
 type TapCallbackC =
     unsafe extern "C-unwind" fn(CGEventTapProxy, CGEventType, NonNull<CGEvent>, *mut c_void) -> *mut CGEvent;
 
-/// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] wakes it sooner.
-/// Rare wakes keep an idle app off the CPU; this bounds how long a lost stop or a silently
-/// disabled tap goes unnoticed.
+/// How long the tap thread sleeps while not swallowing; [`Capture::set_swallow`] and an idle change
+/// wake it sooner. Rare wakes keep an idle app off the CPU; this bounds how long a lost wake or a
+/// silently disabled tap goes unnoticed.
 const IDLE_TICK: Duration = Duration::from_secs(5);
 
 #[link(name = "Carbon", kind = "framework")]
@@ -129,6 +129,13 @@ impl Drop for TapGuard {
 /// The tap thread's run loop, handed to [`Capture`] so dropping it can stop the loop.
 struct RunLoop(CFRetained<CFRunLoop>);
 
+impl RunLoop {
+    /// Wakes the loop out of its current slice.
+    fn stop(&self) {
+        self.0.stop();
+    }
+}
+
 // SAFETY: `CFRunLoopStop` may be called from any thread (CFRunLoop is thread-safe for it), and it is the only
 // thing done with this handle off the tap thread.
 unsafe impl Send for RunLoop {}
@@ -171,6 +178,11 @@ impl Capture {
         // Wait for the thread to report: the outer `?` covers a thread that died before
         // answering, the inner one a tap it could not create.
         let run_loop = ready_rx.recv().map_err(|_| MacError::TapCreateFailed)??;
+        // The tap runs only while a session exists (or input is swallowed): an idle change wakes
+        // the thread. A newer capture replaces this watch; it is never cleared, so a successor keeps its own.
+        let waker = RunLoop(run_loop.0.clone());
+        tx.filter().watch_idle(Some(Box::new(move || waker.stop())));
+        run_loop.0.stop(); // a change between the thread's start and the watch
         Ok(Self {
             stop,
             run_loop,
@@ -268,7 +280,8 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // SAFETY: reading an immutable CoreFoundation constant.
     let mode = unsafe { kCFRunLoopDefaultMode };
     run_loop.add_source(Some(&source), mode);
-    CGEvent::tap_enable(&port, true);
+    // Off until the loop finds a session or a swallow, which also seeds what is held then.
+    CGEvent::tap_enable(&port, false);
     let tap = TapGuard {
         port,
         source,
@@ -284,8 +297,21 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     // the thread instead. `Capture` keeps its own sink, so the receiver is told with an escape.
     // Whether the last look found the tap disabled (a revoked permission keeps it so).
     let mut deaf = false;
+    // Whether the tap is enabled by choice (see `tap_wanted`), not by macOS.
+    let mut on = false;
     let _end = EndGuard { ctx: &ctx, stop: &stop };
     while !stop.load(Ordering::Relaxed) {
+        let want = tap_wanted(ctx.swallow.load(Ordering::Relaxed), ctx.tx.filter().is_idle());
+        if want != on {
+            on = want;
+            deaf = false;
+            CGEvent::tap_enable(&tap.port, want);
+            if want {
+                // Enabled first: the events this reads past are then delivered to the callback.
+                forget_missed(&ctx);
+                seed_held(&ctx);
+            }
+        }
         // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
         // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
         // long, and `set_swallow` stops the loop to change that.
@@ -308,6 +334,13 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         // macOS can disable a tap without telling the callback (no event arrives to carry the
         // notice): turn it back on and forget what it missed.
         let enabled = CGEvent::tap_is_enabled(&tap.port);
+        if !on {
+            // A disable notice queued before the tap went off can have turned it back on.
+            if enabled {
+                CGEvent::tap_enable(&tap.port, false);
+            }
+            continue;
+        }
         if !enabled {
             CGEvent::tap_enable(&tap.port, true);
         }

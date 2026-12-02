@@ -535,3 +535,20 @@ fn an_empty_cache_is_the_default_and_reads_fresh() {
     );
     assert_eq!(Stamped::cached(&cache, std::time::Duration::ZERO, || 9), 9, "expired");
 }
+
+#[test]
+fn a_huge_or_infinite_delta_cannot_overflow_the_remainder() {
+    let mut sub = Subpixel::default();
+    for d in [f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN, f64::NAN] {
+        // Twice, so a remainder left by the first is added to by the second.
+        for _ in 0..2 {
+            let (x, y) = sub.feed(d, -d);
+            assert!(x.unsigned_abs() <= i32::MAX as u32 && y.unsigned_abs() <= i32::MAX as u32);
+        }
+    }
+    assert_eq!(
+        Subpixel::default().feed(f64::INFINITY, f64::NEG_INFINITY),
+        (i32::MAX, i32::MIN + 1)
+    );
+    assert_eq!(Subpixel::default().feed(f64::NAN, 0.0), (0, 0));
+}
