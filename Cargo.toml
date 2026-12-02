@@ -52,6 +52,13 @@ opt-level = 3
 [profile.release.package.ring]
 opt-level = 3
 
+# Tests draw whole pages in software: unoptimised, one theme check took most of a minute.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
 [profile.release.package.tiny-skia]
 opt-level = 3
 

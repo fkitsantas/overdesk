@@ -136,18 +136,18 @@ pub struct NativePlatform {
     board: Arc<Mutex<Option<arboard::Clipboard>>>,
 }
 
-/// How many moves, scrolls and gestures may wait for the injector thread; more are dropped.
+/// How many droppable actions ([`droppable`]) may wait for the injector thread; more are dropped.
 const INJECT_QUEUE: usize = 1024;
 
 /// The injector thread's queue. Never blocks the caller (the session loop, which must stay free to
-/// hand control back). Moves, scrolls and gestures are capped: a peer can send them faster than the
-/// OS takes them, a dropped move is superseded by the next and a dropped scroll step only shortens
-/// one. A key, a button, a release or a scroll's begin or end is never dropped, so nothing is left held.
+/// hand control back). What [`droppable`] names is capped: a peer can send it faster than the OS takes
+/// it, and past a thousand waiting actions none is wanted (a takeover's release would wait behind
+/// them). A release or a scroll's begin or end is never dropped, so nothing is left held.
 #[derive(Clone)]
 struct InjectQueue {
     /// The channel to the injector thread.
     tx: Sender<Inject>,
-    /// Moves, scrolls and gestures sent and not yet taken by the injector thread.
+    /// Droppable actions sent and not yet taken by the injector thread.
     moves: Arc<AtomicUsize>,
 }
 
@@ -165,12 +165,14 @@ impl InjectQueue {
     }
 }
 
-/// Whether `action` counts against [`INJECT_QUEUE`] and may be dropped past it: a move, or a
-/// scroll or gesture step in the middle of one (a begin or end is kept, so none is left half-done).
+/// Whether `action` counts against [`INJECT_QUEUE`] and may be dropped past it: a move, a press,
+/// typed text, or a scroll or gesture step in the middle of one. Releases and scroll or gesture ends
+/// are kept, so nothing is left held or half-done (a release of a dropped press is harmless).
 fn droppable(action: &Inject) -> bool {
     use overdesk_proto::Phase;
     match action {
-        Inject::Move { .. } => true,
+        Inject::Move { .. } | Inject::Text { .. } => true,
+        Inject::Key { pressed, .. } | Inject::Button { pressed, .. } => *pressed,
         Inject::Scroll { phase, .. } | Inject::Gesture { phase, .. } => {
             matches!(phase, Phase::None | Phase::Changed | Phase::Momentum)
         }

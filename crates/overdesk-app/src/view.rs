@@ -18,8 +18,8 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, field, forget_prompt, live, muted, named, named_quiet, os_word,
-    row_fx, small, subtitle, title, wide,
+    Fade, Motion, banner, big, bold, button, cancel, digits, dot, field, forget_prompt, live, muted, named,
+    named_quiet, os_word, row_fx, small, subtitle, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -48,8 +48,14 @@ impl App {
             } => permissions_view(*input_monitoring, *accessibility, self.late_start),
             Screen::Starting => text("Starting…").style(muted).into(),
             Screen::Failed(e) => column![
-                title("Something went wrong"),
-                text(e.as_str()).style(muted).align_x(Alignment::Center),
+                live(
+                    column![
+                        title("Something went wrong"),
+                        text(e.as_str()).style(muted).align_x(Alignment::Center),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center)
+                ),
                 Space::new().height(12),
                 row![
                     big("Try again").style(style::primary).on_press(Message::Retry),
@@ -236,10 +242,17 @@ impl App {
     fn pairing_view<'a>(&self, peer: &str, code: u32) -> Element<'a, Message> {
         let answer = |matches| Message::Send(Command::Answer { code, matches });
         column![
-            title("Check the code"),
-            subtitle(format!("Make sure {peer} shows the same code before you continue.")),
-            Space::new().height(18),
-            text(code_text(code)).size(56).font(bold()),
+            // Live: the screen replaces the one in front of the user, who must be told a code needs checking.
+            live(
+                column![
+                    title("Check the code"),
+                    subtitle(format!("Make sure {peer} shows the same code before you continue.")),
+                    Space::new().height(18),
+                    digits(text(code_text(code)).size(56).font(bold()), &code_text(code)),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center)
+            ),
             Space::new().height(18),
             if self.answered == Some(code) {
                 // Cancel stays: the other person may never answer.
@@ -294,9 +307,7 @@ impl App {
                 column![
                     named(Some(peer.os), text(name).font(bold())),
                     row![
-                        text("●").size(11).style(|t: &Theme| text::Style {
-                            color: Some(style::teal_text(t))
-                        }),
+                        dot::<Message>(),
                         text(format!("{}, connected", os_word(peer.os))).style(muted)
                     ]
                     .spacing(6)
@@ -755,6 +766,7 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
                 .into()
         } else {
             button(text("Open Settings"))
+                .named(format!("Open Settings, {name}"))
                 .padding([8, 14])
                 .style(style::secondary)
                 .on_press(Message::OpenSettings(which))

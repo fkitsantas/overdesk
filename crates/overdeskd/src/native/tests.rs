@@ -32,21 +32,14 @@ async fn warnings_that_explain_missing_input_reach_every_window_and_others_only_
         )]
     );
     // A running controller shows it to its user, and stops listening once it has ended.
-    let dir = std::env::temp_dir().join(format!("overdesk-native-notice-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::scratch("native-notice");
     let (commands, mut state) = crate::controller::spawn(
         crate::controller::Config {
             store_dir: dir.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             discovery: false,
             admit: None,
-            me: crate::Me {
-                name: "notice".into(),
-                os: overdesk_proto::Os::Linux,
-                width: 1,
-                height: 1,
-                features: 0,
-            },
+            me: crate::Me::new("notice", overdesk_proto::Os::Linux, 1, 1),
         },
         crate::testing::Silent,
     )
@@ -72,16 +65,21 @@ async fn warnings_that_explain_missing_input_reach_every_window_and_others_only_
 }
 
 #[test]
-fn a_full_injector_queue_drops_only_moves_and_never_blocks() {
+fn a_full_injector_queue_drops_moves_and_presses_but_never_a_release_and_never_blocks() {
     let (q, rx) = InjectQueue::new();
     for x in 0..INJECT_QUEUE as i32 + 5 {
         assert!(queue_inject(&q, mv(x)), "a dropped move is not an error");
     }
+    let press = Inject::Key { code: 4, pressed: true };
+    assert!(queue_inject(&q, press), "a dropped press is not an error");
     let key = Inject::Key {
         code: 4,
         pressed: false,
     };
-    assert!(queue_inject(&q, key.clone()), "a key is queued at once, never waits");
+    assert!(
+        queue_inject(&q, key.clone()),
+        "a release is queued at once, never waits"
+    );
     let got: Vec<Inject> = rx.try_iter().collect();
     assert_eq!(got.len(), INJECT_QUEUE + 1);
     assert_eq!(got.last(), Some(&key));

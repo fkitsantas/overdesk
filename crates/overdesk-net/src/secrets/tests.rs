@@ -28,3 +28,18 @@ fn random_bytes_differ_between_calls() {
     assert_ne!(a, b, "two draws of 256 bits never match");
     assert_eq!(random::<0>(), Some([]));
 }
+
+#[test]
+fn the_memory_store_keeps_replaces_and_forgets_a_secret() {
+    let store = MemoryStore::default();
+    assert_eq!(store.load("s").unwrap(), None);
+    store.save("s", b"one").unwrap();
+    store.save("s", b"two").unwrap();
+    assert_eq!(
+        store.load("s").unwrap().as_deref().map(Vec::as_slice),
+        Some(&b"two"[..])
+    );
+    store.delete("s").unwrap();
+    assert_eq!(store.load("s").unwrap(), None);
+    store.delete("s").unwrap();
+}

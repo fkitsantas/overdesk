@@ -304,7 +304,7 @@ impl Store {
         let mut warnings = Vec::new();
         // No ACL code: a folder outside the profile is only reported (the profile's own are per-user).
         #[cfg(windows)]
-        if !["APPDATA", "USERPROFILE"]
+        if !["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
             .iter()
             .filter_map(std::env::var_os)
             .any(|root| dir.starts_with(std::fs::canonicalize(root).unwrap_or_default()))

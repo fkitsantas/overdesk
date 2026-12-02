@@ -125,7 +125,7 @@ Overdesk always writes a log, rotated at 1 MiB (one old file is kept):
 | OS | Log file |
 |---|---|
 | macOS | `~/Library/Application Support/Overdesk/logs/overdesk.log` |
-| Windows | `%APPDATA%\Overdesk\logs\overdesk.log` |
+| Windows | `%LOCALAPPDATA%\Overdesk Data\logs\overdesk.log` |
 | Linux, FreeBSD, OpenBSD | `~/.overdesk/logs/overdesk.log` |
 
 `OVERDESK_HOME` moves the folder that holds `logs`.

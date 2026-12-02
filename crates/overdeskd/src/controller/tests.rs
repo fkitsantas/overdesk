@@ -54,13 +54,7 @@ fn shared(name: &str) -> (Shared, watch::Receiver<AppState>) {
         state,
         PinBook::new(dir, Arc::new(store)),
         Ok(Default::default()),
-        crate::Me {
-            name: "me".into(),
-            os: Os::Linux,
-            width: 1,
-            height: 1,
-            features: 0,
-        },
+        crate::Me::new("me", Os::Linux, 1, 1),
         None,
         Arc::new(Silent),
     );

@@ -19,7 +19,7 @@ use overdesk_platform::input::Captured;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
 use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, StartError, spawn};
-use overdeskd::testing::{Display, Silent};
+use overdeskd::testing::{Display, Silent, wait_for};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side};
 use tokio::sync::watch;
 
@@ -37,13 +37,7 @@ fn config(name: &str, os: Os, w: u32, h: u32) -> Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         discovery: false,
         admit: None,
-        me: Me {
-            name: name.into(),
-            os,
-            width: w,
-            height: h,
-            features: 0,
-        },
+        me: Me::new(name, os, w, h),
     }
 }
 
@@ -59,18 +53,6 @@ async fn wait(rx: &mut watch::Receiver<AppState>, what: &str, ok: impl Fn(&Phase
         Ok(Err(_)) => panic!("controller stopped while waiting for {what}"),
         Err(_) => panic!("timed out waiting for {what}; last: {:?}", rx.borrow().phase),
     }
-}
-
-/// Waits up to ten seconds for what the controller writes to disk on its blocking pool (the state
-/// can show a change a moment before the file has it); panics with `what` on timeout.
-async fn on_disk(what: &str, ok: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("timed out waiting for {what} on disk");
 }
 
 #[tokio::test]
@@ -418,7 +400,8 @@ async fn forgetting_a_computer_mid_dial_aborts_the_attempt() {
         "a forgotten device never connects or errors"
     );
     a.wait_for(|s| s.paired.is_empty()).await.unwrap();
-    on_disk("the pin gone", || {
+    // The state can show the change a moment before the controller's blocking pool has written the file.
+    wait_for("the pin gone on disk", || {
         Store::open(id_dir("fd-a")).unwrap().pins().unwrap().is_empty()
     })
     .await;
@@ -567,37 +550,6 @@ async fn connect_while_connected_leaves_the_session_alone() {
     );
 }
 
-#[tokio::test]
-#[ignore = "needs multicast"]
-async fn controllers_with_discovery_see_each_other_nearby() {
-    let on = |name, os| Config {
-        discovery: true,
-        admit: None,
-        ..config(name, os, 1440, 900)
-    };
-    let (_a_cmd, mut a) = spawn(on("disc-a", Os::MacOs), Silent).await.unwrap();
-    let (_b_cmd, mut b) = spawn(on("disc-b", Os::Windows), Silent).await.unwrap();
-    let b_port = b.borrow().address.unwrap().port();
-    let seen = tokio::time::timeout(Duration::from_secs(15), async {
-        a.wait_for(|s| s.nearby.iter().any(|d| d.name == "disc-b"))
-            .await
-            .map(|s| s.nearby.clone())
-    })
-    .await
-    .expect("A sees B within 15 s")
-    .unwrap();
-    let d = seen.iter().find(|d| d.name == "disc-b").unwrap();
-    assert_eq!((d.os, d.paired, d.address.port()), (Os::Windows, false, b_port));
-    assert!(!seen.iter().any(|d| d.name == "disc-a"), "never lists itself");
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        b.wait_for(|s| s.nearby.iter().any(|d| d.name == "disc-a")),
-    )
-    .await
-    .expect("B sees A within 15 s")
-    .unwrap();
-}
-
 /// A platform whose session panics as soon as it starts, and which records the cleanup.
 #[derive(Clone, Default)]
 struct Panicky {
@@ -718,13 +670,7 @@ fn again(name: &str) -> Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         discovery: false,
         admit: None,
-        me: Me {
-            name: name.into(),
-            os: Os::MacOs,
-            width: 1440,
-            height: 900,
-            features: 0,
-        },
+        me: Me::new(name, Os::MacOs, 1440, 900),
     }
 }
 

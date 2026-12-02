@@ -242,7 +242,7 @@ impl Dial {
         // A paired computer that dialed in by itself and stalled did nothing the user should read about.
         let quiet = known && direction == Direction::Inbound;
         let shared = &self.shared;
-        let Some((session, layout)) = self.establish(link, side, &peer_fp, quiet).await else {
+        let Some((session, layout, name)) = self.establish(link, side, &peer_fp, quiet).await else {
             return;
         };
         // This session starts, so a lost goodbye from before no longer stops reconnecting.
@@ -251,7 +251,7 @@ impl Dial {
         if let (Direction::Outbound, SocketAddr::V4(at)) = (direction, from) {
             shared.good.relock().insert(session.peer, at);
         }
-        self.serve(session, layout, &peer_fp).await;
+        self.serve(session, layout, &name, &peer_fp).await;
     }
 
     /// Pairs with the device on `link` after the user confirms the code. `false` when the
@@ -325,8 +325,14 @@ impl Dial {
     }
 
     /// Exchanges `Hello` and agrees on a Desk. `None` when it failed or the peer was forgotten
-    /// meanwhile, with the screen already set.
-    async fn establish(&self, link: Link, side: Side, peer_fp: &Fingerprint, quiet: bool) -> Option<(Session, Layout)> {
+    /// meanwhile, with the screen already set. The string is this computer's name as announced.
+    async fn establish(
+        &self,
+        link: Link,
+        side: Side,
+        peer_fp: &Fingerprint,
+        quiet: bool,
+    ) -> Option<(Session, Layout, String)> {
         let shared = &self.shared;
         // Read the pins again: pairing may have just added this peer.
         let pins = shared.pins();
@@ -386,6 +392,8 @@ impl Dial {
                     shared.notify("That device needs Overdesk Pro, so Overdesk won't try again on its own.".into());
                     shared.left.relock().insert(a.peer);
                     self.set(a.restore.clone(), None);
+                } else if quiet {
+                    self.give_up(quiet, e.to_string());
                 } else {
                     self.fail(e.to_string(), RETRY_AFTER_UNEXPECTED);
                 }
@@ -406,11 +414,11 @@ impl Dial {
             self.set(Phase::Idle, None);
             return None;
         }
-        Some((s, layout))
+        Some((s, layout, me.name))
     }
 
     /// Publishes the connected session, runs it until the peer is lost, then publishes how it ended.
-    async fn serve(&self, mut s: Session, layout: Layout, peer_fp: &Fingerprint) {
+    async fn serve(&self, mut s: Session, layout: Layout, my_name: &str, peer_fp: &Fingerprint) {
         let (shared, generation) = (&self.shared, self.generation);
         // Forgotten or disconnected meanwhile: write nothing back and leave no stale closer.
         if shared.generation.load(Ordering::SeqCst) != generation {
@@ -461,7 +469,7 @@ impl Dial {
                 },
                 mode: Mode::Local,
             },
-            desk_view(&s, &shared.me.name),
+            desk_view(&s, my_name),
         );
         let watcher = shared.clone();
         let mut on_mode = move |mode: Mode| {
@@ -525,7 +533,7 @@ pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> 
     if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
         me.name = name;
     }
-    if let Some((width, height)) = size {
+    if let Some((width, height)) = size.filter(|&(w, h)| w > 0 && h > 0) {
         me.width = width;
         me.height = height;
     }

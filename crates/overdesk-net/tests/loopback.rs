@@ -71,13 +71,7 @@ async fn trusted_with(transfers: [bool; 2]) -> Pair {
 
 /// A `Me` with the given name and fixed placeholder OS and screen size.
 fn me(name: &str) -> Me {
-    Me {
-        name: name.into(),
-        os: Os::MacOs,
-        width: 1920,
-        height: 1080,
-        features: 0,
-    }
+    Me::new(name, Os::MacOs, 1920, 1080)
 }
 
 #[tokio::test]

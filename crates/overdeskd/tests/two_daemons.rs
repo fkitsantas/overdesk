@@ -34,13 +34,7 @@ async fn run(
 async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
     let (mac_link, pc_link, mac_fp, pc_fp) = linked().await;
     let mac_me = me("mac", Os::MacOs);
-    let pc_me = Me {
-        name: "pc".into(),
-        os: Os::Windows,
-        width: 1920,
-        height: 1080,
-        features: 0,
-    };
+    let pc_me = Me::new("pc", Os::Windows, 1920, 1080);
     let (mac, pc) = tokio::join!(
         establish(mac_link, |fp| *fp == pc_fp, &mac_me, Side::Right, None, vec![]),
         establish(pc_link, |fp| *fp == mac_fp, &pc_me, Side::Right, None, vec![]),
@@ -194,13 +188,7 @@ async fn linked() -> (Link, Link, Fingerprint, Fingerprint) {
 
 /// A computer called `name` with a 1440x900 screen, on `os`.
 fn me(name: &str, os: Os) -> Me {
-    Me {
-        name: name.into(),
-        os,
-        width: 1440,
-        height: 900,
-        features: 0,
-    }
+    Me::new(name, os, 1440, 900)
 }
 
 /// Sets up an established pair over loopback: `(a, b)` sessions.

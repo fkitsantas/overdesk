@@ -18,23 +18,27 @@ impl std::fmt::Display for NoHome {
     }
 }
 
-/// Where the identity and pinned peers live: `OVERDESK_HOME`, or the per-OS default under `APPDATA`
-/// on Windows and `HOME` elsewhere (one variable per OS, so a shell and Explorer find the same
-/// folder). On Windows an older `Overdesk` folder under `HOME` or `USERPROFILE` is kept in use
-/// while the new one does not exist, so earlier pairings survive. The one definition, shared by
-/// the app and the command-line daemon so both find the same pairings.
+/// Where the identity and pinned peers live: `OVERDESK_HOME`, or the per-OS default: `Overdesk Data`
+/// under `LOCALAPPDATA` on Windows (local, so a roaming profile never copies the identity to another
+/// computer; beside, not inside, the install folder, which updates back up and restore), under `HOME`
+/// elsewhere. On Windows an older `Overdesk` folder under `APPDATA`, `HOME` or `USERPROFILE` is kept
+/// in use while the new one does not exist, so earlier pairings survive. The one definition, shared
+/// by the app and the command-line daemon so both find the same pairings.
 ///
 /// # Errors
 ///
 /// [`NoHome`] if neither `OVERDESK_HOME` nor the user's home folder is set: pairings are never put
 /// in a shared folder such as the temp one.
 pub fn try_store_dir() -> Result<PathBuf, NoHome> {
-    let old = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let old = [
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+    ];
     store_dir_from(
         this_os(),
         std::env::var_os("OVERDESK_HOME"),
-        std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" }),
-        old,
+        std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }),
+        &old,
     )
     .ok_or(NoHome)
 }
@@ -49,14 +53,14 @@ pub fn store_dir() -> PathBuf {
     try_store_dir().unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// [`try_store_dir`] with the environment passed in (`old_home` is where Windows once kept it);
+/// [`try_store_dir`] with the environment passed in (`old_homes` hold where Windows once kept it);
 /// `None` without either variable. Never the temp or working folder, so pairings are not
 /// scattered around the disk or left readable by others.
 fn store_dir_from(
     os: Os,
     overridden: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
-    old_home: Option<std::ffi::OsString>,
+    old_homes: &[Option<std::ffi::OsString>],
 ) -> Option<PathBuf> {
     if let Some(dir) = overridden.filter(|d| !d.is_empty()) {
         return Some(dir.into());
@@ -65,22 +69,23 @@ fn store_dir_from(
     Some(match os {
         Os::MacOs => home.join("Library/Application Support/Overdesk"),
         Os::Windows => {
-            let old = old_home
-                .filter(|h| !h.is_empty())
-                .map(|h| PathBuf::from(h).join("Overdesk"));
-            prefer_existing_old(home.join("Overdesk"), old)
+            let old = old_homes.iter().flatten().filter(|h| !h.is_empty());
+            prefer_existing_old(
+                home.join("Overdesk Data"),
+                old.map(|h| PathBuf::from(h).join("Overdesk")),
+            )
         }
         Os::Linux | Os::Android => home.join(".overdesk"),
     })
 }
 
-/// `new`, unless it does not exist yet and the `old` folder holds a device identity (`cert.der`):
-/// the user's pairings are there, and an unrelated folder of that name is not adopted.
-fn prefer_existing_old(new: PathBuf, old: Option<PathBuf>) -> PathBuf {
-    match old {
-        Some(old) if !new.exists() && old.join("cert.der").is_file() => old,
-        _ => new,
+/// `new`, unless it does not exist yet and one of the `old` folders (the first) holds a device
+/// identity (`cert.der`): the user's pairings are there, and an unrelated folder of that name is not adopted.
+fn prefer_existing_old(new: PathBuf, old: impl IntoIterator<Item = PathBuf>) -> PathBuf {
+    if new.exists() {
+        return new;
     }
+    old.into_iter().find(|o| o.join("cert.der").is_file()).unwrap_or(new)
 }
 
 /// [`Store::identity`], then logs what the key store worked around on the way. The one place

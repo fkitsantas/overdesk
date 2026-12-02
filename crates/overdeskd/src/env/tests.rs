@@ -15,7 +15,7 @@ fn the_bsds_announce_linux_on_the_wire() {
 
 #[test]
 fn store_dir_prefers_the_override_and_never_falls_back_to_a_shared_folder() {
-    let dir = |o: Option<&str>, h: Option<&str>| store_dir_from(Os::Linux, o.map(Into::into), h.map(Into::into), None);
+    let dir = |o: Option<&str>, h: Option<&str>| store_dir_from(Os::Linux, o.map(Into::into), h.map(Into::into), &[]);
     assert_eq!(dir(Some("/x"), Some("/home/a")), Some(PathBuf::from("/x")));
     assert_eq!(dir(None, Some("/home/a")), Some(PathBuf::from("/home/a/.overdesk")));
     assert_eq!(dir(None, None), None);
@@ -28,33 +28,33 @@ fn an_older_windows_store_is_kept_until_the_new_one_exists() {
     let (new, old) = (root.join("new"), root.join("old"));
     std::fs::create_dir_all(&old).unwrap();
     assert_eq!(
-        prefer_existing_old(new.clone(), Some(old.clone())),
+        prefer_existing_old(new.clone(), [old.clone()]),
         new,
         "an unrelated folder of that name is not adopted"
     );
     std::fs::write(old.join("cert.der"), b"x").unwrap();
-    assert_eq!(prefer_existing_old(new.clone(), Some(old.clone())), old);
+    assert_eq!(prefer_existing_old(new.clone(), [old.clone()]), old);
     std::fs::create_dir_all(&new).unwrap();
     assert_eq!(
-        prefer_existing_old(new.clone(), Some(old)),
+        prefer_existing_old(new.clone(), [old]),
         new,
         "the new one wins once it exists"
     );
-    assert_eq!(prefer_existing_old(new.clone(), None), new);
+    assert_eq!(prefer_existing_old(new.clone(), []), new);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn each_os_keeps_its_store_in_its_own_place() {
-    let at = |os, old: Option<&str>| store_dir_from(os, None, Some("/h".into()), old.map(Into::into));
+    let at = |os, old: Option<&str>| store_dir_from(os, None, Some("/h".into()), &[old.map(Into::into)]);
     assert_eq!(
         at(Os::MacOs, None),
         Some(PathBuf::from("/h/Library/Application Support/Overdesk"))
     );
-    assert_eq!(at(Os::Windows, None), Some(PathBuf::from("/h/Overdesk")));
+    assert_eq!(at(Os::Windows, None), Some(PathBuf::from("/h/Overdesk Data")));
     assert_eq!(
         at(Os::Windows, Some("")),
-        Some(PathBuf::from("/h/Overdesk")),
+        Some(PathBuf::from("/h/Overdesk Data")),
         "empty old home is unset"
     );
     assert_eq!(at(Os::Android, None), Some(PathBuf::from("/h/.overdesk")));
@@ -68,8 +68,8 @@ fn windows_adopts_the_older_folder_that_holds_an_identity() {
     let got = store_dir_from(
         Os::Windows,
         None,
-        Some("/nowhere/appdata".into()),
-        Some(root.clone().into()),
+        Some("/nowhere/localappdata".into()),
+        &[Some("/nowhere/appdata".into()), Some(root.clone().into())],
     );
     assert_eq!(got, Some(root.join("Overdesk")));
     std::fs::remove_dir_all(root).unwrap();

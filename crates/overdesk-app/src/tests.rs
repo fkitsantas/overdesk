@@ -767,6 +767,35 @@ fn tab_moves_the_focus_unless_a_field_took_the_key() {
         Some(Message::Tab(true))
     ));
     assert!(key(tab(Modifiers::empty()), iced::event::Status::Captured).is_none());
+    // The page scrolls from the keyboard, unless a control (or field) took the key.
+    let named = |n: Named, modifiers| {
+        iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Named(n),
+            modified_key: Key::Named(n),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Space),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let by = |n, m, status| match key(named(n, m), status) {
+        Some(Message::Page(y)) => Some(y),
+        _ => None,
+    };
+    let free = iced::event::Status::Ignored;
+    assert_eq!(by(Named::PageDown, Modifiers::empty(), free), Some(focus::STEP));
+    assert_eq!(by(Named::PageUp, Modifiers::empty(), free), Some(-focus::STEP));
+    assert_eq!(by(Named::Space, Modifiers::empty(), free), Some(focus::STEP));
+    assert_eq!(by(Named::Space, Modifiers::SHIFT, free), Some(-focus::STEP));
+    assert_eq!(by(Named::Home, Modifiers::empty(), free), Some(-focus::EDGE));
+    assert_eq!(by(Named::End, Modifiers::empty(), free), Some(focus::EDGE));
+    assert_eq!(
+        by(Named::Space, Modifiers::empty(), iced::event::Status::Captured),
+        None
+    );
+    assert!(key(named(Named::Escape, Modifiers::empty()), free).is_none());
+    assert_eq!(focus::page(focus::STEP).units(), 1, "a page key scrolls the page");
     assert!(
         key(
             iced::Event::Window(iced::window::Event::Opened {

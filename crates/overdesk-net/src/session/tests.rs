@@ -136,13 +136,7 @@ async fn a_peer_that_leaves_after_our_hello_ends_the_hello() {
     let (mut d, mut l) = links().await;
     d.trust(|_| true).unwrap();
     l.trust(|_| true).unwrap();
-    let me = Me {
-        name: "n".into(),
-        os: Os::Linux,
-        width: 1,
-        height: 1,
-        features: 0,
-    };
+    let me = Me::new("n", Os::Linux, 1, 1);
     let (r, ()) = tokio::join!(hello(&mut d, &me), async {
         assert!(matches!(l.recv_control().await, Ok(Control::Hello { .. })));
         l.close(CloseReason::Leave);

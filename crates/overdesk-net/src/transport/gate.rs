@@ -47,9 +47,16 @@ pub fn dial_name(key: &PairKey, listener: &Fingerprint, to: SocketAddr, day: u32
 /// `day`. A device's clock may be a day off, so the names of the day before and after count too. A
 /// few hashes per handshake, which the handshake's own signature dwarfs.
 pub fn knows(day: u32, local: &Fingerprint, to: SocketAddr, pins: &PinMap, name: &str) -> bool {
-    pins.values()
-        .flatten()
-        .any(|key| (day.saturating_sub(1)..=day.saturating_add(1)).any(|d| dial_name(key, local, to, d) == name))
+    pins.values().flatten().any(|key| {
+        (day.saturating_sub(1)..=day.saturating_add(1))
+            .any(|d| same(dial_name(key, local, to, d).as_bytes(), name.as_bytes()))
+    })
+}
+
+/// Whether `a` equals `b`, in a time that depends only on their lengths: a dial name earns the real
+/// certificate, so a timing probe must not learn it a byte at a time (every dial name has one length).
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 /// Decides, from the server name a dialer sent and the local address its connection arrived on,

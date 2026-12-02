@@ -232,6 +232,20 @@ pub struct Me {
     pub features: u64,
 }
 
+impl Me {
+    /// A device announcing no `FEATURE_*` bits; set [`Me::features`] after for any it has.
+    #[must_use]
+    pub fn new(name: impl Into<String>, os: Os, width: u32, height: u32) -> Self {
+        Self {
+            name: name.into(),
+            os,
+            width,
+            height,
+            features: 0,
+        }
+    }
+}
+
 /// What a peer announced in its `Hello`, after the checks of [`hello`]: its id matches its
 /// certificate, its screen size is sane and its name is safe to show.
 #[derive(Debug, Clone, PartialEq, Eq)]

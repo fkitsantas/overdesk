@@ -101,13 +101,7 @@ fn shared(name: &str, platform: impl Platform + Sync) -> (Arc<Shared>, watch::Re
     let dir = crate::testing::scratch(&format!("dial-{name}"));
     let store = Store::open(&dir).unwrap();
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
-    let me = Me {
-        name: "me".into(),
-        os: Os::Linux,
-        width: 1000,
-        height: 800,
-        features: 0,
-    };
+    let me = Me::new("me", Os::Linux, 1000, 800);
     let book = super::super::trust::PinBook::new(dir.clone(), Arc::new(store));
     let mut shared = Shared::new(
         dir.clone(),
@@ -144,13 +138,7 @@ enum Peer {
 
 /// Runs the far end of `link` as `peer` says; the `Hello` it heard, if it listened for one, and the link.
 async fn far_end(mut far: Link, peer: Peer) -> (Option<Control>, Link) {
-    let me = |os| Me {
-        name: "far".into(),
-        os,
-        width: 100,
-        height: 100,
-        features: 0,
-    };
+    let me = |os| Me::new("far", os, 100, 100);
     match peer {
         Peer::Silent => {}
         Peer::Says(c) => {
@@ -409,6 +397,8 @@ struct Rig {
     withdrawn: Arc<std::sync::atomic::AtomicUsize>,
     /// Run when the device name is asked for, which is while a session is being set up.
     on_name: Arc<std::sync::Mutex<Option<Hook>>>,
+    /// The name the device reports, if any.
+    renamed: Option<String>,
     /// The display's width; 0 reads as the platform default.
     width: Arc<std::sync::atomic::AtomicU32>,
     /// Whether asking for the device name panics.
@@ -466,7 +456,7 @@ impl Platform for Rig {
         if let Some(hook) = &*self.on_name.lock().unwrap() {
             hook();
         }
-        None
+        self.renamed.clone()
     }
 }
 
@@ -474,13 +464,7 @@ impl Platform for Rig {
 /// (for good if it is only dropped).
 async fn hold(far: Link, name: &str, release: tokio::sync::oneshot::Receiver<()>) {
     let fp = far.peer_fingerprint();
-    let me = Me {
-        name: name.into(),
-        os: Os::Windows,
-        width: 100,
-        height: 100,
-        features: 0,
-    };
+    let me = Me::new(name, Os::Windows, 100, 100);
     let _session = establish(far, move |f| *f == fp, &me, Side::Left, None, vec![]).await;
     if release.await.is_err() {
         std::future::pending::<()>().await;
@@ -879,4 +863,32 @@ async fn a_manual_dial_to_a_tv_is_an_error_and_a_peer_the_admit_hook_refuses_is_
         state.notice.as_deref(),
         Some("A computer without Overdesk Pro tried to connect to this computer.")
     );
+}
+
+#[test]
+fn a_display_size_of_zero_keeps_the_starting_size() {
+    let base = Me::new("m", Os::MacOs, 7, 8);
+    let me = session_me(&base, Some((0, 0)), None);
+    assert_eq!((me.width, me.height), (7, 8));
+}
+
+#[tokio::test]
+async fn a_paired_tv_that_dials_in_needing_pro_leaves_no_error_screen() {
+    let (state, _) = attempt("tv-inbound", Direction::Inbound, None, Peer::Hello(Os::Android)).await;
+    assert_eq!(state.phase, Phase::Idle);
+}
+
+#[tokio::test]
+async fn the_connected_screen_names_this_computer_as_announced_this_session() {
+    let rig = Rig {
+        renamed: Some("renamed".into()),
+        ..Rig::default()
+    };
+    let (_, mut rx, ended) = held_session("renamed-view", rig).await;
+    tokio::select! {
+        () = ended => unreachable!("the far end holds the session"),
+        () = until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })) => {}
+    }
+    let desk = rx.borrow().desk.clone().expect("a desk");
+    assert_eq!(desk.me.name, "renamed");
 }

@@ -212,6 +212,7 @@ fn without_a_home_folder_it_says_what_to_set_and_fails() {
         .env("OVERDESK_HOME", "")
         .env_remove("HOME")
         .env_remove("APPDATA")
+        .env_remove("LOCALAPPDATA")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

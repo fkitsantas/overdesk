@@ -288,9 +288,11 @@ impl MoveFilter {
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
-        let step = dx.unsigned_abs().max(dy.unsigned_abs()).min(MAX_MARGIN as u32) as i32;
+        let moved = dx.unsigned_abs().max(dy.unsigned_abs());
+        let step = moved.min(MAX_MARGIN as u32) as i32;
         self.seen.fetch_max(step, Ordering::Relaxed);
-        let left = self.slack.load(Ordering::Relaxed) - i64::from(step);
+        // The room shrinks by the whole move: only the margin is capped, a jump still uses up its distance.
+        let left = self.slack.load(Ordering::Relaxed) - i64::from(moved);
         let lately = now.saturating_sub(self.passed.load(Ordering::Relaxed)) < MID_SCREEN_EVERY_MS;
         // Still `step` deeper than needed, so a bigger margin from this step cannot matter either.
         let skip = lately && left >= i64::from(step);

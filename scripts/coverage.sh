@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Line coverage of the workspace's tests on this OS; fails under COVERAGE_FLOOR (97). Needs cargo-llvm-cov
 # (`cargo install cargo-llvm-cov`, `rustup component add llvm-tools-preview`). Files no test can run are
-# listed, with the reason, in coverage-exclude.txt. Arguments go to cargo llvm-cov.
+# listed, with the reason, in coverage-exclude.txt. Arguments go to cargo llvm-cov. A whole-workspace run also
+# runs the `#[ignore]`d tests that announce on the LAN, so it needs a host on one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ignore=$(grep -v '^[[:space:]]*#' coverage-exclude.txt | awk 'NF{print $1}' | paste -sd'|' - || true)
@@ -9,4 +10,9 @@ ignore=$(grep -v '^[[:space:]]*#' coverage-exclude.txt | awk 'NF{print $1}' | pa
 if [[ "$(uname)" == Darwin ]]; then CARGO_TARGET_DIR=target/llvm-cov-target cargo build -q -p overdesk-net --example keychain_parent; fi
 # Arguments choose the crates (e.g. -p overdesk-net); none means the whole workspace.
 scope=(--workspace); [[ $# -gt 0 ]] && scope=()
-cargo llvm-cov ${scope[@]+"${scope[@]}"} --no-clean --ignore-filename-regex "${ignore:-^$}" --fail-under-lines "${COVERAGE_FLOOR:-97}" "$@"
+cargo llvm-cov clean --workspace
+cargo llvm-cov ${scope[@]+"${scope[@]}"} --no-report "$@"
+if [[ $# -eq 0 ]]; then
+  cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored discovery::
+fi
+cargo llvm-cov report --ignore-filename-regex "${ignore:-^$}" --fail-under-lines "${COVERAGE_FLOOR:-97}"

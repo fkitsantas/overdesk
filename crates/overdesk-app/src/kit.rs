@@ -270,6 +270,30 @@ pub fn live<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     Fx::new(content).live().into()
 }
 
+/// The pairing code (or any digits) `code`, shown as `text_` and said by a screen reader digit by digit
+/// ("1 2 3, 4 5 6"): a speech engine would read "123 456" as two numbers, and "012" without its zero.
+pub fn digits<'a, M: 'a>(text_: text::Text<'a>, code: &str) -> Element<'a, M> {
+    let said = code
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .chunks(3)
+        .map(|c| c.join(" "))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Fx::new(Fx::new(text_).decorative()).says(said).into()
+}
+
+/// The teal dot before "Windows, connected": colour only decorates, the words say it, so a screen reader skips it.
+pub fn dot<'a, M: 'a>() -> Element<'a, M> {
+    Fx::new(text("●").size(11).style(|t: &Theme| text::Style {
+        color: Some(style::teal_text(t)),
+    }))
+    .decorative()
+    .into()
+}
+
 /// The text field `input`, which holds `typed`: a screen reader reads an empty field as empty (its
 /// placeholder is a hint, not a value). Wrap every field in it.
 pub fn field<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Element<'a, M> {

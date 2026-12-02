@@ -973,6 +973,79 @@ fn the_outcome_of_connect_is_a_status_line_a_reader_says() {
 }
 
 #[test]
+fn a_code_to_check_and_a_failure_are_said_and_the_code_is_read_digit_by_digit() {
+    use crate::a11y::{Kind, tests::walked};
+    let read = |app: &App| {
+        walked(
+            &mut crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0)),
+            None,
+        )
+    };
+    let pairing = running(
+        Phase::Pairing {
+            peer: "192.168.1.9".into(),
+            code: 12_345,
+        },
+        |_| {},
+    );
+    let items = read(&pairing);
+    let said = |kind, label: &str| items.iter().any(|i| i.kind == kind && i.label == label);
+    assert!(said(Kind::Status, "Check the code"), "{items:?}");
+    assert!(
+        said(Kind::Status, "0 1 2, 3 4 5"),
+        "digits, leading zero kept: {items:?}"
+    );
+    assert!(
+        items.iter().all(|i| i.label != "012 345"),
+        "the number is not read: {items:?}"
+    );
+    let failed = App::new(Screen::Failed("Port in use".into()), ThemeMode::Light);
+    let items = read(&failed);
+    for line in ["Something went wrong", "Port in use"] {
+        assert!(
+            items.iter().any(|i| i.kind == Kind::Status && i.label == line),
+            "{line:?}: {items:?}"
+        );
+    }
+}
+
+#[test]
+fn the_connected_dot_is_not_read_and_the_two_settings_buttons_are_told_apart() {
+    use crate::a11y::{Kind, tests::walked};
+    let peer = PeerView {
+        id: id_of(5),
+        name: "Ada's PC".into(),
+        os: Os::Windows,
+        features: 0,
+    };
+    let app = running(
+        Phase::Connected {
+            peer,
+            mode: Mode::Local,
+        },
+        |_| {},
+    );
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    assert!(walked(&mut rig, None).iter().all(|i| i.label != "●"));
+    let app = App::new(
+        Screen::Permissions {
+            input_monitoring: false,
+            accessibility: false,
+        },
+        ThemeMode::Light,
+    );
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    let items = walked(&mut rig, None);
+    let buttons: Vec<_> = items
+        .iter()
+        .filter(|i| i.kind == Kind::Button && i.label.starts_with("Open Settings"))
+        .map(|i| i.label.as_str())
+        .collect();
+    assert_eq!(buttons.len(), 2, "{items:?}");
+    assert_ne!(buttons[0], buttons[1], "each says which permission it opens");
+}
+
+#[test]
 fn with_an_extension_any_typed_text_can_be_connected_and_the_ipv4_hint_waits_for_a_refusal() {
     let mut app = idle(|_| {});
     app.ext = Some(Arc::new(Words));

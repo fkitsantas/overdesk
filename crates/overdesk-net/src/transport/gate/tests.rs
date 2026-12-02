@@ -78,3 +78,11 @@ fn a_gate_is_open_until_a_hook_is_set_once_and_never_shows_the_hook() {
     assert!(!gate.allows("paired", NO_ADDRESS_FOR_TEST));
     assert_eq!(format!("{gate:?}"), "Gate(..)");
 }
+
+#[test]
+fn names_compare_by_every_byte_and_their_length() {
+    assert!(same(b"t0011", b"t0011"));
+    assert!(!same(b"t0011", b"t0012") && !same(b"t0011", b"u0011"));
+    assert!(!same(b"t001", b"t0011") && !same(b"", b"t"));
+    assert!(same(b"", b""));
+}

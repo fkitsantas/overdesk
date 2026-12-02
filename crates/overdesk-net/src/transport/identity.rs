@@ -159,6 +159,10 @@ impl PinLater {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        // rustls does not hold the peer to the schemes offered: refuse any other before parsing it.
+        if dss.scheme != SignatureScheme::ECDSA_NISTP256_SHA256 {
+            return Err(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+        }
         verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
     }
 

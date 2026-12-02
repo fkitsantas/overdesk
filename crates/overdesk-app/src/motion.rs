@@ -199,7 +199,7 @@ pub struct Fx<'a, M> {
     /// For a screen reader: set when this is a button, and then whether it is the chosen one of a row of choices.
     button: Option<Option<crate::a11y::State>>,
     /// For a screen reader: what the content means in words, when it only shows it (an icon).
-    says: Option<&'a str>,
+    says: Option<String>,
     /// For a screen reader: what the button is called, when its visible text is not the whole of it.
     named: Option<String>,
     /// For a screen reader: the content only decorates, and is skipped.
@@ -262,8 +262,8 @@ impl<'a, M> Fx<'a, M> {
     }
 
     /// Tells a screen reader what the content means, for content that only shows it.
-    pub fn says(mut self, words: &'a str) -> Self {
-        self.says = Some(words);
+    pub fn says(mut self, words: impl Into<String>) -> Self {
+        self.says = Some(words.into());
         self
     }
 
@@ -362,7 +362,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         if self.activate.is_some() {
             op.focusable(self.id.as_ref(), layout.bounds(), tree.state.downcast_mut::<State>());
         }
-        if let Some(words) = self.says {
+        if let Some(words) = &self.says {
             op.text(None, layout.bounds(), words);
         }
         self.content

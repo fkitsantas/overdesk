@@ -175,7 +175,7 @@ managed corporate laptops.
 - **Per-user only.** No Windows service, no `launchd` daemon, no root helper, no writes
   to `Program Files`, `/Library` or `HKLM`. Settings and keys live under the user's
   profile (already done: `~/Library/Application Support/Overdesk` on macOS,
-  `%APPDATA%\Overdesk` on Windows).
+  `%LOCALAPPDATA%\Overdesk Data` on Windows: local, never roamed, and apart from the install folder).
 - **Start at login per-user:** a user-owned LaunchAgent in `~/Library/LaunchAgents` on macOS
   (the LaunchAgent mode of `auto-launch`: it needs no signed bundle and no Automation prompt),
   the `HKCU\…\Run` key on Windows, and an XDG autostart file in `~/.config/autostart` on

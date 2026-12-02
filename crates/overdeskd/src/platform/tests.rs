@@ -1,16 +1,10 @@
 use super::*;
 
-/// A platform that overrides nothing but the two required methods.
-struct Bare;
-impl Clipboard for Bare {}
-impl Platform for Bare {
-    fn swallow(&self, _on: bool) {}
-    fn inject(&self, _action: Inject) {}
-}
+use crate::testing::Silent;
 
 #[test]
 fn a_bare_platform_touches_nothing_and_says_so() {
-    let p = Bare;
+    let p = Silent;
     assert_eq!(p.clipboard_text(), None);
     assert!(!p.clipboard_is_private());
     p.set_clipboard_text("x");
@@ -31,5 +25,5 @@ fn a_bare_platform_touches_nothing_and_says_so() {
 
 #[tokio::test]
 async fn a_bare_platform_captures_nothing_and_the_stream_ends() {
-    assert!(Bare.capture().recv().await.is_none());
+    assert!(Silent.capture().recv().await.is_none());
 }

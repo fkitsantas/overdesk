@@ -4,13 +4,7 @@ const MINE: PeerId = PeerId([1; 16]);
 const THEIRS: PeerId = PeerId([2; 16]);
 
 fn me() -> Me {
-    Me {
-        name: "me".into(),
-        os: Os::MacOs,
-        width: 1440,
-        height: 900,
-        features: 0,
-    }
+    Me::new("me", Os::MacOs, 1440, 900)
 }
 
 fn peer() -> Introduced {

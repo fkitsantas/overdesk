@@ -288,6 +288,17 @@ fn short_moves_are_skipped_without_a_cursor_query_only_while_safe() {
 }
 
 #[test]
+fn a_jump_longer_than_the_margin_cap_uses_up_its_whole_distance() {
+    let f = MoveFilter::default();
+    f.set(Some(&[rect(0, 0, 1000, 800)]));
+    assert!(at(&f, 1, 500, 400, false, 5), "mid-screen: about 490 px of room");
+    assert!(
+        !f.skips_at(600, 0, false, 6),
+        "600 px may reach the edge: ask where the cursor is"
+    );
+}
+
+#[test]
 fn the_margin_grows_with_the_largest_step_seen_and_is_capped() {
     let f = MoveFilter::default();
     f.set(Some(&[rect(0, 0, 1000, 800)]));

@@ -381,6 +381,8 @@ enum Message {
     Tab(bool),
     /// The page was scrolled to this offset.
     Scrolled(f32),
+    /// A key asked the page to scroll by this many pixels (negative is up).
+    Page(f32),
     /// The controller started, or failed to.
     Started(Result<(mpsc::UnboundedSender<Command>, AppState), String>),
     /// The controller published a new state.
@@ -712,6 +714,7 @@ impl App {
                 return toggle.map_or_else(Task::none, |t| focus::to(view::gesture_id(t)));
             }
             Message::Tab(back) => return focus::step(back),
+            Message::Page(by) => return focus::page(by),
             Message::Scrolled(y) => self.scroll = y,
             Message::Gesture(trigger, action) => {
                 self.picking = None;
@@ -1018,14 +1021,31 @@ fn first_screen((listen, post): (bool, bool)) -> Screen {
     }
 }
 
-/// Tab (or Shift+Tab) pressed where no field took it: the keyboard focus moves.
+/// A key pressed where no field or focused control took it: Tab (or Shift+Tab) moves the keyboard
+/// focus; PageUp, PageDown, Home, End and Space (Shift+Space back) scroll the page, so text below
+/// the fold can be reached without a mouse. A focused control takes Space itself, so it only scrolls
+/// when nothing is focused.
 fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
-            modifiers,
-            ..
-        }) if status == iced::event::Status::Ignored => Some(Message::Tab(modifiers.shift())),
+    use iced::keyboard::key::Named;
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(key),
+        modifiers,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    if status != iced::event::Status::Ignored {
+        return None;
+    }
+    let back = if modifiers.shift() { -1.0 } else { 1.0 };
+    match key {
+        Named::Tab => Some(Message::Tab(modifiers.shift())),
+        Named::PageDown => Some(Message::Page(focus::STEP)),
+        Named::PageUp => Some(Message::Page(-focus::STEP)),
+        Named::Space => Some(Message::Page(back * focus::STEP)),
+        Named::Home => Some(Message::Page(-focus::EDGE)),
+        Named::End => Some(Message::Page(focus::EDGE)),
         _ => None,
     }
 }

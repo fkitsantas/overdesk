@@ -9,13 +9,7 @@ fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
     let junk = vec![b'x'; 70 * 1024]; // over the cap: unreadable, though it is there
     std::fs::write(dir.join(super::super::persist::PEERS_FILE), &junk).unwrap();
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
-    let me = Me {
-        name: "me".into(),
-        os: Os::Linux,
-        width: 1,
-        height: 1,
-        features: 0,
-    };
+    let me = Me::new("me", Os::Linux, 1, 1);
     let loaded = super::super::persist::load_peers(&dir);
     let shared = Shared::new(
         dir.clone(),
@@ -74,13 +68,7 @@ fn fresh(
     let dir = crate::testing::scratch(&format!("shared-{name}"));
     let store = Arc::new(overdesk_net::store::Store::open(&dir).unwrap());
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
-    let me = Me {
-        name: "me".into(),
-        os: Os::Linux,
-        width: 1,
-        height: 1,
-        features: 0,
-    };
+    let me = Me::new("me", Os::Linux, 1, 1);
     let mut shared = Shared::new(
         dir.clone(),
         state,

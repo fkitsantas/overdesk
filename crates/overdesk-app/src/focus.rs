@@ -4,7 +4,7 @@
 
 use iced::advanced::widget::operation::{Focusable, Outcome};
 use iced::advanced::widget::{Id, Operation, operate};
-use iced::widget::operation::{focus, focus_next, focus_previous, scroll_to};
+use iced::widget::operation::{focus, focus_next, focus_previous, scroll_by, scroll_to};
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Rectangle, Task, Vector};
 
@@ -14,6 +14,16 @@ use crate::Message;
 pub const PAGE: &str = "page";
 /// Room kept between the focused control and the page's edge: the focus ring and a little air.
 const MARGIN: f32 = 16.0;
+
+/// How far PageUp, PageDown and Space scroll the page, in pixels.
+pub const STEP: f32 = 240.0;
+/// More than any page is long: Home and End scroll by it, and the scrollable stops at its ends.
+pub const EDGE: f32 = 1.0e6;
+
+/// Scrolls the page by `by` pixels (negative is up), from the keyboard.
+pub fn page(by: f32) -> Task<Message> {
+    scroll_by(Id::new(PAGE), AbsoluteOffset { x: 0.0, y: by })
+}
 
 /// Moves the focus to the next (or, `back`, the previous) control, then scrolls it into view.
 pub fn step(back: bool) -> Task<Message> {
