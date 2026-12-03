@@ -57,15 +57,17 @@ fn starting_activation_waits_with_the_code_and_says_when_the_browser_would_not_o
     let mut form = Activation::default();
     let _task = form.start(&edition());
     match &form {
-        Activation::Waiting { code, note, .. } => {
+        Activation::Waiting {
+            code, unopened, copied, ..
+        } => {
             assert_eq!(code, "AB12-CD34");
-            assert_eq!(
-                note.as_deref(),
-                Some("Couldn't open the browser. Open http://activate.invalid/x to activate.")
-            );
+            assert_eq!(unopened.as_deref(), Some("http://activate.invalid/x"));
+            assert!(!copied);
         }
         _ => panic!("expected to be waiting"),
     }
+    form.copied();
+    assert!(matches!(form, Activation::Waiting { copied: true, .. }));
     form.cancel();
     assert!(matches!(form, Activation::Idle), "cancelling a wait goes back to idle");
 }

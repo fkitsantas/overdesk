@@ -114,7 +114,7 @@ fn the_forget_question_puts_its_focus_id_on_cancel_not_on_forget() {
     let row = |confirming| forget_row("PC", confirming, peer(1), [1u8, 2, 3]);
     assert_eq!(
         focus_ids(row(true)),
-        [None, id(CANCEL_FORGET.into())],
+        [None, id(forget_cancel_id(&peer(1)))],
         "Forget, then Cancel carrying the id"
     );
     assert_eq!(focus_ids(row(false)), [id(forget_id(&peer(1)))]);
@@ -178,4 +178,10 @@ fn looking_away_ends_what_was_sent_or_said_but_not_a_question() {
     let mut said = Forget::Said("A".into());
     said.clear_said();
     assert_eq!(said, Forget::Idle);
+}
+
+#[test]
+fn two_devices_have_two_cancel_ids() {
+    assert_ne!(forget_cancel_id(&peer(1)), forget_cancel_id(&peer(2)));
+    assert_ne!(forget_cancel_id(&peer(1)), forget_id(&peer(1)));
 }

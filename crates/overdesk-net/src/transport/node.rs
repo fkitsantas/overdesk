@@ -360,15 +360,8 @@ fn client_config(
 }
 
 /// A QUIC endpoint on `socket` that accepts and dials with `identity` (see [`endpoint_configs`]).
-///
-/// Not part of the stable API: with the functions below it is what an endpoint of another address
-/// family (Overdesk Pro's) shares with [`Node`]; the socket, and so the family, is the caller's.
-///
-/// # Errors
-///
-/// [`NetError::Tls`] if the TLS configuration cannot be built, [`NetError::Io`] if quinn cannot use the socket.
-#[doc(hidden)]
-pub fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> Result<Endpoint, NetError> {
+#[cfg(test)]
+pub(crate) fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> Result<Endpoint, NetError> {
     let (server, client) = endpoint_configs(identity, transfers)?;
     endpoint_with(server, client, socket)
 }
@@ -433,7 +426,7 @@ async fn dial_on(
         .map_err(|_| closed("setup timed out"))?
 }
 
-/// [`Node::connect_paired`] on an endpoint of [`endpoint_on`]: dials the paired device with certificate
+/// [`Node::connect_paired`] on an endpoint of [`endpoint_configs`]: dials the paired device with certificate
 /// fingerprint `peer` at `addr` (either family) as `identity`, checking its certificate before ours is sent.
 ///
 /// Not part of the stable API.

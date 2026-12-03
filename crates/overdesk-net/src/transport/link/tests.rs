@@ -250,7 +250,7 @@ async fn raw_conn(
 ) {
     let id = crate::transport::Identity::generate().unwrap();
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let endpoint = crate::transport::endpoint_on(&id, socket, false).unwrap();
+    let endpoint = crate::transport::node::endpoint_on(&id, socket, false).unwrap();
     let dial = async {
         endpoint
             .connect(server.local_addr().unwrap().into(), super::super::identity::SERVER_NAME)

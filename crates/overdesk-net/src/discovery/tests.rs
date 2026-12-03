@@ -417,18 +417,6 @@ fn a_subnet_matches_by_prefix_and_link_local_never_does() {
 }
 
 #[test]
-fn a_vpn_is_an_up_tunnel_with_a_real_ipv4_address() {
-    let v4 = Ipv4Addr::new(10, 1, 0, 4);
-    let ll4 = Ipv4Addr::new(169, 254, 1, 1);
-    assert!(is_vpn(true, true, &[ll4, v4]));
-    assert!(!is_vpn(true, true, &[ll4]), "idle utun");
-    assert!(!is_vpn(true, true, &[Ipv4Addr::LOCALHOST]));
-    assert!(!is_vpn(true, true, &[]));
-    assert!(!is_vpn(true, false, &[v4]), "down");
-    assert!(!is_vpn(false, true, &[v4]), "not a tunnel");
-}
-
-#[test]
 fn vpn_adapters_are_recognised_by_name() {
     for t in [
         "utun4",
@@ -499,7 +487,7 @@ fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
         },
         mdns: mdns.clone(),
         keys: BTreeSet::from([PairKey::from_bytes([9; 32])]),
-        pairing: random_id(),
+        pairing: crate::secrets::random().map(PeerId),
         up: BTreeMap::new(),
     };
     live.sync();

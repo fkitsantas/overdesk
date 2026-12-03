@@ -104,6 +104,9 @@ fn a_stray_key_file_is_kept_and_warned_about_and_a_copy_is_removed() {
 #[test]
 fn a_key_file_that_cannot_be_removed_is_emptied() {
     use std::os::unix::fs::PermissionsExt;
+    if super::super::effective_uid() == 0 {
+        return; // root can delete in a read-only folder, so there is nothing to see
+    }
     let (scratch, _) = store_with_key();
     let mode = |m| std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o500); // a read-only folder: the file cannot go, but it can be written
@@ -112,6 +115,24 @@ fn a_key_file_that_cannot_be_removed_is_emptied() {
     mode(0o700);
     assert!(!removed && matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
     assert_eq!(std::fs::read(scratch.path().join("key.der")).unwrap(), b"");
+}
+
+/// Only a plain file is emptied: a link is not followed to its target and nothing is created.
+#[cfg(unix)]
+#[test]
+fn emptying_a_key_file_never_follows_a_link_or_creates_one() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (target, link) = (scratch.path().join("target"), scratch.path().join("key.der"));
+    std::fs::write(&target, b"precious").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    super::empty_plain_file(&link);
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+    std::fs::remove_file(&link).unwrap();
+    super::empty_plain_file(&link);
+    assert!(!link.exists(), "a missing file is not created");
+    std::fs::write(&link, b"key").unwrap();
+    super::empty_plain_file(&link);
+    assert_eq!(std::fs::read(&link).unwrap(), b"");
 }
 
 /// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.

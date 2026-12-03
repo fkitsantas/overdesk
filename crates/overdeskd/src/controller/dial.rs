@@ -346,15 +346,7 @@ impl Dial {
             (layout, me)
         })
         .await
-        .unwrap_or_else(|_| {
-            (
-                Layout {
-                    size: None,
-                    monitors: Vec::new(),
-                },
-                shared.me.clone(),
-            )
-        });
+        .unwrap_or_else(|_| (Layout::default(), shared.me.clone()));
         let s = match establish(
             link,
             |fp| pins.contains(fp),

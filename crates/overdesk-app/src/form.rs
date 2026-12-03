@@ -67,8 +67,10 @@ pub(super) enum Activation {
     Waiting {
         /// The code the page shows.
         code: String,
-        /// A problem that does not stop the wait: the browser would not open.
-        note: Option<String>,
+        /// The page's address when the browser would not open (shown, with a way to copy it); the wait goes on.
+        unopened: Option<String>,
+        /// Whether the code or the link was copied, so a live line can say so.
+        copied: bool,
         /// Aborts the wait when dropped.
         _wait: iced::task::Handle,
     },
@@ -82,17 +84,23 @@ impl Activation {
     /// Starts Activate Pro with `edition`: opens the browser page and waits for the licence.
     pub(super) fn start(&mut self, edition: &Edition) -> Task<Message> {
         let started = (edition.activate)();
-        let note = super::sys::open(&started.url)
-            .is_err()
-            .then(|| format!("Couldn't open the browser. Open {} to activate.", started.url));
+        let unopened = super::sys::open(&started.url).is_err().then_some(started.url);
         let (task, handle) = Task::perform(started.done, Message::Activated).abortable();
         // Replacing a wait drops it, which aborts it.
         *self = Self::Waiting {
             code: started.code,
-            note,
+            unopened,
+            copied: false,
             _wait: handle.abort_on_drop(),
         };
         task
+    }
+
+    /// Notes that the code or the link was copied.
+    pub(super) fn copied(&mut self) {
+        if let Self::Waiting { copied, .. } = self {
+            *copied = true;
+        }
     }
 
     /// Stops waiting (the browser page, if approved later, is simply never collected).

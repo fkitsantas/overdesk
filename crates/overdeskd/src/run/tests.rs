@@ -257,7 +257,7 @@ async fn a_display_read_that_panics_does_not_end_the_watching() {
 
 #[tokio::test]
 async fn the_layout_is_read_off_the_async_threads_as_the_platform_reports_it() {
-    let layout = Layout::read(&Display::new(1280, 800)).await;
+    let layout = Layout::read_dyn(Arc::new(Display::new(1280, 800))).await;
     assert_eq!((layout.size, layout.monitors.len()), (Some((1280, 800)), 0));
 }
 

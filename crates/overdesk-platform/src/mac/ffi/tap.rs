@@ -60,10 +60,10 @@ struct TapCtx {
     /// Whether the tap is meant to be on (see [`tap_wanted`]), set before every enable or disable we
     /// make. Our own disable also makes macOS post a tap-disabled notice, which must not be answered.
     wanted: Cell<bool>,
-    /// When we last disabled the tap ourselves, if its notice has not come. macOS may deliver it after
-    /// the tap was wanted again, and it must not be taken for a loss then; but a disable that gets no
-    /// notice must not hide a real loss for good, so it is owed once and lapses after [`OWED_FOR`].
-    ours: Cell<Option<Instant>>,
+    /// The notices owed by our own disables. macOS may deliver one after the tap was wanted again, and
+    /// it must not be taken for a loss then; but a disable that gets no notice must not hide a real
+    /// loss for good, so they all lapse [`OWED_FOR`] after the last disable.
+    ours: Cell<Owed>,
     /// The last state asked of the tap, which the tests read since they cannot have a real tap.
     #[cfg(test)]
     asked: Cell<Option<bool>>,
@@ -204,7 +204,11 @@ impl TapCtx {
     fn choose(&self, want: bool) {
         self.wanted.set(want);
         if !want {
-            self.ours.set(Some(Instant::now()));
+            let o = self.ours.get();
+            self.ours.set(Owed {
+                count: o.count.saturating_add(1),
+                last: Some(Instant::now()),
+            });
         }
         self.ask(want);
     }
@@ -212,6 +216,16 @@ impl TapCtx {
 
 /// How long a disable notice is still taken for our own disable.
 const OWED_FOR: Duration = Duration::from_secs(1);
+
+/// The disable notices we still wait for: one per disable of ours (two can be in flight), and when
+/// the last disable was made.
+#[derive(Clone, Copy, Default)]
+struct Owed {
+    /// How many notices are owed.
+    count: u32,
+    /// When the last of our disables was made.
+    last: Option<Instant>,
+}
 
 /// What [`handle`] does with an event type, given whether the tap is [`TapCtx::wanted`].
 #[derive(Debug, PartialEq, Eq)]
@@ -227,14 +241,16 @@ enum Notice {
 /// Sorts `ty` into a [`Notice`]. Both disable types are ours while the tap is not wanted: macOS posts
 /// `kCGEventTapDisabledByUserInput` for our own `CGEventTapEnable(false)`, and answering it would
 /// switch the idle tap straight back on. A notice owed in `ours` (as of `now`) is ours even when the
-/// tap is wanted again by the time it comes.
-fn notice(ty: CGEventType, wanted: bool, ours: &Cell<Option<Instant>>, now: Instant) -> Notice {
+/// tap is wanted again by the time it comes; owed ones all lapse [`OWED_FOR`] after the last disable.
+fn notice(ty: CGEventType, wanted: bool, ours: &Cell<Owed>, now: Instant) -> Notice {
     match ty {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
-            if ours
-                .take()
-                .is_some_and(|at| now.saturating_duration_since(at) < OWED_FOR)
-            {
+            let o = ours.take();
+            if o.last.is_some_and(|at| now.saturating_duration_since(at) < OWED_FOR) && o.count > 0 {
+                ours.set(Owed {
+                    count: o.count - 1,
+                    ..o
+                });
                 Notice::Ours
             } else if wanted {
                 Notice::Lost

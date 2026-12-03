@@ -49,7 +49,7 @@ pub fn fingerprint(cert_der: &[u8]) -> Fingerprint {
 
 /// SHA-256 over the concatenation of `parts` (fed in turn, not joined). Callers only pass a fixed-length domain
 /// tag followed by fixed-length fields, so concatenation is unambiguous.
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut ctx = Context::new(&SHA256);
     parts.iter().for_each(|p| ctx.update(p));
     ctx.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")

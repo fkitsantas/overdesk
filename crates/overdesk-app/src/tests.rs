@@ -49,6 +49,10 @@ fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
     app.screen = Screen::Running { commands: tx, state };
     let _ = app.apply(Message::AskForget(id));
     assert_eq!(app.forget.asking(), Some(id));
+    assert_eq!(
+        run(app.apply(Message::AskForget(id))).focused,
+        [kit::forget_cancel_id(&id)]
+    );
     assert!(rx.try_recv().is_err(), "asking forgets nothing");
     let _ = app.apply(Message::CancelForget);
     let _ = app.apply(Message::ConfirmForget);
@@ -704,10 +708,21 @@ fn without_an_edition_activation_does_nothing_and_a_result_is_kept() {
     let focused = |t| run(t).focused;
     assert_eq!(focused(app.apply(Message::CancelActivate)), [view::LICENCE_BUTTON]);
     let failed = app.apply(Message::Activated(Err("no licence".into())));
+    assert!(
+        focused(failed).is_empty(),
+        "no row on screen: nothing to focus, nothing unfocused"
+    );
+    let (mut on_screen, _rx) = running("licence-row");
+    on_screen.focused = true;
     assert_eq!(
-        focused(failed),
+        focused(on_screen.apply(Message::Activated(Err("no licence".into())))),
         [view::LICENCE_BUTTON],
         "the row's button is another one now"
+    );
+    on_screen.focused = false;
+    assert!(
+        focused(on_screen.apply(Message::Activated(Err("no licence".into())))).is_empty(),
+        "an unfocused window keeps its focus where it is"
     );
     assert!(matches!(&app.licence, form::Activation::Failed(e) if e == "no licence"));
     let _ = app.apply(Message::Activated(Ok("a@b.c".into())));
@@ -1016,6 +1031,7 @@ fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition(
     );
     assert!(matches!(app.licence, form::Activation::Waiting { .. }));
     assert_eq!(app.apply(Message::CopyCode("1".into())).units(), 1);
+    assert!(matches!(app.licence, form::Activation::Waiting { copied: true, .. }));
     app.refresh_pro();
     assert!(app.pro);
 }

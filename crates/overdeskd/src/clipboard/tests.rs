@@ -352,6 +352,12 @@ fn starting_over_keeps_what_peers_sent_so_a_late_echo_is_still_an_echo() {
     sync.rebase(some("same"));
     assert_eq!(sync.local_changed(some("other")), some("other"));
     assert_eq!(sync.local_changed(some("same")), some("same"));
+    // The same when the baseline was unknown and the peer's text is what then turns up.
+    sync.rebase_unknown();
+    sync.received("late");
+    assert_eq!(sync.local_changed(some("late")), None);
+    assert_eq!(sync.local_changed(some("other")), some("other"));
+    assert_eq!(sync.local_changed(some("late")), some("late"));
 }
 
 #[test]

@@ -688,13 +688,14 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     drop(ui);
     let _ = app.licence.start(&free);
     let mut waiting = simulator(app.licence_view(&free));
-    assert!(has(
-        &mut waiting,
-        "Finish in your browser: sign in and type the code AB12-CD34"
-    ));
+    assert!(has(&mut waiting, "Finish in your browser: sign in and type the code "));
     assert!(has(
         &mut waiting,
         "Couldn't open the browser. Open http://x.invalid to activate."
+    ));
+    assert!(matches!(
+        press(app.licence_view(&free), "Copy link").as_slice(),
+        [Message::CopyCode(u)] if u == "http://x.invalid"
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Cancel").as_slice(),
@@ -790,7 +791,6 @@ fn keyboard_focus_ids_are_unique_per_device_and_per_gesture() {
     assert!(forget_id(&id_of(1)).starts_with("forget:"));
     let ids: std::collections::HashSet<_> = Trigger::ALL.into_iter().map(gesture_id).collect();
     assert_eq!(ids.len(), Trigger::ALL.len());
-    assert_ne!(crate::kit::CANCEL_FORGET, crate::kit::forget_id(&id_of(1)));
 }
 
 #[test]
@@ -1209,4 +1209,45 @@ fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
     assert_eq!(seen(&app), 1, "failed");
     app.licence = crate::form::Activation::Activated("a@b.c".into());
     assert_eq!(seen(&app), 1, "activated");
+}
+
+#[test]
+fn a_copy_is_confirmed_in_a_live_line_and_the_code_is_said_digit_by_digit() {
+    let mut app = idle(|_| {});
+    let free = edition(None);
+    let _ = app.licence.start(&free);
+    let walk = |app: &App| {
+        let mut rig = crate::motion::tests::Rig::new(app.licence_view(&free), iced::Size::new(900.0, 400.0));
+        crate::a11y::tests::walked(&mut rig, None)
+    };
+    let before = walk(&app);
+    assert!(!before.iter().any(|i| i.label.contains("Copied")));
+    assert!(
+        before.iter().any(|i| i.live && i.label.contains("A B 1, 2 - C, D 3 4")),
+        "{before:?}"
+    );
+    app.licence.copied();
+    assert!(
+        walk(&app)
+            .iter()
+            .any(|i| i.live && i.label == "Copied to the clipboard")
+    );
+}
+
+#[test]
+fn the_permissions_state_and_the_reopen_line_are_live() {
+    for reopen in [false, true] {
+        let mut rig =
+            crate::motion::tests::Rig::new(permissions_view(true, false, reopen), iced::Size::new(900.0, 600.0));
+        let items = crate::a11y::tests::walked(&mut rig, None);
+        let live = |label: &str| items.iter().any(|i| i.live && i.label.starts_with(label));
+        assert!(
+            live("Granted")
+                && live(if reopen {
+                    "Reopen Overdesk to finish"
+                } else {
+                    "Overdesk starts"
+                })
+        );
+    }
 }

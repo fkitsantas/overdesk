@@ -275,6 +275,20 @@ fn a_revival_is_one_at_a_time_and_spaced() {
     assert!(r.due(), "once the interval has passed");
 }
 
+/// A panic while the rebuilt capture is put in place still ends the revival.
+#[test]
+fn a_panic_while_a_rebuild_is_put_in_place_still_ends_the_revival() {
+    let r = Arc::new(Rebuild::default());
+    assert!(r.gate.relock().due());
+    let held = r.clone();
+    let _ = std::thread::spawn(move || {
+        let _end = EndRebuild(held);
+        panic!("boom");
+    })
+    .join();
+    assert!(!r.gate.relock().building);
+}
+
 /// A rebuild that panics still ends: `done` runs with nothing, so the revival is not stuck.
 #[test]
 fn a_rebuild_that_panics_still_reports_back() {

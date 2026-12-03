@@ -86,3 +86,9 @@ fn names_compare_by_every_byte_and_their_length() {
     assert!(!same(b"t001", b"t0011") && !same(b"", b"t"));
     assert!(same(b"", b""));
 }
+
+/// The name is what a dialer sends to a device of another version, so its bytes are fixed.
+#[test]
+fn the_name_is_pinned() {
+    assert_eq!(dial_name(&KEY, &ME, AT, 5), "te3202a85fdc413ccd8d6aaa5aeb7a6cb");
+}

@@ -32,10 +32,33 @@ pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) -> bo
     match std::fs::remove_file(dir.join("key.der")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             w.push(StoreWarning::StaleKeyFile(e.to_string()));
-            let _ = std::fs::write(dir.join("key.der"), []);
+            empty_plain_file(&dir.join("key.der"));
             false
         }
         _ => true,
+    }
+}
+
+/// Empties `path` only when it is a plain file: a link, a FIFO or a missing file is left alone (the
+/// warning is already given). It is seen by lstat, opened without creating, and seen again; the same
+/// inode both times means the descriptor is that plain file and not a link swapped in meanwhile.
+#[cfg(all(unix, any(free_unix, test)))]
+fn empty_plain_file(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(before) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !before.is_file() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    if file
+        .metadata()
+        .is_ok_and(|m| (m.dev(), m.ino()) == (before.dev(), before.ino()))
+    {
+        let _ = file.set_len(0);
     }
 }
 

@@ -326,13 +326,6 @@ fn same_subnet(a: Ipv4Addr, (b, prefix): Subnet) -> bool {
             == 0
 }
 
-/// Whether an interface with these properties is a live VPN: a tunnel that is up and holds a
-/// routable-looking IPv4 address. Why not link-local: macOS always has idle utun0..utun7 with only
-/// link-local addresses, and a real VPN tunnel gets an IPv4 (only the VPN's utun8 had `10.1.0.4` here).
-fn is_vpn(tunnel: bool, up: bool, addrs: &[Ipv4Addr]) -> bool {
-    tunnel && up && addrs.iter().any(|a| !a.is_loopback() && !a.is_link_local())
-}
-
 /// The IPv4 addresses among `addrs`: an announced IPv6 address is dropped, as only IPv4 is dialed.
 fn ipv4_only(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<Ipv4Addr> {
     addrs
@@ -344,13 +337,16 @@ fn ipv4_only(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// Whether a VPN tunnel is up on this computer now; `false` when the interfaces cannot be read.
+/// Whether a VPN tunnel is up on this computer now: an up tunnel holding a routable-looking IPv4
+/// address; `false` when the interfaces cannot be read. Why not link-local: macOS always has idle
+/// utun0..utun7 with only link-local addresses, and a real VPN tunnel gets an IPv4 (only the VPN's
+/// utun8 had `10.1.0.4` here).
 pub fn vpn_active() -> bool {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .iter()
         .any(|i| match i.ip() {
-            IpAddr::V4(a) => is_vpn(is_tunnel(i), i.is_oper_up(), &[a]),
+            IpAddr::V4(a) => is_tunnel(i) && i.is_oper_up() && !a.is_loopback() && !a.is_link_local(),
             IpAddr::V6(_) => false,
         })
 }
@@ -515,12 +511,6 @@ impl Pairable {
     }
 }
 
-/// A fresh random id for a pairing instance; `None` if the system RNG fails (nothing is announced
-/// then, never a weaker id).
-fn random_id() -> Option<PeerId> {
-    crate::secrets::random().map(PeerId)
-}
-
 /// The announcements an [`Advertiser`]'s thread keeps registered.
 struct Live {
     /// What is said.
@@ -611,7 +601,12 @@ impl Advertiser {
             loop {
                 match rx.recv_timeout(RECHECK) {
                     Ok(Msg::Named(open)) if open != live.pairing.is_some() => {
-                        live.pairing = if open { random_id() } else { None };
+                        // A fresh random id for the pairing instance; none if the RNG fails (never a weaker id).
+                        live.pairing = if open {
+                            crate::secrets::random().map(PeerId)
+                        } else {
+                            None
+                        };
                     }
                     Ok(Msg::Keys(keys)) if keys != live.keys => live.keys = keys,
                     Ok(Msg::Named(_) | Msg::Keys(_)) => continue,
@@ -810,8 +805,7 @@ fn next_event<T>(
 /// device answers), and reported only if the device did not announce meanwhile. At most
 /// [`MAX_HELD`] are held; more are ignored. `gate` is the browser's, to end it safely. The thread ends
 /// when the stream closes or the receiver drops, and sleeps without wakeups while nothing is held.
-#[doc(hidden)]
-pub fn forward_browse<T: Send + 'static>(
+fn forward_browse<T: Send + 'static>(
     daemon: ServiceDaemon,
     gate: Arc<BrowseGate>,
     events: mdns_sd::Receiver<ServiceEvent>,

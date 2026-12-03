@@ -106,3 +106,9 @@ fn yesterdays_goodbye_does_not_remove_a_device_that_announced_today() {
     assert_eq!(rids.lost(6, &pins, rid(&KEY, &A, 5)), None);
     assert_eq!(rids.lost(6, &pins, rid(&KEY, &A, 6)), Some(peer_id(&A)));
 }
+
+/// The id is announced to devices of other versions, so its bytes are fixed.
+#[test]
+fn the_id_is_pinned() {
+    assert_eq!(rid(&KEY, &A, 5).to_hex(), "05e1b53a54ac427f36b3595df37a9450");
+}

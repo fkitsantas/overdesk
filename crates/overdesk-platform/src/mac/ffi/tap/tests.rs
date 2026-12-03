@@ -25,7 +25,7 @@ fn ctx(swallowing: bool) -> (TapCtx, std::sync::mpsc::Receiver<Captured>) {
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
         wanted: Cell::new(false),
-        ours: Cell::new(None),
+        ours: Cell::default(),
         asked: Cell::new(None),
         probe: false,
     };
@@ -431,44 +431,65 @@ fn our_own_disable_notice_is_not_answered() {
     assert!(ctx.disabled_logged.get().is_none(), "and nothing is logged");
 }
 
+/// `n` notices owed since `at`.
+fn owed(n: u32, at: Instant) -> Cell<Owed> {
+    Cell::new(Owed {
+        count: n,
+        last: Some(at),
+    })
+}
+
 #[test]
 fn a_disable_notice_is_ours_only_while_the_tap_is_not_wanted() {
     let disables = [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput];
     let now = Instant::now();
     for ty in disables {
-        assert_eq!(notice(ty, true, &Cell::new(None), now), Notice::Lost);
-        assert_eq!(notice(ty, false, &Cell::new(None), now), Notice::Ours);
+        assert_eq!(notice(ty, true, &Cell::default(), now), Notice::Lost);
+        assert_eq!(notice(ty, false, &Cell::default(), now), Notice::Ours);
     }
     for wanted in [true, false] {
-        assert_eq!(
-            notice(CGEventType::KeyDown, wanted, &Cell::new(Some(now)), now),
-            Notice::Event
-        );
-        assert_eq!(
-            notice(CGEventType(0), wanted, &Cell::new(Some(now)), now),
-            Notice::Event
-        );
+        assert_eq!(notice(CGEventType::KeyDown, wanted, &owed(1, now), now), Notice::Event);
+        assert_eq!(notice(CGEventType(0), wanted, &owed(1, now), now), Notice::Event);
     }
 }
 
 #[test]
 fn a_notice_owed_by_our_own_disable_is_ours_once_and_lapses() {
     let (ty, then) = (CGEventType::TapDisabledByUserInput, Instant::now());
-    let owed = Cell::new(Some(then));
+    let one = owed(1, then);
     assert_eq!(
-        notice(ty, true, &owed, then),
+        notice(ty, true, &one, then),
         Notice::Ours,
         "even when the tap is wanted again"
     );
     assert_eq!(
-        notice(ty, true, &owed, then),
+        notice(ty, true, &one, then),
         Notice::Lost,
         "a real one after is not eaten"
     );
     // A disable that macOS never posted a notice for must not hide a real loss later.
-    let skipped = Cell::new(Some(then));
+    let skipped = owed(1, then);
     assert_eq!(notice(ty, true, &skipped, then + OWED_FOR * 2), Notice::Lost);
-    assert_eq!(skipped.get(), None);
+    assert_eq!(skipped.get().count, 0);
+}
+
+/// Two of our own disables in flight (with an enable between) owe two notices, both ours, and they
+/// all lapse a second after the last disable.
+#[test]
+fn two_disables_in_flight_owe_two_notices_that_lapse_together() {
+    let (ctx, _rx) = ctx(false);
+    for want in [false, true, false, true] {
+        ctx.choose(want);
+    }
+    let (ty, now) = (CGEventType::TapDisabledByTimeout, Instant::now());
+    assert_eq!(notice(ty, true, &ctx.ours, now), Notice::Ours);
+    assert_eq!(notice(ty, true, &ctx.ours, now), Notice::Ours);
+    assert_eq!(notice(ty, true, &ctx.ours, now), Notice::Lost, "only two were owed");
+    for want in [false, true, false, true] {
+        ctx.choose(want);
+    }
+    assert_eq!(notice(ty, true, &ctx.ours, now + OWED_FOR * 2), Notice::Lost);
+    assert_eq!(ctx.ours.get().count, 0, "a lapse owes nothing");
 }
 
 #[test]
@@ -476,13 +497,13 @@ fn choosing_the_tap_state_sets_wanted_first_and_a_disable_owes_a_notice() {
     let (ctx, _rx) = ctx(false);
     ctx.choose(true);
     assert_eq!(
-        (ctx.wanted.get(), ctx.ours.get(), ctx.asked.get()),
-        (true, None, Some(true))
+        (ctx.wanted.get(), ctx.ours.get().count, ctx.asked.get()),
+        (true, 0, Some(true))
     );
     ctx.choose(false);
     assert_eq!(
-        (ctx.wanted.get(), ctx.ours.get().is_some(), ctx.asked.get()),
-        (false, true, Some(false))
+        (ctx.wanted.get(), ctx.ours.get().count, ctx.asked.get()),
+        (false, 1, Some(false))
     );
 }
 

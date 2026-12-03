@@ -4,17 +4,15 @@
 //! certificate, so a host on the network that dials the announced port learns nothing of the
 //! permanent id that rotating discovery hides.
 
-use std::fmt::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ring::digest::{Context, SHA256};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 
 use super::identity::Identity;
 use crate::discovery::rid::today;
-use crate::pairing::{Fingerprint, PairKey};
+use crate::pairing::{Fingerprint, PairKey, peer_id, sha256};
 use crate::store::PinMap;
 use crate::sync::Relock;
 
@@ -27,20 +25,19 @@ use crate::sync::Relock;
 /// own address (it can replay that for about three days). The listener's fingerprint is part of it,
 /// so it is good for that device only. A letter first and 128 bits of hex make a valid DNS label.
 pub fn dial_name(key: &PairKey, listener: &Fingerprint, to: SocketAddr, day: u32) -> String {
-    let mut hash = Context::new(&SHA256);
-    hash.update(b"overdesk-dial-v2");
-    hash.update(key.as_bytes());
-    hash.update(listener);
-    match to.ip().to_canonical() {
-        IpAddr::V4(ip) => hash.update(&ip.octets()),
-        IpAddr::V6(ip) => hash.update(&ip.octets()),
-    }
-    hash.update(&to.port().to_be_bytes());
-    hash.update(&day.to_be_bytes());
-    hash.finish().as_ref()[..16].iter().fold(String::from("t"), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    let ip = match to.ip().to_canonical() {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    let id = sha256(&[
+        b"overdesk-dial-v2",
+        key.as_bytes(),
+        listener,
+        &ip,
+        &to.port().to_be_bytes(),
+        &day.to_be_bytes(),
+    ]);
+    format!("t{}", peer_id(&id).to_hex())
 }
 
 /// Whether `name` is one a device in `pins` (keyed ones only) may dial `local` at `to` with on UTC

@@ -109,3 +109,14 @@ fn a_reveal_replayed_into_a_new_attempt_is_rejected() {
     let (l2, _) = Listener::new([6; 32], DFP, LFP).on_commit(&commit2).unwrap();
     assert_eq!(l2.on_reveal(&reveal), Err(PairError::BadReveal));
 }
+
+/// The code and key are on the wire between versions, so their bytes are fixed.
+#[test]
+fn the_code_and_key_bytes_are_pinned() {
+    let (dn, ln) = ([3; 32], [4; 32]);
+    assert_eq!(code(&dn, &ln, &DFP, &LFP), 96915);
+    assert_eq!(
+        overdesk_proto::hex::hex(pair_key(&dn, &ln, &DFP, &LFP).as_bytes()),
+        "b919ffa36521bf3acf6dfe0ecf16180310cc1b769480d4b7505c95c6c30bb8d2"
+    );
+}

@@ -85,7 +85,7 @@ pub fn ended_by(e: &NetError) -> Ended {
 pub const DISPLAY_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 
 /// The screen size and monitors a session was agreed on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layout {
     /// The main display size, if the platform reports one.
     pub size: Option<(u32, u32)>,
@@ -95,7 +95,7 @@ pub struct Layout {
 
 impl Layout {
     /// The layout as the platform reports it now. May block (X11 holds a lock across a connect):
-    /// off the async workers use [`Layout::read`].
+    /// off the async workers use [`Layout::read_dyn`].
     pub fn read_now(platform: &(impl Platform + ?Sized)) -> Self {
         Self {
             size: platform.display_size(),
@@ -103,20 +103,12 @@ impl Layout {
         }
     }
 
-    /// [`Layout::read_now`] on the blocking pool.
-    pub async fn read(platform: &(impl Platform + Clone + Sync)) -> Self {
-        Self::read_dyn(Arc::new(platform.clone())).await
-    }
-
-    /// [`Layout::read`] of a platform already held as the controller holds it.
+    /// [`Layout::read_now`] of a platform held as the controller holds it, on the blocking pool.
     #[doc(hidden)]
     pub async fn read_dyn(platform: Arc<dyn Platform + Sync>) -> Self {
         tokio::task::spawn_blocking(move || Self::read_now(&*platform))
             .await
-            .unwrap_or(Self {
-                size: None,
-                monitors: Vec::new(),
-            })
+            .unwrap_or_default()
     }
 
     /// Whether the platform had nothing to say yet (no size or a zero one, no monitors): Wayland
@@ -201,6 +193,24 @@ struct Feed<'a> {
     scratch: &'a mut Vec<Action>,
 }
 
+/// Gives `event` to the engine at its clock time, leaving what it made in `scratch`, and tells
+/// `on_mode` if the cursor mode changed. Returns the mode before.
+fn step(
+    engine: &mut Engine,
+    event: Event,
+    epoch: Instant,
+    scratch: &mut Vec<Action>,
+    on_mode: &mut dyn FnMut(Mode),
+) -> Mode {
+    let before = engine.mode();
+    scratch.clear();
+    engine.handle_into(event, epoch.elapsed().as_millis() as u64, scratch);
+    if engine.mode() != before {
+        on_mode(engine.mode());
+    }
+    before
+}
+
 /// Sorts what the engine made while a send is pending: sends join the `queue` in order, and
 /// everything else (Swallow, Inject) runs now, so a stalled send never delays handing input
 /// back to this device or taking it.
@@ -242,19 +252,12 @@ async fn perform(
                         biased;
                         r = &mut send => break r,
                         event = feed.sources.local_event() => {
-                            let before = feed.engine.mode();
-                            let now = feed.epoch.elapsed().as_millis() as u64;
-                            feed.scratch.clear();
-                            feed.engine.handle_into(event, now, feed.scratch);
+                            let before = step(feed.engine, event, feed.epoch, feed.scratch, feed.on_mode);
                             route(&mut feed.scratch.drain(..), actions, platform);
-                            let after = feed.engine.mode();
-                            if after != before {
-                                (feed.on_mode)(after);
-                                if matches!(before, Mode::Driving) {
-                                    // The write is dropped with `send`; the stream is now garbage.
-                                    feed.closer.close(CloseReason::Other);
-                                    break Err(NetError::Closed("send abandoned".into()));
-                                }
+                            if matches!(before, Mode::Driving) && feed.engine.mode() != before {
+                                // The write is dropped with `send`; the stream is now garbage.
+                                feed.closer.close(CloseReason::Other);
+                                break Err(NetError::Closed("send abandoned".into()));
                             }
                         }
                     }
@@ -408,7 +411,7 @@ fn trace(on: bool, line: impl FnOnce() -> String) {
 /// (also if the session panics or is aborted). `on_mode` hears every cursor-mode change and
 /// `on_notice` each problem worth telling the user (a copy too large to share). Returns why it ended.
 /// `layout` is what this device announced in the session's `Hello` and Desk, read before it was
-/// set up (see [`Layout::read`]); a lasting change from it ends the session.
+/// set up (see [`Layout::read_dyn`]); a lasting change from it ends the session.
 #[cfg(feature = "testing")]
 pub async fn run_with(
     session: Session,
@@ -538,12 +541,7 @@ pub(crate) async fn run_session(
         // still run before the loop stops.
         let lost = event == Event::PeerLost;
         trace(debug, || format!("{:?} <- {:?}", engine.mode(), redact_event(&event)));
-        let before = engine.mode();
-        scratch.clear();
-        engine.handle_into(event, epoch.elapsed().as_millis() as u64, &mut scratch);
-        if engine.mode() != before {
-            on_mode(engine.mode());
-        }
+        step(&mut engine, event, epoch, &mut scratch, &mut on_mode);
         if !scratch.is_empty() {
             trace(debug, || {
                 format!("  -> {:?}", scratch.iter().map(redact_action).collect::<Vec<_>>())

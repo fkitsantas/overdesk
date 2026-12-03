@@ -245,7 +245,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
         wanted: Cell::new(false),
-        ours: Cell::new(None),
+        ours: Cell::default(),
         #[cfg(test)]
         asked: Cell::new(None),
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),

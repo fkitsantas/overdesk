@@ -623,7 +623,7 @@ impl App {
         let pair = |a: Element<'a, Message>, b: Element<'a, Message>| -> Element<'a, Message> {
             row![a, b].spacing(10).align_y(Alignment::Center).into()
         };
-        let (waiting, failed) = match &self.licence {
+        let (waiting, failed, unopened, copied) = match &self.licence {
             Activation::Activated(email) => {
                 return pair(
                     live(aside(format!("Pro, licensed to {email}"))),
@@ -634,15 +634,19 @@ impl App {
                         .into(),
                 );
             }
-            Activation::Waiting { code, note, .. } => (Some(code), note.as_deref()),
-            Activation::Failed(e) => (None, Some(e.as_str())),
-            Activation::Idle => (None, None),
+            Activation::Waiting {
+                code, unopened, copied, ..
+            } => (Some(code), None, unopened.as_deref(), *copied),
+            Activation::Failed(e) => (None, Some(e.as_str()), None, false),
+            Activation::Idle => (None, None, None, false),
         };
         let main: Element<'a, Message> = match (waiting, &edition.licensed_to) {
             (Some(code), _) => row![
-                live(aside(format!(
-                    "Finish in your browser: sign in and type the code {code}"
-                ))),
+                // The code is said digit by digit, like the pairing code, inside the one live sentence.
+                live(row![
+                    aside("Finish in your browser: sign in and type the code "),
+                    digits(aside(code.as_str()), code)
+                ]),
                 small("Copy code")
                     .style(style::secondary)
                     .on_press(Message::CopyCode(code.clone())),
@@ -674,12 +678,26 @@ impl App {
             ),
         };
         // Always a column, so a failed activation does not swap the row's kind and drop its focus.
-        column![
-            main,
-            failed.map_or_else(|| Element::from(Space::new()), |e| live(aside(e)))
+        let lines: Vec<Element<'a, Message>> = [
+            failed.map(|e| live(aside(e))),
+            unopened.map(|url| {
+                row![
+                    live(aside(format!("Couldn't open the browser. Open {url} to activate."))),
+                    small("Copy link")
+                        .style(style::secondary)
+                        .on_press(Message::CopyCode(url.to_owned())),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+            }),
+            copied.then(|| live(aside("Copied to the clipboard"))),
         ]
-        .spacing(if failed.is_some() { 4 } else { 0 })
-        .into()
+        .into_iter()
+        .flatten()
+        .collect();
+        let gap = if lines.is_empty() { 0 } else { 4 };
+        column![main, column(lines).spacing(4)].spacing(gap).into()
     }
 }
 
@@ -741,7 +759,7 @@ fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
 fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: bool) -> Element<'a, Message> {
     let item = |granted: bool, name: &'a str, why: &'a str, which: Permission| {
         let state: Element<'a, Message> = if granted {
-            text("Granted").style(style::teal).into()
+            live(text("Granted").style(style::teal))
         } else {
             button(text("Open Settings"))
                 .named(format!("Open Settings, {name}"))
@@ -781,12 +799,14 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
         ),
         Space::new().height(8),
         row![
-            text(if reopen {
-                "Reopen Overdesk to finish."
-            } else {
-                "Overdesk starts by itself once both are granted. If it doesn't, reopen it."
-            })
-            .style(muted),
+            live(
+                text(if reopen {
+                    "Reopen Overdesk to finish."
+                } else {
+                    "Overdesk starts by itself once both are granted. If it doesn't, reopen it."
+                })
+                .style(muted)
+            ),
             Space::new().width(Fill),
             big("Reopen Overdesk").style(style::primary).on_press(Message::Relaunch),
         ]

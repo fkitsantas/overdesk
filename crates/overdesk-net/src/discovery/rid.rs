@@ -4,10 +4,9 @@
 //! secret the two devices of a pair derived when they paired (see [`PairKey`]), which nobody who
 //! merely connected to either of them (and so holds their certificates) can compute.
 
-use crate::pairing::{Fingerprint, PairKey, peer_id};
+use crate::pairing::{Fingerprint, PairKey, peer_id, sha256};
 use crate::store::PinMap;
 use overdesk_proto::PeerId;
-use ring::digest::{Context, SHA256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Seconds in the UTC day the id is rotated by.
@@ -23,14 +22,12 @@ pub fn today() -> u32 {
 /// ids and to its ids for other peers to anyone without `key`. The announcer is part of it so the two
 /// devices of a pair announce different ids.
 pub fn rid(key: &PairKey, announcer: &Fingerprint, day: u32) -> PeerId {
-    let mut hash = Context::new(&SHA256);
-    hash.update(b"overdesk-rid-v2");
-    hash.update(key.as_bytes());
-    hash.update(announcer);
-    hash.update(&day.to_be_bytes());
-    let mut id = [0; 16];
-    id.copy_from_slice(&hash.finish().as_ref()[..16]);
-    PeerId(id)
+    peer_id(&sha256(&[
+        b"overdesk-rid-v2",
+        key.as_bytes(),
+        announcer,
+        &day.to_be_bytes(),
+    ]))
 }
 
 /// Maps the ids heard on the network back to the paired devices that announced them.

@@ -345,6 +345,15 @@ struct Rebuild {
     neighbours: Mutex<Neighbours>,
 }
 
+/// Ends the [`Revival`] when dropped, so a panic while a rebuilt capture is put in place cannot leave it stuck.
+struct EndRebuild(Arc<Rebuild>);
+
+impl Drop for EndRebuild {
+    fn drop(&mut self) {
+        self.0.gate.relock().finish();
+    }
+}
+
 /// Runs `build` on a thread named `name` (a Wayland portal may wait on a consent dialog), logs a
 /// failure or panic as "could not rebuild the `what`", then hands the result (`None` on failure) to
 /// `done`, which therefore always runs and can end the [`Revival`]. False if the thread could not start.
@@ -476,6 +485,7 @@ impl NativePlatform {
         let spawned = rebuild_on_thread("overdesk-capture", "input capture", || Capture::start_with(sink), {
             let r = r.clone();
             move |fresh| {
+                let _end = EndRebuild(r.clone());
                 if let Some(fresh) = fresh {
                     let old = {
                         let mut c = capture.relock();
@@ -487,7 +497,6 @@ impl NativePlatform {
                     };
                     drop(old); // its Drop may wait; never under the lock
                 }
-                r.gate.relock().finish();
             }
         });
         if !spawned {

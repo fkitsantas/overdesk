@@ -169,14 +169,18 @@ impl ClipboardSync {
     /// still on its way back is not taken for a copy by the user. A kept text that is `initial` itself
     /// is dropped: it is the baseline now, no echo of it will come, and it would swallow a later copy.
     pub fn rebase(&mut self, initial: Option<String>) {
-        let mut remote = std::mem::take(&mut self.remote);
-        if let Some(d) = initial.as_deref().map(digest) {
-            remote.retain(|r| *r != d);
-        }
         *self = Self {
-            remote,
+            remote: std::mem::take(&mut self.remote),
             ..Self::new(initial)
         };
+        self.drop_baseline_echo();
+    }
+
+    /// Drops a kept peer text that is the baseline (`seen`): no echo of it will come, and it would
+    /// swallow the user's later copy of the same text.
+    fn drop_baseline_echo(&mut self) {
+        let seen = self.seen;
+        self.remote.retain(|r| Some(*r) != seen);
     }
 
     /// [`ClipboardSync::rebase`] when the clipboard could not be read cleanly, as [`ClipboardSync::unknown`].
@@ -193,6 +197,7 @@ impl ClipboardSync {
             // A baseline `None` cannot tell "empty" from "skipped as private", so keep waiting for text.
             self.baseline_unknown = text.is_none();
             self.seen = text.as_deref().map(digest);
+            self.drop_baseline_echo();
             return None;
         }
         let now = text.as_deref().map(digest);

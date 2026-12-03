@@ -448,7 +448,7 @@ enum Message {
     Activate,
     /// The user stopped waiting for the browser.
     CancelActivate,
-    /// The user chose to copy the Activate Pro code, to type it on another computer.
+    /// The user chose to copy the Activate Pro code, or the page's link when the browser would not open.
     CopyCode(String),
     /// The wait for the licence ended: the licensed email, or why not.
     Activated(Result<String, String>),
@@ -707,7 +707,7 @@ impl App {
             Message::TogglePaired => self.show_paired = !self.show_paired,
             Message::AskForget(id) => {
                 self.forget = kit::Forget::Asking(id);
-                return focus::to(kit::CANCEL_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
+                return focus::to(kit::forget_cancel_id(&id)); // the Forget button is gone: Cancel takes the focus, not the destructive button
             }
             Message::CancelForget => {
                 if let Some(id) = self.forget.cancel() {
@@ -822,7 +822,10 @@ impl App {
                     return Task::batch([self.licence.start(edition), focus::to(view::LICENCE_BUTTON)]);
                 }
             }
-            Message::CopyCode(code) => return iced::clipboard::write(code),
+            Message::CopyCode(text) => {
+                self.licence.copied();
+                return iced::clipboard::write(text);
+            }
             Message::CancelActivate => {
                 self.licence.cancel();
                 return focus::to(view::LICENCE_BUTTON);
@@ -830,7 +833,11 @@ impl App {
             Message::Activated(result) => {
                 self.licence.finish(result);
                 self.refresh_pro();
-                return focus::to(view::LICENCE_BUTTON);
+                // The result can land anywhere: only a focused window showing the row (the idle page) has a button to
+                // move to; otherwise the task would unfocus the address field the user is typing in.
+                if self.pairing_wanted() {
+                    return focus::to(view::LICENCE_BUTTON);
+                }
             }
             Message::OpenSettings(p) => open_settings(p),
             Message::Relaunch => match relaunch() {

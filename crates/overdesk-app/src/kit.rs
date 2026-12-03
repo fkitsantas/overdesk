@@ -412,9 +412,11 @@ pub fn forget_prompt(name: &str) -> String {
     format!("Forget {name}? You'll need to pair again.")
 }
 
-/// The id of the Forget question's Cancel button, where the focus lands when it opens (Forget itself would let a
-/// quick double Enter confirm): there is one question on screen at a time.
-pub const CANCEL_FORGET: &str = "forget-confirm";
+/// The id of the Cancel button of a device's Forget question, where the focus lands when it opens (Forget itself would
+/// let a quick double Enter confirm). Per device, because the app's list and Pro's Apple TV list each ask their own.
+pub fn forget_cancel_id(id: &PeerId) -> String {
+    format!("forget-confirm:{}", crate::tray::peer_key(id))
+}
 
 /// The id of a device's Forget button, where the focus returns when the question is cancelled.
 pub fn forget_id(id: &PeerId) -> String {
@@ -422,7 +424,7 @@ pub fn forget_id(id: &PeerId) -> String {
 }
 
 /// A Forget button for the device `name` (`id`), or once `confirming` the question with its Forget and Cancel, carrying
-/// [`CANCEL_FORGET`] and [`forget_id`] so the keyboard focus can follow the swap; `messages` are
+/// [`forget_cancel_id`] and [`forget_id`] so the keyboard focus can follow the swap; `messages` are
 /// what Forget asks, what the confirming Forget sends, and what Cancel sends. One flow for every build and list.
 pub fn forget_row<'a, M: Clone + 'a>(
     name: &str,
@@ -441,7 +443,7 @@ pub fn forget_row<'a, M: Clone + 'a>(
                     .on_press(confirm),
                 small("Cancel")
                     .named(format!("Cancel, keep {name}"))
-                    .id(CANCEL_FORGET)
+                    .id(forget_cancel_id(&id))
                     .style(style::secondary)
                     .on_press(cancel),
             ]
