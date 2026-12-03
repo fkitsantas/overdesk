@@ -500,15 +500,3 @@ async fn a_control_stream_of_an_unknown_format_is_refused_and_the_link_closed() 
             .is_ok()
     );
 }
-
-#[test]
-fn the_hanging_test_verifier_vouches_for_no_signature() {
-    use rustls::client::danger::ServerCertVerifier as _;
-    use rustls::internal::msgs::codec::{Codec, Reader};
-    let (_, rx) = std::sync::mpsc::channel();
-    let hang = Hang(Mutex::new(rx));
-    let cert = rustls::pki_types::CertificateDer::from(Vec::new());
-    let dss = rustls::DigitallySignedStruct::read(&mut Reader::init(&[0x04, 0x03, 0x00, 0x01, 0xAB])).unwrap();
-    assert!(hang.verify_tls12_signature(&[], &cert, &dss).is_err());
-    assert!(hang.verify_tls13_signature(&[], &cert, &dss).is_err());
-}

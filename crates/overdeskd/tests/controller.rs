@@ -20,7 +20,7 @@ use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
 use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, StartError, spawn};
 use overdeskd::testing::{Display, Silent, wait_for};
-use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, Introduced, Platform, Side};
+use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, PeerHello, Platform, Side};
 use tokio::sync::watch;
 
 /// A fresh, empty store folder for one controller.
@@ -735,7 +735,7 @@ async fn a_command_that_changes_nothing_publishes_nothing() {
 struct Refuse(CloseReason);
 
 impl Admit for Refuse {
-    fn admit<'a>(&'a self, _: &'a mut Link, _: &'a Introduced, _: &'a Fingerprint) -> AdmitFuture<'a> {
+    fn admit<'a>(&'a self, _: &'a mut Link, _: &'a PeerHello, _: &'a Fingerprint) -> AdmitFuture<'a> {
         Box::pin(async move { Err(self.0) })
     }
 }

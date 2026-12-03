@@ -96,9 +96,9 @@ pub struct Recording {
 }
 
 impl Clipboard for Recording {
-    fn clipboard_text(&self) -> Option<String> {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.clipboard.lock().unwrap().clone()
+        Some(self.clipboard.lock().unwrap().clone())
     }
     fn set_clipboard_text(&self, text: &str) {
         *self.clipboard.lock().unwrap() = Some(text.into());

@@ -812,12 +812,14 @@ enum Plan {
 }
 
 /// Chooses the backend from what was found. `ss` is `None` when the Secret Service is
-/// unreachable or locked, `Some(has_key)` otherwise; `file` is whether `key.der` exists.
+/// unreachable or locked, `Some(key)` otherwise; `file` is the `key.der` key, if any. A `key.der`
+/// that differs from the Secret Service key was saved while the keyring was locked, so it is the
+/// newer (a reset then leaves the old key behind there): it is moved in over the stale one.
 #[cfg(any(free_unix, test))]
-fn plan(ss: Option<bool>, file: bool) -> Plan {
+fn plan(ss: Option<Option<&[u8]>>, file: Option<&[u8]>) -> Plan {
     match ss {
-        Some(true) => Plan::UseSecretService,
-        Some(false) if file => Plan::Migrate,
+        Some(Some(key)) if file.is_none_or(|f| f == key) => Plan::UseSecretService,
+        Some(_) if file.is_some() => Plan::Migrate,
         _ => Plan::UseFile,
     }
 }
@@ -932,7 +934,10 @@ mod imp {
         }
         let ss = ss_get(dir, None);
         let file_key = file::load(dir, None, w)?;
-        match plan(ss.as_ref().map(Option::is_some), file_key.is_some()) {
+        match plan(
+            ss.as_ref().map(|k| k.as_ref().map(|k| k.as_slice())),
+            file_key.as_ref().map(|k| k.as_slice()),
+        ) {
             Plan::UseSecretService => {
                 // A key.der identical to the Secret Service key is a leftover of an
                 // interrupted migration; a failed delete is retried on the next load.

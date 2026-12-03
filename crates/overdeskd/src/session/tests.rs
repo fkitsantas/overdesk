@@ -7,8 +7,8 @@ fn me() -> Me {
     Me::new("me", Os::MacOs, 1440, 900)
 }
 
-fn peer() -> Introduced {
-    Introduced {
+fn peer() -> PeerHello {
+    PeerHello {
         id: THEIRS,
         name: "them".into(),
         os: Os::Windows,

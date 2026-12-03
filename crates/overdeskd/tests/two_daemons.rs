@@ -14,7 +14,7 @@ use overdesk_platform::input::Captured;
 use overdesk_proto::{ClipItem, ClipKind, Control, Os};
 use overdeskd::testing::{Display, Recording, wait_for};
 use overdeskd::{
-    Admit, AdmitFuture, Clipboard, DaemonError, Ended, Introduced, Layout, Mode, Platform, Session, Side, establish,
+    Admit, AdmitFuture, Clipboard, DaemonError, Ended, Layout, Mode, PeerHello, Platform, Session, Side, establish,
     run_with,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -340,7 +340,7 @@ struct Vet {
 }
 
 impl Admit for Vet {
-    fn admit<'a>(&'a self, _link: &'a mut Link, peer: &'a Introduced, fingerprint: &'a Fingerprint) -> AdmitFuture<'a> {
+    fn admit<'a>(&'a self, _link: &'a mut Link, peer: &'a PeerHello, fingerprint: &'a Fingerprint) -> AdmitFuture<'a> {
         self.seen.lock().unwrap().push((peer.name.clone(), *fingerprint));
         Box::pin(async move { self.verdict })
     }

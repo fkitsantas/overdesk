@@ -20,3 +20,14 @@ fn unhex_accepts_only_hex_digits() {
     assert_eq!(unhex_vec("é"), None);
     assert_eq!(unhex_vec(""), Some(vec![]));
 }
+
+#[test]
+fn percent_encoding_keeps_unreserved_escapes_utf8_bytes_and_cuts_by_characters() {
+    assert_eq!(percent_encode("aZ9-._~", usize::MAX), "aZ9-._~");
+    assert_eq!(percent_encode("a&h=0#é ", usize::MAX), "a%26h%3D0%23%C3%A9%20");
+    assert_eq!(
+        percent_encode("éé", 1),
+        "%C3%A9",
+        "cut at a character, never mid-character"
+    );
+}

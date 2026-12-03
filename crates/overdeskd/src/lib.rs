@@ -22,6 +22,8 @@ pub use clipboard::{
     CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, ClipboardWriter, LatestWriter, Pacer, WRITE_EVERY,
     blind_period, clipboard_moved, poll_interval, read_checked,
 };
+#[doc(hidden)]
+pub use clipboard::{CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER};
 pub use controller::Side;
 #[doc(hidden)]
 pub use controller::{forward_notices, sparse_due};
@@ -29,13 +31,18 @@ pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store
 pub use overdesk_core::engine::Mode;
 pub use overdesk_net::discovery::vpn_active;
 pub use overdesk_net::session::Me;
+pub use overdesk_net::session::PeerHello;
 pub use overdesk_platform::os_version;
 pub use overdesk_platform::text::KeyChar;
 pub use platform::{Clipboard, Platform};
 pub use redact::redact_action;
 #[doc(hidden)]
+pub use run::ended_by;
+#[doc(hidden)]
 pub use run::next_local;
-pub use run::{DISPLAY_EVERY, Ended, Layout, changed_twice, run_with, to_local};
-pub use session::{Admit, AdmitFuture, DaemonError, Introduced, Session, establish, introduce};
+#[cfg(feature = "testing")]
+pub use run::run_with;
+pub use run::{DISPLAY_EVERY, Ended, Layout, changed_twice, to_local};
+pub use session::{Admit, AdmitFuture, DaemonError, Session, establish, introduce};
 #[doc(hidden)]
 pub use task::AbortOnDrop;

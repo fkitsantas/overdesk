@@ -148,14 +148,14 @@ pub fn row_fx<'a, M: 'a>(content: impl Into<Element<'a, M>>, fade: Option<Fade>)
 }
 
 /// A nearby device's card, one look for every build: a glyph with `initial`, the `name` over its `status` (and a
-/// teal "Paired" when `paired`), then `forget` and `go`. `go` is `None` while the row asks first, so it offers only
+/// teal "Paired" when `paired`), then `forget` and `go`, each `None` for none. `go` is none while the row asks first, so it offers only
 /// the answer to the question. Fades as `fade` says.
 pub fn device_card<'a, M: 'a>(
     initial: char,
     name: Element<'a, M>,
     status: &'a str,
     paired: bool,
-    forget: Element<'a, M>,
+    forget: Option<Element<'a, M>>,
     go: Option<Element<'a, M>>,
     fade: Option<Fade>,
 ) -> Element<'a, M> {
@@ -172,7 +172,7 @@ pub fn device_card<'a, M: 'a>(
                 Fx::new(glyph).decorative(),
                 column![name, info].spacing(2),
                 Space::new().width(Fill),
-                forget,
+                forget.unwrap_or_else(|| Space::new().into()),
                 go.unwrap_or_else(|| Space::new().into()),
             ]
             .spacing(14)

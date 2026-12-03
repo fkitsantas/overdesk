@@ -406,6 +406,22 @@ fn a_control_without_an_action_cannot_be_reached_by_tab() {
 }
 
 #[test]
+fn a_focused_control_that_goes_dead_loses_its_ring_and_does_not_wake_with_it() {
+    let dark = brand_dark();
+    let mut rig = control(|fx| fx.hover(8.0, true).activate(|| 7));
+    rig.run(focusable::focus_next());
+    let ring = rig.pixels(&dark).at(17, 40);
+    assert!(near(ring, rgb(accent(&dark)), 2), "the ring shows");
+    // The same widget, rebuilt disabled, is diffed onto the old state (as iced does between views).
+    let face = container(space().width(100).height(40));
+    let dead = container(Fx::new(face).hover(8.0, true)).padding(Padding::new(20.0));
+    rig.el = dead.into();
+    rig.tree.diff(&rig.el);
+    rig.send(key(keyboard::key::Named::Escape, false));
+    assert_eq!(rig.pixels(&dark).at(17, 40), BG, "no ring on a dead control");
+}
+
+#[test]
 fn the_mouse_takes_the_focus_ring_away() {
     let mut rig = control(|fx| fx.activate(|| 7));
     rig.run(focusable::focus_next());

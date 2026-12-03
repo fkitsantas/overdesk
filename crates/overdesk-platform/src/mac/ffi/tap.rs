@@ -57,6 +57,9 @@ struct TapCtx {
     secure_checked: Cell<Instant>,
     /// When a tap-disabled warning was last logged, so a tap macOS keeps disabling logs once a second.
     disabled_logged: Cell<Option<Instant>>,
+    /// Whether the tap is meant to be on (see [`tap_wanted`]), set before every enable or disable we
+    /// make. Our own disable also makes macOS post a tap-disabled notice, which must not be answered.
+    wanted: Cell<bool>,
     /// Logs the raw fields of gesture events (`OVERDESK_GESTURE_PROBE`), to confirm them on hardware.
     probe: bool,
 }
@@ -179,6 +182,28 @@ fn tap_wanted(swallowing: bool, idle: bool) -> bool {
     swallowing || !idle
 }
 
+/// What [`handle`] does with an event type, given whether the tap is [`TapCtx::wanted`].
+#[derive(Debug, PartialEq, Eq)]
+enum Notice {
+    /// An ordinary event.
+    Event,
+    /// A tap-disabled notice for a disable we made ourselves: nothing was lost, so nothing is undone.
+    Ours,
+    /// macOS disabled a tap we want on (too slow, or user input): turn it on and recover.
+    Lost,
+}
+
+/// Sorts `ty` into a [`Notice`]. Both disable types are ours while the tap is not wanted: macOS posts
+/// `kCGEventTapDisabledByUserInput` for our own `CGEventTapEnable(false)`, and answering it would
+/// switch the idle tap straight back on.
+fn notice(ty: CGEventType, wanted: bool) -> Notice {
+    match ty {
+        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput if wanted => Notice::Lost,
+        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => Notice::Ours,
+        _ => Notice::Event,
+    }
+}
+
 /// The keys and buttons that `key_down` and `button_down` report held, as the local record wants
 /// them. A modifier held while the tap was off must release locally even if swallowing has begun.
 /// Caps Lock is a toggle the tap never records as held. Buttons 0 to 4 are left, right, and the
@@ -248,27 +273,31 @@ fn is_media_key(ev: &CGEvent) -> bool {
     })
 }
 
-/// Body of [`tap_callback`]: re-enables a disabled tap, skips our own injected
+/// Body of [`tap_callback`]: re-enables a tap macOS disabled, skips our own injected
 /// events, forwards the rest, checks the escape chord and decides whether `raw` reaches
 /// local apps (returned as is) or is consumed (null).
 fn handle(ctx: &TapCtx, ty: CGEventType, raw: *mut CGEvent) -> *mut CGEvent {
-    if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
-        // macOS disables slow taps; turn ourselves back on immediately.
-        if ctx
-            .disabled_logged
-            .get()
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            ctx.disabled_logged.set(Some(Instant::now()));
-            overdesk_proto::log::warn(
-                "macOS capture: the event tap was disabled and re-enabled (lost permission if repeated)",
-            );
+    match notice(ty, ctx.wanted.get()) {
+        Notice::Event => {}
+        Notice::Ours => return raw,
+        Notice::Lost => {
+            if ctx
+                .disabled_logged
+                .get()
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                ctx.disabled_logged.set(Some(Instant::now()));
+                overdesk_proto::log::warn(format!(
+                    "macOS capture: the event tap was disabled by macOS (notice {:#x}) and re-enabled",
+                    ty.0
+                ));
+            }
+            if let Some(port) = ctx.port.get() {
+                CGEvent::tap_enable(port, true);
+            }
+            recover_after_disable(ctx);
+            return raw;
         }
-        if let Some(port) = ctx.port.get() {
-            CGEvent::tap_enable(port, true);
-        }
-        recover_after_disable(ctx);
-        return raw;
     }
     // SAFETY: for every other type Quartz hands us a valid event for the duration of the callback.
     let Some(ev) = (unsafe { raw.as_ref() }) else {

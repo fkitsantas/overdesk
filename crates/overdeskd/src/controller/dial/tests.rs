@@ -424,9 +424,9 @@ impl Rig {
 }
 
 impl crate::Clipboard for Rig {
-    fn clipboard_text(&self) -> Option<String> {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.text.lock().unwrap().clone()
+        Some(self.text.lock().unwrap().clone())
     }
     fn clipboard_change_count(&self) -> Option<i64> {
         Some(self.count.load(Ordering::SeqCst))
@@ -835,12 +835,7 @@ async fn a_manual_dial_to_a_tv_is_an_error_and_a_peer_the_admit_hook_refuses_is_
     // The hook of an embedder says no: nothing on screen but why.
     struct Refuse;
     impl crate::Admit for Refuse {
-        fn admit<'a>(
-            &'a self,
-            _: &'a mut Link,
-            _: &'a crate::Introduced,
-            _: &'a Fingerprint,
-        ) -> crate::AdmitFuture<'a> {
+        fn admit<'a>(&'a self, _: &'a mut Link, _: &'a crate::PeerHello, _: &'a Fingerprint) -> crate::AdmitFuture<'a> {
             Box::pin(async { Err(CloseReason::NeedsPro) })
         }
     }

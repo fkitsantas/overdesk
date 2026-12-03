@@ -14,17 +14,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 /// implementation overrides only what its OS offers. [`Platform`] requires it, and code that only
 /// reads or writes the clipboard (the clipboard pump, `read_checked`) asks for just this.
 pub trait Clipboard: Send + 'static {
-    /// The clipboard's current text, or `None` if it is empty, holds something else or
-    /// cannot be read. May block; `run` calls it off the async threads. The default
-    /// (tests, headless) never touches a real clipboard.
-    fn clipboard_text(&self) -> Option<String> {
-        None
-    }
-    /// [`clipboard_text`](Self::clipboard_text) that tells a failed read, `None`, from a clipboard
-    /// with no text, `Some(None)`: only the second may be taken for "the user cleared it". The
-    /// default cannot fail.
+    /// The clipboard's current text. `Some(None)` is a clipboard with no text (empty or holding
+    /// something else); `None` is a read that failed (held by another app), which must never be
+    /// taken for "the user cleared it". May block; `run` calls it off the async threads. The
+    /// default (tests, headless) never touches a real clipboard.
     fn try_clipboard_text(&self) -> Option<Option<String>> {
-        Some(self.clipboard_text())
+        Some(None)
     }
     /// Whether the clipboard's current copy is marked private (a password manager's secret),
     /// so it must not be shared. May block; the default (tests, headless) is `false`.

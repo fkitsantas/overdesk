@@ -24,6 +24,7 @@ fn ctx(swallowing: bool) -> (TapCtx, std::sync::mpsc::Receiver<Captured>) {
         dock: RefCell::new(DockSwipe::default()),
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
+        wanted: Cell::new(false),
         probe: false,
     };
     (ctx, rx)
@@ -401,6 +402,7 @@ fn a_system_defined_event_that_is_no_media_key_stays_local() {
 fn a_disabled_tap_notice_hands_swallowed_input_back_and_keeps_the_event() {
     let (ctx, rx) = ctx(true);
     let ev = key_event(0, true);
+    ctx.wanted.set(true);
     for ty in [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput] {
         ctx.swallow.store(true, Ordering::Relaxed);
         assert!(passes(&ctx, ty, &ev));
@@ -408,6 +410,34 @@ fn a_disabled_tap_notice_hands_swallowed_input_back_and_keeps_the_event() {
         assert_eq!(sent(&rx), [Captured::Escape]);
     }
     assert!(ctx.disabled_logged.get().is_some(), "the notice was logged");
+}
+
+#[test]
+fn our_own_disable_notice_is_not_answered() {
+    let (ctx, rx) = ctx(true);
+    let ev = key_event(0, true);
+    for ty in [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput] {
+        assert!(passes(&ctx, ty, &ev));
+        assert!(
+            ctx.swallow.load(Ordering::Relaxed),
+            "nothing was lost, so nothing is handed back"
+        );
+        assert!(sent(&rx).is_empty());
+    }
+    assert!(ctx.disabled_logged.get().is_none(), "and nothing is logged");
+}
+
+#[test]
+fn a_disable_notice_is_ours_only_while_the_tap_is_not_wanted() {
+    let disables = [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput];
+    for ty in disables {
+        assert_eq!(notice(ty, true), Notice::Lost);
+        assert_eq!(notice(ty, false), Notice::Ours);
+    }
+    for wanted in [true, false] {
+        assert_eq!(notice(CGEventType::KeyDown, wanted), Notice::Event);
+        assert_eq!(notice(CGEventType(0), wanted), Notice::Event);
+    }
 }
 
 #[test]

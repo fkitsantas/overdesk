@@ -185,7 +185,7 @@ impl ClipboardSync {
     /// Feeds one local reading; returns the text to send if it is a new, sendable copy.
     pub fn local_changed(&mut self, text: Option<String>) -> Option<String> {
         if self.baseline_unknown {
-            // `None` cannot tell "empty" from "skipped as private", so keep waiting for text.
+            // A baseline `None` cannot tell "empty" from "skipped as private", so keep waiting for text.
             self.baseline_unknown = text.is_none();
             self.seen = text.as_deref().map(digest);
             return None;
@@ -246,7 +246,7 @@ impl ClipboardSync {
 /// One reading of the local clipboard. Text too large to share is never kept: only its digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reading {
-    /// The text, or `None` when there is none or the read was skipped (private, changing, failed).
+    /// The text, or `None` when the clipboard holds none (a skipped read is not published at all).
     Text(Option<String>),
     /// A copy over the frame limit, dropped right after the read; this is its digest.
     TooLarge(Digest),
@@ -302,32 +302,56 @@ fn fits_frame(text: &str) -> bool {
 }
 
 /// What the user is told when a copy is too large to share.
-const CLIPBOARD_TOO_LARGE: &str = "That copy is too big to share (over 1 MB), so it stayed on this computer.";
+#[doc(hidden)]
+pub const CLIPBOARD_TOO_LARGE: &str = "That copy is too big to share (over 1 MB), so it stayed on this computer.";
+
+/// How many times a read that failed (the clipboard held by another app) is made again; the Pro hub's reads too.
+#[doc(hidden)]
+pub const READ_RETRIES: u32 = 3;
+
+/// The pause before each such retry, and before the second look at an empty baseline.
+#[doc(hidden)]
+pub const RETRY_AFTER: Duration = Duration::from_millis(200);
 
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
-/// may be large, and a slow read must never delay injecting input. `None` when the read was not
-/// clean (private, changing, failed to read), as opposed to `Some(Reading::Text(None))` for a clean read
-/// of no text. An oversize text is dropped here, right after the read. A text whose key is `last` is
-/// returned without the second read, since the caller will not publish it again.
-async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
+/// may be large, and a slow read must never delay injecting input. `Err(false)` when the read was not
+/// clean (private, changing), `Err(true)` when it failed to read (worth trying again), as opposed to
+/// `Ok(Reading::Text(None))` for a clean read of no text. An oversize text is dropped here, right
+/// after the read. A text whose key is `last` is returned without the second read, since the caller
+/// will not publish it again.
+async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<Reading, bool> {
     tokio::task::spawn_blocking(move || {
-        read_checked_unless(
+        match read_checked_unless(
             &*p,
             |q: &(dyn Clipboard + Sync)| q.try_clipboard_text(),
             |t| matches!(t, Some(Some(t)) if !fits_frame(t)),
             |t| matches!(t, Some(t) if last == Some((0, t.as_deref().map(digest)))),
-        )
-        .flatten()
-        .map(|t| match t {
-            Some(t) if !fits_frame(&t) => Reading::TooLarge(digest(&t)),
-            t => Reading::Text(t),
-        })
+        ) {
+            None => Err(false),
+            Some(None) => Err(true),
+            Some(Some(Some(t))) if !fits_frame(&t) => Ok(Reading::TooLarge(digest(&t))),
+            Some(Some(t)) => Ok(Reading::Text(t)),
+        }
     })
     .await
     .unwrap_or_else(|e| {
         overdesk_proto::log::warn(format_args!("the clipboard read task failed: {e}"));
-        None
+        Err(false)
     })
+}
+
+/// [`read_clean`], made again up to [`READ_RETRIES`] times, [`RETRY_AFTER`] apart, while the read
+/// failed: the OS gives no second notice of a copy it could not be read for. A private copy is not retried.
+async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
+    let mut r = read_clean(p.clone(), last).await;
+    for _ in 0..READ_RETRIES {
+        if r != Err(true) {
+            break;
+        }
+        tokio::time::sleep(RETRY_AFTER).await;
+        r = read_clean(p.clone(), last).await;
+    }
+    r.ok()
 }
 
 /// The clipboard's change counter, read on the blocking pool: on macOS it takes the clipboard lock,
@@ -355,7 +379,7 @@ async fn watch_clipboard(
     let every = poll_interval(&*platform);
     // Taken before the baseline, so a copy landing during it is read on the first tick.
     let mut last = change_count(&platform).await;
-    let baseline = tokio::time::timeout(BASELINE_TIMEOUT, read_clean(platform.clone(), None))
+    let baseline = tokio::time::timeout(BASELINE_TIMEOUT, baseline_reading(&platform))
         .await
         .ok()
         .flatten()
@@ -374,7 +398,7 @@ async fn watch_clipboard(
         }
         // Not a clean read (private, changing, failed): nothing is published, so a clipboard that
         // was merely held for a moment is not taken for cleared and its old text for a new copy.
-        let Some(reading) = read_clean(platform.clone(), published).await else {
+        let Some(reading) = read_retrying(&platform, published).await else {
             pacer.observe(false);
             continue;
         };
@@ -386,6 +410,19 @@ async fn watch_clipboard(
         }
         pacer.observe(changed);
     }
+}
+
+/// The session's first reading. "No text" is looked at twice, [`RETRY_AFTER`] apart: the OS reports
+/// a read that timed out or failed (X11, Windows) as "nothing there" too, and taking that for empty
+/// would send the text that was on the clipboard before the session as a new copy. Only a second
+/// empty reading counts as empty; a text found then becomes the baseline.
+async fn baseline_reading(p: &Arc<dyn Clipboard + Sync>) -> Option<Reading> {
+    let first = read_retrying(p, None).await;
+    if first != Some(Reading::Text(None)) {
+        return first;
+    }
+    tokio::time::sleep(RETRY_AFTER).await;
+    read_retrying(p, None).await
 }
 
 /// The clipboard poll clock: ticks every `every` (a late tick delays the next, never bursts), and

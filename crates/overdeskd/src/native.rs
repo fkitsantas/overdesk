@@ -538,8 +538,9 @@ impl NativePlatform {
                 empty => empty.insert(arboard::Clipboard::new()?),
             };
             let r = f(c);
-            // An empty or other-format clipboard says nothing about the connection.
-            if matches!(&r, Err(e) if !matches!(e, arboard::Error::ContentNotAvailable)) {
+            // An empty or other-format clipboard, or text that is not UTF-8, says nothing about the connection.
+            if matches!(&r, Err(e) if !matches!(e, arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure))
+            {
                 *slot = None;
             }
             r
@@ -553,12 +554,8 @@ impl NativePlatform {
 }
 
 impl Clipboard for NativePlatform {
-    // The loop in `run` checks privacy around this read, so it does not repeat it here.
-    fn clipboard_text(&self) -> Option<String> {
-        self.try_clipboard_text().flatten()
-    }
-
     // Only "nothing there" is an empty clipboard; a clipboard held by another app is a failure.
+    // The loop in `run` checks privacy around this read, so it does not repeat it here.
     fn try_clipboard_text(&self) -> Option<Option<String>> {
         match self.board(|c| c.get_text()) {
             Ok(t) => Some(Some(t)),

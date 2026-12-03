@@ -872,10 +872,16 @@ impl App {
     fn on_state(&mut self, new: AppState) -> Task<Message> {
         self.refresh_pro();
         self.drop_stale(&new.phase, &new.paired);
-        // Said once the device is really gone; a notice with it still paired means the Forget failed.
+        // Said once the device is really gone; a notice that was not already showing, with it still paired,
+        // means the Forget failed.
+        let old = match &self.screen {
+            Screen::Running { state, .. } => state.notice.as_ref(),
+            _ => None,
+        };
+        let fresh = new.notice.is_some() && new.notice.as_ref() != old;
         if let Some((id, name)) = self
             .forgetting
-            .take_if(|(id, _)| new.notice.is_some() || !new.paired.iter().any(|d| d.id == *id))
+            .take_if(|(id, _)| fresh || !new.paired.iter().any(|d| d.id == *id))
         {
             self.forgot = (!new.paired.iter().any(|d| d.id == id)).then_some(name);
         }

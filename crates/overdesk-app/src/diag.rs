@@ -269,23 +269,6 @@ fn arch_id(rust: &str) -> &str {
     if rust == "aarch64" { "arm64" } else { rust }
 }
 
-/// `value` cut to [`MAX_VALUE`] characters and percent-encoded (everything but `A-Za-z0-9-._~`).
-fn encode(value: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    let mut utf8 = [0; 4];
-    for c in value.chars().take(MAX_VALUE) {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
-            out.push(c);
-        } else {
-            for b in c.encode_utf8(&mut utf8).bytes() {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
-}
-
 /// The OS ids joined with commas, cut between ids so none is half there.
 fn peers_value(ids: &[&str]) -> String {
     let mut out = String::new();
@@ -308,7 +291,7 @@ pub(crate) fn report_url(params: &[(&str, &str)]) -> String {
     let query: Vec<String> = params
         .iter()
         .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| format!("{k}={}", encode(v)))
+        .map(|(k, v)| format!("{k}={}", overdesk_proto::hex::percent_encode(v, MAX_VALUE)))
         .collect();
     format!("{SUPPORT}?{}", query.join("&"))
 }

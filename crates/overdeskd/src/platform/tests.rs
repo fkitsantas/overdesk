@@ -5,10 +5,14 @@ use crate::testing::Silent;
 #[test]
 fn a_bare_platform_touches_nothing_and_says_so() {
     let p = Silent;
-    assert_eq!(p.clipboard_text(), None);
+    assert_eq!(p.try_clipboard_text(), Some(None));
     assert!(!p.clipboard_is_private());
     p.set_clipboard_text("x");
-    assert_eq!(p.clipboard_text(), None, "the default clipboard keeps nothing");
+    assert_eq!(
+        p.try_clipboard_text(),
+        Some(None),
+        "the default clipboard keeps nothing"
+    );
     p.set_clipboard_image(1, 1, vec![0; 4]);
     assert_eq!(p.clipboard_image(), None);
     p.set_clipboard_files(&[PathBuf::from("a")]);

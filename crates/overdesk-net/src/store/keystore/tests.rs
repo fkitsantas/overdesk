@@ -4,15 +4,18 @@ use super::{Plan, plan};
 #[cfg(free_unix)]
 use super::{StoreWarning, finish_import};
 
-/// The backend choice for every combination of Secret Service state and file presence.
+/// The backend choice for every combination of Secret Service state and file key.
 #[test]
 fn plan_covers_all_states() {
-    assert_eq!(plan(Some(true), true), Plan::UseSecretService);
-    assert_eq!(plan(Some(true), false), Plan::UseSecretService);
-    assert_eq!(plan(Some(false), true), Plan::Migrate);
-    assert_eq!(plan(Some(false), false), Plan::UseFile);
-    assert_eq!(plan(None, true), Plan::UseFile);
-    assert_eq!(plan(None, false), Plan::UseFile);
+    let (a, b): (&[u8], &[u8]) = (b"a", b"b");
+    assert_eq!(plan(Some(Some(a)), Some(a)), Plan::UseSecretService);
+    assert_eq!(plan(Some(Some(a)), None), Plan::UseSecretService);
+    assert_eq!(plan(Some(None), Some(a)), Plan::Migrate);
+    assert_eq!(plan(Some(None), None), Plan::UseFile);
+    assert_eq!(plan(None, Some(a)), Plan::UseFile);
+    assert_eq!(plan(None, None), Plan::UseFile);
+    // A reset while the keyring was locked wrote key.der: it beats the stale Secret Service key.
+    assert_eq!(plan(Some(Some(a)), Some(b)), Plan::Migrate);
 }
 
 /// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.

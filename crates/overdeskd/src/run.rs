@@ -71,8 +71,9 @@ async fn read_control(mut rx: LinkRx, events: Sender<Event>, why: oneshot::Sende
     let _ = events.send(Event::PeerLost).await;
 }
 
-/// How a session whose link failed with `e` ended.
-fn ended_by(e: &NetError) -> Ended {
+/// How a session whose link failed with `e` ended: the peer's own goodbye or forget, else lost.
+#[doc(hidden)]
+pub fn ended_by(e: &NetError) -> Ended {
     match e {
         NetError::PeerLeft => Ended::PeerLeft,
         NetError::Forgotten => Ended::Forgotten,
@@ -108,7 +109,8 @@ impl Layout {
     }
 
     /// [`Layout::read`] of a platform already held as the controller holds it.
-    pub(crate) async fn read_dyn(platform: DynPlatform) -> Self {
+    #[doc(hidden)]
+    pub async fn read_dyn(platform: Arc<dyn Platform + Sync>) -> Self {
         tokio::task::spawn_blocking(move || Self::read_now(&*platform))
             .await
             .unwrap_or(Self {
@@ -407,6 +409,7 @@ fn trace(on: bool, line: impl FnOnce() -> String) {
 /// `on_notice` each problem worth telling the user (a copy too large to share). Returns why it ended.
 /// `layout` is what this device announced in the session's `Hello` and Desk, read before it was
 /// set up (see [`Layout::read`]); a lasting change from it ends the session.
+#[cfg(feature = "testing")]
 pub async fn run_with(
     session: Session,
     local: UnboundedReceiver<Captured>,

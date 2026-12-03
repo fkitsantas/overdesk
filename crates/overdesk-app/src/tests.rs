@@ -1124,6 +1124,36 @@ fn the_forgot_line_is_said_only_once_the_controller_has_dropped_the_device() {
 }
 
 #[test]
+fn a_notice_already_on_screen_is_not_taken_for_a_failed_forget() {
+    let id = id_of(5);
+    let (mut app, _rx) = running("forgot-banner");
+    let device = overdeskd::controller::PairedDevice {
+        id,
+        name: "Old laptop".into(),
+        online: false,
+        os: None,
+    };
+    let state = |paired: Vec<_>| AppState {
+        paired,
+        notice: Some("Something else".into()),
+        ..AppState::new("Me".into(), Os::MacOs)
+    };
+    app.screen = Screen::Running {
+        commands: mpsc::unbounded_channel().0,
+        state: state(vec![device.clone()]),
+    };
+    let _ = app.apply(Message::AskForget(id));
+    let _ = app.apply(Message::ConfirmForget);
+    let _ = app.apply(Message::State(state(vec![device])));
+    let _ = app.apply(Message::State(state(vec![])));
+    assert_eq!(
+        app.forgot.as_deref(),
+        Some("Old laptop"),
+        "the banner was not the Forget's"
+    );
+}
+
+#[test]
 fn confirming_a_forget_leaves_the_snapshot_to_the_focus_move_it_ends_in() {
     let id = id_of(5);
     let (mut app, mut rx) = running("forgot-sequenced");

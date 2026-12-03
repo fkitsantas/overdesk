@@ -44,7 +44,7 @@ pub type AdmitFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Re
 /// attaches no meaning to any of it; without a hook every pinned peer is admitted, as before.
 pub trait Admit: Send + Sync {
     /// Vets `peer`, whose certificate has `fingerprint`, on `link`.
-    fn admit<'a>(&'a self, link: &'a mut Link, peer: &'a Introduced, fingerprint: &'a Fingerprint) -> AdmitFuture<'a>;
+    fn admit<'a>(&'a self, link: &'a mut Link, peer: &'a PeerHello, fingerprint: &'a Fingerprint) -> AdmitFuture<'a>;
 }
 
 /// A trusted, introduced peer with a shared Desk, ready to run.
@@ -69,16 +69,13 @@ pub struct Session {
     pub desk: Desk,
 }
 
-/// Who a peer said it is in `Hello`, after the trust check passed.
-pub type Introduced = PeerHello;
-
 /// Trusts a pinned peer and exchanges `Hello`; nothing else is sent, so the caller
 /// decides what Desk (if any) follows. The link stays whole.
 pub async fn introduce(
     link: &mut Link,
     pinned: impl Fn(&Fingerprint) -> bool,
     me: &Me,
-) -> Result<Introduced, DaemonError> {
+) -> Result<PeerHello, DaemonError> {
     link.trust(pinned).map_err(SessionError::from)?;
     let peer = hello(link, me).await?;
     // Version, OS, screen and features only: nothing the peer typed or copied is ever in a Hello.
@@ -187,7 +184,7 @@ fn screen(peer: PeerId, x: i32, w: u32, h: u32) -> DeskScreen {
 }
 
 /// The Desk the dialer proposes: its own screen at x = 0 and the peer's beside it on `side`.
-fn author_desk(mine: PeerId, me: &Me, peer: &Introduced, side: Side) -> Result<Desk, DaemonError> {
+fn author_desk(mine: PeerId, me: &Me, peer: &PeerHello, side: Side) -> Result<Desk, DaemonError> {
     let out_of_range = |_| LayoutError::OutOfRange;
     let peer_x = match side {
         Side::Right => i32::try_from(me.width).map_err(out_of_range)?,
@@ -205,7 +202,7 @@ fn author_desk(mine: PeerId, me: &Me, peer: &Introduced, side: Side) -> Result<D
 
 /// The Desk the dialer sent, if it is one this device may adopt: authored by `peer`, placing
 /// only the two of them, each screen the size its owner announced.
-fn adopt_incoming(incoming: Desk, mine: PeerId, me: &Me, peer: &Introduced) -> Result<Desk, DaemonError> {
+fn adopt_incoming(incoming: Desk, mine: PeerId, me: &Me, peer: &PeerHello) -> Result<Desk, DaemonError> {
     if incoming.author != peer.id {
         return Err(DaemonError::DeskMismatch);
     }

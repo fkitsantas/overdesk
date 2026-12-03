@@ -185,13 +185,17 @@ async fn an_unreadable_datagram_is_skipped_and_the_next_motion_arrives() {
     let (_ltx, lrx) = listener.split().unwrap();
     let motion = lrx.motion();
     let m = Motion { seq: 9, x: 3, y: 4 };
-    let got = loop {
-        dtx.conn.send_datagram(vec![0xFF, 0xFF, 0xFF].into()).unwrap();
-        dtx.motion_sender().send(&m).unwrap();
-        if let Ok(got) = tokio::time::timeout(Duration::from_millis(200), motion.recv()).await {
-            break got;
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            dtx.conn.send_datagram(vec![0xFF, 0xFF, 0xFF].into()).unwrap();
+            dtx.motion_sender().send(&m).unwrap();
+            if let Ok(got) = tokio::time::timeout(Duration::from_millis(200), motion.recv()).await {
+                break got;
+            }
         }
-    };
+    })
+    .await
+    .expect("the motion never arrived");
     assert_eq!(got.unwrap(), m, "the garbage was dropped, not reported");
 }
 

@@ -202,14 +202,8 @@ pub struct Fx<'a, M> {
     says: Option<String>,
     /// For a screen reader: what the button is called, when its visible text is not the whole of it.
     named: Option<String>,
-    /// For a screen reader: the content only decorates, and is skipped.
-    decorative: bool,
-    /// For a screen reader: the content is a status line, said when it changes.
-    live: bool,
-    /// For a screen reader: the content is a title, a heading.
-    heading: bool,
-    /// For a screen reader: the content is a text field with nothing typed.
-    blank: bool,
+    /// For a screen reader: what the content is, when it is not plain text (one kind per layer; nest two for more).
+    flag: Option<Flag>,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -226,35 +220,32 @@ impl<'a, M> Fx<'a, M> {
             button: None,
             says: None,
             named: None,
-            decorative: false,
-            live: false,
-            heading: false,
-            blank: false,
+            flag: None,
         }
     }
 
     /// Tells a screen reader to skip the content: it only decorates (a letter in a circle).
     pub fn decorative(mut self) -> Self {
-        self.decorative = true;
+        self.flag = Some(Flag::Skip);
         self
     }
 
     /// Tells a screen reader the content is a status line (a notice, an error, a hint): it is said when it changes.
     pub fn live(mut self) -> Self {
-        self.live = true;
+        self.flag = Some(Flag::Live);
         self
     }
 
     /// Tells a screen reader the content is a heading: a title it can jump to.
     pub fn heading(mut self) -> Self {
-        self.heading = true;
+        self.flag = Some(Flag::Heading);
         self
     }
 
     /// Tells a screen reader the content is a text field with nothing typed, so it reads as empty
     /// (iced reports the placeholder as the text of an empty field).
     pub fn blank(mut self) -> Self {
-        self.blank = true;
+        self.flag = Some(Flag::Blank);
         self
     }
 
@@ -347,18 +338,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
         // Tells the screen-reader walk (and no other operation) what the content inside is.
-        let flag = if self.live {
-            Some(Flag::Live)
-        } else if self.heading {
-            Some(Flag::Heading)
-        } else if self.decorative {
-            Some(Flag::Skip)
-        } else if self.blank {
-            Some(Flag::Blank)
-        } else {
-            None
-        };
-        if let Some(flag) = flag {
+        if let Some(flag) = self.flag {
             op.custom(None, layout.bounds(), &mut (flag, true));
             self.content
                 .as_widget_mut()
@@ -423,6 +403,10 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             shell.request_redraw();
         }
         let st = tree.state.downcast_mut::<State>();
+        // A control that went dead keeps no ring and no key: Tab skips it, so nothing else would clear them.
+        if self.activate.is_none() {
+            st.focused = false;
+        }
         if std::mem::take(&mut st.pressed)
             && let Some(message) = &self.activate
         {

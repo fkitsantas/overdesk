@@ -12,9 +12,9 @@ struct Held {
     open: (Mutex<bool>, Condvar),
     /// How many writes have begun (and may be waiting for `open`).
     entered: std::sync::atomic::AtomicUsize,
-    /// How many texts `clipboard_text` returned.
+    /// How many texts `try_clipboard_text` returned.
     reads: std::sync::atomic::AtomicUsize,
-    /// What `clipboard_text` returns.
+    /// What `try_clipboard_text` returns.
     text: String,
 }
 impl Clipboard for Held {
@@ -24,9 +24,9 @@ impl Clipboard for Held {
         drop(c.wait_while(m.lock().unwrap(), |open| !*open).unwrap());
         self.written.lock().unwrap().push(text.into());
     }
-    fn clipboard_text(&self) -> Option<String> {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(self.text.clone())
+        Some(Some(self.text.clone()))
     }
 }
 fn held(text: String) -> Arc<Held> {
@@ -65,15 +65,15 @@ fn a_copy_too_big_to_send_is_not_read_twice() {
     let p = held(big);
     let got = read_checked_unless(
         &*p,
-        |q| q.clipboard_text(),
-        |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
+        |q| q.try_clipboard_text(),
+        |t| matches!(t, Some(Some(t)) if !fits_frame(t)),
         |_| false,
     );
     assert!(got.is_some(), "reported as a copy, so the user can be told");
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     // A small text with no tokens is still confirmed by a second read.
     let p = held("ok".into());
-    assert!(read_checked(&*p, |q| q.clipboard_text()).is_some());
+    assert!(read_checked(&*p, |q| q.try_clipboard_text()).is_some());
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -82,10 +82,10 @@ async fn an_unchanged_reading_is_not_read_again() {
     let p = held("same".into());
     let last = Some(key(&Reading::Text(some("same"))));
     let got = read_clean(p.clone(), last).await;
-    assert_eq!(got, Some(Reading::Text(some("same"))));
+    assert_eq!(got, Ok(Reading::Text(some("same"))));
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     // A different previous reading gets the full stability check.
-    read_clean(p.clone(), Some(key(&Reading::Text(None)))).await;
+    let _ = read_clean(p.clone(), Some(key(&Reading::Text(None)))).await;
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
@@ -270,7 +270,7 @@ fn an_oversize_reading_is_a_digest_reported_once() {
 async fn a_large_read_keeps_a_digest_not_the_text() {
     let big = "x".repeat(overdesk_proto::MAX_FRAME_LEN);
     let p = held(big.clone());
-    assert_eq!(read_clean(p, None).await, Some(Reading::TooLarge(digest(&big))));
+    assert_eq!(read_clean(p, None).await, Ok(Reading::TooLarge(digest(&big))));
 }
 
 #[tokio::test]
@@ -426,9 +426,9 @@ impl Live {
 }
 
 impl Clipboard for Live {
-    fn clipboard_text(&self) -> Option<String> {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.text.lock().unwrap().clone()
+        Some(self.text.lock().unwrap().clone())
     }
     fn clipboard_change_count(&self) -> Option<i64> {
         *self.count.lock().unwrap()
@@ -481,30 +481,34 @@ impl Clipboard for Private {
     fn clipboard_is_private(&self) -> bool {
         true
     }
-    fn clipboard_text(&self) -> Option<String> {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        some("secret")
+        Some(some("secret"))
     }
 }
 
 #[tokio::test]
 async fn a_private_copy_is_not_even_read() {
     let p = Arc::new(Private(0.into()));
-    assert_eq!(read_clean(p.clone(), None).await, None);
+    assert_eq!(
+        read_clean(p.clone(), None).await,
+        Err(false),
+        "private is not a failure"
+    );
     assert_eq!(p.0.load(Ordering::SeqCst), 0);
 }
 
 /// A clipboard whose read panics.
 struct Panics;
 impl Clipboard for Panics {
-    fn clipboard_text(&self) -> Option<String> {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
         panic!("the OS call blew up");
     }
 }
 
 #[tokio::test]
 async fn a_clipboard_read_that_panics_is_an_unclean_read_not_a_crash() {
-    assert_eq!(read_clean(Arc::new(Panics), None).await, None);
+    assert_eq!(read_clean(Arc::new(Panics), None).await, Err(false));
 }
 
 #[test]
@@ -575,4 +579,70 @@ async fn a_failed_read_is_not_a_cleared_clipboard() {
             .is_err(),
         "the same text A again is no change"
     );
+}
+
+/// A clipboard whose reads answer from a script, the last answer repeating; it can be poked like the OS does.
+struct Scripted {
+    /// The answers still to give.
+    answers: Mutex<VecDeque<Option<Option<String>>>>,
+    /// The hook the pump gave the OS.
+    hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Scripted {
+    /// A clipboard giving `answers` in order.
+    fn new(answers: Vec<Option<Option<String>>>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into()),
+            hook: Mutex::default(),
+        })
+    }
+}
+
+impl Clipboard for Scripted {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        let mut a = self.answers.lock().unwrap();
+        if a.len() > 1 {
+            a.pop_front().unwrap()
+        } else {
+            a[0].clone()
+        }
+    }
+    // A counter that never moves, so one read is trusted without the second look that would eat the script.
+    fn clipboard_change_count(&self) -> Option<i64> {
+        Some(1)
+    }
+    fn watch_clipboard(&self, on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn Send>> {
+        *self.hook.lock().unwrap() = Some(on_change);
+        Some(Box::new(()))
+    }
+}
+
+#[tokio::test]
+async fn a_copy_whose_read_failed_is_read_again_shortly() {
+    let p = Scripted::new(vec![Some(some("A")), None, None, Some(some("B"))]);
+    let mut pump = ClipboardPump::start(p.clone());
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(some("A"))));
+    (p.hook.lock().unwrap().as_ref().expect("the pump asked to be told"))();
+    let got = tokio::time::timeout(Duration::from_secs(3), pump.next_reading()).await;
+    assert_eq!(
+        got,
+        Ok(Some(Reading::Text(some("B")))),
+        "the copy is not lost to two failed reads"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_start_is_looked_at_twice_before_it_counts_as_empty() {
+    // The first look says "nothing there" (a time-out reads like that); the second finds the old text.
+    let p = Scripted::new(vec![Some(None), Some(some("old"))]);
+    let mut pump = ClipboardPump::start(p);
+    assert_eq!(
+        pump.next_reading().await,
+        Some(Reading::Text(some("old"))),
+        "the old text is the baseline, not a copy to send"
+    );
+    // Empty both times is empty.
+    let mut pump = ClipboardPump::start(Scripted::new(vec![Some(None)]));
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(None)));
 }

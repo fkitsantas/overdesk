@@ -244,6 +244,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         dock: RefCell::new(DockSwipe::default()),
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
+        wanted: Cell::new(false),
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
     });
     let ctx_ptr = &*ctx as *const TapCtx as *mut c_void;
@@ -305,6 +306,8 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         if want != on {
             on = want;
             deaf = false;
+            // First: the notice for our own disable can arrive before `tap_enable` returns.
+            ctx.wanted.set(want);
             CGEvent::tap_enable(&tap.port, want);
             if want {
                 // Enabled first: the events this reads past are then delivered to the callback.

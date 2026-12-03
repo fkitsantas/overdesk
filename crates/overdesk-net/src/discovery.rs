@@ -63,11 +63,11 @@ pub struct Nearby {
     pub seen: u64,
 }
 
-/// A change in the set of nearby devices.
+/// A change in the set of nearby devices; `N` is how a device is described (Pro's own type differs).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {
+pub enum Change<N = Nearby> {
     /// A device appeared or re-announced itself.
-    Found(Nearby),
+    Found(N),
     /// A device went away.
     Lost(PeerId),
     /// An address of this computer was added or removed (Wi-Fi joined, cable plugged, VPN

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use overdesk_net::discovery::rid::today;
 use overdesk_net::discovery::{Advertiser, Browser, Mdns};
-use overdesk_net::pairing::peer_id;
+use overdesk_net::pairing::{Fingerprint, PairKey, peer_id};
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
 use overdesk_net::transport::{CloseReason, Link, NetError, Node, knows};
@@ -614,17 +614,35 @@ fn dial(
 /// a new device, dialed plainly to pair.
 async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
     let (_, keyed) = shared.pins_and_keys();
-    let mut tries = tokio::task::JoinSet::new();
-    for (peer, key) in keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?))) {
+    let keyed = keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?)));
+    let paired = first_keyed(keyed, |peer, key| {
         let node = node.clone();
-        tries.spawn(async move { node.connect_paired(address, peer, Some(key)).await });
+        async move { node.connect_paired(address, peer, Some(key)).await }
+    });
+    match paired.await {
+        Some(link) => Ok(link),
+        None => node.connect(address).await,
+    }
+}
+
+/// The first of `connect(peer, key)` over every keyed pin to succeed, all running at once so a dead
+/// address costs one timeout; `None` when none does. Dropping the set aborts the dials still running.
+/// The free daemon's typed dial and the Pro one both use it.
+pub async fn first_keyed<F, Fut>(keyed: impl IntoIterator<Item = (Fingerprint, PairKey)>, connect: F) -> Option<Link>
+where
+    F: Fn(Fingerprint, PairKey) -> Fut,
+    Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
+{
+    let mut tries = tokio::task::JoinSet::new();
+    for (peer, key) in keyed {
+        tries.spawn(connect(peer, key));
     }
     while let Some(tried) = tries.join_next().await {
         if let Ok(Ok(link)) = tried {
-            return Ok(link); // dropping the set aborts the dials still running
+            return Some(link);
         }
     }
-    node.connect(address).await
+    None
 }
 
 /// Runs a session future under a supervisor: if it panics, the UI gets an error screen

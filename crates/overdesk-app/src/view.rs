@@ -508,11 +508,7 @@ impl App {
                 })
             }));
         // A paired device can be forgotten: unpaired and taken off the Desk.
-        let forget: Element<'a, Message> = if d.paired && !l.leaving {
-            forget_control(&d.name, d.id, confirming)
-        } else {
-            Space::new().into()
-        };
+        let forget = (d.paired && !l.leaving).then(|| forget_control(&d.name, d.id, confirming));
         let initial = match d.os {
             Os::Windows => 'W',
             Os::MacOs => 'M',

@@ -30,5 +30,22 @@ pub fn unhex_vec(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The first `max_chars` characters of `s`, percent-encoded: everything but ASCII letters, digits
+/// and `-._~` becomes `%XX` per UTF-8 byte, so the result is safe in a URL query value.
+pub fn percent_encode(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut utf8 = [0; 4];
+    for c in s.chars().take(max_chars) {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
+            out.push(c);
+        } else {
+            for b in c.encode_utf8(&mut utf8).bytes() {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;
