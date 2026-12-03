@@ -542,10 +542,11 @@ fn absolute_move(mouse: &RAWMOUSE) -> (i32, i32) {
     };
     let now = (scale_abs(dx, screen.x, screen.w), scale_abs(dy, screen.y, screen.h));
     // The raw report equal to the app's own last warp is that warp coming back.
-    let own = super::inject::LAST_WARP.load(Ordering::Relaxed) == (u64::from(dx as u16) << 16) | u64::from(dy as u16);
-    if own {
-        super::inject::LAST_WARP.store(u64::MAX, Ordering::Relaxed);
-    }
+    // Clearing by compare-exchange: a warp the injector stores meanwhile is never wiped.
+    let echo = (u64::from(dx as u16) << 16) | u64::from(dy as u16);
+    let own = super::inject::LAST_WARP
+        .compare_exchange(echo, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok();
     CTX.with_borrow_mut(|c| {
         c.as_mut()
             .map_or((0, 0), |ctx| abs_delta_unless_own(&mut ctx.last_abs, now, own))

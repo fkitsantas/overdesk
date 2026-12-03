@@ -33,6 +33,7 @@ impl KeyMap {
 /// proves nothing, since the 102nd key (`<LSGT>`) has one on a plain US layout. Only the first
 /// group has levels past two in the core mapping (see [`pick`]), so any other group reports none.
 pub fn has_alt_gr_level(map: &KeyMap, group: usize) -> bool {
+    // Mode_switch (0xFF7E) is a group shift that `pick` never reads as level 3, so those layouts are not handled.
     const ISO_LEVEL3_SHIFT: u32 = 0xFE03;
     group == 0 && map.syms.contains(&ISO_LEVEL3_SHIFT)
 }

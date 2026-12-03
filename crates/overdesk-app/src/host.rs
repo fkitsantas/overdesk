@@ -18,6 +18,8 @@ pub(super) enum HostMsg {
     /// [`tray::probe`]). Queued from `boot` so it runs on the main thread inside the event
     /// loop, which macOS requires.
     CreateTray(bool),
+    /// A [`TRAY_RETRY_GAP`] has passed since the first refused tray: ask once more (the user may never refocus).
+    TrayRetry,
     /// "Open at login" as read at start, on the blocking pool.
     LoginKnown(bool),
     /// The extension asked for something.
@@ -80,6 +82,7 @@ impl App {
     pub(super) fn apply_host(&mut self, message: HostMsg) -> Task<Message> {
         match message {
             HostMsg::CreateTray(host) => self.create_tray(host, tray::open),
+            HostMsg::TrayRetry => self.retry_tray(Instant::now()),
             HostMsg::LoginKnown(on) => {
                 self.login = on;
                 if let Some(tray) = &self.tray {
@@ -276,13 +279,22 @@ impl App {
             Ok(tray) => self.tray = Some(tray),
             // Without a tray the window still works; closing it simply quits no more.
             Err(e) => {
-                if !std::mem::replace(&mut self.tray_refused, true) {
+                let first = !std::mem::replace(&mut self.tray_refused, true);
+                if first {
                     overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
                 }
                 // Started hidden with no tray to bring it back: show it, or the app is invisible.
-                if !self.visible {
-                    return Task::done(show());
-                }
+                let shown = if self.visible { Task::none() } else { Task::done(show()) };
+                // A panel that starts late is found without a focus change: one timed retry, after the first refusal only.
+                let later = if first {
+                    Task::perform(async { tokio::time::sleep(TRAY_RETRY_GAP).await }, |()| {
+                        HostMsg::TrayRetry
+                    })
+                    .map(Message::Host)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([shown, later]);
             }
         }
         Task::none()

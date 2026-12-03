@@ -496,6 +496,7 @@ fn the_users_no_is_noted_until_the_pairing_reads_it_and_a_missed_click_leaves_no
     let mut rx = w.prompt(7);
     w.answer_by_user(7, false);
     assert_eq!((rx.try_recv(), w.declined.load(Ordering::SeqCst)), (Ok(false), true));
+    let w = PairingWindow::default();
     let _rx = w.prompt(8);
     w.answer_by_user(9, false);
     assert!(
@@ -504,12 +505,31 @@ fn the_users_no_is_noted_until_the_pairing_reads_it_and_a_missed_click_leaves_no
     );
 }
 
+#[test]
+fn a_second_answer_to_the_same_code_leaves_the_first_no_standing() {
+    let w = PairingWindow::default();
+    let mut rx = w.prompt(7);
+    w.answer_by_user(7, false);
+    w.answer_by_user(7, false);
+    w.answer_by_user(7, true);
+    assert_eq!((rx.try_recv(), w.declined.load(Ordering::SeqCst)), (Ok(false), true));
+}
+
 #[tokio::test]
 async fn a_delayed_stranger_is_turned_away_and_the_user_told_only_once_in_a_while() {
-    let (_a, b) = linked().await;
+    let (mut a, b) = linked().await;
     let ip = b.remote_address().ip();
     let w = PairingWindow::default();
     assert_eq!(w.turn_away(&b), None, "closed: nothing to say");
+    a.trust(|_| true).unwrap();
+    let (_a_tx, mut a_rx) = a.split().unwrap();
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), a_rx.recv_control()).await,
+            Ok(Err(NetError::Refused(CloseReason::NotPaired)))
+        ),
+        "the stranger is told why it is turned away"
+    );
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     for _ in 0..=FREE_DECLINES {
         w.record(ip, &Err::<(), _>(SessionError::Declined), true);
@@ -613,7 +633,12 @@ async fn a_second_pairing_while_one_runs_is_turned_away_without_a_prompt() {
     let (book, dir) = book("busy");
     let window = PairingWindow::default();
     let _running = window.claim().expect("free");
+    window.declined.store(true, Ordering::SeqCst);
     assert_eq!(pair_agreeing(&mut a, &book, &window).await, Err(Unpaired::Refused));
+    assert!(
+        window.declined.load(Ordering::SeqCst),
+        "the refused one leaves the running pairing's No alone"
+    );
     assert!(book.load().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

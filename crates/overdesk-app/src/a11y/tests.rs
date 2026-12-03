@@ -201,6 +201,7 @@ fn item(kind: Kind, label: &str) -> Item {
         key: None,
         value: None,
         placeholder: None,
+        live: false,
     }
 }
 
@@ -536,4 +537,21 @@ fn a_field_takes_only_a_label_that_sits_just_above_or_left_of_it() {
         [(Kind::Text, "A paragraph."), (Kind::Field, "")],
         "kept, not stolen"
     );
+}
+
+#[test]
+fn a_heading_is_level_one_and_a_title_in_a_status_line_is_also_said() {
+    let mut live = item(Kind::Heading, "Something went wrong");
+    live.live = true;
+    let update = tree(&[item(Kind::Heading, "Pair a device"), live], 1.0);
+    let node = |i: usize| &update.nodes[i].1;
+    for i in 0..2 {
+        assert_eq!((node(i).role(), node(i).level()), (Role::Heading, Some(1)));
+    }
+    assert_ne!(
+        node(0).live(),
+        Some(accesskit::Live::Polite),
+        "a plain title is not live"
+    );
+    assert_eq!(node(1).live(), Some(accesskit::Live::Polite));
 }

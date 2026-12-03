@@ -20,16 +20,16 @@ pub(super) async fn arm(
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
     neighbours: Neighbours,
-) -> Result<Vec<Zone>, String> {
+) -> Result<Vec<Rect>, String> {
     let zones = within(ic.zones(session, Default::default()))
         .await?
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
-    let mut list: Vec<Zone> = zones
+    let mut list: Vec<Rect> = zones
         .regions()
         .iter()
-        .map(|r| Zone {
+        .map(|r| Rect {
             x: r.x_offset(),
             y: r.y_offset(),
             w: r.width(),
@@ -57,8 +57,7 @@ pub(super) async fn arm(
         .await?
         .map_err(|e| e.to_string())?;
     *PRIMARY.lock().unwrap_or_else(PoisonError::into_inner) = Some((primary.w, primary.h));
-    let rects: Vec<Rect> = list.iter().map(Rect::from).collect();
-    *MONITORS.lock().unwrap_or_else(PoisonError::into_inner) = box_relative(&rects);
+    *MONITORS.lock().unwrap_or_else(PoisonError::into_inner) = box_relative(&list);
     with_pointer(|p| p.set_home(home_corner(&list)));
     Ok(list)
 }

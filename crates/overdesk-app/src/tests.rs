@@ -1099,3 +1099,22 @@ fn confirming_a_forget_remembers_the_name_for_the_quiet_line() {
     let _ = app.apply(Message::AskForget(id));
     assert_eq!(app.forgot, None, "a new question clears the old line");
 }
+
+#[test]
+fn the_forgot_line_ends_when_the_screen_changes_or_the_window_loses_focus() {
+    let (mut app, _rx) = testing::running("forgot-ends");
+    app.forgot = Some("Ada's PC".into());
+    let _ = app.update(Message::DismissNotice);
+    assert!(app.forgot.is_some(), "nothing changed: still said");
+    let Screen::Running { state, .. } = &mut app.screen else {
+        unreachable!()
+    };
+    state.phase = Phase::Connecting { host: "h".into() };
+    let _ = app.update(Message::DismissNotice);
+    assert_eq!(app.forgot, None, "the screen changed");
+    app.forgot = Some("Ada's PC".into());
+    let _ = app.update(Message::Focus(true));
+    assert!(app.forgot.is_some(), "gaining focus keeps it");
+    let _ = app.update(Message::Focus(false));
+    assert_eq!(app.forgot, None, "losing focus clears it");
+}

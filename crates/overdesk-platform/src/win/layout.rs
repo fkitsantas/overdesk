@@ -53,6 +53,30 @@ fn foreground_hkl() -> HKL {
     unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
 }
 
+/// What `ToUnicodeEx` makes of the key with `scan` under `state` in layout `hkl`: its result (see
+/// [`WinLayout::decode`]) and the units written; `None` when the layout has no virtual key for it.
+fn to_unicode(hkl: HKL, scan: u16, state: &[u8; 256]) -> Option<(i32, [u16; 8])> {
+    let mut buf = [0u16; 8];
+    // SAFETY: `state` is the 256 bytes the API reads and `buf` is writable for the 8 units we
+    // declare. KEEP_STATE means the call changes no system state.
+    let n = unsafe {
+        let vk = MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, hkl);
+        if vk == 0 {
+            return None;
+        }
+        ToUnicodeEx(
+            vk,
+            u32::from(scan) & 0xFF, // bit 15 would mean key-up; the E0 prefix is not part of it
+            state.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            KEEP_STATE,
+            hkl,
+        )
+    };
+    Some((n, buf))
+}
+
 /// Whether probing a layout with Ctrl+Alt showed an AltGr level: some key made a printable
 /// character or a dead key. `results` are `ToUnicodeEx` return values with the first UTF-16
 /// unit written. Without an AltGr level, Ctrl+Alt+letter yields only control characters or nothing.
@@ -70,24 +94,7 @@ fn probe_alt_gr(hkl: HKL) -> bool {
     state[VK_MENU] = 0x80;
     let results = (0x04u32..=0x27).chain(0x2D..=0x38).filter_map(|usage| {
         let scan = code_to_scan(usage)?;
-        let mut buf = [0u16; 8];
-        // SAFETY: `state` is the 256 bytes the API reads and `buf` is writable for the 8
-        // units we declare; KEEP_STATE means the call changes no system state.
-        let n = unsafe {
-            let vk = MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, hkl);
-            if vk == 0 {
-                return None;
-            }
-            ToUnicodeEx(
-                vk,
-                u32::from(scan) & 0xFF,
-                state.as_ptr(),
-                buf.as_mut_ptr(),
-                8,
-                KEEP_STATE,
-                hkl,
-            )
-        };
+        let (n, buf) = to_unicode(hkl, scan, &state)?;
         Some((n, buf[0]))
     });
     has_alt_gr_level(results)
@@ -153,24 +160,8 @@ impl Layout for WinLayout {
             return Raw::None;
         };
         let state = key_state(mods);
-        let mut buf = [0u16; 8];
-        let hkl = foreground_hkl();
-        // SAFETY: `state` is the 256 bytes the API reads and `buf` is writable for the 8
-        // units we declare. KEEP_STATE means the call changes no system state.
-        let n = unsafe {
-            let vk = MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, hkl);
-            if vk == 0 {
-                return Raw::None;
-            }
-            ToUnicodeEx(
-                vk,
-                u32::from(scan) & 0xFF, // bit 15 would mean key-up; the E0 prefix is not part of it
-                state.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len() as i32,
-                KEEP_STATE,
-                hkl,
-            )
+        let Some((n, buf)) = to_unicode(foreground_hkl(), scan, &state) else {
+            return Raw::None;
         };
         self.decode(n, &buf)
     }

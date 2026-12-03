@@ -99,9 +99,12 @@ impl Layout for X11Layout {
         self.pending = None;
     }
 
-    /// Drains the state-notify events queued while no key was translated, so they cannot pile up.
+    /// Drains the state-notify events queued since the last session, so they do not pile up
+    /// between sessions. Never connects: a machine that never starts a session selects no events.
     fn refresh(&mut self) {
-        self.with_live(Live::drain);
+        if self.live.is_some() {
+            self.with_live(Live::drain);
+        }
     }
 
     fn os_mods(&mut self) -> Option<OsMods> {

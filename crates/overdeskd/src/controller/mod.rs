@@ -228,11 +228,7 @@ impl Supervisor {
 
     /// Whether an automatic dial runs: it is invisible (the phase stays Idle, Lost or Error), and only it can be busy then.
     fn auto_dialing(&self) -> bool {
-        self.busy()
-            && matches!(
-                self.shared.state.borrow().phase,
-                Phase::Idle | Phase::Lost { .. } | Phase::Error(_)
-            )
+        self.busy() && !ends_attempt(&self.shared.state.borrow().phase)
     }
 
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
@@ -241,7 +237,7 @@ impl Supervisor {
         let picked = {
             let state = self.shared.state.borrow();
             // An error screen waits for the user, but the computers already paired keep reconnecting behind it.
-            if self.suppressed || !matches!(state.phase, Phase::Idle | Phase::Lost { .. } | Phase::Error(_)) {
+            if self.suppressed || ends_attempt(&state.phase) {
                 return;
             }
             let now = Instant::now();

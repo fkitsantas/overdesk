@@ -904,7 +904,7 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
 
 #[test]
 fn the_outcome_of_connect_is_a_status_line_a_reader_says() {
-    use crate::a11y::{Kind, tests::walked};
+    use crate::a11y::tests::walked;
     let peer = PeerView {
         id: id_of(5),
         name: "Ada's PC".into(),
@@ -962,7 +962,7 @@ fn the_outcome_of_connect_is_a_status_line_a_reader_says() {
         let items = walked(&mut rig, None);
         for line in lines {
             assert!(
-                items.iter().any(|i| i.kind == Kind::Status && i.label == line),
+                items.iter().any(|i| i.live && i.label == line),
                 "{line:?} is said when it appears: {items:?}"
             );
         }
@@ -987,7 +987,14 @@ fn a_code_to_check_and_a_failure_are_said_and_the_code_is_read_digit_by_digit() 
     );
     let items = read(&pairing);
     let said = |kind, label: &str| items.iter().any(|i| i.kind == kind && i.label == label);
-    assert!(said(Kind::Status, "Check the code"), "{items:?}");
+    assert!(
+        said(Kind::Heading, "Check the code"),
+        "a title stays a heading: {items:?}"
+    );
+    assert!(
+        items.iter().any(|i| i.live && i.label == "Check the code"),
+        "and is said: {items:?}"
+    );
     assert!(
         said(Kind::Status, "0 1 2, 3 4 5"),
         "digits, leading zero kept: {items:?}"
@@ -998,9 +1005,9 @@ fn a_code_to_check_and_a_failure_are_said_and_the_code_is_read_digit_by_digit() 
     );
     let failed = App::new(Screen::Failed("Port in use".into()), ThemeMode::Light);
     let items = read(&failed);
-    for line in ["Something went wrong", "Port in use"] {
+    for (kind, line) in [(Kind::Heading, "Something went wrong"), (Kind::Status, "Port in use")] {
         assert!(
-            items.iter().any(|i| i.kind == Kind::Status && i.label == line),
+            items.iter().any(|i| i.kind == kind && i.live && i.label == line),
             "{line:?}: {items:?}"
         );
     }

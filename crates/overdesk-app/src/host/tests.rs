@@ -471,12 +471,12 @@ fn a_login_change_that_failed_shows_a_sentence_and_the_tray_brings_the_window_fo
 #[test]
 fn a_failed_tray_leaves_the_window_working() {
     let (mut app, _rx) = running("host-notray");
-    assert_eq!(host(&mut app, HostMsg::CreateTray(false)).units(), 0);
+    assert_eq!(host(&mut app, HostMsg::CreateTray(false)).units(), 1, "the timed retry");
     assert!(app.tray.is_none());
     let mut app = crate::testing::app("host-notray-start");
     assert_eq!(
         host(&mut app, HostMsg::CreateTray(false)).units(),
-        0,
+        1,
         "before the controller runs too"
     );
     assert!(app.tray.is_none());
@@ -600,6 +600,7 @@ fn a_tray_that_opens_is_kept_and_one_that_cannot_shows_a_hidden_window() {
     // Started at login, hidden, with no tray to bring it back: the window is shown.
     let (mut app, _rx) = running("host-open-fail");
     app.visible = false;
+    app.tray_refused = true; // not the first refusal: no timed retry to wait out here
     let ran = run(app.create_tray(false, open_fake));
     assert!(app.tray.is_none());
     assert!(matches!(
@@ -629,6 +630,33 @@ fn a_missing_tray_is_asked_for_again_one_probe_at_a_time_and_a_refusal_is_rememb
         0,
         "a tray is there: nothing to ask"
     );
+}
+
+#[test]
+fn the_first_refused_tray_schedules_one_timed_retry_and_the_start_up_probe_blocks_an_early_focus() {
+    let (mut app, _rx) = running("host-late");
+    app.visible = true;
+    app.probing = true;
+    assert_eq!(app.create_tray(false, open_fake).units(), 1, "the timer");
+    assert_eq!(
+        app.create_tray(false, open_fake).units(),
+        0,
+        "only the first refusal sets it"
+    );
+    // The timer fires a gap after the probe: the retry runs although no focus came.
+    let t0 = Instant::now();
+    assert_eq!(app.retry_tray(t0 + TRAY_RETRY_GAP).units(), 1);
+    let _ = app.create_tray(true, open_fake);
+    assert_eq!(app.retry_tray(t0 + TRAY_RETRY_GAP * 3).units(), 0, "a tray is there");
+    // `begin` stamps the start-up probe, so a focus within the gap after it asks nothing.
+    let (mut app, _) = App::begin(Screen::Failed("x".into()), false, false);
+    app.probing = false;
+    assert_eq!(
+        app.retry_tray(Instant::now()).units(),
+        0,
+        "too soon after the start-up probe"
+    );
+    assert_eq!(app.retry_tray(Instant::now() + TRAY_RETRY_GAP).units(), 1);
 }
 
 #[test]

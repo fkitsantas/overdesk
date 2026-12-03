@@ -55,93 +55,56 @@ pub fn portal_unavailable(reason: &str, display: Option<&str>) -> String {
     )
 }
 
-/// A rectangle of the compositor's logical space (a portal zone).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Zone {
-    /// Left edge.
-    pub x: i32,
-    /// Top edge.
-    pub y: i32,
-    /// Width in logical pixels.
-    pub w: u32,
-    /// Height in logical pixels.
-    pub h: u32,
-}
-
 /// Drops the zones with no pixel; left in, they would shift every edge, box and corner worked out
 /// from the list, and clamping to one has nothing to land on.
-pub fn drop_empty(zones: &mut Vec<Zone>) {
+pub fn drop_empty(zones: &mut Vec<Rect>) {
     zones.retain(|z| z.w > 0 && z.h > 0);
 }
 
-impl From<&Zone> for Rect {
-    fn from(z: &Zone) -> Self {
-        Self {
-            x: z.x,
-            y: z.y,
-            w: z.w,
-            h: z.h,
-        }
-    }
+/// Whether the pixel at `p` is inside `z`.
+fn contains(z: &Rect, p: (f64, f64)) -> bool {
+    p.0 >= f64::from(z.x) && p.0 < z.right() as f64 && p.1 >= f64::from(z.y) && p.1 < z.bottom() as f64
 }
 
-impl Zone {
-    /// Right edge, exclusive.
-    fn right(&self) -> i64 {
-        i64::from(self.x) + i64::from(self.w)
-    }
-
-    /// Bottom edge, exclusive.
-    fn bottom(&self) -> i64 {
-        i64::from(self.y) + i64::from(self.h)
-    }
-
-    /// Whether the pixel at `p` is inside.
-    fn contains(&self, p: (f64, f64)) -> bool {
-        p.0 >= f64::from(self.x) && p.0 < self.right() as f64 && p.1 >= f64::from(self.y) && p.1 < self.bottom() as f64
-    }
-
-    /// The nearest point inside the zone.
-    fn clamp(&self, p: (f64, f64)) -> (f64, f64) {
-        (
-            p.0.clamp(f64::from(self.x), (self.right() - 1) as f64),
-            p.1.clamp(f64::from(self.y), (self.bottom() - 1) as f64),
-        )
-    }
+/// The nearest point inside `z`.
+fn clamp(z: &Rect, p: (f64, f64)) -> (f64, f64) {
+    (
+        p.0.clamp(f64::from(z.x), (z.right() - 1) as f64),
+        p.1.clamp(f64::from(z.y), (z.bottom() - 1) as f64),
+    )
 }
 
-/// The engine's screen: the bounding box of every zone, as a [`Zone`]. `None` without zones.
+/// The engine's screen: the bounding box of every zone, as a [`Rect`]. `None` without zones.
 /// The zones need not fill it; see [`crate::input::box_relative`] and the engine's monitors.
-pub(crate) fn desk_bounds(zones: &[Zone]) -> Option<Zone> {
-    let Rect { x, y, w, h } = bounding_box(zones.iter().map(Rect::from))?;
-    Some(Zone { x, y, w, h })
+pub(crate) fn desk_bounds(zones: &[Rect]) -> Option<Rect> {
+    bounding_box(zones.iter().copied())
 }
 
 /// A box corner pixel that lies on a zone, relative to the box: top-left when it does,
 /// else top-right, bottom-left, bottom-right; top-left if the zones touch none (a plus
 /// shape). Pointer homing runs into this corner, which an L-shaped layout may not have at
 /// its top-left.
-pub fn home_corner(zones: &[Zone]) -> (f64, f64) {
+pub fn home_corner(zones: &[Rect]) -> (f64, f64) {
     let Some(b) = desk_bounds(zones) else { return (0.0, 0.0) };
     let (r, d) = (f64::from(b.w) - 1.0, f64::from(b.h) - 1.0);
     [(0.0, 0.0), (r, 0.0), (0.0, d), (r, d)]
         .into_iter()
         .find(|&(x, y)| {
             let p = (x + f64::from(b.x), y + f64::from(b.y));
-            zones.iter().any(|z| z.contains(p))
+            zones.iter().any(|z| contains(z, p))
         })
         .unwrap_or((0.0, 0.0))
 }
 
 /// Nearest point of any zone to `p`: `p` itself when inside one.
-pub(crate) fn clamp_to_zones(zones: &[Zone], p: (f64, f64)) -> (f64, f64) {
-    if zones.iter().any(|z| z.contains(p)) {
+pub(crate) fn clamp_to_zones(zones: &[Rect], p: (f64, f64)) -> (f64, f64) {
+    if zones.iter().any(|z| contains(z, p)) {
         return p;
     }
     let dist = |q: &(f64, f64)| (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2);
     zones
         .iter()
-        .map(|z| z.clamp(p))
+        .map(|z| clamp(z, p))
         .min_by(|a, b| dist(a).total_cmp(&dist(b)))
         .unwrap_or(p)
 }
@@ -205,7 +168,7 @@ pub struct Barrier {
 /// `neighbours` says which box edges (left, right, top, bottom) have a neighbouring screen: a
 /// barrier on any other would only freeze the pointer while the engine ignores the crossing.
 /// `None` (not known) guards every edge.
-pub fn plan_barriers(desk: Zone, zones: &[Zone], neighbours: Option<[bool; 4]>) -> Vec<Barrier> {
+pub fn plan_barriers(desk: Rect, zones: &[Rect], neighbours: Option<[bool; 4]>) -> Vec<Barrier> {
     let (x, y) = (i64::from(desk.x), i64::from(desk.y));
     let (r, b) = (desk.right(), desk.bottom());
     let mut out = Vec::new();
@@ -255,7 +218,7 @@ pub fn plan_barriers(desk: Zone, zones: &[Zone], neighbours: Option<[bool; 4]>) 
 
 /// The desk box's edge nearest `p`; the fallback when the compositor cannot say which
 /// barrier fired.
-fn nearest_edge(z: Zone, p: (f64, f64)) -> Edge {
+fn nearest_edge(z: Rect, p: (f64, f64)) -> Edge {
     let d = [
         p.0 - f64::from(z.x),
         z.right() as f64 - p.0,
@@ -289,7 +252,7 @@ pub fn evdev_from_button(button: Button) -> u32 {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     /// Barriers are set and capture is enabled; these are the zones now.
-    Armed(Vec<Zone>),
+    Armed(Vec<Rect>),
     /// The compositor started capture.
     Activated {
         /// Activation id to release with.
@@ -378,9 +341,10 @@ impl Active {
 }
 
 /// Where the capture is in its life.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 enum State {
     /// Barriers are not set; waiting for [`Input::Armed`].
+    #[default]
     Disarmed,
     /// Armed and waiting for a barrier crossing.
     Idle,
@@ -389,14 +353,14 @@ enum State {
 }
 
 /// The capture state machine. Feed it [`Input`], perform the returned [`Out`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Machine {
     /// Current state.
     state: State,
     /// Zones from the last arming.
-    zones: Vec<Zone>,
+    zones: Vec<Rect>,
     /// Bounding box of all zones: the engine's screen.
-    primary: Option<Zone>,
+    primary: Option<Rect>,
     /// Escape chord detector; tracks keys even while idle, so a chord held across the crossing
     /// counts. Cleared when the capture is disarmed or fails.
     chord: EscapeChord,
@@ -404,19 +368,6 @@ pub struct Machine {
     motion: Subpixel,
     /// Rounds smooth scroll to whole pixels.
     scroll: Subpixel,
-}
-
-impl Default for Machine {
-    fn default() -> Self {
-        Self {
-            state: State::Disarmed,
-            zones: Vec::new(),
-            primary: None,
-            chord: EscapeChord::default(),
-            motion: Subpixel::default(),
-            scroll: Subpixel::default(),
-        }
-    }
 }
 
 impl Machine {
@@ -429,6 +380,9 @@ impl Machine {
     fn release(&mut self) -> Option<Out> {
         // Checked before leaving Active, so an unknown desk box never drops the activation unreleased.
         let p = self.primary?;
+        if !self.is_active() {
+            return None;
+        }
         let State::Active(a) = std::mem::replace(&mut self.state, State::Idle) else {
             return None;
         };
@@ -444,7 +398,7 @@ impl Machine {
 
     /// Position relative to the desk box, as the engine wants it.
     fn local(&self, p: (f64, f64)) -> (i32, i32) {
-        let z = self.primary.unwrap_or(Zone { x: 0, y: 0, w: 0, h: 0 });
+        let z = self.primary.unwrap_or(Rect::whole(0, 0));
         (
             (p.0 - f64::from(z.x)).round() as i32,
             (p.1 - f64::from(z.y)).round() as i32,

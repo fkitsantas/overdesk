@@ -19,7 +19,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
 };
 
-use crate::a11y::{Blank, Heading, Live, Probe, Skip};
+use crate::a11y::{Flag, Probe};
 use crate::backdrop;
 use crate::style::{accent, ink};
 
@@ -346,28 +346,24 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
-        // Tells the screen-reader walk (and no other operation) to pass over what is inside.
-        if self.decorative || self.live || self.heading {
-            let (on, off): (&mut dyn std::any::Any, &mut dyn std::any::Any) = if self.live {
-                (&mut Live(true), &mut Live(false))
-            } else if self.heading {
-                (&mut Heading(true), &mut Heading(false))
-            } else {
-                (&mut Skip(true), &mut Skip(false))
-            };
-            op.custom(None, layout.bounds(), on);
+        // Tells the screen-reader walk (and no other operation) what the content inside is.
+        let flag = if self.live {
+            Some(Flag::Live)
+        } else if self.heading {
+            Some(Flag::Heading)
+        } else if self.decorative {
+            Some(Flag::Skip)
+        } else if self.blank {
+            Some(Flag::Blank)
+        } else {
+            None
+        };
+        if let Some(flag) = flag {
+            op.custom(None, layout.bounds(), &mut (flag, true));
             self.content
                 .as_widget_mut()
                 .operate(&mut tree.children[0], layout, renderer, op);
-            op.custom(None, layout.bounds(), off);
-            return;
-        }
-        if self.blank {
-            op.custom(None, layout.bounds(), &mut Blank(true));
-            self.content
-                .as_widget_mut()
-                .operate(&mut tree.children[0], layout, renderer, op);
-            op.custom(None, layout.bounds(), &mut Blank(false));
+            op.custom(None, layout.bounds(), &mut (flag, false));
             return;
         }
         if self.activate.is_some() {

@@ -327,7 +327,7 @@ struct App {
     late_start: bool,
     /// The paired device whose Forget is waiting for the user's confirmation.
     confirm_forget: Option<PeerId>,
-    /// The name of the device just forgotten, said once by the quiet line on the idle page.
+    /// The name of the device just forgotten, said by the quiet line on the idle page until the screen changes or the window loses focus.
     forgot: Option<String>,
     /// Whether the window has focus. Pairing opens only while it does: pairing needs
     /// both people looking at both screens anyway, and an unattended machine must
@@ -632,6 +632,9 @@ impl App {
         let before = self.pairing_wanted();
         // A frame changes no words; every other message may.
         let frame = matches!(message, Message::Frame(_));
+        // Confirming Forget moves the focus, and that task ends in its own snapshot: a second one beside it could
+        // say "Forgot {name}" before the focus lands.
+        let sequenced = matches!(message, Message::ConfirmForget);
         let mut task = Task::none();
         if let Message::Focus(f) = message {
             a11y::set_focused(f);
@@ -642,13 +645,18 @@ impl App {
         let task = Task::batch([task, self.apply(message)]);
         if self.screen_key() != self.key {
             (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
+            self.forgot = None; // said on the idle page it was set for; later it would hide "Ready to pair"
             self.sync_tray(); // a failed or restarting controller must not leave "Connected" in the menu
         }
         let after = self.pairing_wanted();
         if before != after {
             self.send(Command::AllowPairing(after));
         }
-        if frame { task } else { a11y::alongside(task) }
+        if frame || sequenced {
+            task
+        } else {
+            a11y::alongside(task)
+        }
     }
 
     /// Applies a message to the app's state.
@@ -719,6 +727,7 @@ impl App {
                 self.visible |= f;
                 // Minimising sends no event of its own but takes the focus: ask whether that is why.
                 if !f {
+                    self.forgot = None; // the user looked away: it was seen
                     return iced::window::oldest()
                         .and_then(iced::window::is_minimized)
                         .map(|m| Message::Minimized(m.unwrap_or(false)));

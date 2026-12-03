@@ -507,22 +507,33 @@ impl PairingWindow {
     /// Delivers the user's answer to the pairing code on screen. With `code` set, only to that
     /// code: a click on an older prompt is ignored. Whether the answer was taken.
     pub fn answer(&self, code: Option<u32>, matches: bool) -> bool {
+        self.deliver(code, matches, false)
+    }
+
+    /// [`PairingWindow::answer`] for the user's own click. A "no" is noted as it is taken, before it
+    /// is sent, as the pairing reads it the moment it hears it. Only the answer that is taken notes
+    /// anything, so a second click on the same code leaves the first "no" alone.
+    pub fn answer_by_user(&self, code: u32, matches: bool) {
+        self.deliver(Some(code), matches, !matches);
+    }
+
+    /// Takes the prompt's answer slot if `code` allows it and sends `matches`; with `note` the
+    /// decline is noted under the slot lock first, and dropped again if nobody received it.
+    fn deliver(&self, code: Option<u32>, matches: bool, note: bool) -> bool {
         let mut slot = self.answer.relock();
         if code.is_none_or(|c| slot.as_ref().is_some_and(|(shown, _)| *shown == c))
             && let Some((_, tx)) = slot.take()
         {
-            return tx.send(matches).is_ok();
+            if note {
+                self.declined.store(true, Ordering::SeqCst);
+            }
+            let sent = tx.send(matches).is_ok();
+            if note && !sent {
+                self.declined.store(false, Ordering::SeqCst);
+            }
+            return sent;
         }
         false
-    }
-
-    /// [`PairingWindow::answer`] for the user's own click. A "no" is noted before it is sent, as the
-    /// pairing reads it the moment it hears it; an answer that was not taken leaves no note.
-    pub fn answer_by_user(&self, code: u32, matches: bool) {
-        self.declined.store(!matches, Ordering::SeqCst);
-        if !self.answer(Some(code), matches) {
-            self.declined.store(false, Ordering::SeqCst);
-        }
     }
 
     /// Closes `link` from a stranger that may not pair. While the window is open but delayed it also
@@ -621,7 +632,6 @@ pub async fn pair_with_user(
     show: impl Fn(Phase),
     on_paired: impl FnOnce(),
 ) -> Result<(), Unpaired> {
-    window.declined.store(false, Ordering::SeqCst);
     let inbound = direction == Direction::Inbound;
     if inbound && !window.admitted(link.remote_address()) && !window.allowed_from(link.remote_address().ip()) {
         // Deny by default: no prompt, nothing for a stranger to probe.
@@ -632,6 +642,8 @@ pub async fn pair_with_user(
         link.close(CloseReason::Busy);
         return Err(Unpaired::Refused);
     };
+    // After the claim: a refused second pairing must not clear the "No" of the one holding the slot.
+    window.declined.store(false, Ordering::SeqCst);
     let who = link.remote_address().ip().to_string();
     // The code on the screens is never logged: it is what proves both people see the same device.
     log::info(format_args!("pairing started with {who} ({direction:?})"));

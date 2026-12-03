@@ -13,7 +13,7 @@ fn hint_mime_marks_private() {
     assert!(!offers_private_hint::<&str>(&[]));
 }
 
-const Z: Zone = Zone {
+const Z: Rect = Rect {
     x: 0,
     y: 0,
     w: 1920,
@@ -40,15 +40,23 @@ fn scrolled(n: &mut Notches, dx: i32, dy: i32, unit: ScrollUnit) -> Vec<ScrollOu
     v
 }
 
-fn armed(zones: &[Zone]) -> Machine {
+fn armed(zones: &[Rect]) -> Machine {
     let mut m = Machine::default();
     m.step(0, Input::Armed(zones.to_vec()));
     m
 }
 
 #[test]
+fn a_release_while_disarmed_does_not_arm_the_machine() {
+    let mut m = armed(&[Z]);
+    m.step(1, Input::Disabled);
+    assert!(m.step(2, Input::Swallow(false)).is_empty());
+    assert!(matches!(m.state, State::Disarmed), "still waiting for the next arming");
+}
+
+#[test]
 fn an_empty_zone_is_dropped_so_clamping_never_panics() {
-    let empty = Zone {
+    let empty = Rect {
         x: 5,
         y: 5,
         w: 0,
@@ -57,7 +65,7 @@ fn an_empty_zone_is_dropped_so_clamping_never_panics() {
     let m = armed(&[empty, Z]);
     assert_eq!(m.zones.len(), 1);
     assert_eq!(clamp_to_zones(&m.zones, (-9.0, 9999.0)), (0.0, 1079.0));
-    let mut flat = vec![Zone { w: 10, h: 0, ..empty }, Z, Zone { w: 0, h: 0, ..empty }];
+    let mut flat = vec![Rect { w: 10, h: 0, ..empty }, Z, Rect { w: 0, h: 0, ..empty }];
     drop_empty(&mut flat);
     assert_eq!(flat, [Z], "a zero height or both go too");
 }
@@ -97,7 +105,7 @@ fn barrier_ids_map_back_to_edges() {
 
 #[test]
 fn barriers_sit_on_the_outer_edges_of_the_union() {
-    let right = Zone {
+    let right = Rect {
         x: 1920,
         y: 0,
         w: 1280,
@@ -123,19 +131,19 @@ fn barriers_sit_on_the_outer_edges_of_the_union() {
 #[test]
 fn barriers_skip_box_edges_no_zone_touches_and_split_runs() {
     // Stacked right column of two zones with a gap, left zone shorter than the box.
-    let left = Zone {
+    let left = Rect {
         x: 0,
         y: 0,
         w: 1000,
         h: 500,
     };
-    let top_r = Zone {
+    let top_r = Rect {
         x: 1000,
         y: 0,
         w: 1000,
         h: 400,
     };
-    let low_r = Zone {
+    let low_r = Rect {
         x: 1000,
         y: 600,
         w: 1000,
@@ -155,7 +163,7 @@ fn barriers_skip_box_edges_no_zone_touches_and_split_runs() {
 
 #[test]
 fn desk_is_the_bounding_box_with_negative_origin() {
-    let other = Zone {
+    let other = Rect {
         x: -1000,
         y: 0,
         w: 1000,
@@ -163,7 +171,7 @@ fn desk_is_the_bounding_box_with_negative_origin() {
     };
     assert_eq!(
         desk_bounds(&[other, Z]),
-        Some(Zone {
+        Some(Rect {
             x: -1000,
             y: 0,
             w: 2920,
@@ -176,7 +184,7 @@ fn desk_is_the_bounding_box_with_negative_origin() {
 
 #[test]
 fn crossing_and_motion_stay_on_real_zones_and_report_box_relative_positions() {
-    let left = Zone {
+    let left = Rect {
         x: -1000,
         y: 0,
         w: 1000,
@@ -375,7 +383,7 @@ fn at_most_32_keys_wait_for_the_claim() {
 
 #[test]
 fn dead_reckoning_crosses_zones_and_clamps_outside() {
-    let right = Zone {
+    let right = Rect {
         x: 1920,
         y: 0,
         w: 1280,
@@ -497,7 +505,7 @@ fn disabled_and_zone_changes_escape_and_rearm() {
             barrier: Some(1),
         };
         assert!(m.step(3, stray).is_empty(), "no activation while disarmed");
-        let bigger = Zone {
+        let bigger = Rect {
             x: 0,
             y: 0,
             w: 2560,
@@ -545,7 +553,7 @@ fn scroll_from_eis_flips_to_up_positive() {
 
 #[test]
 fn homing_picks_a_corner_that_lies_on_a_zone() {
-    let z = |x, y, w, h| Zone { x, y, w, h };
+    let z = |x, y, w, h| Rect { x, y, w, h };
     // Laptop low-left beside a taller display: top-left is a hole.
     let l = [z(0, 180, 1440, 900), z(1440, 0, 1920, 1080)];
     assert_eq!(home_corner(&l), (3359.0, 0.0));
