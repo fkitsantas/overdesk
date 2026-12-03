@@ -17,7 +17,7 @@ fn screen<'a>() -> Rig<'a, u8> {
 /// The page [`screen`] shows.
 fn page<'a>() -> Element<'a, u8> {
     column![
-        text("Pair a device"),
+        kit::title("Pair a device"),
         kit::small("\u{2713} On the left").selected(true).on_press(1),
         kit::small("On the right").selected(false).on_press(2),
         kit::small("Pair").on_press(3),
@@ -49,6 +49,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
         act,
         skip: false,
         live: false,
+        heading: false,
         blank: false,
     };
     rig.el
@@ -73,7 +74,7 @@ fn the_screen_is_listed_in_reading_order_with_buttons_named_by_their_text() {
     assert_eq!(
         seen,
         [
-            (Kind::Text, "Pair a device", true),
+            (Kind::Heading, "Pair a device", true),
             (Kind::Button, "On the left", true),
             (Kind::Button, "On the right", true),
             (Kind::Button, "Pair", true),
@@ -307,7 +308,7 @@ fn the_tree_has_a_window_over_every_item_in_order_with_pixels_for_points() {
     let mut off = item(Kind::Button, "Forget");
     off.enabled = false;
     let items = [
-        item(Kind::Text, "Pair a device"),
+        item(Kind::Heading, "Pair a device"),
         chosen,
         other,
         off,
@@ -324,7 +325,10 @@ fn the_tree_has_a_window_over_every_item_in_order_with_pixels_for_points() {
     assert_eq!(window.children(), ids);
 
     let node = |i: usize| &update.nodes[i].1;
-    assert_eq!((node(0).role(), node(0).label()), (Role::Label, Some("Pair a device")));
+    assert_eq!(
+        (node(0).role(), node(0).label()),
+        (Role::Heading, Some("Pair a device"))
+    );
     assert_eq!(node(1).role(), Role::RadioButton);
     assert_eq!(node(1).toggled(), Some(Toggled::True));
     assert_eq!(node(2).toggled(), Some(Toggled::False));

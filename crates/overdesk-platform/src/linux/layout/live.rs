@@ -8,7 +8,7 @@ use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
-use super::super::keysym::KeyMap;
+use super::super::keysym::{KeyMap, has_alt_gr_level};
 use super::super::x11::connect;
 use super::{group_and_num_lock, held_mods};
 use crate::text::OsMods;
@@ -76,19 +76,23 @@ impl Live {
         keycode: u8,
         pick: impl FnOnce(&[u32], usize, bool) -> T,
     ) -> Result<Option<T>, ()> {
+        self.load_map()?; // first, so the group and Num Lock read below are the newest
         let (group, num) = (self.group, self.num);
-        Ok(self.map()?.of(keycode).map(|syms| pick(syms, group, num)))
+        Ok(self
+            .map
+            .as_ref()
+            .and_then(|m| m.of(keycode))
+            .map(|syms| pick(syms, group, num)))
     }
 
-    /// Whether some key of the active group has a level-3 keysym, which is what AltGr selects;
-    /// `Err` if the connection is broken.
+    /// Whether the active group has an AltGr key (`ISO_Level3_Shift`); `Err` if the connection is broken.
     pub(super) fn has_alt_gr_level(&mut self) -> Result<bool, ()> {
-        let group = self.group;
-        Ok(super::has_level_three(self.map()?, group))
+        self.load_map()?;
+        Ok(self.map.as_ref().is_some_and(|m| has_alt_gr_level(m, self.group)))
     }
 
-    /// The keyboard mapping, fetched first if a change dropped it, after applying queued events.
-    fn map(&mut self) -> Result<&KeyMap, ()> {
+    /// Applies queued events, then fetches the keyboard mapping if a change dropped it.
+    fn load_map(&mut self) -> Result<(), ()> {
         self.drain()?;
         if self.map.is_none() {
             let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
@@ -104,7 +108,7 @@ impl Live {
                 syms: r.keysyms,
             });
         }
-        self.map.as_ref().ok_or(())
+        Ok(())
     }
 
     /// The modifier state the server holds; `Err` if the connection is broken.

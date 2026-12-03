@@ -285,9 +285,20 @@ fn notify_running(dir: &std::path::Path) {
         .write(true)
         .open(endpoint(dir))
         .and_then(|mut p| p.write_all(&[1]));
-    if let Err(e) = sent {
+    // The holder drops the connection as soon as it accepts it, so the byte often meets a closed end: that is the hand-off.
+    if let Err(e) = sent
+        && !hand_off_done(&e)
+    {
         overdesk_proto::log::warn(format_args!("single instance: could not reach the running copy: {e}"));
     }
+}
+
+/// Whether a failed write to the running copy only means it already took the hand-off and hung up.
+fn hand_off_done(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Binds the endpoint. Only the lock holder calls this, so a socket file left by a crash is stale.
@@ -406,7 +417,7 @@ fn relaunch_exe(appimage: Option<std::ffi::OsString>) -> std::io::Result<std::pa
     appimage
         .filter(|_| cfg!(target_os = "linux"))
         .map(std::path::PathBuf::from)
-        .map_or_else(std::env::current_exe, Ok)
+        .map_or_else(overdesk_proto::current_exe, Ok)
 }
 
 /// The command that starts `exe` again, hidden in the tray when `background`. On a Mac (`mac`), inside a

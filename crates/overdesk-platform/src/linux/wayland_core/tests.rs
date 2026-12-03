@@ -57,6 +57,9 @@ fn an_empty_zone_is_dropped_so_clamping_never_panics() {
     let m = armed(&[empty, Z]);
     assert_eq!(m.zones.len(), 1);
     assert_eq!(clamp_to_zones(&m.zones, (-9.0, 9999.0)), (0.0, 1079.0));
+    let mut flat = vec![Zone { w: 10, h: 0, ..empty }, Z, Zone { w: 0, h: 0, ..empty }];
+    drop_empty(&mut flat);
+    assert_eq!(flat, [Z], "a zero height or both go too");
 }
 
 fn cross(m: &mut Machine, now: u64, edge: Edge, pos: (f32, f32)) -> Vec<Out> {

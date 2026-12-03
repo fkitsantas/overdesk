@@ -35,8 +35,7 @@ pub const FEATURE_GESTURES: u64 = 4;
 pub const FEATURE_MAGIC_MOUSE: u64 = 8;
 /// [`Control::Hello`] feature bit: the sender has a trackpad (built in or Magic Trackpad).
 pub const FEATURE_TRACKPAD: u64 = 16;
-/// [`Control::Hello`] feature bit: the sender is a build that can exchange [`Control::Lease`] statements,
-/// whether or not it has one to offer right now. Announced alongside [`FEATURE_LEASE`] or instead of it.
+/// [`Control::Hello`] feature bit: the sender understands [`Control::Lease`].
 pub const FEATURE_LEASE_BUILD: u64 = 32;
 /// Most bytes a [`Control::Lease`] may carry; larger is rejected on both encode and decode.
 pub const MAX_LEASE_LEN: usize = 1024;
@@ -366,6 +365,21 @@ fn capped<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usiz
 
 /// Most characters one [`Control::KeyText`] may carry (a base letter plus combining marks).
 pub const MAX_KEY_TEXT_CHARS: usize = 8;
+
+/// This executable's path, like [`std::env::current_exe`], except that a trailing ` (deleted)` is dropped when
+/// the path without it exists. Linux reports that suffix after a package upgrade replaced the running binary
+/// on disk; the new file sits at the plain path, which a restart or a login item must use.
+pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe().map(without_deleted)
+}
+
+/// `path` without a trailing ` (deleted)` when what is left exists, else `path` unchanged.
+fn without_deleted(path: std::path::PathBuf) -> std::path::PathBuf {
+    match path.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(live) if std::path::Path::new(live).exists() => live.into(),
+        _ => path,
+    }
+}
 
 /// Whether `text` is acceptable in a [`Control::KeyText`]: non-empty, at most
 /// [`MAX_KEY_TEXT_CHARS`] characters, and none that is a control character or hidden (the

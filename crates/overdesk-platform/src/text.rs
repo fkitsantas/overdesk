@@ -265,7 +265,8 @@ impl<L: Layout> Typist<L> {
         if repeat && self.dead_key == Some(code) {
             return Some(KeyChar::Pending); // already armed; arming again would compose twice
         }
-        let alt_gr_types = self.layout.alt_gr_types();
+        // Only AltGr itself asks: ordinary keys skip the layout probe.
+        let alt_gr_types = !self.mods.alt_gr() || self.layout.alt_gr_types();
         if self.mods.shortcut(L::OPTION_TYPES, alt_gr_types) {
             self.layout.reset();
             self.dead_key = None;

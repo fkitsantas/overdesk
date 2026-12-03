@@ -68,6 +68,12 @@ pub struct Zone {
     pub h: u32,
 }
 
+/// Drops the zones with no pixel; left in, they would shift every edge, box and corner worked out
+/// from the list, and clamping to one has nothing to land on.
+pub fn drop_empty(zones: &mut Vec<Zone>) {
+    zones.retain(|z| z.w > 0 && z.h > 0);
+}
+
 impl From<&Zone> for Rect {
     fn from(z: &Zone) -> Self {
         Self {
@@ -458,8 +464,7 @@ impl Machine {
     pub fn step_into(&mut self, now_ms: u64, input: Input, out: &mut Vec<Out>) {
         match input {
             Input::Armed(mut zones) => {
-                // An empty zone has no pixel to clamp to.
-                zones.retain(|z| z.w > 0 && z.h > 0);
+                drop_empty(&mut zones);
                 self.primary = desk_bounds(&zones);
                 self.zones = zones;
                 if !self.is_active() {

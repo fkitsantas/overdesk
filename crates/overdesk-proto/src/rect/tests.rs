@@ -53,3 +53,15 @@ fn rectangles_that_only_touch_do_not_overlap() {
     assert!(!R.overlaps(&at(-10, 15)), "touching bottom edge");
     assert!(!R.overlaps(&at(-10, -5)), "touching top edge");
 }
+
+#[test]
+fn adjacent_needs_a_shared_edge_segment_in_one_straight_direction() {
+    let a = Rect::whole(100, 100);
+    let at = |x, y| Rect { x, y, w: 50, h: 50 };
+    assert!(a.adjacent(&at(100, 90), 1, 0) && a.adjacent(&at(-50, 0), -1, 0));
+    assert!(a.adjacent(&at(0, 100), 0, 1) && a.adjacent(&at(99, -50), 0, -1));
+    assert!(!a.adjacent(&at(100, 100), 1, 0), "corner only");
+    assert!(!a.adjacent(&at(101, 0), 1, 0), "a gap apart");
+    assert!(!a.adjacent(&at(100, 0), -1, 0), "wrong side");
+    assert!(!a.adjacent(&at(100, 0), 1, 1) && !a.adjacent(&at(100, 0), 0, 0));
+}

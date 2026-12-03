@@ -21,7 +21,7 @@ pub fn set(on: bool) -> Result<(), String> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = overdesk_proto::current_exe().map_err(|e| e.to_string())?;
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     let entry = desktop_entry(launch_path(&exe, appimage.as_deref()))?;

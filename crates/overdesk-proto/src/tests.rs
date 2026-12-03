@@ -718,3 +718,18 @@ fn an_os_id_reads_back_to_the_same_os_and_nothing_else_does() {
     assert_eq!(Os::Linux.id(), "linux");
     assert_eq!(Os::from_id("MacOS"), None, "ids are exact");
 }
+
+#[test]
+fn a_deleted_suffix_is_dropped_only_when_the_live_file_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("overdesk");
+    let gone = dir.path().join("overdesk (deleted)");
+    assert_eq!(
+        without_deleted(gone.clone()),
+        gone,
+        "nothing at the plain path: keep it"
+    );
+    std::fs::write(&live, b"").unwrap();
+    assert_eq!(without_deleted(gone), live);
+    assert_eq!(without_deleted(live.clone()), live, "no suffix: unchanged");
+}

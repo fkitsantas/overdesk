@@ -19,8 +19,8 @@ mod task;
 pub mod testing;
 
 pub use clipboard::{
-    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, ClipboardWriter, Pacer, WRITE_EVERY, blind_period,
-    clipboard_moved, poll_interval, read_checked,
+    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, ClipboardWriter, LatestWriter, Pacer, WRITE_EVERY,
+    blind_period, clipboard_moved, poll_interval, read_checked,
 };
 pub use controller::Side;
 #[doc(hidden)]

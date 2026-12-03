@@ -70,21 +70,7 @@ pub struct Session {
 }
 
 /// Who a peer said it is in `Hello`, after the trust check passed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Introduced {
-    /// The peer's id.
-    pub id: PeerId,
-    /// The peer's human-readable device name.
-    pub name: String,
-    /// The peer's operating system.
-    pub os: Os,
-    /// The peer's screen width in pixels.
-    pub width: u32,
-    /// The peer's screen height in pixels.
-    pub height: u32,
-    /// The `FEATURE_*` bits the peer announced; bits this build does not know are ignored.
-    pub features: u64,
-}
+pub type Introduced = PeerHello;
 
 /// Trusts a pinned peer and exchanges `Hello`; nothing else is sent, so the caller
 /// decides what Desk (if any) follows. The link stays whole.
@@ -94,29 +80,19 @@ pub async fn introduce(
     me: &Me,
 ) -> Result<Introduced, DaemonError> {
     link.trust(pinned).map_err(SessionError::from)?;
-    let PeerHello {
-        peer,
-        name,
-        os,
-        width,
-        height,
-        features,
-    } = hello(link, me).await?;
+    let peer = hello(link, me).await?;
     // Version, OS, screen and features only: nothing the peer typed or copied is ever in a Hello.
     log::info(format_args!(
-        "peer introduced: {} \"{name}\", {}, screen {width}x{height}, protocol v{}, features {features:#x}",
-        log::short_id(&peer),
-        os.id(),
-        overdesk_proto::PROTOCOL_VERSION
+        "peer introduced: {} \"{}\", {}, screen {}x{}, protocol v{}, features {:#x}",
+        log::short_id(&peer.id),
+        peer.name,
+        peer.os.id(),
+        peer.width,
+        peer.height,
+        overdesk_proto::PROTOCOL_VERSION,
+        peer.features
     ));
-    Ok(Introduced {
-        id: peer,
-        name,
-        os,
-        width,
-        height,
-        features,
-    })
+    Ok(peer)
 }
 
 /// How long [`establish`] may take in all once the link is up (the `Hello` exchange and the Desk).

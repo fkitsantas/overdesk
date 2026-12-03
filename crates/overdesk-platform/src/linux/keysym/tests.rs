@@ -95,3 +95,19 @@ fn columns_follow_group_and_level_and_stop_at_the_list_end() {
     assert_eq!(column(6, 2, 0), None, "there are two groups");
     assert_eq!(column(5, 0, 3), None, "a short list has no such column");
 }
+
+#[test]
+fn only_a_map_with_iso_level3_shift_in_the_first_group_has_an_alt_gr_level() {
+    let map = |per, syms: &[u32]| KeyMap {
+        min: 8,
+        per,
+        syms: syms.to_vec(),
+    };
+    // A US-like map: <LSGT> has less, greater, bar, brokenbar (level 3 and 4) but no AltGr key.
+    let us = map(6, &[0x3c, 0x3e, 0, 0, 0x7c, 0xa6]);
+    assert!(!has_alt_gr_level(&us, 0));
+    let de = map(6, &[0x3c, 0x3e, 0, 0, 0x7c, 0xa6, 0xFE03, 0, 0, 0, 0, 0]);
+    assert!(has_alt_gr_level(&de, 0));
+    assert!(!has_alt_gr_level(&de, 1));
+    assert!(!has_alt_gr_level(&map(0, &[]), 0));
+}

@@ -7,6 +7,7 @@ use iced::time::Instant;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke, Text, gradient::Linear};
 use iced::{Color, Event};
 use iced::{Point, Rectangle, Renderer, Size, Theme, alignment};
+use overdesk_proto::Rect;
 use overdeskd::Mode;
 use overdeskd::controller::{DeskPair, ScreenView};
 
@@ -328,9 +329,14 @@ fn ribbon(rects: [Rectangle; 2], desk: &DeskPair) -> Option<Ribbon> {
 
 /// Whether two screens sit side by side and share an edge segment in Desk coordinates.
 fn touch(a: &ScreenView, b: &ScreenView) -> bool {
-    let (ax, ay, bx, by) = (i64::from(a.x), i64::from(a.y), i64::from(b.x), i64::from(b.y));
-    let (aw, ah, bw, bh) = (i64::from(a.w), i64::from(a.h), i64::from(b.w), i64::from(b.h));
-    (ax + aw == bx || bx + bw == ax) && ay.max(by) < (ay + ah).min(by + bh)
+    let rect = |s: &ScreenView| Rect {
+        x: s.x,
+        y: s.y,
+        w: s.w,
+        h: s.h,
+    };
+    let (a, b) = (rect(a), rect(b));
+    a.adjacent(&b, 1, 0) || a.adjacent(&b, -1, 0)
 }
 
 /// Each screen's rectangle on a canvas of the given size, this device's first: the Desk scaled

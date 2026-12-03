@@ -40,8 +40,8 @@ use portal::{capture, inject};
 use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
 use super::wayland_core::{
-    HOME, Input, Machine, Out, Pointer, ScrollOut, Zone, desk_bounds, evdev_from_button, home_corner, plan_barriers,
-    portal_unavailable, scroll_out,
+    HOME, Input, Machine, Out, Pointer, ScrollOut, Zone, desk_bounds, drop_empty, evdev_from_button, home_corner,
+    plan_barriers, portal_unavailable, scroll_out,
 };
 use crate::input::{
     CTRL_KEY, Captured, Neighbours, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, cap_scroll,

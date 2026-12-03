@@ -335,10 +335,12 @@ fn gestures_are_posted_and_the_neutral_ones_are_left_to_shortcuts() {
 }
 
 #[test]
-fn a_pinch_beyond_the_cap_is_limited() {
+fn a_pinch_or_twist_beyond_the_cap_is_limited() {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
     let ev = private_gesture_event(&source, Gesture::Magnify { milli: i32::MAX }, Phase::Changed).unwrap();
     assert_eq!(CGEvent::double_value_field(Some(&ev), CGEventField(113)), 64.0);
+    let ev = private_gesture_event(&source, Gesture::Rotate { millideg: i32::MIN }, Phase::Changed).unwrap();
+    assert_eq!(CGEvent::double_value_field(Some(&ev), CGEventField(114)), -360.0);
 }
 
 /// AppKit must read our synthetic events back as the same gesture.

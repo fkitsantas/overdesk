@@ -410,7 +410,10 @@ impl App {
         let mut page = column![
             title("Pair a device"),
             subtitle(format!("Share {me}'s keyboard and mouse with another computer.")),
-            if state.pairing_open {
+            if let Some(name) = &self.forgot {
+                // Said once the row is gone, so a screen reader hears that the Forget worked; the slot is the same one.
+                live(text(format!("Forgot {name}")).size(13).style(muted))
+            } else if state.pairing_open {
                 // Pairing is only open while this window is focused: say so, so a code prompt is no surprise.
                 live(text("Ready to pair").size(13).style(|t: &Theme| text::Style {
                     color: Some(style::teal_text(t)),
@@ -606,7 +609,6 @@ impl App {
             } else {
                 "Enter an address instead"
             })
-            .named("Enter an address instead")
             .id(ADDRESS_TOGGLE)
             .expanded(self.form.open)
             .style(style::secondary)
@@ -660,7 +662,6 @@ impl App {
             if self.show_paired { "Hide" } else { "Show" },
             away.len()
         ))
-        .named("Paired devices")
         .id(PAIRED_TOGGLE)
         .expanded(self.show_paired)
         .style(style::secondary)
@@ -861,7 +862,7 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
     forget_row(
         name,
         confirming,
-        (CONFIRM_FORGET, forget_id(&id)),
+        (CANCEL_FORGET, forget_id(&id)),
         [Message::AskForget(id), Message::ConfirmForget, Message::CancelForget],
     )
 }
@@ -876,13 +877,13 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
 
 /// The id of the Forget question's Cancel button, where the focus lands when it opens (Forget itself would let a
 /// quick double Enter confirm): there is one question on screen at a time.
-pub(crate) const CONFIRM_FORGET: &str = "forget-confirm";
+pub const CANCEL_FORGET: &str = "forget-confirm";
 
 /// The id of the button that shows or hides the paired devices: where the focus goes when a Forget removes the row it was on.
 pub(crate) const PAIRED_TOGGLE: &str = "paired-toggle";
 
 /// The id of the button that shows or hides the address field: always on screen, so a focus that lost its target can land here.
-pub(crate) const ADDRESS_TOGGLE: &str = "address-toggle";
+pub const ADDRESS_TOGGLE: &str = "address-toggle";
 
 /// The id of a device's Forget button.
 pub(crate) fn forget_id(id: &PeerId) -> String {

@@ -260,7 +260,6 @@ impl Dial {
     /// attempt is over (refused, declined or failed), with the screen already set.
     async fn pair(&self, link: &mut Link, direction: Direction) -> bool {
         let shared = &self.shared;
-        shared.declined_here.store(false, Ordering::SeqCst);
         let on_paired = || {
             // Close the window only if this pairing used it, not the user's own dial.
             if direction == Direction::Inbound {
@@ -281,12 +280,7 @@ impl Dial {
                 shared.refresh_nearby();
                 true
             }
-            Err(Unpaired::Refused) => {
-                self.set(Phase::Idle, None);
-                false
-            }
-            // Cancelled here by the user: back to idle, nothing went wrong.
-            Err(Unpaired::Failed(_)) if shared.declined_here.swap(false, Ordering::SeqCst) => {
+            Err(Unpaired::Refused | Unpaired::Cancelled) => {
                 self.set(Phase::Idle, None);
                 false
             }
@@ -307,8 +301,7 @@ impl Dial {
             );
             let line = format_args!("automatic dial failed: {e}");
             if security { log::warn(line) } else { log::info(line) }
-        }
-        if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
+        } else if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
             log::info(format_args!("attempt failed: {e}"));
         } else {
             log::warn(format_args!("could not set up the link: {e}"));
@@ -404,11 +397,7 @@ impl Dial {
             }
             Err(e) => {
                 let msg = self.setup_failed(&e);
-                if quiet {
-                    self.give_up(quiet, msg);
-                } else {
-                    self.fail(msg, RETRY_AFTER);
-                }
+                self.give_up(quiet, msg);
                 return None;
             }
         };

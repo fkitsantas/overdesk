@@ -65,19 +65,3 @@ fn without_a_server_a_lookup_answers_nothing_and_reset_forgets_the_accent() {
         "no X keycode for it"
     );
 }
-
-#[test]
-fn only_a_layout_with_a_third_level_in_the_first_group_has_an_alt_gr_level() {
-    let map = |per, syms: &[u32]| KeyMap {
-        min: 8,
-        per,
-        syms: syms.to_vec(),
-    };
-    // Two levels of two groups: no AltGr level.
-    assert!(!has_level_three(&map(4, &[1, 2, 3, 4, 5, 6, 7, 8]), 0));
-    // Six columns, one key with a third level.
-    let de = map(6, &[1, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0x20ac, 0]);
-    assert!(has_level_three(&de, 0));
-    assert!(!has_level_three(&de, 1));
-    assert!(!has_level_three(&map(0, &[]), 0));
-}

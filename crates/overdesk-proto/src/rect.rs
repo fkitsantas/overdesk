@@ -52,6 +52,20 @@ impl Rect {
             && (self.y as i64) < o.bottom()
             && (o.y as i64) < self.bottom()
     }
+
+    /// Whether `n` lies directly across this rectangle's edge in direction (`sx`, `sy`), one of
+    /// (1, 0) right, (-1, 0) left, (0, 1) down, (0, -1) up, and shares part of that edge. Any other
+    /// direction, and a corner-only or gapped neighbour, is `false`.
+    pub fn adjacent(&self, n: &Rect, sx: i64, sy: i64) -> bool {
+        let overlap = |a0: i64, a1: i64, b0: i64, b1: i64| a0 < b1 && b0 < a1;
+        match (sx, sy) {
+            (1, 0) => n.x as i64 == self.right() && overlap(self.y as i64, self.bottom(), n.y as i64, n.bottom()),
+            (-1, 0) => n.right() == self.x as i64 && overlap(self.y as i64, self.bottom(), n.y as i64, n.bottom()),
+            (0, 1) => n.y as i64 == self.bottom() && overlap(self.x as i64, self.right(), n.x as i64, n.right()),
+            (0, -1) => n.bottom() == self.y as i64 && overlap(self.x as i64, self.right(), n.x as i64, n.right()),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -152,6 +152,27 @@ fn releases_and_ends_of_what_is_not_held_are_dropped_so_a_peer_cannot_grow_the_q
     queue_inject(&q, scroll(Phase::Ended));
     queue_inject(&q, gesture(Phase::Ended));
     assert_eq!(rx.try_iter().count(), 2);
+    // A pinch and a twist overlap, and a late momentum end follows a new scroll's begin: each
+    // kind ends on its own, so none closes another.
+    let twist = |phase| Inject::Gesture {
+        gesture: overdesk_proto::Gesture::Rotate { millideg: 1 },
+        phase,
+    };
+    for a in [
+        gesture(Phase::Began),
+        twist(Phase::Began),
+        gesture(Phase::Ended),
+        twist(Phase::Changed),
+        twist(Phase::Ended),
+        scroll(Phase::MomentumBegan),
+        scroll(Phase::Began),
+        scroll(Phase::MomentumEnded),
+        scroll(Phase::Changed),
+        scroll(Phase::Ended),
+    ] {
+        queue_inject(&q, a);
+    }
+    assert_eq!(rx.try_iter().count(), 10, "no event of an open kind was dropped");
     // Presses past the held cap are dropped; ReleaseAll always goes through and forgets them all.
     for code in 0..HELD_MAX as u32 + 10 {
         queue_inject(&q, Inject::Key { code, pressed: true });

@@ -311,11 +311,9 @@ async fn hello_exchanges_and_checks_identity() {
         let (mac, mut pc) = (me("mac"), me("pc"));
         pc.features = overdesk_proto::FEATURE_KEY_TEXT | 1 << 40; // an unknown bit is carried, not rejected
         let (d, l) = tokio::join!(hello(&mut p.dialer, &mac), hello(&mut p.listener, &pc));
-        let overdesk_net::session::PeerHello {
-            name, peer, features, ..
-        } = d.unwrap();
+        let overdesk_net::session::PeerHello { name, id, features, .. } = d.unwrap();
         assert_eq!(features, overdesk_proto::FEATURE_KEY_TEXT | 1 << 40);
-        assert_eq!((name.as_str(), peer), ("pc", peer_id(&p.listener_id.fingerprint())));
+        assert_eq!((name.as_str(), id), ("pc", peer_id(&p.listener_id.fingerprint())));
         assert_eq!(l.unwrap().name, "mac");
     })
     .await;

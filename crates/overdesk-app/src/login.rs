@@ -113,7 +113,9 @@ fn text(e: impl std::fmt::Display) -> String {
 /// The login item for the running executable.
 #[cfg(not(free_unix))]
 fn item() -> Result<AutoLaunch, String> {
-    std::env::current_exe().map_err(text).and_then(|exe| item_for(&exe))
+    overdesk_proto::current_exe()
+        .map_err(text)
+        .and_then(|exe| item_for(&exe))
 }
 
 /// The login item for the program at `exe`.
@@ -154,7 +156,8 @@ pub fn is_enabled() -> bool {
 pub fn apply_default(store: &Path) {
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged(&exe, local.as_deref(), appimage.as_deref()));
+    let packaged =
+        overdesk_proto::current_exe().is_ok_and(|exe| is_packaged(&exe, local.as_deref(), appimage.as_deref()));
     apply_default_with(store, packaged, &mut set);
 }
 

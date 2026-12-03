@@ -10,7 +10,6 @@ mod shared;
 pub mod trust;
 
 use std::net::SocketAddrV4;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -310,11 +309,7 @@ impl Supervisor {
             Command::Connect { .. } => {}
             Command::Answer { code, matches } => {
                 // Only the code the user saw: a click on an old prompt is ignored.
-                // Set before the answer is sent: the dial reads it as soon as it hears a "no".
-                shared.declined_here.store(!matches, Ordering::SeqCst);
-                if !shared.window.answer(Some(code), matches) {
-                    shared.declined_here.store(false, Ordering::SeqCst);
-                }
+                shared.window.answer_by_user(code, matches);
             }
             Command::AllowPairing(open) => {
                 let until = open.then(|| tokio::time::Instant::now() + PAIRING_WINDOW);
@@ -489,13 +484,9 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
                     if !pinned && !shared.window.admit(link.remote_address()) {
                         // Deny by default: no prompt, no state change, nothing to probe.
                         log_sparse(|| format!("refused {}: not paired, pairing closed", link.remote_address().ip()));
-                        // An open window that is delayed says so, at most every SPARSE (any host can cause it).
-                        if let Some(left) = shared.window.delay_left(link.remote_address().ip())
-                            && sparse_due(&mut NOTICED.relock(), Instant::now())
-                        {
-                            shared.notify(trust::delay_notice(left));
+                        if let Some(notice) = shared.window.turn_away(&link) {
+                            shared.notify(notice);
                         }
-                        link.close(shared.window.refusal(link.remote_address().ip()));
                         return;
                     }
                     if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
@@ -512,9 +503,6 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
 
 /// How long the lines any host on the network can cause (a junk handshake, a refused stranger) stay quiet after one.
 const SPARSE: Duration = Duration::from_secs(30);
-
-/// When the user was last told that pairing is delayed.
-static NOTICED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether a line of that kind may be written at `now`, given when one last was; if so, notes it.
 #[doc(hidden)]

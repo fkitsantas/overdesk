@@ -251,7 +251,7 @@ impl Me {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerHello {
     /// The peer's id.
-    pub peer: PeerId,
+    pub id: PeerId,
     /// The peer's device name, made safe with [`sanitize_name`].
     pub name: String,
     /// The peer's operating system.
@@ -356,7 +356,7 @@ async fn hello_inner(link: &mut Link, me: &Me) -> Result<PeerHello, SessionError
         return Err(SessionError::BadScreen { width, height });
     }
     Ok(PeerHello {
-        peer,
+        id: peer,
         name: sanitize_name(&name),
         os,
         width,

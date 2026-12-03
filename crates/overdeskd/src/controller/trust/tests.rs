@@ -491,6 +491,35 @@ fn an_answer_reaches_only_the_code_it_names() {
 }
 
 #[test]
+fn the_users_no_is_noted_until_the_pairing_reads_it_and_a_missed_click_leaves_nothing() {
+    let w = PairingWindow::default();
+    let mut rx = w.prompt(7);
+    w.answer_by_user(7, false);
+    assert_eq!((rx.try_recv(), w.declined.load(Ordering::SeqCst)), (Ok(false), true));
+    let _rx = w.prompt(8);
+    w.answer_by_user(9, false);
+    assert!(
+        !w.declined.load(Ordering::SeqCst),
+        "a click on an old code is no decline"
+    );
+}
+
+#[tokio::test]
+async fn a_delayed_stranger_is_turned_away_and_the_user_told_only_once_in_a_while() {
+    let (_a, b) = linked().await;
+    let ip = b.remote_address().ip();
+    let w = PairingWindow::default();
+    assert_eq!(w.turn_away(&b), None, "closed: nothing to say");
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
+    for _ in 0..=FREE_DECLINES {
+        w.record(ip, &Err::<(), _>(SessionError::Declined), true);
+    }
+    let told = w.turn_away(&b).expect("a delay is told the first time");
+    assert!(told.contains("Pairing"), "{told}");
+    assert_eq!(w.turn_away(&b), None, "then not again within the quiet spell");
+}
+
+#[test]
 fn a_moved_device_skips_its_backoff_at_most_once_a_minute() {
     let (id, now) = (PeerId([7; 16]), Instant::now());
     let (mut retry, mut forgiven) = (BTreeMap::new(), BTreeMap::new());

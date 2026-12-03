@@ -2,6 +2,8 @@
 //! The app's place in the system: the tray icon, the "Open at login" item, closing the window
 //! and what the build's [`Extension`](crate::Extension) asks of the app.
 
+use std::time::{Duration, Instant};
+
 use iced::Task;
 use overdeskd::controller::{Command, Phase};
 
@@ -59,8 +61,9 @@ pub(super) fn login_at_start() -> Task<Message> {
     )
 }
 
-/// How many times the desktop may answer "no tray" before focus gains stop asking again.
-const MAX_TRAY_MISSES: u8 = 3;
+/// How long after one tray probe a focus gain may start the next: it bounds the probes to one per gap, and a panel
+/// that starts late is still found within a gap of the user's next focus.
+const TRAY_RETRY_GAP: Duration = Duration::from_secs(30);
 
 /// Brings the window `id` back from the tray or from minimised, and focuses it.
 fn bring_forward(id: iced::window::Id) -> Task<Message> {
@@ -240,13 +243,17 @@ impl App {
 
     /// Asks again whether a tray can be had, on Linux, where the panel that hosts it may start after this app
     /// does (at login): the window just got the focus, so the user is there and a first tray is welcome.
-    /// At most one probe runs, and a desktop that kept answering "no tray" is left alone: each probe costs a thread,
-    /// a runtime and a D-Bus connection.
-    pub(super) fn retry_tray(&mut self) -> Task<Message> {
-        if self.tray.is_some() || self.probing || self.tray_misses >= MAX_TRAY_MISSES {
+    /// At most one probe runs, and none within [`TRAY_RETRY_GAP`] of the last one (`now` is passed in so tests need
+    /// no clock): each probe costs a thread, a runtime and a D-Bus connection.
+    pub(super) fn retry_tray(&mut self, now: Instant) -> Task<Message> {
+        let too_soon = self
+            .last_probe
+            .is_some_and(|at| now.saturating_duration_since(at) < TRAY_RETRY_GAP);
+        if self.tray.is_some() || self.probing || too_soon {
             return Task::none();
         }
         self.probing = true;
+        self.last_probe = Some(now);
         Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host)
     }
 
@@ -269,7 +276,6 @@ impl App {
             Ok(tray) => self.tray = Some(tray),
             // Without a tray the window still works; closing it simply quits no more.
             Err(e) => {
-                self.tray_misses = self.tray_misses.saturating_add(1);
                 if !std::mem::replace(&mut self.tray_refused, true) {
                     overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
                 }

@@ -611,15 +611,24 @@ fn a_tray_that_opens_is_kept_and_one_that_cannot_shows_a_hidden_window() {
 #[test]
 fn a_missing_tray_is_asked_for_again_one_probe_at_a_time_and_a_refusal_is_remembered() {
     let (mut app, _rx) = running("host-retry");
-    assert_eq!(app.retry_tray().units(), 1, "no tray yet: probe again");
-    assert_eq!(app.retry_tray().units(), 0, "a probe is already running");
+    let t0 = Instant::now();
+    assert_eq!(app.retry_tray(t0).units(), 1, "no tray yet: probe again");
+    assert_eq!(
+        app.retry_tray(t0 + TRAY_RETRY_GAP * 2).units(),
+        0,
+        "a probe is already running"
+    );
     app.visible = true;
     let _ = app.create_tray(false, open_fake);
     assert!(app.tray_refused && !app.probing);
     let _ = app.create_tray(false, open_fake);
     assert!(app.tray.is_none() && app.tray_refused);
     let _ = app.create_tray(true, open_fake);
-    assert_eq!(app.retry_tray().units(), 0, "a tray is there: nothing to ask");
+    assert_eq!(
+        app.retry_tray(t0 + TRAY_RETRY_GAP * 4).units(),
+        0,
+        "a tray is there: nothing to ask"
+    );
 }
 
 #[test]
@@ -642,15 +651,23 @@ fn a_second_answer_does_not_build_a_second_tray() {
 }
 
 #[test]
-fn a_desktop_without_a_tray_is_asked_only_a_few_times() {
+fn quick_focus_gains_cannot_use_up_the_tray_retries_before_a_late_panel_exists() {
     let (mut app, _rx) = running("host-cap");
     app.visible = true;
-    let mut probes = 0;
-    for _ in 0..10 {
-        probes += app.retry_tray().units();
+    let t0 = Instant::now();
+    let ask = |app: &mut App, secs: u64| {
+        let n = app.retry_tray(t0 + Duration::from_secs(secs)).units();
         let _ = app.create_tray(false, open_fake);
-    }
-    assert_eq!(probes, usize::from(MAX_TRAY_MISSES));
+        n
+    };
+    assert_eq!(ask(&mut app, 0), 1, "the first probe");
+    assert_eq!(
+        ask(&mut app, 1) + ask(&mut app, 5) + ask(&mut app, 29),
+        0,
+        "too soon after it"
+    );
+    assert_eq!(ask(&mut app, 30), 1, "a gap later the panel may be there");
+    assert_eq!(ask(&mut app, 60), 1, "and the retries never run out");
 }
 
 /// A focus gain asks for a tray again on Linux/BSD, and reads the reduce-motion setting elsewhere.

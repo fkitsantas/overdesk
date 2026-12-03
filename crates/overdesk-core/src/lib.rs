@@ -80,18 +80,6 @@ pub fn slide<T>(dx: i32, dy: i32, mut step: impl FnMut(i32, i32) -> Option<T>) -
     })
 }
 
-/// Whether the screen `n` lies directly across `cur`'s edge in direction (`sx`, `sy`), sharing part of it.
-pub fn touches(cur: &Rect, n: &Rect, sx: i64, sy: i64) -> bool {
-    let overlap = |a0: i64, a1: i64, b0: i64, b1: i64| a0 < b1 && b0 < a1;
-    match (sx, sy) {
-        (1, 0) => n.x as i64 == cur.right() && overlap(cur.y as i64, cur.bottom(), n.y as i64, n.bottom()),
-        (-1, 0) => n.right() == cur.x as i64 && overlap(cur.y as i64, cur.bottom(), n.y as i64, n.bottom()),
-        (0, 1) => n.y as i64 == cur.bottom() && overlap(cur.x as i64, cur.right(), n.x as i64, n.right()),
-        (0, -1) => n.bottom() == cur.y as i64 && overlap(cur.x as i64, cur.right(), n.x as i64, n.right()),
-        _ => false,
-    }
-}
-
 /// Where a straight exit from `cur` lands on the screen `n` across the edge: the position
 /// along the shared edge is mapped proportionally, so screens of different sizes have no
 /// dead zones. `edge` is the clamped exit point, `target` the unclamped one, (`sx`, `sy`)
@@ -261,7 +249,7 @@ impl Switcher {
         let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
         // Straight exit across a shared edge: map the position along the edge
         // proportionally, so screens of different sizes have no dead zones.
-        if (sx == 0) != (sy == 0) && touches(&cur, &other, sx, sy) {
+        if (sx == 0) != (sy == 0) && cur.adjacent(&other, sx, sy) {
             let landing = edge_landing(&cur, &other, edge, target, (sx, sy));
             return self.settle(landing, true);
         }

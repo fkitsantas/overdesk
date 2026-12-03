@@ -24,6 +24,9 @@ pub use crate::keyed::keyed_column;
 pub use crate::motion::{Fade, Fx as Motion, Shift};
 pub use crate::style;
 use crate::style::{PANEL, PILL};
+/// The ids Pro focuses: the Forget question's Cancel button, and the always-present address toggle that takes focus when a row vanishes.
+#[doc(hidden)]
+pub use crate::view::{ADDRESS_TOGGLE, CANCEL_FORGET};
 
 /// A button's look at rest, shared between the widget and the wash.
 type Look<'a> = std::rc::Rc<dyn Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a>;
@@ -221,9 +224,11 @@ pub fn status_lines(me: &str, peer: &str, mode: overdeskd::Mode, escape: &str) -
     }
 }
 
-/// A screen title: large and semibold.
-pub fn title<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(s).size(29).font(bold()).align_x(Alignment::Center)
+/// A screen title: large and semibold, and a heading for a screen reader.
+pub fn title<'a, M: 'a>(s: impl text::IntoFragment<'a>) -> Element<'a, M> {
+    Fx::new(text(s).size(29).font(bold()).align_x(Alignment::Center))
+        .heading()
+        .into()
 }
 
 /// Muted supporting text under a title, centred.
@@ -289,7 +294,11 @@ pub fn forget_row<'a, M: Clone + 'a>(
                     .named(format!("Forget {name}"))
                     .style(style::primary)
                     .on_press(confirm),
-                small("Cancel").id(ids.0).style(style::secondary).on_press(cancel),
+                small("Cancel")
+                    .named(format!("Cancel, keep {name}"))
+                    .id(ids.0)
+                    .style(style::secondary)
+                    .on_press(cancel),
             ]
             .spacing(8),
         ]

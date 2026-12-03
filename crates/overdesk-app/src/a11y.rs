@@ -70,6 +70,8 @@ const ROOT: NodeId = NodeId(0);
 pub enum Kind {
     /// Text to read.
     Text,
+    /// A title that heads a screen or a section.
+    Heading,
     /// Something to press.
     Button,
     /// A text field: its label is the text just above it, its value what it shows.
@@ -160,6 +162,9 @@ pub(crate) struct Skip(pub bool);
 /// Sent through a walk around a status line: while `true`, its text is listed as [`Kind::Status`].
 pub(crate) struct Live(pub bool);
 
+/// Sent through a walk around a title: while `true`, its text is listed as [`Kind::Heading`].
+pub(crate) struct Heading(pub bool);
+
 /// Sent through a walk around a text field: while `true`, the field has nothing typed, so what iced
 /// reports as its text is the placeholder.
 pub(crate) struct Blank(pub bool);
@@ -193,6 +198,8 @@ struct Walk {
     skip: bool,
     /// Inside a status line: its text is [`Kind::Status`].
     live: bool,
+    /// Inside a title: its text is [`Kind::Heading`].
+    heading: bool,
     /// Inside a field with nothing typed: its reported text is its placeholder.
     blank: bool,
 }
@@ -216,7 +223,11 @@ impl Operation<Vec<Item>> for Walk {
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
         if !self.skip && !text.trim().is_empty() {
             self.items.push(Item {
-                kind: if self.live { Kind::Status } else { Kind::Text },
+                kind: match (self.live, self.heading) {
+                    (true, _) => Kind::Status,
+                    (_, true) => Kind::Heading,
+                    _ => Kind::Text,
+                },
                 label: text.trim().to_string(),
                 bounds: self.placed(bounds),
                 selected: None,
@@ -297,6 +308,10 @@ impl Operation<Vec<Item>> for Walk {
         }
         if let Some(Live(on)) = state.downcast_ref() {
             self.live = *on;
+            return;
+        }
+        if let Some(Heading(on)) = state.downcast_ref() {
+            self.heading = *on;
             return;
         }
         let Some(probe) = state.downcast_mut::<Probe>() else {
@@ -403,6 +418,7 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
         let id = node_id(&items[..i], item);
         let mut node = match item.kind {
             Kind::Text => Node::new(Role::Label),
+            Kind::Heading => Node::new(Role::Heading),
             Kind::Status => {
                 let mut n = Node::new(Role::Status);
                 n.set_live(accesskit::Live::Polite);
@@ -495,6 +511,7 @@ pub fn reading<'a, M>(page: impl Into<iced::Element<'a, M>>, size: iced::Size) -
         act: None,
         skip: false,
         live: false,
+        heading: false,
         blank: false,
     };
     page.as_widget_mut()
@@ -510,6 +527,7 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
         act,
         skip: false,
         live: false,
+        heading: false,
         blank: false,
     })
 }

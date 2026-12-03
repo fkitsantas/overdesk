@@ -807,9 +807,7 @@ async fn pairing_turned_down_here_is_idle_and_turned_down_by_the_peer_is_an_erro
     let Phase::Pairing { code, .. } = a_rx.borrow().phase.clone() else {
         unreachable!()
     };
-    // What the Answer command does: say it was this device that declined, then answer.
-    a.declined_here.store(true, Ordering::SeqCst);
-    assert!(a.window.answer(Some(code), false));
+    a.window.answer_by_user(code, false);
     until(&mut a_rx, "A idle", |s| s.phase == Phase::Idle).await;
     until(&mut b_rx, "B error", |s| matches!(s.phase, Phase::Error(_))).await;
     assert_eq!(

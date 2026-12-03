@@ -29,6 +29,14 @@ impl KeyMap {
     }
 }
 
+/// Whether `group` has a real AltGr: some key gives `ISO_Level3_Shift`. A level-3 keysym alone
+/// proves nothing, since the 102nd key (`<LSGT>`) has one on a plain US layout. Only the first
+/// group has levels past two in the core mapping (see [`pick`]), so any other group reports none.
+pub fn has_alt_gr_level(map: &KeyMap, group: usize) -> bool {
+    const ISO_LEVEL3_SHIFT: u32 = 0xFE03;
+    group == 0 && map.syms.contains(&ISO_LEVEL3_SHIFT)
+}
+
 /// Modifier state from XKB masks: `held` is base plus latched modifiers, `locked` the locked
 /// ones. Shift, Control, Mod1 (Alt), Mod4 (Super) and Mod5 (AltGr, the usual home of
 /// ISO_Level3_Shift) are read from `held`; Caps Lock is the `Lock` bit of `locked`.

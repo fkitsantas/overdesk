@@ -801,6 +801,11 @@ fn tab_moves_the_focus_unless_a_field_took_the_key() {
         None
     );
     assert!(key(named(Named::Escape, Modifiers::empty()), free).is_none());
+    for held in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+        assert!(key(named(Named::Space, held), free).is_none(), "{held:?} + Space");
+        assert!(key(named(Named::End, held), free).is_none(), "{held:?} + End");
+        assert!(key(tab(held), free).is_none(), "{held:?} + Tab");
+    }
     assert_eq!(focus::page(focus::STEP).units(), 1, "a page key scrolls the page");
     assert!(
         key(
@@ -1073,4 +1078,24 @@ fn a_new_controller_starts_without_the_last_sessions_choices() {
     let (tx, _rx2) = mpsc::unbounded_channel();
     let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
     assert!(app.confirm_forget.is_none() && app.answered.is_none() && app.picking.is_none() && !app.form.picked);
+}
+
+#[test]
+fn confirming_a_forget_remembers_the_name_for_the_quiet_line() {
+    let id = id_of(5);
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut state = AppState::new("Me".into(), Os::MacOs);
+    state.paired = vec![overdeskd::controller::PairedDevice {
+        id,
+        name: "Old laptop".into(),
+        online: false,
+        os: None,
+    }];
+    app.screen = Screen::Running { commands: tx, state };
+    let _ = app.apply(Message::AskForget(id));
+    let _ = app.apply(Message::ConfirmForget);
+    assert_eq!(app.forgot.as_deref(), Some("Old laptop"));
+    let _ = app.apply(Message::AskForget(id));
+    assert_eq!(app.forgot, None, "a new question clears the old line");
 }

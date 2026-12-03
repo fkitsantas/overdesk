@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::model::Phase;
+use super::sparse_due;
 
 /// Declined pairing codes allowed before each further one delays the next pairing.
 const FREE_DECLINES: u32 = 5;
@@ -355,6 +356,11 @@ pub struct PairingWindow {
     dangling: Mutex<Vec<(std::net::IpAddr, u32, Instant)>>,
     /// Maps an address to the source it is counted under; `None` counts each address by itself.
     key: Option<fn(std::net::IpAddr) -> std::net::IpAddr>,
+    /// Set when the user answered "no" to a code, so the pairing that ends because of it is
+    /// [`Unpaired::Cancelled`], not a failure to show.
+    declined: AtomicBool,
+    /// When the user was last told that pairing is delayed.
+    noticed: Mutex<Option<Instant>>,
 }
 
 /// Failed exchanges (see [`PairingWindow`]'s `dangling`) one source may cause before it is refused.
@@ -510,6 +516,27 @@ impl PairingWindow {
         false
     }
 
+    /// [`PairingWindow::answer`] for the user's own click. A "no" is noted before it is sent, as the
+    /// pairing reads it the moment it hears it; an answer that was not taken leaves no note.
+    pub fn answer_by_user(&self, code: u32, matches: bool) {
+        self.declined.store(!matches, Ordering::SeqCst);
+        if !self.answer(Some(code), matches) {
+            self.declined.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Closes `link` from a stranger that may not pair. While the window is open but delayed it also
+    /// returns what to tell the user, at most every `SPARSE` (any host can cause it).
+    pub fn turn_away(&self, link: &Link) -> Option<String> {
+        let ip = link.remote_address().ip();
+        let notice = self
+            .delay_left(ip)
+            .filter(|_| sparse_due(&mut self.noticed.relock(), Instant::now()))
+            .map(delay_notice);
+        link.close(self.refusal(ip));
+        notice
+    }
+
     /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
     /// source's charges. A stranger's own doing is charged to its source (a relay could otherwise
     /// lock the user out from anywhere): a code seen and never revealed or revealed wrongly, or a
@@ -572,7 +599,9 @@ pub enum Unpaired {
     /// Turned away without a prompt: pairing was closed, or another pairing is in progress.
     /// Nothing for a stranger to probe, and nothing to tell the user.
     Refused,
-    /// The user declined or it failed: this is what to tell them.
+    /// The user said "no" here: back to idle, nothing went wrong.
+    Cancelled,
+    /// It failed, or the other side declined: this is what to tell the user.
     Failed(String),
 }
 
@@ -592,6 +621,7 @@ pub async fn pair_with_user(
     show: impl Fn(Phase),
     on_paired: impl FnOnce(),
 ) -> Result<(), Unpaired> {
+    window.declined.store(false, Ordering::SeqCst);
     let inbound = direction == Direction::Inbound;
     if inbound && !window.admitted(link.remote_address()) && !window.allowed_from(link.remote_address().ip()) {
         // Deny by default: no prompt, nothing for a stranger to probe.
@@ -629,7 +659,7 @@ pub async fn pair_with_user(
             Err(e) => format!("failed: {e}"),
         }
     ));
-    match paired {
+    let ended = match paired {
         Ok(Paired { fingerprint: fp, key }) => {
             on_paired();
             book.pin_blocking(fp, Some(key)).await.map_err(|e| {
@@ -644,7 +674,11 @@ pub async fn pair_with_user(
             log::warn(format_args!("pairing failed: {e}"));
             Err(Unpaired::Failed("Pairing failed. Try again.".into()))
         }
-    }
+    };
+    ended.map_err(|e| match e {
+        Unpaired::Failed(_) if window.declined.swap(false, Ordering::SeqCst) => Unpaired::Cancelled,
+        e => e,
+    })
 }
 
 /// How often a paired device announced at a new address may skip its dial backoff. Announcements

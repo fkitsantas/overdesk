@@ -327,6 +327,8 @@ struct App {
     late_start: bool,
     /// The paired device whose Forget is waiting for the user's confirmation.
     confirm_forget: Option<PeerId>,
+    /// The name of the device just forgotten, said once by the quiet line on the idle page.
+    forgot: Option<String>,
     /// Whether the window has focus. Pairing opens only while it does: pairing needs
     /// both people looking at both screens anyway, and an unattended machine must
     /// never let a LAN device pop a code prompt. Starts `false`, so it fails closed.
@@ -337,8 +339,9 @@ struct App {
     tray_refused: bool,
     /// Whether a tray probe is running: at most one is, so overlapping asks cannot build two icons.
     probing: bool,
-    /// How many times the desktop had no tray to give; the retries on focus stop after a few.
-    tray_misses: u8,
+    /// When the last tray probe began: a focus retry waits [`host::TRAY_RETRY_GAP`] after it, so a few quick focus
+    /// changes at login cannot use the retries up before the panel exists.
+    last_probe: Option<std::time::Instant>,
     /// The build's extension, if any.
     ext: Option<Arc<dyn Extension>>,
     /// The status line the extension published.
@@ -476,11 +479,12 @@ impl App {
             show_paired: false,
             late_start: false,
             confirm_forget: None,
+            forgot: None,
             focused: false,
             tray: None,
             tray_refused: false,
             probing: false,
-            tray_misses: 0,
+            last_probe: None,
             ext: EXTENSION.get().cloned(),
             status: None,
             host: HOST.get().cloned(),
@@ -591,6 +595,7 @@ impl App {
         let starting = matches!(screen, Screen::Starting);
         let mut app = Self::new(screen, ThemeMode::Light);
         app.probing = true; // the probe below is the first
+        app.last_probe = Some(std::time::Instant::now());
         let mut theme = Task::batch([
             iced::system::theme().map(Message::Theme),
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
@@ -658,6 +663,7 @@ impl App {
                 self.late_start = false;
                 // What belonged to the last controller's session must not carry into this one.
                 self.confirm_forget = None;
+                self.forgot = None;
                 self.answered = None;
                 self.picking = None;
                 self.form.picked = false;
@@ -691,7 +697,8 @@ impl App {
             Message::TogglePaired => self.show_paired = !self.show_paired,
             Message::AskForget(id) => {
                 self.confirm_forget = Some(id);
-                return focus::to(view::CONFIRM_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
+                self.forgot = None;
+                return focus::to(view::CANCEL_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
             }
             Message::CancelForget => {
                 if let Some(id) = self.confirm_forget.take() {
@@ -700,6 +707,9 @@ impl App {
             }
             Message::ConfirmForget => {
                 if let Some(id) = self.confirm_forget.take() {
+                    if let Screen::Running { state, .. } = &self.screen {
+                        self.forgot = state.paired.iter().find(|d| d.id == id).map(|d| d.name.clone());
+                    }
                     return self.apply(Message::Send(Command::Forget(id)));
                 }
             }
@@ -717,7 +727,7 @@ impl App {
                 if cfg!(not(free_unix)) {
                     return Task::perform(read_reduce_motion(), Message::ReduceMotion);
                 }
-                return self.retry_tray();
+                return self.retry_tray(std::time::Instant::now());
             }
             Message::Minimized(m) => {
                 self.visible &= !m; // a hidden window stays hidden
@@ -864,12 +874,13 @@ impl App {
     /// An offline device sits in the paired list, which the view draws as nothing once it is empty, so when `id`
     /// was the only one the always-present address button takes the focus (the paired toggle would vanish).
     fn focus_after_forget(&self, id: &PeerId) -> String {
+        let row = || format!("connect:{}", tray::peer_key(id));
         let Screen::Running { state, .. } = &self.screen else {
-            return format!("connect:{}", tray::peer_key(id));
+            return row();
         };
         let offline = state.paired.iter().filter(|d| !d.online).count();
         match (state.paired.iter().any(|d| d.id == *id && !d.online), offline) {
-            (false, _) => format!("connect:{}", tray::peer_key(id)),
+            (false, _) => row(),
             (true, 1) => view::ADDRESS_TOGGLE.to_string(),
             (true, _) => view::PAIRED_TOGGLE.to_string(),
         }
@@ -1061,7 +1072,7 @@ fn first_screen((listen, post): (bool, bool)) -> Screen {
 
 /// A key pressed where no field or focused control took it: Tab (or Shift+Tab) moves the keyboard
 /// focus; PageUp, PageDown, Home, End and Space (Shift+Space back) scroll the page, so text below
-/// the fold can be reached without a mouse. A focused control takes Space itself (repeats too), so it only scrolls
+/// the fold can be reached without a mouse; a press with Ctrl, Alt or Logo held is left alone. A focused control takes Space itself (repeats too), so it only scrolls
 /// when nothing is focused.
 fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
     use iced::keyboard::key::Named;
@@ -1073,7 +1084,8 @@ fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id)
     else {
         return None;
     };
-    if status != iced::event::Status::Ignored {
+    // Ctrl, Alt and Logo make a shortcut (Alt+Space, Ctrl+Tab, Cmd+Tab) that belongs to the system or a control.
+    if status != iced::event::Status::Ignored || modifiers.control() || modifiers.alt() || modifiers.logo() {
         return None;
     }
     let back = if modifiers.shift() { -1.0 } else { 1.0 };

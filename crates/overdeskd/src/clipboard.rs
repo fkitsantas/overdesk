@@ -433,22 +433,25 @@ impl Pacer {
 /// The shortest time between two writes of the peer's text to the OS clipboard.
 pub const WRITE_EVERY: Duration = Duration::from_millis(250);
 
-/// What the clipboard writer thread waits on: the newest payload not yet applied, and whether the
-/// owner is gone.
+/// What the writer thread waits on: the newest payload not yet applied, and whether the owner is gone.
 struct WriteSlot<W> {
     /// The newest payload from the peer; a newer one replaces it, so memory stays at one payload even
     /// while the OS clipboard is held by another app.
     next: Option<W>,
-    /// Set when the [`ClipboardWriter`] drops: the thread ends.
+    /// Set when the [`LatestWriter`] drops: the thread ends.
     closed: bool,
 }
 
-/// Applies what the peer sent to the OS clipboard off the async threads through a latest-wins slot: a
-/// blocked write holds at most one pending payload. The thread ends when this drops. The open daemon
-/// writes texts; the Pro hub writes its own payload type through [`ClipboardWriter::with`].
-pub struct ClipboardWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
+/// Applies payloads on a thread of its own through a latest-wins slot: a blocked apply holds at most one
+/// pending payload, and a pause after each apply bounds how fast they are applied. The thread ends
+/// when this drops. The clipboard and the Pro cursor both use it.
+pub struct LatestWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
-impl ClipboardWriter<String> {
+/// Applies what the peer sent to the OS clipboard off the async threads. The open daemon writes texts;
+/// the Pro hub writes its own payload type through [`LatestWriter::with`].
+pub type ClipboardWriter<W> = LatestWriter<W>;
+
+impl LatestWriter<String> {
     /// Starts a writer of texts for `platform`.
     fn spawn(platform: Arc<dyn Clipboard + Sync>) -> Self {
         Self::with(move |text: String| {
@@ -458,10 +461,16 @@ impl ClipboardWriter<String> {
     }
 }
 
-impl<W: Send + 'static> ClipboardWriter<W> {
-    /// Starts the writer thread. `apply` puts one payload on the clipboard and says whether to pause
-    /// [`WRITE_EVERY`] before the next.
-    pub fn with(mut apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
+impl<W: Send + 'static> LatestWriter<W> {
+    /// Starts a clipboard writer thread. `apply` puts one payload on the clipboard and says whether to
+    /// pause [`WRITE_EVERY`] before the next.
+    pub fn with(apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
+        Self::paced("overdesk-clipboard", WRITE_EVERY, apply)
+    }
+
+    /// Starts the writer thread `name`. `apply` handles one payload and says whether to pause `gap`
+    /// before the next; a close cuts the pause short. A thread the OS refuses is logged, and writes are then dropped.
+    pub fn paced(name: &str, gap: Duration, mut apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
         let shared = Arc::new((
             Mutex::new(WriteSlot {
                 next: None,
@@ -473,7 +482,7 @@ impl<W: Send + 'static> ClipboardWriter<W> {
         // Its own thread: a write blocked by another app must not pin one of the blocking pool's. A
         // write that never returns keeps this thread (and its payload) past the session; the OS call
         // is the only thing that can end it, and it holds nothing else, so it is left to finish.
-        drop(std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
             let (lock, wake) = &*slot;
             loop {
                 let mut state = lock.relock();
@@ -488,12 +497,15 @@ impl<W: Send + 'static> ClipboardWriter<W> {
                 if let Some(next) = next
                     && apply(next)
                 {
-                    // A peer cannot make this device write the clipboard faster than this: payloads that
-                    // arrive meanwhile replace each other, and the newest is written next.
-                    drop(wake.wait_timeout_while(lock.relock(), WRITE_EVERY, |s| !s.closed));
+                    // A peer cannot make this device apply faster than this: payloads that arrive
+                    // meanwhile replace each other, and the newest is applied next.
+                    drop(wake.wait_timeout_while(lock.relock(), gap, |s| !s.closed));
                 }
             }
-        }));
+        });
+        if let Err(e) = spawned {
+            overdesk_proto::log::warn(format_args!("the {name} thread did not start: {e}"));
+        }
         Self(shared)
     }
 
@@ -506,7 +518,7 @@ impl<W: Send + 'static> ClipboardWriter<W> {
     }
 }
 
-impl<W> Drop for ClipboardWriter<W> {
+impl<W> Drop for LatestWriter<W> {
     fn drop(&mut self) {
         self.0.0.relock().closed = true;
         self.0.1.notify_one();

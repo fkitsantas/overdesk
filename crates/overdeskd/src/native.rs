@@ -151,11 +151,21 @@ struct Held {
     keys: std::collections::HashSet<u32>,
     /// Buttons pressed.
     buttons: std::collections::HashSet<overdesk_proto::Button>,
-    /// A scroll has begun (or momentum, or a touch) and not ended.
-    scroll: bool,
-    /// A gesture has begun and not ended.
-    gesture: bool,
+    /// Which scrolls and gestures have begun and not ended, as the `TOUCH`.. bits. Kept apart: a
+    /// pinch and a twist overlap, and a late momentum end must not close a new scroll.
+    open: u8,
 }
+
+/// A scroll's touch phases are open.
+const TOUCH: u8 = 1;
+/// A scroll's momentum phases are open.
+const MOMENTUM: u8 = 2;
+/// A pinch is open.
+const MAGNIFY: u8 = 4;
+/// A rotation is open.
+const ROTATE: u8 = 8;
+/// Any other gesture with phases is open.
+const OTHER: u8 = 16;
 
 /// Notes `v` pressed in `set`; false when `set` is full and `v` is new.
 fn press<T: std::hash::Hash + Eq>(set: &mut std::collections::HashSet<T>, v: T) -> bool {
@@ -168,36 +178,52 @@ impl Held {
     /// (changed, momentum) of a scroll or gesture that has not begun is dropped as well.
     fn admit(&mut self, action: &Inject) -> bool {
         use overdesk_proto::Phase;
-        let open = |phase| matches!(phase, Phase::Began | Phase::MayBegin | Phase::MomentumBegan);
-        let end = |phase| matches!(phase, Phase::Ended | Phase::Cancelled | Phase::MomentumEnded);
         match action {
             Inject::Key { code, pressed: true } => press(&mut self.keys, *code),
             Inject::Key { code, pressed: false } => self.keys.remove(code),
             Inject::Button { button, pressed: true } => press(&mut self.buttons, *button),
             Inject::Button { button, pressed: false } => self.buttons.remove(button),
-            Inject::Scroll { phase, .. } if open(*phase) => {
-                self.scroll = true;
-                true
-            }
-            Inject::Scroll { phase, .. } if end(*phase) => std::mem::take(&mut self.scroll),
-            // A step of a begin that was dropped is dropped too, or its end would find nothing held.
-            Inject::Scroll {
-                phase: Phase::Changed | Phase::Momentum,
-                ..
-            } => self.scroll,
-            Inject::Gesture { phase, .. } if open(*phase) => {
-                self.gesture = true;
-                true
-            }
-            Inject::Gesture { phase, .. } if end(*phase) => std::mem::take(&mut self.gesture),
-            Inject::Gesture {
-                phase: Phase::Changed, ..
-            } => self.gesture,
+            Inject::Scroll { phase, .. } => self.step(
+                *phase,
+                if matches!(phase, Phase::MomentumBegan | Phase::Momentum | Phase::MomentumEnded) {
+                    MOMENTUM
+                } else {
+                    TOUCH
+                },
+            ),
+            Inject::Gesture { gesture, phase } => self.step(
+                *phase,
+                match gesture {
+                    overdesk_proto::Gesture::Magnify { .. } => MAGNIFY,
+                    overdesk_proto::Gesture::Rotate { .. } => ROTATE,
+                    _ => OTHER,
+                },
+            ),
             Inject::ReleaseAll => {
                 *self = Self::default();
                 true
             }
             _ => true,
+        }
+    }
+
+    /// Whether a scroll or gesture event of kind `bit` is queued: a begin opens it, an end is
+    /// queued only if it was open, and a step only while it is. A step of a begin that was dropped
+    /// is dropped too, or its end would find nothing held.
+    fn step(&mut self, phase: overdesk_proto::Phase, bit: u8) -> bool {
+        use overdesk_proto::Phase;
+        match phase {
+            Phase::Began | Phase::MayBegin | Phase::MomentumBegan => {
+                self.open |= bit;
+                true
+            }
+            Phase::Ended | Phase::Cancelled | Phase::MomentumEnded => {
+                let was_open = self.open & bit != 0;
+                self.open &= !bit;
+                was_open
+            }
+            Phase::Changed | Phase::Momentum => self.open & bit != 0,
+            Phase::None => true,
         }
     }
 }
@@ -295,6 +321,25 @@ struct Rebuild {
     neighbours: Mutex<Neighbours>,
 }
 
+/// Runs `build` on a thread named `name` (a Wayland portal may wait on a consent dialog), logs a
+/// failure as "could not rebuild the `what`", then hands the result (`None` on failure) to `done`.
+/// False if the thread could not start.
+fn rebuild_on_thread<T, E: std::fmt::Display>(
+    name: &str,
+    what: &'static str,
+    build: impl FnOnce() -> Result<T, E> + Send + 'static,
+    done: impl FnOnce(Option<T>) + Send + 'static,
+) -> bool {
+    let run = move || {
+        done(
+            build()
+                .map_err(|e| overdesk_proto::log::warn(format_args!("could not rebuild the {what}: {e}")))
+                .ok(),
+        );
+    };
+    std::thread::Builder::new().name(name.into()).spawn(run).is_ok()
+}
+
 /// The injector thread: builds the injector, reports it ready on `ready_tx`, then performs `actions`
 /// until every sender is gone.
 fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sender<Result<(), StartError>>) {
@@ -340,15 +385,17 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
         } else if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
             tried = std::time::Instant::now();
             let (done, rx) = channel();
-            let spawned = std::thread::Builder::new()
-                .name("overdesk-inject-build".into())
-                .spawn(move || match Injector::new(&crate::store_dir(), warnings()) {
-                    Ok(fresh) => {
-                        let _ = done.send(fresh);
+            let spawned = rebuild_on_thread(
+                "overdesk-inject-build",
+                "input injector",
+                || Injector::new(&crate::store_dir(), warnings()),
+                move |fresh| {
+                    if let Some(f) = fresh {
+                        let _ = done.send(f);
                     }
-                    Err(e) => overdesk_proto::log::warn(format_args!("could not rebuild the input injector: {e}")),
-                });
-            building = spawned.is_ok().then_some(rx);
+                },
+            );
+            building = spawned.then_some(rx);
         }
         // Take everything queued: if the injector fell behind, only the newest
         // of a run of moves matters (each is an absolute position).
@@ -397,27 +444,24 @@ impl NativePlatform {
         }
         *last = Some(std::time::Instant::now());
         let (sink, capture, r) = (self.sink.clone(), self.capture.clone(), r.clone());
-        let spawned = std::thread::Builder::new().name("overdesk-capture".into()).spawn({
+        let spawned = rebuild_on_thread("overdesk-capture", "input capture", || Capture::start_with(sink), {
             let r = r.clone();
-            move || {
-                match Capture::start_with(sink) {
-                    Err(e) => overdesk_proto::log::warn(format_args!("could not rebuild the input capture: {e}")),
-                    Ok(fresh) => {
-                        let old = {
-                            let mut c = capture.relock();
-                            let old = std::mem::replace(&mut *c, fresh);
-                            c.set_swallow(r.wanted.load(SeqCst));
-                            #[cfg(free_unix)]
-                            c.set_neighbours(*r.neighbours.relock());
-                            old
-                        };
-                        drop(old); // its Drop may wait; never under the lock
-                    }
+            move |fresh| {
+                if let Some(fresh) = fresh {
+                    let old = {
+                        let mut c = capture.relock();
+                        let old = std::mem::replace(&mut *c, fresh);
+                        c.set_swallow(r.wanted.load(SeqCst));
+                        #[cfg(free_unix)]
+                        c.set_neighbours(*r.neighbours.relock());
+                        old
+                    };
+                    drop(old); // its Drop may wait; never under the lock
                 }
                 r.building.store(false, SeqCst);
             }
         });
-        if spawned.is_err() {
+        if !spawned {
             r.building.store(false, SeqCst);
         }
     }

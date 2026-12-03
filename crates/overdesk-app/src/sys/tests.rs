@@ -432,3 +432,11 @@ fn a_relaunch_starts_this_program_except_from_a_linux_appimage() {
     let chosen = relaunch_exe(Some(image.clone().into())).unwrap();
     assert_eq!(chosen, if cfg!(target_os = "linux") { image } else { this });
 }
+
+#[test]
+fn a_hung_up_hand_off_is_not_a_failure_but_a_refusal_is() {
+    use std::io::{Error, ErrorKind};
+    assert!(hand_off_done(&Error::from(ErrorKind::BrokenPipe)));
+    assert!(hand_off_done(&Error::from(ErrorKind::ConnectionReset)));
+    assert!(!hand_off_done(&Error::from(ErrorKind::ConnectionRefused)));
+}

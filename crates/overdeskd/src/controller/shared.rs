@@ -131,9 +131,6 @@ pub(super) struct Shared {
     pub(super) me: Me,
     /// The embedder's hook that vets each peer, if any.
     pub(super) admit: Option<Arc<dyn Admit>>,
-    /// Set when the user answered "no" to a pairing code, so the pairing that ends because of it
-    /// returns to idle instead of showing an error for something the user chose.
-    pub(super) declined_here: AtomicBool,
     /// Whether the user was already told that a small file could not be saved.
     pub(super) save_warned: AtomicBool,
     /// Whether the user was already told about a VPN since a session last connected.
@@ -182,7 +179,6 @@ impl Shared {
             found: Mutex::default(),
             me,
             admit,
-            declined_here: AtomicBool::new(false),
             save_warned: AtomicBool::new(false),
             vpn_warned: AtomicBool::new(false),
             vpn: overdesk_net::discovery::vpn_active,

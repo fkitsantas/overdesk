@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use overdesk_core::engine::{Action, Engine, Event, Inject, Local, Mode};
-use overdesk_core::{Rect, desk_pair, touches};
+use overdesk_core::{Rect, desk_pair};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, MotionSender, NetError};
 use overdesk_platform::input::Captured;
 use overdesk_proto::Control;
@@ -439,7 +439,7 @@ pub(crate) async fn run_session(
     // The screen edges that have the peer's screen across them; an edge without one needs no guard.
     let neighbours = desk_pair(&session.desk, session.me, session.peer)
         .ok()
-        .map(|(mine, theirs)| [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(sx, sy)| touches(&mine, &theirs, sx, sy)));
+        .map(|(mine, theirs)| [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(sx, sy)| mine.adjacent(&theirs, sx, sy)));
     let Session {
         mut engine, mut tx, rx, ..
     } = session;

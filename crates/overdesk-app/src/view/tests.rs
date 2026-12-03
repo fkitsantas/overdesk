@@ -785,7 +785,7 @@ fn keyboard_focus_ids_are_unique_per_device_and_per_gesture() {
     assert!(forget_id(&id_of(1)).starts_with("forget:"));
     let ids: std::collections::HashSet<_> = Trigger::ALL.into_iter().map(gesture_id).collect();
     assert_eq!(ids.len(), Trigger::ALL.len());
-    assert_ne!(CONFIRM_FORGET, forget_id(&id_of(1)));
+    assert_ne!(CANCEL_FORGET, forget_id(&id_of(1)));
 }
 
 #[test]
@@ -866,7 +866,8 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
     let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
     let items = walked(&mut rig, None);
     let said = |kind, label: &str| items.iter().find(|i| i.kind == kind && i.label == label);
-    for text in ["Pair a device", "Ada's PC", "Windows", "Bo's Mac", "macOS", "Paired"] {
+    assert!(said(Kind::Heading, "Pair a device").is_some(), "the title is a heading");
+    for text in ["Ada's PC", "Windows", "Bo's Mac", "macOS", "Paired"] {
         assert_eq!(
             items.iter().filter(|i| i.label == text && i.kind == Kind::Text).count(),
             1,
@@ -1070,4 +1071,30 @@ fn the_address_button_carries_the_id_a_lost_focus_falls_back_to() {
     let app = idle(|_| {});
     let id = Some(iced::advanced::widget::Id::new(ADDRESS_TOGGLE));
     assert!(crate::motion::tests::focus_ids(app.view()).contains(&id));
+}
+
+#[test]
+fn accessible_names_contain_the_visible_text_and_a_forget_is_said() {
+    use crate::a11y::{Kind, tests::walked};
+    let away = PairedDevice {
+        id: id_of(9),
+        name: "Old laptop".into(),
+        online: false,
+        os: Some(Os::Linux),
+    };
+    let mut app = idle(|s| s.paired = vec![away]);
+    app.form.open = true;
+    app.confirm_forget = Some(id_of(9));
+    app.show_paired = true;
+    app.forgot = Some("Ada's PC".into());
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    let items = walked(&mut rig, None);
+    let said = |kind, label: &str| items.iter().any(|i| i.kind == kind && i.label == label);
+    assert!(said(Kind::Button, "Hide address"), "the toggle is named as it reads");
+    assert!(said(Kind::Button, "Hide paired devices (1)"));
+    assert!(
+        said(Kind::Button, "Cancel, keep Old laptop"),
+        "Cancel carries the question's subject"
+    );
+    assert!(said(Kind::Status, "Forgot Ada's PC"), "a forget is said politely");
 }

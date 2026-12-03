@@ -69,6 +69,8 @@ pub(super) fn private_gesture_event(
     /// A peer's zoom is limited to about 64 times, so a hostile value cannot hand apps a wild magnification.
     const MAX_MAGNIFY: i32 = 64_000;
     const ROTATION_VALUE: CGEventField = CGEventField(114);
+    /// Likewise a rotation step is limited to one full turn.
+    const MAX_ROTATE: i32 = 360_000;
     const PHASE: CGEventField = CGEventField(132);
     let ev = CGEvent::new(Some(source))?;
     CGEvent::set_type(Some(&ev), CGEventType(GESTURE_TYPE));
@@ -77,7 +79,13 @@ pub(super) fn private_gesture_event(
             8,
             Some((ZOOM_VALUE, f64::from(milli.clamp(-MAX_MAGNIFY, MAX_MAGNIFY)) / 1000.0)),
         ),
-        Gesture::Rotate { millideg } => (5, Some((ROTATION_VALUE, f64::from(millideg) / 1000.0))),
+        Gesture::Rotate { millideg } => (
+            5,
+            Some((
+                ROTATION_VALUE,
+                f64::from(millideg.clamp(-MAX_ROTATE, MAX_ROTATE)) / 1000.0,
+            )),
+        ),
         // kIOHIDEventTypeZoomToggle (22), as Mac Mouse Fix's TouchSimulator posts a smart zoom.
         Gesture::SmartZoom => (22, None),
         // shortcut: the neutral gestures have no event shape here; `chord_for` types the Mac's own shortcuts instead

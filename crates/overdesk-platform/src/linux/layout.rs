@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::ffi::session_is_x11;
 use super::keymap::x11_code_to_keycode as code_to_keycode;
-use super::keysym::{KeyMap, Sym, classify, mods_from_xkb, pick};
+use super::keysym::{Sym, classify, mods_from_xkb, pick};
 use crate::text::{Layout, Mods, OsMods, Raw, compose_pending, press_dead};
 
 mod live;
@@ -48,17 +48,6 @@ fn key_for(pending: &mut Option<char>, sym: u32) -> Raw {
         Sym::Dead(accent) => press_dead(pending, accent),
         Sym::Char(c) => Raw::Text(compose_pending(pending, c.to_string())),
     }
-}
-
-/// Whether any key of `map` has a level-3 keysym in `group`, the level AltGr selects. Only the
-/// first group has levels past two in the core mapping (see `keysym::pick`), so any other group
-/// reports none.
-fn has_level_three(map: &KeyMap, group: usize) -> bool {
-    group == 0
-        && map
-            .syms
-            .chunks(map.per.max(1))
-            .any(|k| k.get(4).is_some_and(|&s| s != 0))
 }
 
 /// The X11 layout lookup.

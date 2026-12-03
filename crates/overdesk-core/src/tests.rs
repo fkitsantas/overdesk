@@ -287,6 +287,6 @@ fn every_layout_problem_has_its_own_sentence_and_only_straight_edges_touch() {
     assert_eq!(sentences.iter().collect::<std::collections::HashSet<_>>().len(), 4);
     // A step that is no one of the four straight directions never crosses to the neighbour.
     let (a, b) = (r(0, 0, 10, 10), r(10, 0, 10, 10));
-    assert!(touches(&a, &b, 1, 0));
-    assert!(!touches(&a, &b, 1, 1) && !touches(&a, &b, 0, 0) && !touches(&a, &b, 2, 0));
+    assert!(a.adjacent(&b, 1, 0));
+    assert!(!a.adjacent(&b, 1, 1) && !a.adjacent(&b, 0, 0) && !a.adjacent(&b, 2, 0));
 }
