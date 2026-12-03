@@ -1,6 +1,7 @@
 use super::*;
 use crate::ActivationStart;
 use crate::ext::{Extension, ProUi, StatusLine};
+use crate::kit::forget_prompt;
 use iced_test::simulator;
 use overdesk_proto::PeerId as Id;
 use overdeskd::controller::{NearbyDevice, PairedDevice, PeerView};

@@ -64,14 +64,29 @@ async fn a_full_queue_pauses_the_reader_instead_of_ending_the_session() {
             .await
             .unwrap();
     }
+    let secs = |n| std::time::Duration::from_secs(n);
+    // The reader fills the queue and then waits with the next frame in hand: it neither ends the session nor drops it.
+    tokio::time::timeout(secs(10), async {
+        while queue.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queue fills");
+    assert!(
+        !reader.is_finished() && ended.try_recv().is_err(),
+        "a full queue ended the session"
+    );
     // Draining lets every frame through, none dropped, and the session goes on.
     for _ in 0..5 {
-        assert!(queue.recv().await.is_some());
+        let frame = tokio::time::timeout(secs(10), queue.recv()).await;
+        assert!(matches!(frame, Ok(Some(_))), "a frame was dropped");
     }
     b_tx.send_control(&Control::Clipboard { text: "y".into() })
         .await
         .unwrap();
-    assert!(queue.recv().await.is_some(), "a sixth frame still arrives");
+    let sixth = tokio::time::timeout(secs(10), queue.recv()).await;
+    assert!(matches!(sixth, Ok(Some(_))), "a sixth frame still arrives");
     assert!(
         !reader.is_finished() && ended.try_recv().is_err(),
         "the session is not ended"

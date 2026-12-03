@@ -90,10 +90,10 @@ fn only_the_lower_id_dials_a_paired_device() {
     let (none, left, now) = (BTreeMap::new(), BTreeSet::new(), Instant::now());
     let nearby = [dev(1, true), dev(5, false), dev(7, true), dev(9, true)];
     // Lowest greater paired id; the unpaired 5 and the lower 1 are skipped.
-    let t = auto_target(PeerId([3; 16]), &nearby, &none, &left, now);
+    let t = pick(PeerId([3; 16]), &nearby, &none, &left, now, false);
     assert_eq!(t.map(|d| d.id), Some(PeerId([7; 16])));
     // The higher side never dials.
-    assert!(auto_target(PeerId([9; 16]), &nearby, &none, &left, now).is_none());
+    assert!(pick(PeerId([9; 16]), &nearby, &none, &left, now, false).is_none());
     // Unless it has been without a session for a while: then the lowest paired one, either side.
     let t = pick(PeerId([9; 16]), &nearby, &none, &left, now, true);
     assert_eq!(t.map(|d| d.id), Some(PeerId([1; 16])));
@@ -105,13 +105,20 @@ fn backoff_and_left_peers_are_skipped() {
     let nearby = [dev(7, true), dev(9, true)];
     let me = PeerId([3; 16]);
     let retry = BTreeMap::from([(PeerId([7; 16]), now + Duration::from_secs(5))]);
-    let t = auto_target(me, &nearby, &retry, &BTreeSet::new(), now);
+    let t = pick(me, &nearby, &retry, &BTreeSet::new(), now, false);
     assert_eq!(t.map(|d| d.id), Some(PeerId([9; 16])));
     // Once the backoff has passed it is eligible again.
-    let t = auto_target(me, &nearby, &retry, &BTreeSet::new(), now + Duration::from_secs(5));
+    let t = pick(
+        me,
+        &nearby,
+        &retry,
+        &BTreeSet::new(),
+        now + Duration::from_secs(5),
+        false,
+    );
     assert_eq!(t.map(|d| d.id), Some(PeerId([7; 16])));
     let left = BTreeSet::from([PeerId([7; 16]), PeerId([9; 16])]);
-    assert!(auto_target(me, &nearby, &BTreeMap::new(), &left, now).is_none());
+    assert!(pick(me, &nearby, &BTreeMap::new(), &left, now, false).is_none());
 }
 
 #[test]

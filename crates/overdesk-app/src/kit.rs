@@ -20,6 +20,7 @@ pub use crate::desk::fit;
 #[doc(hidden)]
 pub use crate::desk::{Ribbon, draw_labels, draw_light, draw_ribbon, fit_rects, ribbon_between, screen_chrome};
 pub use crate::icons::{Icon, Logo};
+pub use crate::keyed::keyed_column;
 pub use crate::motion::{Fade, Fx as Motion, Shift};
 pub use crate::style;
 use crate::style::{PANEL, PILL};
@@ -268,6 +269,43 @@ pub fn muted(theme: &Theme) -> text::Style {
 /// The question a Forget button asks about the device `name`. Shared so every build words it alike.
 pub fn forget_prompt(name: &str) -> String {
     format!("Forget {name}? You'll need to pair again.")
+}
+
+/// A Forget button for the device `name`, or once `confirming` the question with its Forget and Cancel. `ids`
+/// are the confirming button's and the Forget button's, so the keyboard focus can follow the swap; `messages` are
+/// what Forget asks, what the confirming Forget sends, and what Cancel sends. One flow for every build and list.
+pub fn forget_row<'a, M: Clone + 'a>(
+    name: &str,
+    confirming: bool,
+    ids: (&'static str, String),
+    [ask, confirm, cancel]: [M; 3],
+) -> Element<'a, M> {
+    if confirming {
+        // The question has its own line, capped in width so a long name wraps instead of overflowing.
+        widget::column![
+            live(text(forget_prompt(name)).size(13)),
+            row![
+                small("Forget")
+                    .named(format!("Forget {name}"))
+                    .id(ids.0)
+                    .style(style::primary)
+                    .on_press(confirm),
+                small("Cancel").style(style::secondary).on_press(cancel),
+            ]
+            .spacing(8),
+        ]
+        .spacing(6)
+        .max_width(280)
+        .align_x(Alignment::End)
+        .into()
+    } else {
+        small("Forget")
+            .named(format!("Forget {name}"))
+            .id(ids.1)
+            .style(style::secondary)
+            .on_press(ask)
+            .into()
+    }
 }
 
 /// `content` as a status line: a screen reader says it when it changes (a notice, an error, a hint).

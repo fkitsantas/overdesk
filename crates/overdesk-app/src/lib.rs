@@ -13,6 +13,7 @@ mod focus;
 mod form;
 mod host;
 mod icons;
+mod keyed;
 pub mod kit;
 mod launch;
 mod login;
@@ -332,6 +333,8 @@ struct App {
     focused: bool,
     /// The menu-bar / system-tray icon, once created (never in a preview).
     tray: Option<Box<dyn tray::TrayMenu>>,
+    /// Whether the system refused a tray icon once: a later try says nothing again.
+    tray_refused: bool,
     /// The build's extension, if any.
     ext: Option<Arc<dyn Extension>>,
     /// The status line the extension published.
@@ -471,6 +474,7 @@ impl App {
             confirm_forget: None,
             focused: false,
             tray: None,
+            tray_refused: false,
             ext: EXTENSION.get().cloned(),
             status: None,
             host: HOST.get().cloned(),
@@ -684,7 +688,7 @@ impl App {
             }
             Message::ConfirmForget => {
                 if let Some(id) = self.confirm_forget.take() {
-                    self.send(Command::Forget(id));
+                    return self.apply(Message::Send(Command::Forget(id)));
                 }
             }
             Message::Focus(f) => {
@@ -701,6 +705,7 @@ impl App {
                 if cfg!(not(free_unix)) {
                     return Task::perform(read_reduce_motion(), Message::ReduceMotion);
                 }
+                return self.retry_tray();
             }
             Message::Minimized(m) => {
                 self.visible &= !m; // a hidden window stays hidden
@@ -762,7 +767,19 @@ impl App {
                 if let Command::Answer { code, matches: true } = &c {
                     self.answered = Some(*code);
                 }
+                let forgotten = if let Command::Forget(id) = &c { Some(*id) } else { None };
                 self.send(c);
+                // The confirming Forget button is gone, in this app's lists and Pro's alike: keep Tab at the
+                // device (its row stays while it is listed), or at the paired list when that was its only row.
+                if let Some(id) = forgotten {
+                    let away = matches!(&self.screen, Screen::Running { state, .. }
+                        if state.paired.iter().any(|d| d.id == id && !d.online));
+                    return focus::to(if away {
+                        view::PAIRED_TOGGLE.to_string()
+                    } else {
+                        format!("connect:{}", tray::peer_key(&id))
+                    });
+                }
             }
             Message::Activate => {
                 if let Some(edition) = &self.edition {

@@ -39,7 +39,7 @@ fn transport_errors_become_plain_advice() {
     assert!(refused(CloseReason::NeedsPro).contains("Overdesk Pro"));
     assert_eq!(
         refused(CloseReason::PairingPaused),
-        "The other computer isn't accepting pairing right now. Try again in a minute."
+        "The other computer isn't accepting pairing right now. Try again in a few minutes."
     );
     let lost = friendly(&NetError::Closed("timed out".into()));
     assert!(lost.contains("Couldn't reach") && !lost.contains("timed out"));

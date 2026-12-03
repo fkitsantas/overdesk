@@ -29,6 +29,32 @@ fn the_dialed_address_does_not_depend_on_announcement_order() {
     }
 }
 
+/// [`forward_with`] as the browse thread uses it: only a removal waits for room.
+fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
+    let lossy = !matches!(change, Change::Lost(_));
+    forward_with(tx, change, lossy)
+}
+
+#[test]
+fn a_replaced_stream_is_read_first_and_only_its_disconnect_ends_it() {
+    let (old_tx, old) = flume::unbounded();
+    let (new_tx, new) = flume::unbounded();
+    let (mut stale, mut later) = (Some(old), None);
+    old_tx.send(1).unwrap();
+    new_tx.send(2).unwrap();
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(1)));
+    // Quiet but still connected: the current stream is read after the short wait, the old one kept.
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(2)));
+    assert!(stale.is_some() && later.is_none());
+    assert_eq!(next_event(&mut stale, &new, Some(Instant::now()), &mut later), Ok(None));
+    drop(old_tx);
+    new_tx.send(3).unwrap();
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(3)));
+    assert!(stale.is_none());
+    drop(new_tx);
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Err(()));
+}
+
 #[test]
 fn a_full_queue_drops_a_sighting_but_never_a_removal() {
     let (tx, rx) = mpsc::sync_channel(1);
@@ -593,7 +619,7 @@ fn a_query_that_could_not_be_sent_is_asked_again_before_the_goodbye_falls_due() 
     let (now, mut holds) = (Instant::now(), Holds::default());
     holds.hold(id(1), now);
     assert!(holds.ask(now));
-    holds.retry(now);
+    holds.ask_at = Some(now + ASK_GAP);
     assert!(!holds.ask(now), "not in a busy loop");
     assert!(ASK_GAP < GOODBYE_GRACE && holds.next() == Some(now + ASK_GAP));
     assert!(holds.ask(now + ASK_GAP));

@@ -46,6 +46,19 @@ fn armed(zones: &[Zone]) -> Machine {
     m
 }
 
+#[test]
+fn an_empty_zone_is_dropped_so_clamping_never_panics() {
+    let empty = Zone {
+        x: 5,
+        y: 5,
+        w: 0,
+        h: 10,
+    };
+    let m = armed(&[empty, Z]);
+    assert_eq!(m.zones.len(), 1);
+    assert_eq!(clamp_to_zones(&m.zones, (-9.0, 9999.0)), (0.0, 1079.0));
+}
+
 fn cross(m: &mut Machine, now: u64, edge: Edge, pos: (f32, f32)) -> Vec<Out> {
     m.step(
         now,

@@ -52,7 +52,7 @@ fn friendly(e: &NetError) -> &'static str {
         }
         NetError::Refused(CloseReason::Busy) => "The other computer is busy with another connection.",
         NetError::Refused(CloseReason::PairingPaused) => {
-            "The other computer isn't accepting pairing right now. Try again in a minute."
+            "The other computer isn't accepting pairing right now. Try again in a few minutes."
         }
         NetError::Refused(CloseReason::NeedsPro) => "Connecting to that device needs Overdesk Pro.",
         NetError::Refused(CloseReason::HelloTimedOut) => "The other computer didn't answer in time.",

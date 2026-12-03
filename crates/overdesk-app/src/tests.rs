@@ -78,6 +78,12 @@ fn swapping_the_forget_control_hands_the_focus_on() {
         1,
         "the Forget button takes it back"
     );
+    let _ = app.apply(Message::AskForget(id));
+    assert_eq!(
+        app.apply(Message::ConfirmForget).units(),
+        1,
+        "the confirm button is gone: the focus moves on"
+    );
     assert_eq!(app.apply(Message::PickGesture(None)).units(), 0);
 }
 

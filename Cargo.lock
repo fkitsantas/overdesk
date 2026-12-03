@@ -3282,6 +3282,7 @@ dependencies = [
 name = "overdesk-net"
 version = "0.1.0"
 dependencies = [
+ "flume",
  "if-addrs",
  "mdns-sd",
  "overdesk-proto",

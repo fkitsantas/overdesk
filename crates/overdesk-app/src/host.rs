@@ -235,6 +235,15 @@ impl App {
             .map_or_else(|| free_report(links), |e| (e.report)(links))
     }
 
+    /// Asks again whether a tray can be had, on Linux, where the panel that hosts it may start after this app
+    /// does (at login): the window just got the focus, so the user is there and a first tray is welcome.
+    pub(super) fn retry_tray(&self) -> Task<Message> {
+        if self.tray.is_some() {
+            return Task::none();
+        }
+        Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host)
+    }
+
     /// Creates the tray icon through `open` ([`tray::open`]), or copes without it.
     fn create_tray(&mut self, host: bool, open: tray::Opener) -> Task<Message> {
         let state = match &self.screen {
@@ -250,7 +259,9 @@ impl App {
             Ok(tray) => self.tray = Some(tray),
             // Without a tray the window still works; closing it simply quits no more.
             Err(e) => {
-                overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
+                if !std::mem::replace(&mut self.tray_refused, true) {
+                    overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
+                }
                 // Started hidden with no tray to bring it back: show it, or the app is invisible.
                 if !self.visible {
                     return Task::done(show());

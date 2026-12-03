@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use crate::host::HostMsg;
 use iced::theme::Mode as ThemeMode;
-use iced::widget::{Space, canvas, column, container, image, keyed_column, row, scrollable, stack, text, text_input};
+use iced::widget::{Space, canvas, column, container, image, row, scrollable, stack, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::{AppState, Command, PeerView, Phase};
@@ -18,7 +18,7 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, digits, dot, field, forget_prompt, live, muted, named,
+    Fade, Motion, banner, big, bold, button, cancel, digits, dot, field, forget_row, keyed_column, live, muted, named,
     named_quiet, os_word, row_fx, small, subtitle, title, wide,
 };
 use crate::rows::Listed;
@@ -432,8 +432,9 @@ impl App {
         ]
         .spacing(6)
         .align_x(Alignment::Center);
-        // A quiet line, only while the build's extension publishes one.
-        if let Some(line) = &self.status {
+        // A quiet line, only while the build's extension publishes one. It is always one child of the page, with
+        // the 8 px above and below it in the slot, so the controls after it keep their keyboard focus when it appears.
+        page = page.push(if let Some(line) = &self.status {
             let mut status = row![text(line.text.as_str()).size(13).style(muted)]
                 .spacing(10)
                 .align_y(Alignment::Center);
@@ -444,11 +445,13 @@ impl App {
                         .on_press_maybe((*enabled).then_some(Message::Host(HostMsg::ExtensionButton))),
                 );
             }
-            page = page.push(column![Space::new().height(8), status]);
+            column![Space::new().height(8), status, Space::new().height(8)]
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .into()
         } else {
-            // The slot stays, so the controls after it keep their keyboard focus when a line appears.
-            page = page.push(Space::new());
-        }
+            Element::from(Space::new().height(8))
+        });
         // Quiet and last: a setting, not part of pairing.
         let mut settings = row![
             small(if self.login {
@@ -467,8 +470,18 @@ impl App {
         if let Some(e) = &self.login_error {
             settings = settings.push(live(text(e.as_str()).size(13).style(muted)));
         }
-        page = page.push(Space::new().height(8)).push(settings);
-        page = page.extend(self.ext_view(Slot::Settings, state, None));
+        // The extension's row (Pro's proxy) joins the settings in one child, so its coming and going moves nothing.
+        let slot = self.ext_view(Slot::Settings, state, None);
+        page = page.push(
+            column![
+                settings,
+                slot.map_or_else(
+                    || Element::from(Space::new()),
+                    |e| column![Space::new().height(6), e].align_x(Alignment::Center).into()
+                )
+            ]
+            .align_x(Alignment::Center),
+        );
         page = page.push(self.gestures_section(self.gestures_mac(None)));
         // Previews of the Pro app are for showing Pro in use, so they leave out the licence row.
         let pro_preview = cfg!(feature = "preview") && self.ext.is_some();
@@ -481,7 +494,7 @@ impl App {
     /// The computers heard on the network, one row each, or a waiting message.
     fn nearby_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         // Keyed by device: iced matches focus state by position, so a device appearing or leaving above
-        // would otherwise hand its focus ring to the next one. The extension's rows share one `None` key.
+        // would otherwise hand its focus ring to the next one. The extension's row has the `None` key.
         let mut rows: Vec<(Option<PeerId>, Element<'a, Message>)> = self
             .shown
             .iter()
@@ -498,7 +511,7 @@ impl App {
             .align_x(Alignment::Center)
             .into();
         }
-        keyed_column(rows).spacing(10).into()
+        keyed_column(rows, 10.0)
     }
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).
@@ -647,6 +660,7 @@ impl App {
             away.len()
         ))
         .named("Paired devices")
+        .id(PAIRED_TOGGLE)
         .expanded(self.show_paired)
         .style(style::secondary)
         .on_press(Message::TogglePaired);
@@ -843,32 +857,12 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
 /// A Forget button, or once `confirming` the question with its Forget and Cancel: one flow for
 /// the nearby list and the paired list.
 fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, Message> {
-    if confirming {
-        // The question has its own line, capped in width so a long name wraps instead of overflowing.
-        column![
-            live(text(forget_prompt(name)).size(13)),
-            row![
-                small("Forget")
-                    .named(format!("Forget {name}"))
-                    .id(CONFIRM_FORGET)
-                    .style(style::primary)
-                    .on_press(Message::ConfirmForget),
-                small("Cancel").style(style::secondary).on_press(Message::CancelForget),
-            ]
-            .spacing(8),
-        ]
-        .spacing(6)
-        .max_width(280)
-        .align_x(Alignment::End)
-        .into()
-    } else {
-        small("Forget")
-            .named(format!("Forget {name}"))
-            .id(forget_id(&id))
-            .style(style::secondary)
-            .on_press(Message::AskForget(id))
-            .into()
-    }
+    forget_row(
+        name,
+        confirming,
+        (CONFIRM_FORGET, forget_id(&id)),
+        [Message::AskForget(id), Message::ConfirmForget, Message::CancelForget],
+    )
 }
 
 /// What to tell the user to type on the other computer: this computer's address with the port
@@ -881,6 +875,9 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
 
 /// The id of the button that confirms a Forget: there is one question on screen at a time.
 pub(crate) const CONFIRM_FORGET: &str = "forget-confirm";
+
+/// The id of the button that shows or hides the paired devices: where the focus goes when a Forget removes the row it was on.
+pub(crate) const PAIRED_TOGGLE: &str = "paired-toggle";
 
 /// The id of a device's Forget button.
 pub(crate) fn forget_id(id: &PeerId) -> String {

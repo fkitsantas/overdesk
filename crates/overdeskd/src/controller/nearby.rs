@@ -19,19 +19,9 @@ const MAX_UNPAIRED_NEARBY: usize = 64;
 
 /// Picks the paired nearby computer to dial automatically: only those with a greater id
 /// than `me` (the lower id dials, so two devices never dial each other at once), not
-/// in `left` and not backing off. The lowest id wins, so the choice is deterministic.
-pub fn auto_target(
-    me: PeerId,
-    nearby: &[NearbyDevice],
-    retry_after: &BTreeMap<PeerId, Instant>,
-    left: &BTreeSet<PeerId>,
-    now: Instant,
-) -> Option<NearbyDevice> {
-    pick(me, nearby, retry_after, left, now, false)
-}
-
-/// [`auto_target`], and with `either` also the devices with a lower id: where inbound traffic
-/// to the lower one is blocked, the higher one is the only side that can reconnect.
+/// in `left` and not backing off. The lowest id wins, so the choice is deterministic. With
+/// `either` also the devices with a lower id: where inbound traffic to the lower one is blocked,
+/// the higher one is the only side that can reconnect.
 pub fn pick(
     me: PeerId,
     nearby: &[NearbyDevice],

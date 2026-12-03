@@ -712,12 +712,6 @@ impl Holds {
         due
     }
 
-    /// Notes that the query just taken by [`Self::ask`] could not be sent: it is tried again after
-    /// [`ASK_GAP`], well before the goodbyes fall due.
-    fn retry(&mut self, now: Instant) {
-        self.ask_at = Some(now + ASK_GAP);
-    }
-
     /// When something next needs doing (a goodbye falls due, or a query is to go out); `None` with
     /// nothing held.
     fn next(&self) -> Option<Instant> {
@@ -761,8 +755,45 @@ impl BrowseGate {
     }
 }
 
+/// The next event of the browse: what the replaced `stale` stream still holds comes first (a short
+/// wait, so the current stream and the deadlines are not stalled), and `stale` is dropped once it
+/// disconnects. Then the current `events` are waited for until `due` (`None`: a plain blocking wait,
+/// no wakeups). `Ok(None)` when nothing came; `Err` when `events` closed. A current event taken
+/// while a stale one arrived meanwhile is left in `later`, so the stale one is still handled first.
+fn next_event<T>(
+    stale: &mut Option<mdns_sd::Receiver<T>>,
+    events: &mdns_sd::Receiver<T>,
+    due: Option<Instant>,
+    later: &mut Option<T>,
+) -> Result<Option<T>, ()> {
+    match stale.as_ref().map(|s| s.recv_timeout(STALE_POLL)) {
+        Some(Ok(event)) => return Ok(Some(event)),
+        Some(Err(mdns_sd::RecvTimeoutError::Timeout)) => {
+            let Ok(current) = events.try_recv() else {
+                return Ok(None);
+            };
+            return Ok(Some(match stale.as_ref().and_then(|s| s.try_recv().ok()) {
+                Some(older) => {
+                    *later = Some(current);
+                    older
+                }
+                None => current,
+            }));
+        }
+        _ => *stale = None,
+    }
+    match due {
+        None => events.recv().map(Some).map_err(|_| ()),
+        Some(at) => match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
+            Ok(event) => Ok(Some(event)),
+            Err(mdns_sd::RecvTimeoutError::Timeout) => Ok(None),
+            Err(_) => Err(()),
+        },
+    }
+}
+
 /// Runs the thread that turns the browse `events` into changes on `tx`, shared with the Pro browser.
-/// `map` turns an event other than a removal into a change with whether a full queue may drop it;
+/// `map` turns an event other than a removal into a change (a full queue drops it);
 /// `is_own` says which ids are this process's own announcements; `lost` makes the change for a gone
 /// device. A goodbye is unsigned and the id public, so any host could forge one: every goodbye is held
 /// for [`GOODBYE_GRACE`] while the daemon browses again (the record is already dropped, and a present
@@ -777,10 +808,11 @@ pub fn forward_browse<T: Send + 'static>(
     tx: mpsc::SyncSender<T>,
     is_own: impl Fn(&PeerId) -> bool + Send + 'static,
     lost: fn(PeerId) -> T,
-    mut map: impl FnMut(ServiceEvent) -> Option<(T, bool)> + Send + 'static,
+    mut map: impl FnMut(ServiceEvent) -> Option<T> + Send + 'static,
 ) {
     std::thread::spawn(move || {
         let (mut events, mut stale, mut holds) = (events, None::<mdns_sd::Receiver<ServiceEvent>>, Holds::default());
+        let mut later = None; // a current event taken ahead of a replaced stream's newer one
         loop {
             let now = Instant::now();
             for id in holds.due(now) {
@@ -794,30 +826,16 @@ pub fn forward_browse<T: Send + 'static>(
             if stale.is_none() && holds.ask(now) {
                 match gate.rebrowse(&daemon) {
                     Some(next) => stale = Some(std::mem::replace(&mut events, next)),
-                    None => holds.retry(now), // no query went out
+                    None => holds.ask_at = Some(now + ASK_GAP), // no query went out: asked again well before the goodbyes fall due
                 }
             }
-            // What the replaced stream still holds comes first (a short wait, so the current stream and
-            // the deadlines are not stalled); then wait for the next event, or for the next deadline
-            // (nothing held: a plain blocking wait, no wakeups).
-            let event = match stale.as_ref().map(|s| s.recv_timeout(STALE_POLL)) {
-                Some(Ok(event)) => event,
-                Some(Err(mdns_sd::RecvTimeoutError::Timeout)) => match events.try_recv() {
-                    Ok(event) => event,
-                    Err(_) => continue,
+            let event = match later.take() {
+                Some(event) => event,
+                None => match next_event(&mut stale, &events, holds.next(), &mut later) {
+                    Ok(Some(event)) => event,
+                    Ok(None) => continue,
+                    Err(()) => break,
                 },
-                _ => {
-                    stale = None;
-                    let got = match holds.next() {
-                        None => events.recv().map_err(|_| ()),
-                        Some(at) => match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                            Err(mdns_sd::RecvTimeoutError::Timeout) => continue,
-                            other => other.map_err(|_| ()),
-                        },
-                    };
-                    let Ok(event) = got else { break };
-                    event
-                }
             };
             let change = match event {
                 // The instance name is the hex id, so removal needs no cached state.
@@ -851,7 +869,7 @@ pub fn forward_browse<T: Send + 'static>(
                     }
                 }
             };
-            if change.is_some_and(|(c, lossy)| !forward_with(&tx, c, lossy)) {
+            if change.is_some_and(|c| !forward_with(&tx, c, true)) {
                 break; // receiver dropped
             }
         }
@@ -913,7 +931,7 @@ impl Browser {
                 if subnets.0.is_none_or(|t| t.elapsed() > SUBNET_TTL) {
                     subnets = (Some(Instant::now()), own_subnets());
                 }
-                parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port).map(|n| (Change::Found(n), true))
+                parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port).map(Change::Found)
             },
         );
         Ok((
@@ -926,16 +944,9 @@ impl Browser {
     }
 }
 
-/// Passes `change` on; `false` once the receiver is gone. A full queue drops a `Found` or a network
-/// change (`lossy`: the next announcement refreshes the entry, and others stay queued), but a
-/// removal is announced once, so it waits for room. Shared with the Pro discovery adapters.
-#[doc(hidden)]
-pub fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
-    let lossy = !matches!(change, Change::Lost(_));
-    forward_with(tx, change, lossy)
-}
-
-/// [`forward`] for any change type: `lossy` changes are dropped on a full queue, others wait.
+/// Passes `change` on; `false` once the receiver is gone. A `lossy` change (a `Found` or a network
+/// change: the next announcement refreshes the entry, and others stay queued) is dropped on a full
+/// queue, but a removal is announced once, so it waits for room. Shared with the Pro adapters.
 #[doc(hidden)]
 pub fn forward_with<T>(tx: &mpsc::SyncSender<T>, change: T, lossy: bool) -> bool {
     if lossy {

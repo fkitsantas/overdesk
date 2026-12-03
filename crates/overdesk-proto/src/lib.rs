@@ -289,7 +289,7 @@ pub enum Control {
         /// The text to type: 1 to [`MAX_KEY_TEXT_CHARS`] characters, none a control character.
         text: String,
     },
-    /// An opaque statement for the official app (bytes of at most [`MAX_LEASE_LEN`]; this
+    /// An opaque statement for the official app (1 to [`MAX_LEASE_LEN`] bytes; this
     /// crate never looks inside). Only sent to a peer that announced [`FEATURE_LEASE`]; the
     /// open controller ignores it.
     Lease(#[serde(deserialize_with = "lease_bytes", serialize_with = "check_lease_bytes")] Vec<u8>),

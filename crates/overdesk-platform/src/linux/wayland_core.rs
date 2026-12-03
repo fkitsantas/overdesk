@@ -457,7 +457,9 @@ impl Machine {
     /// Handles one input at clock time `now_ms`, appending what to do to `out`.
     pub fn step_into(&mut self, now_ms: u64, input: Input, out: &mut Vec<Out>) {
         match input {
-            Input::Armed(zones) => {
+            Input::Armed(mut zones) => {
+                // An empty zone has no pixel to clamp to.
+                zones.retain(|z| z.w > 0 && z.h > 0);
                 self.primary = desk_bounds(&zones);
                 self.zones = zones;
                 if !self.is_active() {

@@ -609,6 +609,19 @@ fn a_tray_that_opens_is_kept_and_one_that_cannot_shows_a_hidden_window() {
 }
 
 #[test]
+fn a_missing_tray_is_asked_for_again_once_and_a_refusal_is_only_logged_the_first_time() {
+    let (mut app, _rx) = running("host-retry");
+    assert_eq!(app.retry_tray().units(), 1, "no tray yet: probe again");
+    app.visible = true;
+    let _ = app.create_tray(false, open_fake);
+    assert!(app.tray_refused);
+    let _ = app.create_tray(false, open_fake);
+    assert!(app.tray.is_none() && app.tray_refused);
+    let _ = app.create_tray(true, open_fake);
+    assert_eq!(app.retry_tray().units(), 0, "a tray is there: nothing to ask");
+}
+
+#[test]
 fn a_save_or_a_login_change_that_panics_is_reported_as_a_failure() {
     let (app, _rx) = running("host-panic");
     let ran = run(app.diagnose(false, |_, _, _| panic!("disk gone")));
