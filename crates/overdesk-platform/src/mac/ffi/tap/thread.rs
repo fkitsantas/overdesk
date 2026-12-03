@@ -245,7 +245,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
         wanted: Cell::new(false),
-        ours: Cell::new(0),
+        ours: Cell::new(None),
         #[cfg(test)]
         asked: Cell::new(None),
         probe: std::env::var_os("OVERDESK_GESTURE_PROBE").is_some(),
@@ -285,7 +285,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     let mode = unsafe { kCFRunLoopDefaultMode };
     run_loop.add_source(Some(&source), mode);
     // Off until the loop finds a session or a swallow, which also seeds what is held then.
-    CGEvent::tap_enable(&port, false);
+    ctx.choose(false);
     let tap = TapGuard {
         port,
         source,
@@ -341,7 +341,7 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         if !on {
             // A disable notice queued before the tap went off can have turned it back on.
             if enabled {
-                CGEvent::tap_enable(&tap.port, false);
+                ctx.choose(false);
             }
             continue;
         }

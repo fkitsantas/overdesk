@@ -166,10 +166,15 @@ impl ClipboardSync {
     }
 
     /// Starts over from `initial` like [`ClipboardSync::new`], but keeps the texts peers sent, so one
-    /// still on its way back is not taken for a copy by the user.
+    /// still on its way back is not taken for a copy by the user. A kept text that is `initial` itself
+    /// is dropped: it is the baseline now, no echo of it will come, and it would swallow a later copy.
     pub fn rebase(&mut self, initial: Option<String>) {
+        let mut remote = std::mem::take(&mut self.remote);
+        if let Some(d) = initial.as_deref().map(digest) {
+            remote.retain(|r| *r != d);
+        }
         *self = Self {
-            remote: std::mem::take(&mut self.remote),
+            remote,
             ..Self::new(initial)
         };
     }
@@ -512,7 +517,6 @@ struct WriteSlot<W> {
 /// when this drops. The clipboards (the open daemon's texts, Pro's payloads) and the Pro cursor use it.
 pub struct LatestWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
-/// Applies what the peer sent to the OS clipboard off the async threads. The open daemon writes texts;
 impl LatestWriter<String> {
     /// Starts a writer of texts for `platform`.
     fn spawn(platform: Arc<dyn Clipboard + Sync>) -> Self {

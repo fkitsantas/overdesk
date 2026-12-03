@@ -81,6 +81,39 @@ fn a_key_file_that_cannot_be_removed_is_reported() {
     assert!(matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
 }
 
+/// A `key.der` beside the keyring key goes if it is the same, and is only warned about if it differs.
+#[cfg(unix)]
+#[test]
+fn a_stray_key_file_is_kept_and_warned_about_and_a_copy_is_removed() {
+    let (scratch, key) = store_with_key();
+    let (dir, mut w) = (scratch.path(), Vec::new());
+    super::settle_key_file(dir, Some(b"other"), Some(&key), &mut w);
+    assert!(matches!(w[..], [StoreWarning::StrayKeyFile]));
+    assert!(dir.join("key.der").exists(), "a stray file is left alone");
+    super::settle_key_file(dir, None, Some(&key), &mut w);
+    assert!(dir.join("key.der").exists() && w.len() == 1, "no file, nothing to do");
+    super::settle_key_file(dir, Some(&key), Some(&key), &mut w);
+    assert!(
+        !dir.join("key.der").exists() && w.len() == 1,
+        "a copy of the keyring key goes"
+    );
+}
+
+/// A `key.der` that cannot be deleted is emptied, so it is never read back as a key.
+#[cfg(unix)]
+#[test]
+fn a_key_file_that_cannot_be_removed_is_emptied() {
+    use std::os::unix::fs::PermissionsExt;
+    let (scratch, _) = store_with_key();
+    let mode = |m| std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500); // a read-only folder: the file cannot go, but it can be written
+    let mut w = Vec::new();
+    let removed = super::remove_stale_key_file(scratch.path(), &mut w);
+    mode(0o700);
+    assert!(!removed && matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
+    assert_eq!(std::fs::read(scratch.path().join("key.der")).unwrap(), b"");
+}
+
 /// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.
 #[cfg(target_os = "macos")]
 fn ask(frame: &[u8]) -> (u8, Vec<u8>) {

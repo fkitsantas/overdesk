@@ -274,3 +274,19 @@ fn a_revival_is_one_at_a_time_and_spaced() {
     r.last = std::time::Instant::now().checked_sub(REBUILD_EVERY * 2);
     assert!(r.due(), "once the interval has passed");
 }
+
+/// A rebuild that panics still ends: `done` runs with nothing, so the revival is not stuck.
+#[test]
+fn a_rebuild_that_panics_still_reports_back() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = rebuild_on_thread::<(), String>(
+        "test-rebuild",
+        "thing",
+        || panic!("boom"),
+        move |r| {
+            let _ = tx.send(r);
+        },
+    );
+    assert!(spawned);
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(None));
+}

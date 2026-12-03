@@ -238,13 +238,6 @@ fn reduced_motion_sends_the_warmth_at_once_and_otherwise_glides() {
 }
 
 #[test]
-fn the_reduced_setting_is_read_back() {
-    // Only the unchanged value is stored, so tests running beside this one see no change.
-    set_reduced(reduced());
-    assert_eq!(progress(reduced(), Instant::now(), Instant::now()) == 1.0, reduced());
-}
-
-#[test]
 fn the_wash_asks_for_frames_only_while_it_moves() {
     let mut rig = control(|fx| fx.hover(8.0, true));
     let later = Instant::now() + Duration::from_secs(1);

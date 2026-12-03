@@ -349,7 +349,7 @@ fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
         ran.messages[..],
         [Message::Host(HostMsg::Tray(tray::Action::Show))]
     ));
-    assert_eq!(host(&mut app, HostMsg::Request(Request::Focus("go".into()))).units(), 1);
+    assert_eq!(host(&mut app, HostMsg::Request(Request::Focus("go".into()))).units(), 2);
     let ran = run_with(|| host(&mut app, HostMsg::Request(Request::Restart)));
     assert_eq!(
         sent(&mut rx),

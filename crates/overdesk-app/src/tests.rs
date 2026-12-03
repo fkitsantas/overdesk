@@ -70,18 +70,18 @@ fn swapping_the_forget_control_hands_the_focus_on() {
     );
     assert_eq!(
         app.apply(Message::AskForget(id)).units(),
-        1,
+        2,
         "the confirm button takes the focus"
     );
     assert_eq!(
         app.apply(Message::CancelForget).units(),
-        1,
+        2,
         "the Forget button takes it back"
     );
     let _ = app.apply(Message::AskForget(id));
     assert_eq!(
         app.apply(Message::ConfirmForget).units(),
-        1,
+        2,
         "the confirm button is gone: the focus moves on"
     );
     assert_eq!(app.apply(Message::PickGesture(None)).units(), 0);
@@ -440,11 +440,11 @@ fn small_messages_change_only_their_own_part_of_the_app() {
 #[test]
 fn a_gesture_list_opens_closes_and_keeps_the_focus_on_its_toggle() {
     let mut app = app("pick");
-    assert_eq!(app.apply(Message::PickGesture(Some(Trigger::DoubleTap))).units(), 1);
+    assert_eq!(app.apply(Message::PickGesture(Some(Trigger::DoubleTap))).units(), 2);
     assert_eq!(app.picking, Some(Trigger::DoubleTap));
     assert_eq!(
         app.apply(Message::PickGesture(None)).units(),
-        1,
+        2,
         "the toggle takes the focus back"
     );
     assert_eq!(app.picking, None);
@@ -617,8 +617,8 @@ fn answering_a_match_hands_the_focus_to_the_waiting_cancel() {
     app.focused = true;
     assert_eq!(app.apply(no).units(), 0, "a no leaves the page as it is");
     assert_eq!(
-        app.apply(yes()).units(),
-        1,
+        run(app.apply(yes())).focused,
+        [view::PAIRING_CANCEL],
         "Codes match is gone: Cancel takes the focus"
     );
     app.focused = false;
@@ -701,8 +701,14 @@ fn commands_reach_the_controller_only_while_it_runs() {
 fn without_an_edition_activation_does_nothing_and_a_result_is_kept() {
     let mut app = app("licence");
     assert_eq!(app.apply(Message::Activate).units(), 0);
-    let _ = app.apply(Message::CancelActivate);
-    let _ = app.apply(Message::Activated(Err("no licence".into())));
+    let focused = |t| run(t).focused;
+    assert_eq!(focused(app.apply(Message::CancelActivate)), [view::LICENCE_BUTTON]);
+    let failed = app.apply(Message::Activated(Err("no licence".into())));
+    assert_eq!(
+        focused(failed),
+        [view::LICENCE_BUTTON],
+        "the row's button is another one now"
+    );
     assert!(matches!(&app.licence, form::Activation::Failed(e) if e == "no licence"));
     let _ = app.apply(Message::Activated(Ok("a@b.c".into())));
     assert!(matches!(&app.licence, form::Activation::Activated(e) if e == "a@b.c"));
@@ -1003,8 +1009,13 @@ fn a_window_that_loses_focus_says_whether_it_was_minimised_and_a_minimised_one_s
 fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition() {
     let mut app = app("activate");
     app.edition = Some(edition());
-    assert_eq!(app.apply(Message::Activate).units(), 1);
+    assert_eq!(
+        app.apply(Message::Activate).units(),
+        3,
+        "the wait, and the focus with its reveal"
+    );
     assert!(matches!(app.licence, form::Activation::Waiting { .. }));
+    assert_eq!(app.apply(Message::CopyCode("1".into())).units(), 1);
     app.refresh_pro();
     assert!(app.pro);
 }
@@ -1194,7 +1205,7 @@ fn confirming_a_forget_leaves_the_snapshot_to_the_focus_move_it_ends_in() {
         other.apply(Message::DismissNotice).units() + 1,
         "any other message gets the snapshot while a reader listens"
     );
-    assert_eq!(confirmed, 1, "only the focus move: no snapshot beside it");
+    assert_eq!(confirmed, 2, "only the focus move: no snapshot beside it");
 }
 
 #[test]

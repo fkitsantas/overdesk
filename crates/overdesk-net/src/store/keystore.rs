@@ -25,12 +25,14 @@ const SERVICE: &str = "org.overdesk.Overdesk.device-key";
 const SECRETS: &str = "org.overdesk.Overdesk.secret";
 
 /// Deletes the `key.der` of `dir`, which only duplicates the key the OS store holds. A failed
-/// delete (a missing file is fine) is a warning and gives `false`; the next load retries.
+/// delete (a missing file is fine) is a warning and gives `false`; the next load retries. The file
+/// is then emptied, so a later load never takes its old key for a newer one (an empty one is no key).
 #[cfg(all(unix, any(free_unix, test)))]
 pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) -> bool {
     match std::fs::remove_file(dir.join("key.der")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             w.push(StoreWarning::StaleKeyFile(e.to_string()));
+            let _ = std::fs::write(dir.join("key.der"), []);
             false
         }
         _ => true,
@@ -827,10 +829,22 @@ fn plan(ss: Option<Option<&[u8]>>, file: Option<&[u8]>, file_trusted: bool) -> P
     }
 }
 
-/// Whether a `key.der` holding `key` may replace a different Secret Service key. It must be this
-/// device's key (it parses and matches `cert.der`), and nobody else may have written it: a plain
-/// file of this user, in a folder that passes the same test as the pins, not writable by others.
-/// A stale or planted file fails and the keyring key stays.
+/// The `key.der` found next to a Secret Service key `held`. One identical to it is a leftover of an
+/// interrupted migration: removed, and a failed delete is retried on the next load. A different one
+/// that was not trusted is left alone, and said so.
+#[cfg(all(unix, any(free_unix, test)))]
+fn settle_key_file(dir: &Path, file: Option<&[u8]>, held: Option<&[u8]>, w: &mut Vec<StoreWarning>) {
+    match file {
+        None => {}
+        Some(f) if Some(f) == held => {
+            remove_stale_key_file(dir, w);
+        }
+        Some(_) => w.push(StoreWarning::StrayKeyFile),
+    }
+}
+
+/// Whether a `key.der` holding `key` may replace a different Secret Service key: it matches
+/// `cert.der` and nobody else could have written it. A stale or planted file fails.
 #[cfg(all(unix, any(free_unix, test)))]
 fn file_may_replace(dir: &Path, key: &[u8]) -> bool {
     let path = dir.join("key.der");
@@ -844,7 +858,7 @@ fn file_may_replace(dir: &Path, key: &[u8]) -> bool {
 mod imp {
     use super::{
         NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, file, file_may_replace, finish_import, plan,
-        remove_stale_key_file,
+        remove_stale_key_file, settle_key_file,
     };
     use crate::transport::io;
     use secret_service::EncryptionType;
@@ -948,7 +962,7 @@ mod imp {
             return Ok(ss_get(dir, name).flatten());
         }
         let ss = ss_get(dir, None);
-        let file_key = file::load(dir, None, w)?;
+        let file_key = file::load(dir, None, w)?.filter(|k| !k.is_empty()); // an emptied one is no key
         let held = ss.as_ref().and_then(|k| k.as_ref());
         let trusted = file_key.as_ref().is_some_and(|f| file_may_replace(dir, f));
         match plan(
@@ -957,16 +971,12 @@ mod imp {
             trusted,
         ) {
             Plan::UseSecretService => {
-                // A key.der identical to the Secret Service key is a leftover of an
-                // interrupted migration; a failed delete is retried on the next load. A different
-                // one that was not trusted is left alone, and said so.
-                if file_key.is_some() {
-                    if file_key.as_ref() == held {
-                        remove_stale_key_file(dir, w);
-                    } else {
-                        w.push(StoreWarning::StrayKeyFile);
-                    }
-                }
+                settle_key_file(
+                    dir,
+                    file_key.as_deref().map(Vec::as_slice),
+                    held.map(|k| k.as_slice()),
+                    w,
+                );
                 Ok(ss.flatten())
             }
             Plan::Migrate => {
@@ -997,10 +1007,8 @@ mod imp {
             if name.is_some() {
                 return file::delete(dir, name);
             }
-            // A file that cannot go is emptied, so a later load never takes its old key for a newer one.
-            if !remove_stale_key_file(dir, w) && std::fs::write(dir.join("key.der"), []).is_err() {
-                return Err(io("the old key.der could not be removed or emptied"));
-            }
+            // The keyring holds the key now; a key.der that cannot go is only a warning.
+            remove_stale_key_file(dir, w);
             return Ok(());
         }
         w.push(StoreWarning::KeptInFile);

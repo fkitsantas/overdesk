@@ -13,6 +13,26 @@ pub(crate) struct Ran {
     pub(crate) exited: bool,
     /// What it asked of the window, in order, when a window answered (see [`run_in_window`]).
     pub(crate) window: Vec<String>,
+    /// Which of the ids [`PROBED`] a focus task focused, in order (a task cannot be asked for its target, so each is offered to it).
+    pub(crate) focused: Vec<&'static str>,
+}
+
+/// The ids a focus task is offered, plus one decoy.
+const PROBED: [&str; 4] = [view::PAIRING_CANCEL, kit::CANCEL_FORGET, view::LICENCE_BUTTON, "decoy"];
+
+/// A control that only notes it was focused.
+struct Probe(bool);
+
+impl iced::advanced::widget::operation::Focusable for Probe {
+    fn is_focused(&self) -> bool {
+        self.0
+    }
+    fn focus(&mut self) {
+        self.0 = true;
+    }
+    fn unfocus(&mut self) {
+        self.0 = false;
+    }
 }
 
 /// Runs `task` to its end. Widget and window actions are dropped unanswered: a window query then
@@ -50,6 +70,15 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> 
             match action {
                 Action::Output(m) => ran.messages.push(m),
                 Action::Exit => ran.exited = true,
+                Action::Widget(mut op) => {
+                    for id in PROBED {
+                        let mut probe = Probe(false);
+                        op.focusable(Some(&id.into()), iced::Rectangle::default(), &mut probe);
+                        if probe.0 {
+                            ran.focused.push(id);
+                        }
+                    }
+                }
                 Action::Window(w) if window.is_some() => match w {
                     W::GetOldest(reply) => drop(reply.send(Some(id))),
                     W::GetMinimized(_, reply) => drop(reply.send(window.flatten())),

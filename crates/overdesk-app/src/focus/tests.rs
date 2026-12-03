@@ -85,7 +85,7 @@ fn the_operation_reports_where_to_scroll_when_it_ends() {
 fn scrolling_is_a_task_only_when_there_is_somewhere_to_go() {
     assert_eq!(scroll(None).units(), 0);
     assert_eq!(scroll(Some(30.0)).units(), 1);
-    assert_eq!(to("name").units(), 1);
+    assert_eq!(to("name").units(), 2, "the focus, then its reveal");
     assert!(
         step(false).units() >= 2 && step(true).units() >= 2,
         "move the focus, then reveal it"

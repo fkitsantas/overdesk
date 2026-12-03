@@ -25,7 +25,7 @@ fn ctx(swallowing: bool) -> (TapCtx, std::sync::mpsc::Receiver<Captured>) {
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
         wanted: Cell::new(false),
-        ours: Cell::new(0),
+        ours: Cell::new(None),
         asked: Cell::new(None),
         probe: false,
     };
@@ -434,28 +434,41 @@ fn our_own_disable_notice_is_not_answered() {
 #[test]
 fn a_disable_notice_is_ours_only_while_the_tap_is_not_wanted() {
     let disables = [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput];
+    let now = Instant::now();
     for ty in disables {
-        assert_eq!(notice(ty, true, &Cell::new(0)), Notice::Lost);
-        assert_eq!(notice(ty, false, &Cell::new(0)), Notice::Ours);
+        assert_eq!(notice(ty, true, &Cell::new(None), now), Notice::Lost);
+        assert_eq!(notice(ty, false, &Cell::new(None), now), Notice::Ours);
     }
     for wanted in [true, false] {
-        assert_eq!(notice(CGEventType::KeyDown, wanted, &Cell::new(1)), Notice::Event);
-        assert_eq!(notice(CGEventType(0), wanted, &Cell::new(1)), Notice::Event);
+        assert_eq!(
+            notice(CGEventType::KeyDown, wanted, &Cell::new(Some(now)), now),
+            Notice::Event
+        );
+        assert_eq!(
+            notice(CGEventType(0), wanted, &Cell::new(Some(now)), now),
+            Notice::Event
+        );
     }
 }
 
 #[test]
-fn a_notice_owed_by_our_own_disable_is_ours_once_even_when_the_tap_is_wanted_again() {
-    let owed = Cell::new(2);
-    for ty in [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput] {
-        assert_eq!(notice(ty, true, &owed), Notice::Ours);
-    }
-    assert_eq!(owed.get(), 0);
+fn a_notice_owed_by_our_own_disable_is_ours_once_and_lapses() {
+    let (ty, then) = (CGEventType::TapDisabledByUserInput, Instant::now());
+    let owed = Cell::new(Some(then));
     assert_eq!(
-        notice(CGEventType::TapDisabledByUserInput, true, &owed),
-        Notice::Lost,
-        "a real one after"
+        notice(ty, true, &owed, then),
+        Notice::Ours,
+        "even when the tap is wanted again"
     );
+    assert_eq!(
+        notice(ty, true, &owed, then),
+        Notice::Lost,
+        "a real one after is not eaten"
+    );
+    // A disable that macOS never posted a notice for must not hide a real loss later.
+    let skipped = Cell::new(Some(then));
+    assert_eq!(notice(ty, true, &skipped, then + OWED_FOR * 2), Notice::Lost);
+    assert_eq!(skipped.get(), None);
 }
 
 #[test]
@@ -464,12 +477,12 @@ fn choosing_the_tap_state_sets_wanted_first_and_a_disable_owes_a_notice() {
     ctx.choose(true);
     assert_eq!(
         (ctx.wanted.get(), ctx.ours.get(), ctx.asked.get()),
-        (true, 0, Some(true))
+        (true, None, Some(true))
     );
     ctx.choose(false);
     assert_eq!(
-        (ctx.wanted.get(), ctx.ours.get(), ctx.asked.get()),
-        (false, 1, Some(false))
+        (ctx.wanted.get(), ctx.ours.get().is_some(), ctx.asked.get()),
+        (false, true, Some(false))
     );
 }
 

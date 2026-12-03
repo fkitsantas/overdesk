@@ -47,7 +47,7 @@ fn scroll(to: Option<f32>) -> Task<Message> {
 /// Puts the keyboard focus on the control named `id` (see [`crate::kit::Button::id`]), for when a control
 /// was swapped for another and the new one would otherwise start unfocused, sending Tab back to the top.
 pub fn to(id: impl Into<Id>) -> Task<Message> {
-    crate::a11y::after(focus(id.into()))
+    crate::a11y::after(focus(id.into()).chain(reveal()))
 }
 
 /// Finds the focused control and works out where the page must scroll for it to show.

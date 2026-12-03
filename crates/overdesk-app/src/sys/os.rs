@@ -24,10 +24,9 @@ pub(crate) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     native::set_name_reader(device_name);
     // Both can block (the OS grants capture and injection, `scutil` answers), and neither needs
     // the other: start them together, off the async threads.
-    let (platform, name, displays) = iced::futures::future::join3(
+    let (platform, quick) = iced::futures::future::join(
         tokio::task::spawn_blocking(NativePlatform::start),
-        tokio::task::spawn_blocking(device_name),
-        tokio::task::spawn_blocking(|| (native::main_display_size(), native::monitors())),
+        tokio::task::spawn_blocking(|| (Some(device_name()), native::main_display_size(), native::monitors())),
     )
     .await;
     let platform = platform
@@ -36,9 +35,9 @@ pub(crate) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
             "Overdesk couldn't set up keyboard and mouse sharing on this computer.".to_owned()
         })?
         .map_err(|e| start_error_text(&StartError::Input(e)))?;
-    let (size, monitors) = displays.unwrap_or_default();
+    let (name, size, monitors) = quick.unwrap_or_default();
     overdesk_proto::log::info(format_args!("displays: {}", super::displays_text(&monitors)));
-    let config = controller_config(name.ok(), size);
+    let config = controller_config(name, size);
     let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;
     let now = state.borrow().clone();
     // The subscription takes the state from here, once per start.

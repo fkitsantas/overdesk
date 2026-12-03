@@ -60,9 +60,10 @@ struct TapCtx {
     /// Whether the tap is meant to be on (see [`tap_wanted`]), set before every enable or disable we
     /// make. Our own disable also makes macOS post a tap-disabled notice, which must not be answered.
     wanted: Cell<bool>,
-    /// How many tap-disabled notices for disables we made ourselves have not come yet. macOS may
-    /// deliver one after the tap was wanted again, and it must not be taken for a loss then.
-    ours: Cell<u32>,
+    /// When we last disabled the tap ourselves, if its notice has not come. macOS may deliver it after
+    /// the tap was wanted again, and it must not be taken for a loss then; but a disable that gets no
+    /// notice must not hide a real loss for good, so it is owed once and lapses after [`OWED_FOR`].
+    ours: Cell<Option<Instant>>,
     /// The last state asked of the tap, which the tests read since they cannot have a real tap.
     #[cfg(test)]
     asked: Cell<Option<bool>>,
@@ -203,11 +204,14 @@ impl TapCtx {
     fn choose(&self, want: bool) {
         self.wanted.set(want);
         if !want {
-            self.ours.set(self.ours.get().saturating_add(1));
+            self.ours.set(Some(Instant::now()));
         }
         self.ask(want);
     }
 }
+
+/// How long a disable notice is still taken for our own disable.
+const OWED_FOR: Duration = Duration::from_secs(1);
 
 /// What [`handle`] does with an event type, given whether the tap is [`TapCtx::wanted`].
 #[derive(Debug, PartialEq, Eq)]
@@ -222,13 +226,15 @@ enum Notice {
 
 /// Sorts `ty` into a [`Notice`]. Both disable types are ours while the tap is not wanted: macOS posts
 /// `kCGEventTapDisabledByUserInput` for our own `CGEventTapEnable(false)`, and answering it would
-/// switch the idle tap straight back on. One owed in `ours` is ours even when the tap is wanted
-/// again by the time it comes, and is counted off.
-fn notice(ty: CGEventType, wanted: bool, ours: &Cell<u32>) -> Notice {
+/// switch the idle tap straight back on. A notice owed in `ours` (as of `now`) is ours even when the
+/// tap is wanted again by the time it comes.
+fn notice(ty: CGEventType, wanted: bool, ours: &Cell<Option<Instant>>, now: Instant) -> Notice {
     match ty {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
-            if let Some(owed) = ours.get().checked_sub(1) {
-                ours.set(owed);
+            if ours
+                .take()
+                .is_some_and(|at| now.saturating_duration_since(at) < OWED_FOR)
+            {
                 Notice::Ours
             } else if wanted {
                 Notice::Lost
@@ -313,7 +319,7 @@ fn is_media_key(ev: &CGEvent) -> bool {
 /// events, forwards the rest, checks the escape chord and decides whether `raw` reaches
 /// local apps (returned as is) or is consumed (null).
 fn handle(ctx: &TapCtx, ty: CGEventType, raw: *mut CGEvent) -> *mut CGEvent {
-    match notice(ty, ctx.wanted.get(), &ctx.ours) {
+    match notice(ty, ctx.wanted.get(), &ctx.ours, Instant::now()) {
         Notice::Event => {}
         Notice::Ours => return raw,
         Notice::Lost => {

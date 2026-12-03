@@ -15,10 +15,7 @@ const DAY: u64 = 86_400;
 
 /// The UTC day number now; the id changes when it does.
 pub fn today() -> u32 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    u32::try_from(now / DAY).unwrap_or(u32::MAX)
+    u32::try_from(overdesk_proto::log::now() / DAY).unwrap_or(u32::MAX)
 }
 
 /// The id the device with certificate fingerprint `announcer` announces to the peer it shares `key`

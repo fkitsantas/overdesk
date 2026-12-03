@@ -318,7 +318,7 @@ struct Revival {
 }
 
 impl Revival {
-    /// Whether a rebuild may start now; if so, it is counted as started and [`Revival::finish`] ends it.
+    /// Whether a rebuild may start now; if so, [`Revival::finish`] must end it.
     fn due(&mut self) -> bool {
         if self.building || self.last.is_some_and(|t| t.elapsed() < REBUILD_EVERY) {
             return false;
@@ -327,7 +327,7 @@ impl Revival {
         true
     }
 
-    /// The rebuild that [`Revival::due`] allowed has ended, built or not.
+    /// The rebuild has ended, built or not.
     fn finish(&mut self) {
         self.building = false;
     }
@@ -346,8 +346,8 @@ struct Rebuild {
 }
 
 /// Runs `build` on a thread named `name` (a Wayland portal may wait on a consent dialog), logs a
-/// failure as "could not rebuild the `what`", then hands the result (`None` on failure) to `done`.
-/// False if the thread could not start.
+/// failure or panic as "could not rebuild the `what`", then hands the result (`None` on failure) to
+/// `done`, which therefore always runs and can end the [`Revival`]. False if the thread could not start.
 fn rebuild_on_thread<T, E: std::fmt::Display>(
     name: &str,
     what: &'static str,
@@ -355,11 +355,10 @@ fn rebuild_on_thread<T, E: std::fmt::Display>(
     done: impl FnOnce(Option<T>) + Send + 'static,
 ) -> bool {
     let run = move || {
-        done(
-            build()
-                .map_err(|e| overdesk_proto::log::warn(format_args!("could not rebuild the {what}: {e}")))
-                .ok(),
-        );
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+            .map_err(|_| overdesk_proto::log::warn(format_args!("the {what} rebuild panicked")))
+            .and_then(|r| r.map_err(|e| overdesk_proto::log::warn(format_args!("could not rebuild the {what}: {e}"))));
+        done(built.ok());
     };
     std::thread::Builder::new().name(name.into()).spawn(run).is_ok()
 }

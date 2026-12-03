@@ -110,14 +110,14 @@ fn bold_is_semibold_and_muted_text_takes_the_themes_muted_ink() {
 #[test]
 fn the_forget_question_puts_its_focus_id_on_cancel_not_on_forget() {
     use crate::motion::tests::focus_ids;
-    let id = |s: &'static str| Some(iced::advanced::widget::Id::new(s));
-    let row = |confirming| forget_row("PC", confirming, ("q", "f".to_string()), [1u8, 2, 3]);
+    let id = |s: String| Some(iced::advanced::widget::Id::from(s));
+    let row = |confirming| forget_row("PC", confirming, peer(1), [1u8, 2, 3]);
     assert_eq!(
         focus_ids(row(true)),
-        [None, id("q")],
+        [None, id(CANCEL_FORGET.into())],
         "Forget, then Cancel carrying the id"
     );
-    assert_eq!(focus_ids(row(false)), [id("f")]);
+    assert_eq!(focus_ids(row(false)), [id(forget_id(&peer(1)))]);
 }
 
 fn peer(n: u8) -> PeerId {
@@ -125,7 +125,7 @@ fn peer(n: u8) -> PeerId {
 }
 
 #[test]
-fn a_forget_goes_from_asked_to_sent_to_said_and_a_question_can_be_cancelled() {
+fn a_forget_goes_from_asked_to_sent_to_said_or_fails_unsaid_and_a_question_can_be_cancelled() {
     let mut f = Forget::default();
     assert_eq!(
         (f.asking(), f.cancel(), f.confirm(Some("A".into()))),
@@ -148,12 +148,8 @@ fn a_forget_goes_from_asked_to_sent_to_said_and_a_question_can_be_cancelled() {
     assert_eq!(f, Forget::Sent(peer(1), "A".into()), "still listed: still waiting");
     f.settle(|_| false, false);
     assert_eq!((f.said(), f.asking()), (Some("A"), None));
-    assert_eq!(forgot_line("A"), "Forgot A");
-}
-
-#[test]
-fn a_failed_forget_ends_unsaid_and_what_is_gone_ends_its_question() {
-    let mut f = Forget::Sent(peer(1), "A".into());
+    // A failure notice with the device still listed ends it unsaid; a device gone wins over a notice.
+    f = Forget::Sent(peer(1), "A".into());
     f.settle(|_| true, true);
     assert_eq!(f, Forget::Idle, "a fresh notice with the device still listed");
     f = Forget::Sent(peer(1), "A".into());
@@ -182,12 +178,4 @@ fn looking_away_ends_what_was_sent_or_said_but_not_a_question() {
     let mut said = Forget::Said("A".into());
     said.clear_said();
     assert_eq!(said, Forget::Idle);
-}
-
-#[test]
-fn a_tick_marks_only_what_is_on() {
-    assert_eq!(
-        (ticked("Left", true).as_str(), ticked("Left", false).as_str()),
-        ("\u{2713} Left", "Left")
-    );
 }

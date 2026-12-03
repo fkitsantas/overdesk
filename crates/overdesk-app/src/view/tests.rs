@@ -785,11 +785,12 @@ fn a_pairing_code_has_two_groups_of_three() {
 
 #[test]
 fn keyboard_focus_ids_are_unique_per_device_and_per_gesture() {
+    use crate::kit::forget_id;
     assert_ne!(forget_id(&id_of(1)), forget_id(&id_of(2)));
     assert!(forget_id(&id_of(1)).starts_with("forget:"));
     let ids: std::collections::HashSet<_> = Trigger::ALL.into_iter().map(gesture_id).collect();
     assert_eq!(ids.len(), Trigger::ALL.len());
-    assert_ne!(CANCEL_FORGET, forget_id(&id_of(1)));
+    assert_ne!(crate::kit::CANCEL_FORGET, crate::kit::forget_id(&id_of(1)));
 }
 
 #[test]
@@ -1162,4 +1163,50 @@ fn every_page_has_one_heading_for_a_reader_to_find() {
             "{line:?} is the one heading: {items:?}"
         );
     }
+}
+
+#[test]
+fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
+    use crate::motion::tests::focus_ids;
+    let mut app = App::new(Screen::Starting, ThemeMode::Light);
+    let edition = crate::testing::edition();
+    let id = Some(iced::advanced::widget::Id::new(LICENCE_BUTTON));
+    let seen = |app: &App| {
+        focus_ids(app.licence_view(&edition))
+            .into_iter()
+            .filter(|i| *i == id)
+            .count()
+    };
+    assert_eq!(seen(&app), 1, "idle");
+    let licensed = Edition {
+        licensed_to: Some("a@b.c".into()),
+        ..edition.clone()
+    };
+    assert_eq!(
+        focus_ids(app.licence_view(&licensed))
+            .iter()
+            .filter(|i| **i == id)
+            .count(),
+        1,
+        "licensed"
+    );
+    app.edition = Some(edition.clone());
+    let _ = app.apply(Message::Activate);
+    assert_eq!(seen(&app), 1, "waiting");
+    {
+        let mut rig = crate::motion::tests::Rig::new(app.licence_view(&edition), iced::Size::new(900.0, 400.0));
+        let items = crate::a11y::tests::walked(&mut rig, None);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label.starts_with("Finish in your browser") && i.live)
+        );
+        let mut ui = simulator(app.licence_view(&edition));
+        ui.click("Copy code").expect("the code can be copied");
+        assert!(matches!(ui.into_messages().next(), Some(Message::CopyCode(c)) if c == "AB12-CD34"));
+    }
+    app.licence = crate::form::Activation::Failed("no".into());
+    assert_eq!(seen(&app), 1, "failed");
+    app.licence = crate::form::Activation::Activated("a@b.c".into());
+    assert_eq!(seen(&app), 1, "activated");
 }

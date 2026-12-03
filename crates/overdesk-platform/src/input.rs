@@ -11,8 +11,9 @@ pub use gesture::{Desktop, GestureAction};
 pub use overdesk_proto::Rect;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-/// One wheel notch (1/120 units: `WHEEL_DELTA`, an X11 wheel click) per this many pixels of
-/// Mac trackpad or Magic Mouse scrolling. Apps scroll about 3 lines (~60 px) per notch.
+/// Pixels of Mac trackpad or Magic Mouse scrolling that become one injected wheel notch (1/120 units:
+/// `WHEEL_DELTA`, an X11 wheel click); apps scroll about 3 lines (~60 px) per notch. Not
+/// `overdesk_proto::PX_PER_NOTCH`, which goes the other way, from a notch to pixels.
 pub const PX_PER_NOTCH: i32 = 60;
 
 /// One wheel notch in the 1/120 units of [`ScrollUnit::Notch120`].

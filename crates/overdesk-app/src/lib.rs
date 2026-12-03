@@ -199,6 +199,8 @@ impl iced::Executor for Executor {
     fn new() -> Result<Self, std::io::Error> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            // The start-up blocking threads are idle after the start; let them go soon, not after tokio's 10 s.
+            .thread_keep_alive(std::time::Duration::from_secs(1))
             .enable_all()
             .build()
             .map(|runtime| Self(Some(runtime)))
@@ -446,6 +448,8 @@ enum Message {
     Activate,
     /// The user stopped waiting for the browser.
     CancelActivate,
+    /// The user chose to copy the Activate Pro code, to type it on another computer.
+    CopyCode(String),
     /// The wait for the licence ended: the licensed email, or why not.
     Activated(Result<String, String>),
     /// Restart the app so newly granted permissions take effect.
@@ -703,11 +707,11 @@ impl App {
             Message::TogglePaired => self.show_paired = !self.show_paired,
             Message::AskForget(id) => {
                 self.forget = kit::Forget::Asking(id);
-                return focus::to(view::CANCEL_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
+                return focus::to(kit::CANCEL_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
             }
             Message::CancelForget => {
                 if let Some(id) = self.forget.cancel() {
-                    return focus::to(view::forget_id(&id));
+                    return focus::to(kit::forget_id(&id));
                 }
             }
             Message::ConfirmForget => {
@@ -815,13 +819,18 @@ impl App {
             }
             Message::Activate => {
                 if let Some(edition) = &self.edition {
-                    return self.licence.start(edition);
+                    return Task::batch([self.licence.start(edition), focus::to(view::LICENCE_BUTTON)]);
                 }
             }
-            Message::CancelActivate => self.licence.cancel(),
+            Message::CopyCode(code) => return iced::clipboard::write(code),
+            Message::CancelActivate => {
+                self.licence.cancel();
+                return focus::to(view::LICENCE_BUTTON);
+            }
             Message::Activated(result) => {
                 self.licence.finish(result);
                 self.refresh_pro();
+                return focus::to(view::LICENCE_BUTTON);
             }
             Message::OpenSettings(p) => open_settings(p),
             Message::Relaunch => match relaunch() {

@@ -24,9 +24,9 @@ pub use crate::keyed::keyed_column;
 pub use crate::motion::{Fade, Fx as Motion, Shift};
 pub use crate::style;
 use crate::style::{PANEL, PILL};
-/// The ids Pro focuses: the Forget question's Cancel button, and the always-present address toggle that takes focus when a row vanishes.
+/// The id Pro focuses: the always-present address toggle that takes focus when a row vanishes.
 #[doc(hidden)]
-pub use crate::view::{ADDRESS_TOGGLE, CANCEL_FORGET};
+pub use crate::view::ADDRESS_TOGGLE;
 
 /// A button's look at rest, shared between the widget and the wash.
 type Look<'a> = std::rc::Rc<dyn Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a>;
@@ -412,13 +412,22 @@ pub fn forget_prompt(name: &str) -> String {
     format!("Forget {name}? You'll need to pair again.")
 }
 
-/// A Forget button for the device `name`, or once `confirming` the question with its Forget and Cancel. `ids`
-/// are the question's safe button's (Cancel, so a quick double Enter cannot confirm) and the Forget button's, so the keyboard focus can follow the swap; `messages` are
+/// The id of the Forget question's Cancel button, where the focus lands when it opens (Forget itself would let a
+/// quick double Enter confirm): there is one question on screen at a time.
+pub const CANCEL_FORGET: &str = "forget-confirm";
+
+/// The id of a device's Forget button, where the focus returns when the question is cancelled.
+pub fn forget_id(id: &PeerId) -> String {
+    format!("forget:{}", crate::tray::peer_key(id))
+}
+
+/// A Forget button for the device `name` (`id`), or once `confirming` the question with its Forget and Cancel, carrying
+/// [`CANCEL_FORGET`] and [`forget_id`] so the keyboard focus can follow the swap; `messages` are
 /// what Forget asks, what the confirming Forget sends, and what Cancel sends. One flow for every build and list.
 pub fn forget_row<'a, M: Clone + 'a>(
     name: &str,
     confirming: bool,
-    ids: (&'static str, String),
+    id: PeerId,
     [ask, confirm, cancel]: [M; 3],
 ) -> Element<'a, M> {
     if confirming {
@@ -432,7 +441,7 @@ pub fn forget_row<'a, M: Clone + 'a>(
                     .on_press(confirm),
                 small("Cancel")
                     .named(format!("Cancel, keep {name}"))
-                    .id(ids.0)
+                    .id(CANCEL_FORGET)
                     .style(style::secondary)
                     .on_press(cancel),
             ]
@@ -445,7 +454,7 @@ pub fn forget_row<'a, M: Clone + 'a>(
     } else {
         small("Forget")
             .named(format!("Forget {name}"))
-            .id(ids.1)
+            .id(forget_id(&id))
             .style(style::secondary)
             .on_press(ask)
             .into()

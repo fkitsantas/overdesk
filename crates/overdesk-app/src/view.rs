@@ -390,7 +390,7 @@ impl App {
         ]
         .spacing(6)
         .align_x(Alignment::Center);
-        // A quiet line, only while the build's extension publishes one; said politely when it changes ("Updating…"). It is always one child of the page, with
+        // A quiet line, only while the build's extension publishes one; said politely when its text changes. It is always one child of the page, with
         // the 8 px above and below it in the slot, so the controls after it keep their keyboard focus when it appears.
         page = page.push(if let Some(line) = &self.status {
             let mut status = row![live(aside(line.text.as_str()))]
@@ -502,7 +502,7 @@ impl App {
                 })
             }));
         // A paired device can be forgotten: unpaired and taken off the Desk.
-        let forget = (d.paired && !l.leaving).then(|| forget_control(&d.name, d.id, confirming));
+        let forget = (d.paired && !l.leaving).then(|| forget_row(&d.name, confirming, d.id, forget_messages(d.id)));
         let initial = match d.os {
             Os::Windows => 'W',
             Os::MacOs => 'M',
@@ -595,7 +595,7 @@ impl App {
         let mut section = column![toggle].spacing(8).align_x(Alignment::Center).width(Fill);
         if self.show_paired {
             for d in away {
-                let action = forget_control(&d.name, d.id, self.forget.asking() == Some(d.id));
+                let action = forget_row(&d.name, self.forget.asking() == Some(d.id), d.id, forget_messages(d.id));
                 section = section.push(row_fx(
                     container(
                         row![
@@ -626,8 +626,9 @@ impl App {
         let (waiting, failed) = match &self.licence {
             Activation::Activated(email) => {
                 return pair(
-                    aside(format!("Pro, licensed to {email}")).into(),
+                    live(aside(format!("Pro, licensed to {email}"))),
                     small("Restart to finish")
+                        .id(LICENCE_BUTTON)
                         .style(style::primary)
                         .on_press(Message::Relaunch)
                         .into(),
@@ -638,24 +639,34 @@ impl App {
             Activation::Idle => (None, None),
         };
         let main: Element<'a, Message> = match (waiting, &edition.licensed_to) {
-            (Some(code), _) => pair(
-                aside(format!("Finish in your browser: sign in and type the code {code}")).into(),
-                small("Cancel")
+            (Some(code), _) => row![
+                live(aside(format!(
+                    "Finish in your browser: sign in and type the code {code}"
+                ))),
+                small("Copy code")
                     .style(style::secondary)
-                    .on_press(Message::CancelActivate)
-                    .into(),
-            ),
+                    .on_press(Message::CopyCode(code.clone())),
+                small("Cancel")
+                    .id(LICENCE_BUTTON)
+                    .style(style::secondary)
+                    .on_press(Message::CancelActivate),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
             // Activate again: a computer removed from the licence, or a switch to another account (which,
             // like any activation, ends with "Restart to finish": the running licence changes on restart).
             (None, Some(email)) => pair(
                 aside(format!("Pro, licensed to {email}")).into(),
                 small("Activate again")
+                    .id(LICENCE_BUTTON)
                     .style(style::secondary)
                     .on_press(Message::Activate)
                     .into(),
             ),
             (None, None) => pair(
                 small("Activate Pro")
+                    .id(LICENCE_BUTTON)
                     .style(style::primary)
                     .on_press(Message::Activate)
                     .into(),
@@ -665,7 +676,7 @@ impl App {
         // Always a column, so a failed activation does not swap the row's kind and drop its focus.
         column![
             main,
-            failed.map_or_else(|| Element::from(Space::new()), |e| aside(e).into())
+            failed.map_or_else(|| Element::from(Space::new()), |e| live(aside(e)))
         ]
         .spacing(if failed.is_some() { 4 } else { 0 })
         .into()
@@ -787,15 +798,9 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
     .into()
 }
 
-/// A Forget button, or once `confirming` the question with its Forget and Cancel: one flow for
-/// the nearby list and the paired list.
-fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, Message> {
-    forget_row(
-        name,
-        confirming,
-        (CANCEL_FORGET, forget_id(&id)),
-        [Message::AskForget(id), Message::ConfirmForget, Message::CancelForget],
-    )
+/// What a device's Forget button asks, the question's Forget confirms and its Cancel sends.
+fn forget_messages(id: PeerId) -> [Message; 3] {
+    [Message::AskForget(id), Message::ConfirmForget, Message::CancelForget]
 }
 
 /// What to tell the user to type on the other computer: this computer's address with the port
@@ -806,9 +811,8 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
     Some(format!("This computer: {}", SocketAddrV4::new(ip, bound.port())))
 }
 
-/// The id of the Forget question's Cancel button, where the focus lands when it opens (Forget itself would let a
-/// quick double Enter confirm): there is one question on screen at a time.
-pub const CANCEL_FORGET: &str = "forget-confirm";
+/// The id of the licence row's one button, whichever state the row is in, so the focus can follow it.
+pub const LICENCE_BUTTON: &str = "licence-button";
 /// The id of the Cancel that waits for the other side's answer to the pairing code.
 pub const PAIRING_CANCEL: &str = "pairing-cancel";
 
@@ -817,11 +821,6 @@ pub(crate) const PAIRED_TOGGLE: &str = "paired-toggle";
 
 /// The id of the button that shows or hides the address field: always on screen, so a focus that lost its target can land here.
 pub const ADDRESS_TOGGLE: &str = "address-toggle";
-
-/// The id of a device's Forget button.
-pub(crate) fn forget_id(id: &PeerId) -> String {
-    format!("forget:{}", crate::tray::peer_key(id))
-}
 
 /// The id of the button that opens a gesture's list of choices.
 pub(crate) fn gesture_id(t: Trigger) -> String {

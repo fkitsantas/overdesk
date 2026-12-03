@@ -347,6 +347,11 @@ fn starting_over_keeps_what_peers_sent_so_a_late_echo_is_still_an_echo() {
     assert_eq!(sync.local_changed(some("secret")), None);
     assert_eq!(sync.local_changed(some("typed")), some("typed"));
     assert_eq!(sync.local_changed(some("again")), None, "kept across the restart too");
+    // A peer's text that became the baseline is no echo to wait for: copying it again is a copy.
+    sync.received("same");
+    sync.rebase(some("same"));
+    assert_eq!(sync.local_changed(some("other")), some("other"));
+    assert_eq!(sync.local_changed(some("same")), some("same"));
 }
 
 #[test]
@@ -675,27 +680,30 @@ fn some_text(t: &str) -> Option<Option<String>> {
     Some(some(t))
 }
 
+/// Adds one to `n` and gives the new count.
+fn tick(n: &std::cell::Cell<u32>) -> u32 {
+    n.set(n.get() + 1);
+    n.get()
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_read_is_made_again_only_up_to_the_retry_limit() {
     let calls = std::cell::Cell::new(0u32);
     let always = || {
-        calls.set(calls.get() + 1);
+        tick(&calls);
         std::future::ready(Err::<u8, _>(true))
     };
     assert_eq!(retrying(always).await, None);
     assert_eq!(calls.get(), READ_RETRIES + 1, "the first read and the retries, no more");
     calls.set(0);
     let busy = || {
-        calls.set(calls.get() + 1);
+        tick(&calls);
         std::future::ready(Err::<u8, _>(false))
     };
     assert_eq!(retrying(busy).await, None);
     assert_eq!(calls.get(), 1, "a private or changing copy is not retried");
     calls.set(0);
-    let heals = || {
-        calls.set(calls.get() + 1);
-        std::future::ready(if calls.get() < 3 { Err(true) } else { Ok(7u8) })
-    };
+    let heals = || std::future::ready(if tick(&calls) < 3 { Err(true) } else { Ok(7u8) });
     assert_eq!(retrying(heals).await, Some(7));
     assert_eq!(calls.get(), 3);
 }
@@ -703,10 +711,7 @@ async fn a_failed_read_is_made_again_only_up_to_the_retry_limit() {
 #[tokio::test(start_paused = true)]
 async fn only_an_empty_first_look_is_looked_at_again() {
     let looks = std::cell::Cell::new(0u32);
-    let read = || {
-        looks.set(looks.get() + 1);
-        std::future::ready(Some(if looks.get() == 1 { 0u8 } else { 5 }))
-    };
+    let read = || std::future::ready(Some(if tick(&looks) == 1 { 0u8 } else { 5 }));
     assert_eq!(
         baseline(read, |v| *v == 0).await,
         Some(5),
@@ -714,23 +719,17 @@ async fn only_an_empty_first_look_is_looked_at_again() {
     );
     looks.set(0);
     let read = || {
-        looks.set(looks.get() + 1);
+        tick(&looks);
         std::future::ready(Some(9u8))
     };
     assert_eq!(baseline(read, |v| *v == 0).await, Some(9));
     assert_eq!(looks.get(), 1, "text at once is the baseline");
     looks.set(0);
-    assert_eq!(
-        baseline(
-            || {
-                looks.set(looks.get() + 1);
-                std::future::ready(None::<u8>)
-            },
-            |v| *v == 0
-        )
-        .await,
-        None
-    );
+    let none = || {
+        tick(&looks);
+        std::future::ready(None::<u8>)
+    };
+    assert_eq!(baseline(none, |v| *v == 0).await, None);
     assert_eq!(looks.get(), 1, "no reading is not an empty one");
 }
 
@@ -749,7 +748,7 @@ impl Clipboard for DiesAfterBaseline {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_read_that_keeps_failing_is_tried_the_limit_and_publishes_nothing() {
     let p = Arc::new(DiesAfterBaseline(0.into(), Mutex::default()));
     let mut pump = ClipboardPump::start(p.clone());
