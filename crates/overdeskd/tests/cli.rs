@@ -11,7 +11,7 @@ struct Daemon {
     child: Child,
     lines: Receiver<String>,
     seen: Vec<String>,
-    home: std::path::PathBuf,
+    home: tempfile::TempDir,
 }
 
 impl Daemon {
@@ -21,12 +21,10 @@ impl Daemon {
 
     /// As [`Daemon::start`]; with `debug` the session trace (`OVERDESK_DEBUG`) is kept to be read.
     fn start_with(args: &[&str], debug: bool) -> Self {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let home = std::env::temp_dir().join(format!("overdesk-cli-{}-{n}", std::process::id()));
+        let home = tempfile::tempdir().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_overdeskd"))
             .args(args)
-            .env("OVERDESK_HOME", &home)
+            .env("OVERDESK_HOME", home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if debug { Stdio::piped() } else { Stdio::null() })
@@ -61,7 +59,7 @@ impl Daemon {
     /// Waits until the daemon's log says it listens, so a dialer started next finds it.
     fn listening(&self) {
         for _ in 0..600 {
-            let log = std::fs::read_to_string(self.home.join("logs/overdesk.log")).unwrap_or_default();
+            let log = std::fs::read_to_string(self.home.path().join("logs/overdesk.log")).unwrap_or_default();
             if log.contains("controller listening") {
                 return;
             }
@@ -81,7 +79,6 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         drop(self.child.kill());
         drop(self.child.wait());
-        drop(std::fs::remove_dir_all(&self.home));
     }
 }
 
@@ -116,7 +113,7 @@ fn without_headless_it_starts_the_real_input_adapter_or_says_why_it_cannot() {
     } else {
         // No permission, no display or no input device: it says so and fails instead of running without input.
         assert_eq!(status.code(), Some(1));
-        let log = std::fs::read_to_string(d.home.join("logs/overdesk.log")).unwrap_or_default();
+        let log = std::fs::read_to_string(d.home.path().join("logs/overdesk.log")).unwrap_or_default();
         assert!(log.contains("Couldn't start keyboard and mouse sharing"), "{log}");
     }
 }
@@ -127,7 +124,7 @@ fn a_port_already_in_use_says_so_and_fails() {
     let addr = held.local_addr().unwrap().to_string();
     let mut d = Daemon::start(&["listen", &addr, "--headless"]);
     assert_eq!(d.child.wait().unwrap().code(), Some(1));
-    let log = std::fs::read_to_string(d.home.join("logs/overdesk.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(d.home.path().join("logs/overdesk.log")).unwrap_or_default();
     assert!(
         log.contains("Couldn't listen for other devices"),
         "the log says why: {log}"

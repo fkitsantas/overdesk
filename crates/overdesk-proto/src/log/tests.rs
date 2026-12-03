@@ -1,13 +1,5 @@
 use super::*;
 
-/// A fresh empty folder.
-fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("overdesk-log-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn one_huge_line_is_cut_on_a_char_boundary() {
     let line = format_line(0, "INFO", &"é".repeat(10_000));
@@ -19,21 +11,22 @@ fn one_huge_line_is_cut_on_a_char_boundary() {
 #[test]
 fn folders_made_for_the_log_are_private() {
     use std::os::unix::fs::PermissionsExt;
-    let root = temp("private");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let dir = root.join("store").join("logs");
     private_dirs(&dir).unwrap();
     for d in [&dir, dir.parent().unwrap()] {
         assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn the_log_file_is_private_to_its_owner() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = temp("mode");
-    append(&mut Sink::default(), &dir, "x\n", LIMIT).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    append(&mut Sink::default(), dir, "x\n", LIMIT).unwrap();
     let mode = std::fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
@@ -57,28 +50,30 @@ fn a_line_cannot_be_split_by_what_it_carries() {
 
 #[test]
 fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
-    let dir = temp("rotate");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let mut sink = Sink::default();
     for n in 0..10 {
-        append(&mut sink, &dir, &format!("line {n}\n"), 25).unwrap();
+        append(&mut sink, dir, &format!("line {n}\n"), 25).unwrap();
     }
     let new = std::fs::read_to_string(dir.join(FILE)).unwrap();
     let old = std::fs::read_to_string(dir.join(OLD)).unwrap();
     assert_eq!(new, "line 9\n");
     assert_eq!(old, "line 6\nline 7\nline 8\n");
     assert!(new.len() <= 25 && old.len() <= 25);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no third file");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2, "no third file");
 }
 
 #[cfg(unix)]
 #[test]
 fn a_refused_rotation_drops_the_old_lines_and_logging_goes_on() {
-    let dir = temp("refused");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     // A non-empty folder in the old file's place makes the rename fail, as a scanner's lock does on Windows.
     std::fs::create_dir_all(dir.join(OLD).join("x")).unwrap();
     let mut sink = Sink::default();
-    append(&mut sink, &dir, "aaaa\n", 8).unwrap();
-    append(&mut sink, &dir, "bbbb\n", 8).unwrap();
+    append(&mut sink, dir, "aaaa\n", 8).unwrap();
+    append(&mut sink, dir, "bbbb\n", 8).unwrap();
     assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "bbbb\n");
 }
 
@@ -128,7 +123,8 @@ fn a_peer_id_is_shortened_to_eight_hex_digits() {
 
 #[test]
 fn a_store_that_cannot_hold_a_logs_folder_changes_nothing() {
-    let dir = temp("init-refused");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let file = dir.join("not-a-folder");
     std::fs::write(&file, b"x").unwrap();
     init(&file);
@@ -137,8 +133,9 @@ fn a_store_that_cannot_hold_a_logs_folder_changes_nothing() {
 
 #[test]
 fn after_init_lines_land_in_the_logs_folder_and_a_repeat_is_counted_at_flush() {
-    let store = temp("init");
-    init(&store);
+    let scratch = tempfile::tempdir().unwrap();
+    let store = scratch.path();
+    init(store);
     // The folder is process-wide: the first init wins, so read wherever it went.
     let dir = dir().expect("a folder that can be made is used").to_path_buf();
     warn("disk nearly full");

@@ -329,6 +329,16 @@ async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<R
     })
 }
 
+/// The clipboard's change counter, read on the blocking pool: on macOS it takes the clipboard lock,
+/// which a slow read elsewhere may hold, and that must not park an async worker.
+async fn change_count(p: &Arc<dyn Clipboard + Sync>) -> Option<i64> {
+    let p = p.clone();
+    tokio::task::spawn_blocking(move || p.clipboard_change_count())
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Publishes readings of the local clipboard to `readings`, a latest-wins slot. The first is the
 /// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly); later
 /// ones follow whenever it may have changed: on the watcher's notification (`watch` is held here so
@@ -343,7 +353,7 @@ async fn watch_clipboard(
     // A change counter makes a tick nearly free; without one every tick reads the clipboard.
     let every = poll_interval(&*platform);
     // Taken before the baseline, so a copy landing during it is read on the first tick.
-    let mut last = platform.clipboard_change_count();
+    let mut last = change_count(&platform).await;
     let baseline = tokio::time::timeout(BASELINE_TIMEOUT, read_clean(platform.clone(), None))
         .await
         .ok()
@@ -357,7 +367,7 @@ async fn watch_clipboard(
             wake.notified().await; // one read covers a burst of notifications
         } else {
             pacer.tick().await;
-            if !clipboard_moved(&mut last, platform.clipboard_change_count()) {
+            if !clipboard_moved(&mut last, change_count(&platform).await) {
                 continue;
             }
         }

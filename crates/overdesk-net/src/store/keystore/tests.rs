@@ -97,8 +97,8 @@ fn helper_frames_round_trip_and_refuse_other_services() {
 #[cfg(free_unix)]
 #[test]
 fn an_import_deletes_key_der_only_after_an_identical_read_back() {
-    let dir = std::env::temp_dir().join(format!("overdesk-import-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().to_path_buf();
     let file = dir.join("key.der");
     std::fs::write(&file, b"key").unwrap();
     let mut w = Vec::new();
@@ -117,7 +117,6 @@ fn an_import_deletes_key_der_only_after_an_identical_read_back() {
     finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
     assert!(!file.exists());
     assert_eq!(w.len(), 3);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(target_os = "macos")]

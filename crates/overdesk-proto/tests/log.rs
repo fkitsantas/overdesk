@@ -6,9 +6,9 @@ use overdesk_proto::log;
 
 #[test]
 fn lines_reach_the_file_in_the_logs_folder_with_a_utc_time_and_a_level() {
-    let store = std::env::temp_dir().join(format!("overdesk-log-it-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&store);
-    log::init(&store);
+    let scratch = tempfile::tempdir().unwrap();
+    let store = scratch.path();
+    log::init(store);
     log::info("started \u{1F680}");
     log::warn(format_args!("careful {}", 7));
     let text = std::fs::read_to_string(store.join("logs").join(log::FILE)).unwrap();

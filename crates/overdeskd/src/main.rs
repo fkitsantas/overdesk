@@ -188,9 +188,8 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
                     }
                     Phase::Connected { peer, .. } => {
                         connected = true;
-                        // A mode change is a new phase value too; the line is for the connection.
-                        if !matches!(shown, Phase::Connected { .. }) {
-                            println!("Connected to {}. Escape hatch: {}.", peer.name, escape_chord(this_os()));
+                        if let Some(line) = connected_line(&shown, &peer.name) {
+                            println!("{line}");
                         }
                     }
                     Phase::Error(e) if args.connect.is_some() => return Err(e.clone()),
@@ -280,6 +279,13 @@ async fn start_native(args: Args, dir: PathBuf) -> Result<(), String> {
 #[cfg(not(any(target_os = "macos", windows, free_unix)))]
 async fn start_native(_args: Args, _dir: PathBuf) -> Result<(), String> {
     Err("no input adapter for this OS yet; use --headless".into())
+}
+
+/// The line for a connection to `name`, or `None` when `shown` is already a connection: a mode change
+/// is a new phase value too, and the line is for the connection.
+fn connected_line(shown: &Phase, name: &str) -> Option<String> {
+    (!matches!(shown, Phase::Connected { .. }))
+        .then(|| format!("Connected to {name}. Escape hatch: {}.", escape_chord(this_os())))
 }
 
 #[cfg(test)]

@@ -138,13 +138,13 @@ impl TrayMenu for Tray {
                 let _ = self.menu.remove(&old);
             }
             for (at, (key, label)) in now.3.iter().enumerate() {
-                let item = MenuItem::with_id(format!("{CONNECT}{key}"), label, true, None);
+                let item = MenuItem::with_id(format!("{CONNECT}{key}"), escape(label), true, None);
                 if self.menu.insert(&item, CONNECT_AT + at).is_ok() {
                     items.push(item);
                 }
             }
         }
-        self.status.set_text(&now.0);
+        self.status.set_text(escape(&now.0));
         self.disconnect.set_enabled(now.1);
         for item in &self.answers {
             item.set_enabled(now.2.is_some());
@@ -152,6 +152,12 @@ impl TrayMenu for Tray {
         let _ = self.icon.set_tooltip(Some(format!("Overdesk: {}", now.0)));
         *shown = Some(now);
     }
+}
+
+/// `text` for a menu label: muda reads `&` as a mnemonic marker (and drops it), so a device named
+/// "Tom & Anna" would show as "Tom  Anna"; `&&` shows one `&`. Linux's `_` is escaped by muda itself.
+fn escape(text: &str) -> String {
+    text.replace('&', "&&")
 }
 
 /// Whether the desktop has a tray to show the icon in, asked off the UI thread because the
@@ -207,4 +213,16 @@ pub fn actions() -> impl iced::futures::Stream<Item = Action> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn an_ampersand_in_a_name_is_doubled_so_the_menu_shows_it() {
+        assert_eq!(escape("Tom & Anna"), "Tom && Anna");
+        assert_eq!(escape("A&B"), "A&&B");
+        assert_eq!(escape("Plain_name"), "Plain_name");
+    }
 }

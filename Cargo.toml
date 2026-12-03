@@ -13,6 +13,8 @@ repository = "https://github.com/fkitsantas/overdesk"
 serde = { version = "1.0.229", features = ["derive"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 thiserror = "2.0.21"
+# Scratch folders in tests only (dev-dependencies); removed on drop.
+tempfile = "3.27.0"
 overdesk-proto = { path = "crates/overdesk-proto" }
 
 [workspace.lints.rust]

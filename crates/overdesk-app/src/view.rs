@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use crate::host::HostMsg;
 use iced::theme::Mode as ThemeMode;
-use iced::widget::{Space, canvas, column, container, image, row, scrollable, stack, text, text_input};
+use iced::widget::{Space, canvas, column, container, image, keyed_column, row, scrollable, stack, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::{AppState, Command, PeerView, Phase};
@@ -69,25 +69,24 @@ impl App {
             .into(),
             Screen::Running { state, .. } => {
                 let view = self.running_view(state);
-                let view = match self.ext_view(Slot::Banner, state, None) {
-                    Some(b) => column![b, Space::new().height(12), view].into(),
-                    None => view,
-                };
-                match &state.notice {
-                    Some(n) => column![
-                        banner(n, Message::Send(Command::DismissNotice)),
-                        Space::new().height(12),
-                        view
-                    ]
-                    .into(),
-                    None => view,
-                }
+                column![
+                    banner_slot(self.ext_view(Slot::Banner, state, None)),
+                    banner_slot(
+                        state
+                            .notice
+                            .as_ref()
+                            .map(|n| banner(n, Message::Send(Command::DismissNotice)))
+                    ),
+                    view
+                ]
+                .into()
             }
         };
-        let body: Element<'_, Message> = match &self.notice {
-            Some(n) => column![banner(n, Message::DismissNotice), Space::new().height(12), body].into(),
-            None => body,
-        };
+        let body: Element<'_, Message> = column![
+            banner_slot(self.notice.as_ref().map(|n| banner(n, Message::DismissNotice))),
+            body
+        ]
+        .into();
         let connected = matches!(
             &self.screen,
             Screen::Running {
@@ -445,7 +444,10 @@ impl App {
                         .on_press_maybe((*enabled).then_some(Message::Host(HostMsg::ExtensionButton))),
                 );
             }
-            page = page.push(Space::new().height(8)).push(status);
+            page = page.push(column![Space::new().height(8), status]);
+        } else {
+            // The slot stays, so the controls after it keep their keyboard focus when a line appears.
+            page = page.push(Space::new());
         }
         // Quiet and last: a setting, not part of pairing.
         let mut settings = row![
@@ -478,8 +480,14 @@ impl App {
 
     /// The computers heard on the network, one row each, or a waiting message.
     fn nearby_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
-        let mut rows: Vec<Element<'a, Message>> = self.shown.iter().map(|l| self.nearby_row(l)).collect();
-        rows.extend(self.ext_view(Slot::Nearby, state, None));
+        // Keyed by device: iced matches focus state by position, so a device appearing or leaving above
+        // would otherwise hand its focus ring to the next one. The extension's rows share one `None` key.
+        let mut rows: Vec<(Option<PeerId>, Element<'a, Message>)> = self
+            .shown
+            .iter()
+            .map(|l| (Some(l.dev.id), self.nearby_row(l)))
+            .collect();
+        rows.extend(self.ext_view(Slot::Nearby, state, None).map(|e| (None, e)));
         if rows.is_empty() {
             return column![
                 text("Looking for computers on your network…").font(bold()),
@@ -490,7 +498,7 @@ impl App {
             .align_x(Alignment::Center)
             .into();
         }
-        column(rows).spacing(10).into()
+        keyed_column(rows).spacing(10).into()
     }
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).
@@ -714,10 +722,22 @@ impl App {
                 note("Sign in with the email you bought Pro with".into()),
             ),
         };
-        match failed {
-            Some(e) => column![main, aside(e)].spacing(4).into(),
-            None => main,
-        }
+        // Always a column, so a failed activation does not swap the row's kind and drop its focus.
+        column![
+            main,
+            failed.map_or_else(|| Space::new().into(), |e| Element::from(aside(e)))
+        ]
+        .spacing(if failed.is_some() { 4 } else { 0 })
+        .into()
+    }
+}
+
+/// A notice banner with its gap, or an empty slot: the page column always has the same children, so
+/// iced keeps keyboard focus on the same control when a banner appears or goes.
+fn banner_slot<'a>(b: Option<Element<'a, Message>>) -> Element<'a, Message> {
+    match b {
+        Some(b) => column![b, Space::new().height(12)].into(),
+        None => Space::new().into(),
     }
 }
 
@@ -826,7 +846,7 @@ fn forget_control<'a>(name: &str, id: PeerId, confirming: bool) -> Element<'a, M
     if confirming {
         // The question has its own line, capped in width so a long name wraps instead of overflowing.
         column![
-            text(forget_prompt(name)).size(13),
+            live(text(forget_prompt(name)).size(13)),
             row![
                 small("Forget")
                     .named(format!("Forget {name}"))

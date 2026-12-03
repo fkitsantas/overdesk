@@ -640,6 +640,9 @@ const MAX_HELD: usize = 32;
 /// one per interval, not one each.
 const ASK_GAP: Duration = Duration::from_secs(1);
 
+/// How long a replaced browse stream is waited on before the current one is looked at.
+const STALE_POLL: Duration = Duration::from_millis(50);
+
 /// What [`Holds::hold`] made of a goodbye.
 #[derive(Debug, PartialEq, Eq)]
 enum Held {
@@ -707,6 +710,12 @@ impl Holds {
             self.ask_at = None;
         }
         due
+    }
+
+    /// Notes that the query just taken by [`Self::ask`] could not be sent: it is tried again after
+    /// [`ASK_GAP`], well before the goodbyes fall due.
+    fn retry(&mut self, now: Instant) {
+        self.ask_at = Some(now + ASK_GAP);
     }
 
     /// When something next needs doing (a goodbye falls due, or a query is to go out); `None` with
@@ -779,18 +788,24 @@ pub fn forward_browse<T: Send + 'static>(
                     return; // receiver dropped
                 }
             }
-            // A replaced stream is read to its end first, and only then may another browse replace the
-            // current one (a pending ask waits), so no stream is dropped with events still in it.
-            if stale.is_none()
-                && holds.ask(now)
-                && let Some(next) = gate.rebrowse(&daemon)
-            {
-                stale = Some(std::mem::replace(&mut events, next));
+            // A replaced stream is read until the daemon disconnects it (it does so once it handles the
+            // new browse), and only then may another browse replace the current one (a pending ask
+            // waits), so no stream is dropped with events still in it.
+            if stale.is_none() && holds.ask(now) {
+                match gate.rebrowse(&daemon) {
+                    Some(next) => stale = Some(std::mem::replace(&mut events, next)),
+                    None => holds.retry(now), // no query went out
+                }
             }
-            // What the replaced stream still holds comes first; then wait for the next event, or for
-            // the next deadline (nothing held: a plain blocking wait, no wakeups).
-            let event = match stale.as_ref().map(|s| s.try_recv()) {
+            // What the replaced stream still holds comes first (a short wait, so the current stream and
+            // the deadlines are not stalled); then wait for the next event, or for the next deadline
+            // (nothing held: a plain blocking wait, no wakeups).
+            let event = match stale.as_ref().map(|s| s.recv_timeout(STALE_POLL)) {
                 Some(Ok(event)) => event,
+                Some(Err(mdns_sd::RecvTimeoutError::Timeout)) => match events.try_recv() {
+                    Ok(event) => event,
+                    Err(_) => continue,
+                },
                 _ => {
                     stale = None;
                     let got = match holds.next() {

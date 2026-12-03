@@ -43,3 +43,24 @@ fn bad_command_lines_say_what_is_wrong() {
     assert!(parsed("listen nope").unwrap_err().starts_with("nope: "));
     assert_eq!(parsed("connect 1.2.3.4:5 extra").unwrap_err(), "unknown argument extra");
 }
+
+#[test]
+fn the_connected_line_is_said_once_per_connection() {
+    use overdesk_core::engine::Mode;
+    use overdeskd::controller::PeerView;
+    let connected = Phase::Connected {
+        peer: PeerView {
+            id: overdesk_proto::PeerId([2; 16]),
+            name: "desk".into(),
+            os: Os::Linux,
+            features: 0,
+        },
+        mode: Mode::Local,
+    };
+    let line = connected_line(&Phase::Idle, "desk").expect("said on connecting");
+    assert!(line.starts_with("Connected to desk. Escape hatch: "), "{line}");
+    assert!(
+        connected_line(&connected, "desk").is_none(),
+        "a mode change is not a new connection"
+    );
+}

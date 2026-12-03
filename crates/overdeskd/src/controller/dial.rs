@@ -216,6 +216,8 @@ impl Dial {
     ) {
         let mut link = match link {
             Ok(l) => l,
+            // The other computer answered and said no: a VPN is not the cause, so no VPN hint.
+            Err(e @ NetError::Refused(_)) => return self.fail(dial_failed(&e), RETRY_AFTER),
             Err(e) => return self.unreachable(dial_failed(&e), RETRY_AFTER),
         };
         let peer_fp = link.peer_fingerprint();
@@ -314,13 +316,14 @@ impl Dial {
         setup_text(e).to_owned()
     }
 
-    /// A failed setup: for a `quiet` (peer-initiated, paired) attempt back to idle with no error screen, else [`Dial::unreachable`].
+    /// A failed setup: for a `quiet` (peer-initiated, paired) attempt back to idle with no error screen, else
+    /// [`Dial::fail`]. The other computer was reached, so a VPN is not the cause and no VPN hint is added.
     fn give_up(&self, quiet: bool, msg: String) {
         if quiet {
             log::info(format_args!("inbound attempt failed: {msg}"));
             self.set(Phase::Idle, None);
         } else {
-            self.unreachable(msg, RETRY_AFTER);
+            self.fail(msg, RETRY_AFTER);
         }
     }
 

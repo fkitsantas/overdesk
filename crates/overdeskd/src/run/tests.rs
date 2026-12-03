@@ -64,13 +64,18 @@ async fn a_full_queue_pauses_the_reader_instead_of_ending_the_session() {
             .await
             .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!reader.is_finished(), "the reader waits for room");
-    assert!(ended.try_recv().is_err(), "the session is not ended");
-    // Draining lets every frame through, none dropped.
+    // Draining lets every frame through, none dropped, and the session goes on.
     for _ in 0..5 {
         assert!(queue.recv().await.is_some());
     }
+    b_tx.send_control(&Control::Clipboard { text: "y".into() })
+        .await
+        .unwrap();
+    assert!(queue.recv().await.is_some(), "a sixth frame still arrives");
+    assert!(
+        !reader.is_finished() && ended.try_recv().is_err(),
+        "the session is not ended"
+    );
 }
 
 #[tokio::test]
@@ -118,8 +123,11 @@ async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
     let base = Layout::read_now(&*platform);
     let (tx, mut rx) = oneshot::channel();
     let _watch = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), base, tx)));
-    // The slow reads never reach the caller: this task stays free while they run.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The slow reads never reach the caller: this task stays free while they run. Three reads of the
+    // unchanged display have gone by, so "no report" is not just "not looked yet".
+    while platform.reads.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(rx.try_recv().is_err(), "no change, no report");
     platform.width.store(2560, std::sync::atomic::Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(5), rx)

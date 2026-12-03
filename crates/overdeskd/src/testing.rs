@@ -51,6 +51,8 @@ pub struct Display {
     pub height: u32,
     /// How long every read of the size takes (blocking, as a real read can).
     pub delay: Duration,
+    /// How many times the size has been read.
+    pub reads: Arc<AtomicUsize>,
 }
 
 impl Display {
@@ -60,6 +62,7 @@ impl Display {
             width: Arc::new(width.into()),
             height,
             delay: Duration::ZERO,
+            reads: Arc::default(),
         }
     }
 }
@@ -70,6 +73,7 @@ impl Platform for Display {
     fn swallow(&self, _on: bool) {}
     fn inject(&self, _action: Inject) {}
     fn display_size(&self) -> Option<(u32, u32)> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(self.delay);
         Some((self.width.load(Ordering::SeqCst), self.height))
     }

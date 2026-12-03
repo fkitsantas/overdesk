@@ -589,6 +589,17 @@ fn the_devices_are_asked_again_once_per_interval_however_many_goodbyes_come() {
 }
 
 #[test]
+fn a_query_that_could_not_be_sent_is_asked_again_before_the_goodbye_falls_due() {
+    let (now, mut holds) = (Instant::now(), Holds::default());
+    holds.hold(id(1), now);
+    assert!(holds.ask(now));
+    holds.retry(now);
+    assert!(!holds.ask(now), "not in a busy loop");
+    assert!(ASK_GAP < GOODBYE_GRACE && holds.next() == Some(now + ASK_GAP));
+    assert!(holds.ask(now + ASK_GAP));
+}
+
+#[test]
 fn a_browser_that_dropped_never_browses_again() {
     let _one = ENGINE.relock();
     let mdns = Mdns::start().expect("engine");
@@ -650,6 +661,8 @@ fn a_forged_goodbye_does_not_remove_a_device_that_is_still_there() {
     };
     assert!(wait(&|c| matches!(c, Change::Found(n) if n.id == other), 10).is_some());
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    // Bound to the LAN address too: a VPN that routes 224/4 through its tunnel refuses the send otherwise.
+    sock.bind(&SocketAddrV4::new(ours, 0).into()).unwrap();
     sock.set_multicast_if_v4(&ours).unwrap();
     sock.send_to(
         &forged_goodbye(&other.to_hex()),

@@ -528,7 +528,8 @@ pub fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
 
 /// Logs the line from `line` at most once every [`SPARSE`], whoever caused it: a stranger who changes
 /// address on every attempt must not fill the log. The rest are dropped, not counted.
-fn log_sparse(line: impl FnOnce() -> String) {
+#[doc(hidden)]
+pub fn log_sparse(line: impl FnOnce() -> String) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     if sparse_due(&mut LAST.relock(), Instant::now()) {
         log::info(line());

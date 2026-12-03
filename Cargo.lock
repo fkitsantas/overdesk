@@ -3265,6 +3265,7 @@ dependencies = [
  "overdesk-proto",
  "overdeskd",
  "png",
+ "tempfile",
  "tokio",
  "tray-icon",
  "zbus 6.5.0",
@@ -3292,6 +3293,7 @@ dependencies = [
  "security-framework",
  "serde",
  "socket2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.61.2",
@@ -3324,6 +3326,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -3337,6 +3340,7 @@ dependencies = [
  "overdesk-platform",
  "overdesk-proto",
  "overdeskd",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

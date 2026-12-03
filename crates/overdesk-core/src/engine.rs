@@ -6,8 +6,9 @@
 //!  Local ──cursor crosses an edge──▶ Driving ──crosses back / Escape / peer lost / peer takes over──▶ Local
 //!  Local ──Focus{me} from the peer──▶ Driven ──user touches this device / peer moves away / peer lost──▶ Local
 //! ```
-//! Exiting Driving always releases keys held on the peer and stops swallowing. Exiting Driven
-//! always releases everything injected here. The engine knows this computer and one peer.
+//! Exiting Driving releases keys held on the peer and stops swallowing; when the peer is lost nothing
+//! is sent, since there is no one to send to. Exiting Driven always releases everything injected
+//! here. The engine knows this computer and one peer.
 
 use overdesk_proto::{Button, Control, Desk, Gesture, Motion, Os, PeerId, Phase, ScrollUnit, SeqGate};
 
