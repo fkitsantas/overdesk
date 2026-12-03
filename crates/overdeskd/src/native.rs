@@ -555,7 +555,16 @@ impl NativePlatform {
 impl Clipboard for NativePlatform {
     // The loop in `run` checks privacy around this read, so it does not repeat it here.
     fn clipboard_text(&self) -> Option<String> {
-        self.board(|c| c.get_text()).ok()
+        self.try_clipboard_text().flatten()
+    }
+
+    // Only "nothing there" is an empty clipboard; a clipboard held by another app is a failure.
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        match self.board(|c| c.get_text()) {
+            Ok(t) => Some(Some(t)),
+            Err(arboard::Error::ContentNotAvailable) => Some(None),
+            Err(_) => None,
+        }
     }
 
     fn clipboard_is_private(&self) -> bool {

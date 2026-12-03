@@ -386,9 +386,6 @@ fn the_answers_to_a_reader() {
     assert_eq!(answer(Ask::Refresh).units(), 0);
     assert_eq!(answer(Ask::Press(1)).units(), 1);
     assert!(answer(Ask::Focus(1)).units() >= 2, "focus, then scroll it into view");
-    set_focused(true);
-    assert!(FOCUSED.load(Ordering::Relaxed));
-    set_focused(false);
 }
 
 #[test]

@@ -20,6 +20,12 @@ pub trait Clipboard: Send + 'static {
     fn clipboard_text(&self) -> Option<String> {
         None
     }
+    /// [`clipboard_text`](Self::clipboard_text) that tells a failed read, `None`, from a clipboard
+    /// with no text, `Some(None)`: only the second may be taken for "the user cleared it". The
+    /// default cannot fail.
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        Some(self.clipboard_text())
+    }
     /// Whether the clipboard's current copy is marked private (a password manager's secret),
     /// so it must not be shared. May block; the default (tests, headless) is `false`.
     fn clipboard_is_private(&self) -> bool {

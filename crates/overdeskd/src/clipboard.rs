@@ -306,17 +306,18 @@ const CLIPBOARD_TOO_LARGE: &str = "That copy is too big to share (over 1 MB), so
 
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input. `None` when the read was not
-/// clean (private, changing, failed), as opposed to `Some(Reading::Text(None))` for a clean read
+/// clean (private, changing, failed to read), as opposed to `Some(Reading::Text(None))` for a clean read
 /// of no text. An oversize text is dropped here, right after the read. A text whose key is `last` is
 /// returned without the second read, since the caller will not publish it again.
 async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
     tokio::task::spawn_blocking(move || {
         read_checked_unless(
             &*p,
-            |q: &(dyn Clipboard + Sync)| q.clipboard_text(),
-            |t| t.as_deref().is_some_and(|t| !fits_frame(t)),
-            |t| last == Some((0, t.as_deref().map(digest))),
+            |q: &(dyn Clipboard + Sync)| q.try_clipboard_text(),
+            |t| matches!(t, Some(Some(t)) if !fits_frame(t)),
+            |t| matches!(t, Some(t) if last == Some((0, t.as_deref().map(digest)))),
         )
+        .flatten()
         .map(|t| match t {
             Some(t) if !fits_frame(&t) => Reading::TooLarge(digest(&t)),
             t => Reading::Text(t),
@@ -371,9 +372,12 @@ async fn watch_clipboard(
                 continue;
             }
         }
-        let reading = read_clean(platform.clone(), published)
-            .await
-            .unwrap_or(Reading::Text(None));
+        // Not a clean read (private, changing, failed): nothing is published, so a clipboard that
+        // was merely held for a moment is not taken for cleared and its old text for a new copy.
+        let Some(reading) = read_clean(platform.clone(), published).await else {
+            pacer.observe(false);
+            continue;
+        };
         // Where nothing moves the session is not woken for an unchanged clipboard.
         let changed = published != Some(key(&reading));
         if changed {

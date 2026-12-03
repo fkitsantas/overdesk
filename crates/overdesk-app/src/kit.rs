@@ -5,7 +5,7 @@
 //!
 //! The open Desk map is exactly two screens and is not exported: a build that draws more brings its own.
 
-use iced::widget::{self, Space, canvas, container, row, text, tooltip};
+use iced::widget::{self, Space, canvas, column, container, row, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Padding, Theme, font};
 use overdesk_proto::Os;
 use overdeskd::controller::Command;
@@ -147,6 +147,44 @@ pub fn row_fx<'a, M: 'a>(content: impl Into<Element<'a, M>>, fade: Option<Fade>)
     Fx::new(content).hover(PANEL, true).hover_only().fade(fade).into()
 }
 
+/// A nearby device's card, one look for every build: a glyph with `initial`, the `name` over its `status` (and a
+/// teal "Paired" when `paired`), then `forget` and `go`. `go` is `None` while the row asks first, so it offers only
+/// the answer to the question. Fades as `fade` says.
+pub fn device_card<'a, M: 'a>(
+    initial: char,
+    name: Element<'a, M>,
+    status: &'a str,
+    paired: bool,
+    forget: Element<'a, M>,
+    go: Option<Element<'a, M>>,
+    fade: Option<Fade>,
+) -> Element<'a, M> {
+    let mut info = row![text(status).style(muted)].spacing(8);
+    if paired {
+        info = info.push(text("Paired").style(style::teal));
+    }
+    let glyph = container(text(initial.to_string()).size(15).font(bold()))
+        .center(38)
+        .style(style::glyph);
+    row_fx(
+        container(
+            row![
+                Fx::new(glyph).decorative(),
+                column![name, info].spacing(2),
+                Space::new().width(Fill),
+                forget,
+                go.unwrap_or_else(|| Space::new().into()),
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Fill)
+        .style(style::panel),
+        fade,
+    )
+}
+
 /// The side of an OS mark: about the cap height of the text beside it.
 const MARK: f32 = 13.0;
 
@@ -271,6 +309,11 @@ pub fn muted(theme: &Theme) -> text::Style {
     }
 }
 
+/// A small muted line under a heading or beside a control.
+pub fn aside<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(s).size(13).style(muted)
+}
+
 /// The question a Forget button asks about the device `name`. Shared so every build words it alike.
 pub fn forget_prompt(name: &str) -> String {
     format!("Forget {name}? You'll need to pair again.")
@@ -338,11 +381,7 @@ pub fn digits<'a, M: 'a>(text_: text::Text<'a>, code: &str) -> Element<'a, M> {
 
 /// The teal dot before "Windows, connected": colour only decorates, the words say it, so a screen reader skips it.
 pub fn dot<'a, M: 'a>() -> Element<'a, M> {
-    Fx::new(text("●").size(11).style(|t: &Theme| text::Style {
-        color: Some(style::teal_text(t)),
-    }))
-    .decorative()
-    .into()
+    Fx::new(text("●").size(11).style(style::teal)).decorative().into()
 }
 
 /// The text field `input`, which holds `typed`: a screen reader reads an empty field as empty (its
@@ -356,7 +395,7 @@ pub fn field<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Elemen
 pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     container(
         row![
-            live(text(text_).size(13).style(muted).width(Fill)),
+            live(aside(text_).width(Fill)),
             small("Dismiss").style(style::secondary).on_press(dismiss),
         ]
         .spacing(10)

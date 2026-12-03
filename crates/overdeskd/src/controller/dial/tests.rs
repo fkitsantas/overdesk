@@ -672,7 +672,7 @@ async fn connected_dials(name: &str) -> Connected {
         matches!(b_rx.borrow().phase, Phase::Pairing { code: c, .. } if c == code),
         "the same code"
     );
-    assert!(a.window.answer(Some(code), true) && b.window.answer(Some(code), true));
+    assert!(a.window.answer_by_user(code, true) && b.window.answer_by_user(code, true));
     let connected = |s: &AppState| matches!(s.phase, Phase::Connected { .. });
     until(&mut a_rx, "A connected", connected).await;
     until(&mut b_rx, "B connected", connected).await;

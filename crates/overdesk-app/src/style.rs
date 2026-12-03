@@ -59,6 +59,13 @@ pub fn teal_text(theme: &Theme) -> Color {
     if is_dark(theme) { TEAL } else { TEAL_TEXT_LIGHT }
 }
 
+/// Text in [`teal_text`].
+pub fn teal(theme: &Theme) -> iced::widget::text::Style {
+    iced::widget::text::Style {
+        color: Some(teal_text(theme)),
+    }
+}
+
 /// Secondary text: the theme's ink at reduced opacity.
 pub fn muted(theme: &Theme) -> Color {
     alpha(ink(theme), 0.62)

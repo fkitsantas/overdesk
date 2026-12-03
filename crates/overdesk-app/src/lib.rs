@@ -329,6 +329,9 @@ struct App {
     confirm_forget: Option<PeerId>,
     /// The name of the device just forgotten, said by the quiet line on the idle page until the screen changes or the window loses focus.
     forgot: Option<String>,
+    /// The device whose Forget was confirmed and its name: it becomes [`forgot`](Self::forgot) once the controller's
+    /// state no longer lists it (a failed write keeps it paired, and the notice says so).
+    forgetting: Option<(PeerId, String)>,
     /// Whether the window has focus. Pairing opens only while it does: pairing needs
     /// both people looking at both screens anyway, and an unattended machine must
     /// never let a LAN device pop a code prompt. Starts `false`, so it fails closed.
@@ -480,6 +483,7 @@ impl App {
             late_start: false,
             confirm_forget: None,
             forgot: None,
+            forgetting: None,
             focused: false,
             tray: None,
             tray_refused: false,
@@ -629,6 +633,11 @@ impl App {
     /// Applies a message, then opens or closes pairing if [`Self::pairing_wanted`] changed.
     /// Connection changes happen only by sending controller commands.
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.update_for(message, a11y::active())
+    }
+
+    /// [`update`](Self::update), with a screen reader listening or not.
+    fn update_for(&mut self, message: Message, reader: bool) -> Task<Message> {
         let before = self.pairing_wanted();
         // A frame changes no words; every other message may.
         let frame = matches!(message, Message::Frame(_));
@@ -652,11 +661,7 @@ impl App {
         if before != after {
             self.send(Command::AllowPairing(after));
         }
-        if frame || sequenced {
-            task
-        } else {
-            a11y::alongside(task)
-        }
+        a11y::beside(reader && !frame && !sequenced, task)
     }
 
     /// Applies a message to the app's state.
@@ -672,6 +677,7 @@ impl App {
                 // What belonged to the last controller's session must not carry into this one.
                 self.confirm_forget = None;
                 self.forgot = None;
+                self.forgetting = None;
                 self.answered = None;
                 self.picking = None;
                 self.form.picked = false;
@@ -706,6 +712,7 @@ impl App {
             Message::AskForget(id) => {
                 self.confirm_forget = Some(id);
                 self.forgot = None;
+                self.forgetting = None;
                 return focus::to(view::CANCEL_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
             }
             Message::CancelForget => {
@@ -716,7 +723,7 @@ impl App {
             Message::ConfirmForget => {
                 if let Some(id) = self.confirm_forget.take() {
                     if let Screen::Running { state, .. } = &self.screen {
-                        self.forgot = state.paired.iter().find(|d| d.id == id).map(|d| d.name.clone());
+                        self.forgetting = state.paired.iter().find(|d| d.id == id).map(|d| (id, d.name.clone()));
                     }
                     return self.apply(Message::Send(Command::Forget(id)));
                 }
@@ -727,7 +734,8 @@ impl App {
                 self.visible |= f;
                 // Minimising sends no event of its own but takes the focus: ask whether that is why.
                 if !f {
-                    self.forgot = None; // the user looked away: it was seen
+                    // The user looked away: it was seen.
+                    (self.forgot, self.forgetting) = (None, None);
                     return iced::window::oldest()
                         .and_then(iced::window::is_minimized)
                         .map(|m| Message::Minimized(m.unwrap_or(false)));
@@ -864,6 +872,13 @@ impl App {
     fn on_state(&mut self, new: AppState) -> Task<Message> {
         self.refresh_pro();
         self.drop_stale(&new.phase, &new.paired);
+        // Said once the device is really gone; a notice with it still paired means the Forget failed.
+        if let Some((id, name)) = self
+            .forgetting
+            .take_if(|(id, _)| new.notice.is_some() || !new.paired.iter().any(|d| d.id == *id))
+        {
+            self.forgot = (!new.paired.iter().any(|d| d.id == id)).then_some(name);
+        }
         if let Some(ext) = &self.ext {
             ext.on_state(&new);
         }

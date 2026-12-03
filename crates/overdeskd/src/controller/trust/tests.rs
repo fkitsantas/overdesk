@@ -480,14 +480,11 @@ fn a_later_group_write_on_the_folder_is_seen_through_the_cache() {
 fn an_answer_reaches_only_the_code_it_names() {
     let w = PairingWindow::default();
     let mut rx = w.prompt(7);
-    assert!(!w.answer(Some(8), true));
+    assert!(!w.answer_by_user(8, true));
     assert!(rx.try_recv().is_err(), "a click on another code is ignored");
-    assert!(w.answer(Some(7), true));
+    assert!(w.answer_by_user(7, true));
     assert_eq!(rx.try_recv(), Ok(true));
-    assert!(!w.answer(Some(7), true), "nothing is left to answer");
-    let mut rx = w.prompt(7);
-    assert!(w.answer(None, false));
-    assert_eq!(rx.try_recv(), Ok(false), "an unnamed answer takes whatever is showing");
+    assert!(!w.answer_by_user(7, true), "nothing is left to answer");
 }
 
 #[test]
@@ -503,6 +500,14 @@ fn the_users_no_is_noted_until_the_pairing_reads_it_and_a_missed_click_leaves_no
         !w.declined.load(Ordering::SeqCst),
         "a click on an old code is no decline"
     );
+}
+
+#[test]
+fn a_no_nobody_received_is_not_noted() {
+    let w = PairingWindow::default();
+    drop(w.prompt(7));
+    assert!(!w.answer_by_user(7, false));
+    assert!(!w.declined.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -582,7 +587,7 @@ fn a_dropped_prompt_leaves_nothing_to_answer() {
     let mut rx = w.prompt(5);
     w.drop_prompt();
     assert!(rx.try_recv().is_err());
-    assert!(!w.answer(Some(5), true), "the answer has nowhere to go");
+    assert!(!w.answer_by_user(5, true), "the answer has nowhere to go");
 }
 
 #[test]
@@ -619,7 +624,7 @@ async fn pair_agreeing(link: &mut Link, book: &PinBook, window: &PairingWindow) 
         window,
         |p| {
             if let Phase::Pairing { code, .. } = p {
-                window.answer(Some(code), true);
+                window.answer_by_user(code, true);
             }
         },
         || {},

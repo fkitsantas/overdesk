@@ -27,6 +27,7 @@ use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
 use crate::Admit;
 use crate::platform::DynPlatform;
+use crate::task::AbortOnDrop;
 
 /// The longest the notice may grow by joining before a newer one replaces it.
 const NOTICE_LIMIT: usize = 400;
@@ -61,6 +62,17 @@ pub fn set_pairing(window: &PairingWindow, state: &watch::Sender<AppState>, unti
         s.pairing_open = until.is_some();
         changed
     });
+}
+
+/// Runs `close` at `deadline`, the end of a pairing window that [`set_pairing`] opened. `close` must
+/// first check that the window is still the one that closes then (`PairingWindow::closes_at`): a
+/// later one has its own timer. Dropping the returned guard cancels the timer, so keep one at a time.
+#[doc(hidden)]
+pub fn pairing_timer(deadline: Instant, close: impl FnOnce() + Send + 'static) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        close();
+    }))
 }
 
 /// The pinned peers of `book`, re-read only when `pins.txt` changed. An unreadable file counts as

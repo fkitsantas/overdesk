@@ -529,3 +529,50 @@ fn dropping_the_writer_ends_its_thread() {
     drop(writer);
     assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the thread returned");
 }
+
+/// A clipboard holding `"A"` whose read can be made to fail, as when another app holds it open.
+#[derive(Default)]
+struct Flaky {
+    /// Whether reads fail.
+    failing: std::sync::atomic::AtomicBool,
+    /// The hook the pump gave the OS.
+    hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Clipboard for Flaky {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        (!self.failing.load(Ordering::SeqCst)).then(|| some("A"))
+    }
+    fn watch_clipboard(&self, on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn Send>> {
+        *self.hook.lock().unwrap() = Some(on_change);
+        Some(Box::new(()))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_is_not_a_cleared_clipboard() {
+    let p = Arc::new(Flaky::default());
+    let mut pump = ClipboardPump::start(p.clone());
+    assert_eq!(
+        pump.next_reading().await,
+        Some(Reading::Text(some("A"))),
+        "the baseline"
+    );
+    let poke = || (p.hook.lock().unwrap().as_ref().expect("the pump asked to be told"))();
+    p.failing.store(true, Ordering::SeqCst);
+    poke();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), pump.next_reading())
+            .await
+            .is_err(),
+        "a read that failed publishes nothing, so the baseline text A is not seen as new later"
+    );
+    p.failing.store(false, Ordering::SeqCst);
+    poke();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), pump.next_reading())
+            .await
+            .is_err(),
+        "the same text A again is no change"
+    );
+}

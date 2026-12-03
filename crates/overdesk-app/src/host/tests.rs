@@ -643,8 +643,22 @@ fn the_first_refused_tray_schedules_one_timed_retry_and_the_start_up_probe_block
         0,
         "only the first refusal sets it"
     );
-    // The timer fires a gap after the probe: the retry runs although no focus came.
+    // The timer says TrayRetry, and that message runs the retry (a probe, since none is out and no tray is up).
+    let fired = crate::testing::run_with(|| tray_timer(Duration::ZERO)).messages;
+    assert!(
+        matches!(fired[..], [Message::Host(HostMsg::TrayRetry)]),
+        "the timer says TrayRetry"
+    );
+    app.probing = false;
+    assert_eq!(
+        app.apply(Message::Host(HostMsg::TrayRetry)).units(),
+        1,
+        "TrayRetry reaches retry_tray"
+    );
+    app.probing = false;
+    // The gap after the probe, as `retry_tray` measures it.
     let t0 = Instant::now();
+    assert_eq!(app.retry_tray(t0).units(), 0, "within the gap of the retry just made");
     assert_eq!(app.retry_tray(t0 + TRAY_RETRY_GAP).units(), 1);
     let _ = app.create_tray(true, open_fake);
     assert_eq!(app.retry_tray(t0 + TRAY_RETRY_GAP * 3).units(), 0, "a tray is there");

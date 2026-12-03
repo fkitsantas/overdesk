@@ -32,7 +32,7 @@ use crate::task::AbortOnDrop;
 use dial::{Auto, Dial};
 use persist::{load_peers, load_side};
 use shared::Shared;
-pub use shared::{pins_or_warn, set_pairing};
+pub use shared::{pairing_timer, pins_or_warn, set_pairing};
 use trust::{Direction, PinBook};
 
 pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};
@@ -313,13 +313,11 @@ impl Supervisor {
                 // One timer at a time: a new one replaces (and aborts) the last.
                 self.pairing_timer = until.map(|deadline| {
                     let shared = shared.clone();
-                    AbortOnDrop(tokio::spawn(async move {
-                        tokio::time::sleep_until(deadline).await;
-                        // Only the window this timer opened: a later one has its own timer.
+                    pairing_timer(deadline, move || {
                         if shared.window.closes_at(deadline) {
                             shared.set_pairing(None);
                         }
-                    }))
+                    })
                 });
             }
             Command::DismissNotice => {

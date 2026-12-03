@@ -1105,3 +1105,47 @@ fn accessible_names_contain_the_visible_text_and_a_forget_is_said() {
     );
     assert!(said(Kind::Status, "Forgot Ada's PC"), "a forget is said politely");
 }
+
+#[test]
+fn every_page_has_one_heading_for_a_reader_to_find() {
+    use crate::a11y::{Kind, tests::walked};
+    let peer = PeerView {
+        id: id_of(5),
+        name: "Ada's PC".into(),
+        os: Os::Windows,
+        features: 0,
+    };
+    let pages = [
+        (App::new(Screen::Starting, ThemeMode::Light), "Starting…"),
+        (
+            running(
+                Phase::Connected {
+                    peer,
+                    mode: Mode::Driving,
+                },
+                |_| {},
+            ),
+            "Cursor is on Ada's PC",
+        ),
+        (
+            running(Phase::Lost { peer: "x".into() }, |_| {}),
+            "Lost connection to x",
+        ),
+        (running(Phase::Error("no".into()), |_| {}), "That didn't work"),
+        (
+            running(Phase::Connecting { host: "h".into() }, |_| {}),
+            "Connecting to the other computer (h)…",
+        ),
+    ];
+    for (app, line) in pages {
+        let items = walked(
+            &mut crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0)),
+            None,
+        );
+        let headings: Vec<_> = items.iter().filter(|i| i.kind == Kind::Heading).collect();
+        assert!(
+            matches!(headings[..], [h] if h.label == line),
+            "{line:?} is the one heading: {items:?}"
+        );
+    }
+}

@@ -233,8 +233,10 @@ struct Engine {
     daemon: ServiceDaemon,
     /// Whether a browser is live.
     browsing: std::sync::atomic::AtomicBool,
-    /// The ids of our own announcements, so a browser skips what it hears of itself.
-    own: Arc<Mutex<BTreeSet<PeerId>>>,
+    /// The ids of our own announcements, so a browser skips what it hears of itself. A withdrawn id
+    /// stays until the time given: our own goodbye is heard after it, and must not be taken for a
+    /// stranger's.
+    own: Mutex<BTreeMap<PeerId, Option<Instant>>>,
 }
 
 impl Drop for Engine {
@@ -278,7 +280,19 @@ impl Mdns {
 
     /// Whether `id` is one of this process's own announcements, which a browser must not list.
     pub fn is_own(&self, id: &PeerId) -> bool {
-        self.0.own.relock().contains(id)
+        self.0
+            .own
+            .relock()
+            .get(id)
+            .is_some_and(|until| until.is_none_or(|t| Instant::now() < t))
+    }
+
+    /// Stops listing `id` as ours once its goodbye has had time to loop back.
+    fn withdraw(&self, id: PeerId) {
+        let now = Instant::now();
+        let mut own = self.0.own.relock();
+        own.retain(|_, until| until.is_none_or(|t| now < t));
+        own.insert(id, Some(now + GOODBYE_GRACE + Duration::from_secs(1)));
     }
 }
 
@@ -538,7 +552,7 @@ impl Live {
                 continue;
             }
             // Own before registered: the browser must never hear our own instance as a stranger's.
-            self.mdns.0.own.relock().insert(*id);
+            self.mdns.0.own.relock().insert(*id, None);
             match self.ann.register(&self.mdns, *id, *named) {
                 Ok(full) => {
                     self.up.insert(*id, full);
@@ -553,7 +567,7 @@ impl Live {
             let keep = want.contains_key(id);
             if !keep {
                 let _ = self.mdns.daemon().unregister(full);
-                self.mdns.0.own.relock().remove(id);
+                self.mdns.withdraw(*id);
             }
             keep
         });
@@ -643,17 +657,6 @@ const ASK_GAP: Duration = Duration::from_secs(1);
 /// How long a replaced browse stream is waited on before the current one is looked at.
 const STALE_POLL: Duration = Duration::from_millis(50);
 
-/// What [`Holds::hold`] made of a goodbye.
-#[derive(Debug, PartialEq, Eq)]
-enum Held {
-    /// Newly held.
-    New,
-    /// Already held; the earlier deadline stands.
-    Again,
-    /// Too many held already: ignored.
-    Full,
-}
-
 /// Goodbyes waiting out [`GOODBYE_GRACE`], and when the devices are to be asked again.
 #[derive(Default)]
 struct Holds {
@@ -668,18 +671,15 @@ struct Holds {
 
 impl Holds {
     /// Holds a goodbye for `id` heard at `now`, and schedules a query if none is due yet (never sooner
-    /// than [`ASK_GAP`] after the last), so the device can answer it.
-    fn hold(&mut self, id: PeerId, now: Instant) -> Held {
-        if self.held.contains_key(&id) {
-            return Held::Again;
-        }
-        if self.held.len() >= MAX_HELD {
-            return Held::Full;
+    /// than [`ASK_GAP`] after the last), so the device can answer it. One already held keeps its
+    /// earlier deadline, and one beyond [`MAX_HELD`] is ignored.
+    fn hold(&mut self, id: PeerId, now: Instant) {
+        if self.held.contains_key(&id) || self.held.len() >= MAX_HELD {
+            return;
         }
         self.held.insert(id, now + GOODBYE_GRACE);
         let at = self.asked.map_or(now, |last| now.max(last + ASK_GAP));
         self.ask_at.get_or_insert(at);
-        Held::New
     }
 
     /// Notes that `id` announced: it is present, so a goodbye held for it was not its own.
@@ -755,6 +755,18 @@ impl BrowseGate {
     }
 }
 
+/// `current`, unless the replaced `stale` stream has an older event: that one is returned and
+/// `current` is parked in `later`.
+fn older_first<T>(stale: &Option<mdns_sd::Receiver<T>>, current: T, later: &mut Option<T>) -> T {
+    match stale.as_ref().and_then(|s| s.try_recv().ok()) {
+        Some(older) => {
+            *later = Some(current);
+            older
+        }
+        None => current,
+    }
+}
+
 /// The next event of the browse: what the replaced `stale` stream still holds comes first (a short
 /// wait, so the current stream and the deadlines are not stalled), and `stale` is dropped once it
 /// disconnects. Then the current `events` are waited for until `due` (`None`: a plain blocking wait,
@@ -768,13 +780,7 @@ fn next_event<T>(
 ) -> Result<Option<T>, ()> {
     if let Some(parked) = later.take() {
         // Any further stale event still goes before the parked one.
-        return Ok(Some(match stale.as_ref().and_then(|s| s.try_recv().ok()) {
-            Some(older) => {
-                *later = Some(parked);
-                older
-            }
-            None => parked,
-        }));
+        return Ok(Some(older_first(stale, parked, later)));
     }
     match stale.as_ref().map(|s| s.recv_timeout(STALE_POLL)) {
         Some(Ok(event)) => return Ok(Some(event)),
@@ -782,13 +788,7 @@ fn next_event<T>(
             let Ok(current) = events.try_recv() else {
                 return Ok(None);
             };
-            return Ok(Some(match stale.as_ref().and_then(|s| s.try_recv().ok()) {
-                Some(older) => {
-                    *later = Some(current);
-                    older
-                }
-                None => current,
-            }));
+            return Ok(Some(older_first(stale, current, later)));
         }
         _ => *stale = None,
     }
@@ -904,30 +904,12 @@ impl Browser {
     /// [`DiscoveryError::BrowserRunning`] if another `Browser` is live on `mdns` (one at a time);
     /// [`DiscoveryError::Mdns`] if the daemon refuses.
     pub fn start(mdns: &Mdns) -> Result<(Self, mpsc::Receiver<Change>), DiscoveryError> {
-        if mdns.0.browsing.swap(true, SeqCst) {
-            return Err(DiscoveryError::BrowserRunning);
-        }
-        let daemon = mdns.daemon();
-        let events = daemon
-            .browse(SERVICE)
-            .inspect_err(|_| mdns.0.browsing.store(false, SeqCst))?;
-        // Bounded: a flood of announcements must not grow memory while the UI is slow.
-        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
-        let gate = Arc::new(BrowseGate::default());
-        if let Err(e) = watch_network(daemon, tx.clone(), || Change::NetworkChanged, gate.flag()) {
-            let _ = daemon.stop_browse(SERVICE);
-            mdns.0.browsing.store(false, SeqCst);
-            return Err(e.into());
-        }
-        let own = mdns.0.own.clone();
         let mut subnets = (None::<Instant>, Vec::new());
-        forward_browse(
-            daemon.clone(),
-            gate.clone(),
-            events,
-            tx,
-            move |id| own.relock().contains(id),
+        Self::start_with(
+            mdns,
+            || Change::NetworkChanged,
             Change::Lost,
+            |_| Ok(()),
             move |event| {
                 let ServiceEvent::ServiceResolved(svc) = event else {
                     return None;
@@ -940,6 +922,45 @@ impl Browser {
                 }
                 parse(&txt, &on_our_lan(&addrs, &subnets.1), svc.port).map(Change::Found)
             },
+        )
+    }
+
+    /// [`Browser::start`] for a browser with its own kind of change `T` (Overdesk Pro's, which also
+    /// hears IPv6): `changed` and `lost` make the network-change and goodbye changes, `prepare` sets
+    /// the daemon up before the browse (an error ends the start), and `map` turns an announcement into
+    /// a change. Same errors and one-at-a-time rule as `start`.
+    #[doc(hidden)]
+    pub fn start_with<T: Send + 'static>(
+        mdns: &Mdns,
+        changed: fn() -> T,
+        lost: fn(PeerId) -> T,
+        prepare: impl FnOnce(&ServiceDaemon) -> Result<(), mdns_sd::Error>,
+        map: impl FnMut(ServiceEvent) -> Option<T> + Send + 'static,
+    ) -> Result<(Self, mpsc::Receiver<T>), DiscoveryError> {
+        if mdns.0.browsing.swap(true, SeqCst) {
+            return Err(DiscoveryError::BrowserRunning);
+        }
+        let daemon = mdns.daemon();
+        let events = prepare(daemon)
+            .and_then(|()| daemon.browse(SERVICE))
+            .inspect_err(|_| mdns.0.browsing.store(false, SeqCst))?;
+        // Bounded: a flood of announcements must not grow memory while the UI is slow.
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
+        let gate = Arc::new(BrowseGate::default());
+        if let Err(e) = watch_network(daemon, tx.clone(), changed, gate.flag()) {
+            let _ = daemon.stop_browse(SERVICE);
+            mdns.0.browsing.store(false, SeqCst);
+            return Err(e.into());
+        }
+        let own = mdns.clone();
+        forward_browse(
+            daemon.clone(),
+            gate.clone(),
+            events,
+            tx,
+            move |id| own.is_own(id),
+            lost,
+            map,
         );
         Ok((
             Self {

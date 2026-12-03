@@ -504,36 +504,24 @@ impl PairingWindow {
         rx
     }
 
-    /// Delivers the user's answer to the pairing code on screen. With `code` set, only to that
-    /// code: a click on an older prompt is ignored. Whether the answer was taken.
-    pub fn answer(&self, code: Option<u32>, matches: bool) -> bool {
-        self.deliver(code, matches, false)
-    }
-
-    /// [`PairingWindow::answer`] for the user's own click. A "no" is noted as it is taken, before it
-    /// is sent, as the pairing reads it the moment it hears it. Only the answer that is taken notes
-    /// anything, so a second click on the same code leaves the first "no" alone.
-    pub fn answer_by_user(&self, code: u32, matches: bool) {
-        self.deliver(Some(code), matches, !matches);
-    }
-
-    /// Takes the prompt's answer slot if `code` allows it and sends `matches`; with `note` the
-    /// decline is noted under the slot lock first, and dropped again if nobody received it.
-    fn deliver(&self, code: Option<u32>, matches: bool, note: bool) -> bool {
+    /// Delivers the user's answer to the pairing code on screen, only if it is `code`: a click on an
+    /// older prompt is ignored. Whether the answer was taken. A "no" is noted under the slot lock as it
+    /// is taken, before it is sent, as the pairing reads it the moment it hears it, and dropped again if
+    /// nobody received it. Only the answer that is taken notes anything, so a second click on the same
+    /// code leaves the first "no" alone.
+    pub fn answer_by_user(&self, code: u32, matches: bool) -> bool {
         let mut slot = self.answer.relock();
-        if code.is_none_or(|c| slot.as_ref().is_some_and(|(shown, _)| *shown == c))
-            && let Some((_, tx)) = slot.take()
-        {
-            if note {
-                self.declined.store(true, Ordering::SeqCst);
-            }
-            let sent = tx.send(matches).is_ok();
-            if note && !sent {
-                self.declined.store(false, Ordering::SeqCst);
-            }
-            return sent;
+        let Some((_, tx)) = slot.take_if(|(shown, _)| *shown == code) else {
+            return false;
+        };
+        if !matches {
+            self.declined.store(true, Ordering::SeqCst);
         }
-        false
+        let sent = tx.send(matches).is_ok();
+        if !matches && !sent {
+            self.declined.store(false, Ordering::SeqCst);
+        }
+        sent
     }
 
     /// Closes `link` from a stranger that may not pair. While the window is open but delayed it also

@@ -105,6 +105,24 @@ pub struct Item {
     pub live: bool,
 }
 
+impl Item {
+    /// An enabled, unfocused item with nothing else set.
+    fn new(kind: Kind, label: String, bounds: Rectangle) -> Self {
+        Self {
+            kind,
+            label,
+            bounds,
+            selected: None,
+            enabled: true,
+            focused: false,
+            key: None,
+            value: None,
+            placeholder: None,
+            live: false,
+        }
+    }
+}
+
 /// What a reader asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
@@ -224,22 +242,14 @@ impl Operation<Vec<Item>> for Walk {
 
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
         if !self.skip && !text.trim().is_empty() {
-            self.items.push(Item {
-                kind: match (self.heading, self.live) {
-                    (true, _) => Kind::Heading,
-                    (_, true) => Kind::Status,
-                    _ => Kind::Text,
-                },
-                live: self.live,
-                label: text.trim().to_string(),
-                bounds: self.placed(bounds),
-                selected: None,
-                enabled: true,
-                focused: false,
-                key: None,
-                value: None,
-                placeholder: None,
-            });
+            let kind = match (self.heading, self.live) {
+                (true, _) => Kind::Heading,
+                (_, true) => Kind::Status,
+                _ => Kind::Text,
+            };
+            let mut item = Item::new(kind, text.trim().to_string(), self.placed(bounds));
+            item.live = self.live;
+            self.items.push(item);
         }
     }
 
@@ -262,16 +272,10 @@ impl Operation<Vec<Item>> for Walk {
             (state.text().to_string(), None)
         };
         self.items.push(Item {
-            kind: Kind::Field,
-            label,
-            bounds,
-            selected: None,
-            enabled: true,
-            focused: false,
             key: id.map(key_of),
             value: Some(value),
             placeholder,
-            live: false,
+            ..Item::new(Kind::Field, label, bounds)
         });
     }
 
@@ -330,16 +334,11 @@ impl Operation<Vec<Item>> for Walk {
             .take()
             .unwrap_or_else(|| label.trim_start_matches('\u{2713}').trim_start().to_string());
         let mut item = Item {
-            kind: Kind::Button,
-            label,
-            bounds,
             selected: probe.selected,
             enabled: probe.enabled,
             focused: probe.focused,
             key: probe.key,
-            value: None,
-            placeholder: None,
-            live: false,
+            ..Item::new(Kind::Button, label, bounds)
         };
         if let Some(act) = self.act {
             let (Do::Focus(target) | Do::Press(target)) = act;
@@ -566,13 +565,8 @@ pub fn after(task: Task<Message>) -> Task<Message> {
     task.chain(snapshot())
 }
 
-/// `task`, with a snapshot of the screen beside it: what every message does while a reader listens.
-pub fn alongside(task: Task<Message>) -> Task<Message> {
-    beside(active(), task)
-}
-
-/// [`alongside`] when `on`, which is [`active`] in the app.
-fn beside(on: bool, task: Task<Message>) -> Task<Message> {
+/// `task`, with a snapshot of the screen beside it when `on` (a reader listens, see [`active`]): what every message does.
+pub(crate) fn beside(on: bool, task: Task<Message>) -> Task<Message> {
     if on { Task::batch([task, listening(on)]) } else { task }
 }
 

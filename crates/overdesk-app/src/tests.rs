@@ -1081,23 +1081,71 @@ fn a_new_controller_starts_without_the_last_sessions_choices() {
 }
 
 #[test]
-fn confirming_a_forget_remembers_the_name_for_the_quiet_line() {
+fn the_forgot_line_is_said_only_once_the_controller_has_dropped_the_device() {
     let id = id_of(5);
-    let mut app = App::new(Screen::Starting, ThemeMode::Light);
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let mut state = AppState::new("Me".into(), Os::MacOs);
+    let (mut app, _rx) = running("forgot-gone");
+    let device = overdeskd::controller::PairedDevice {
+        id,
+        name: "Old laptop".into(),
+        online: false,
+        os: None,
+    };
+    let state = |paired: Vec<_>, notice: Option<&str>| AppState {
+        paired,
+        notice: notice.map(Into::into),
+        ..AppState::new("Me".into(), Os::MacOs)
+    };
+    let Screen::Running { state: shown, .. } = &mut app.screen else {
+        unreachable!()
+    };
+    shown.paired = vec![device.clone()];
+    let _ = app.apply(Message::AskForget(id));
+    let _ = app.apply(Message::ConfirmForget);
+    assert_eq!(app.forgot, None, "not yet: the controller has not answered");
+    let _ = app.apply(Message::State(state(vec![device.clone()], None)));
+    assert_eq!(app.forgot, None, "still paired, still waiting");
+    let _ = app.apply(Message::State(state(vec![], None)));
+    assert_eq!(app.forgot.as_deref(), Some("Old laptop"));
+    let _ = app.apply(Message::AskForget(id));
+    assert_eq!(app.forgot, None, "a new question clears the old line");
+    // A refused Forget (the notice, and the device kept) is never said.
+    let _ = app.apply(Message::AskForget(id));
+    app.screen = Screen::Running {
+        commands: mpsc::unbounded_channel().0,
+        state: state(vec![device.clone()], None),
+    };
+    let _ = app.apply(Message::ConfirmForget);
+    let _ = app.apply(Message::State(state(
+        vec![device],
+        Some("Couldn't forget that computer. Try again."),
+    )));
+    let _ = app.apply(Message::State(state(vec![], None)));
+    assert_eq!(app.forgot, None, "the failure ended the wait");
+}
+
+#[test]
+fn confirming_a_forget_leaves_the_snapshot_to_the_focus_move_it_ends_in() {
+    let id = id_of(5);
+    let (mut app, mut rx) = running("forgot-sequenced");
+    let Screen::Running { state, .. } = &mut app.screen else {
+        unreachable!()
+    };
     state.paired = vec![overdeskd::controller::PairedDevice {
         id,
         name: "Old laptop".into(),
         online: false,
         os: None,
     }];
-    app.screen = Screen::Running { commands: tx, state };
-    let _ = app.apply(Message::AskForget(id));
-    let _ = app.apply(Message::ConfirmForget);
-    assert_eq!(app.forgot.as_deref(), Some("Old laptop"));
-    let _ = app.apply(Message::AskForget(id));
-    assert_eq!(app.forgot, None, "a new question clears the old line");
+    let _ = app.update_for(Message::AskForget(id), true);
+    let confirmed = app.update_for(Message::ConfirmForget, true).units();
+    assert_eq!(sent(&mut rx), [Command::Forget(id)]);
+    let mut other = running("forgot-sequenced-b").0;
+    assert_eq!(
+        other.update_for(Message::DismissNotice, true).units(),
+        other.apply(Message::DismissNotice).units() + 1,
+        "any other message gets the snapshot while a reader listens"
+    );
+    assert_eq!(confirmed, 1, "only the focus move: no snapshot beside it");
 }
 
 #[test]
@@ -1113,8 +1161,9 @@ fn the_forgot_line_ends_when_the_screen_changes_or_the_window_loses_focus() {
     let _ = app.update(Message::DismissNotice);
     assert_eq!(app.forgot, None, "the screen changed");
     app.forgot = Some("Ada's PC".into());
-    let _ = app.update(Message::Focus(true));
+    // `apply`, not `update`: only `update` writes the process-wide focus flag other tests read.
+    let _ = app.apply(Message::Focus(true));
     assert!(app.forgot.is_some(), "gaining focus keeps it");
-    let _ = app.update(Message::Focus(false));
+    let _ = app.apply(Message::Focus(false));
     assert_eq!(app.forgot, None, "losing focus clears it");
 }

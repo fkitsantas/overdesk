@@ -18,8 +18,8 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, banner, big, bold, button, cancel, digits, dot, field, forget_row, keyed_column, live, muted, named,
-    named_quiet, os_word, row_fx, small, subtitle, title, wide,
+    Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row, keyed_column,
+    live, muted, named, named_quiet, os_word, row_fx, small, subtitle, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -30,10 +30,8 @@ const LOCKUP_LIGHT: &[u8] = include_bytes!("../../../assets/brand/lockup-light.p
 /// The wordmark lockup for dark backdrops, cut from `05_dark_lockup.png` with its card
 /// background removed (`assets/brand/lockup-dark.png`).
 const LOCKUP_DARK: &[u8] = include_bytes!("../../../assets/brand/lockup-dark.png");
-/// Decoded light lockup, shared across frames.
-static LOCKUP_LIGHT_HANDLE: OnceLock<image::Handle> = OnceLock::new();
-/// Decoded dark lockup, shared across frames.
-static LOCKUP_DARK_HANDLE: OnceLock<image::Handle> = OnceLock::new();
+/// Decoded lockups (light, dark), shared across frames.
+static LOCKUPS: [OnceLock<image::Handle>; 2] = [OnceLock::new(), OnceLock::new()];
 /// How far content is pushed down to clear the macOS traffic lights in the merged title bar.
 const TITLE_BAR: f32 = 30.0;
 
@@ -46,7 +44,7 @@ impl App {
                 input_monitoring,
                 accessibility,
             } => permissions_view(*input_monitoring, *accessibility, self.late_start),
-            Screen::Starting => text("Starting…").style(muted).into(),
+            Screen::Starting => Motion::new(text("Starting…").style(muted)).heading().into(),
             Screen::Failed(e) => column![
                 live(
                     column![
@@ -169,55 +167,26 @@ impl App {
         }
         match &state.phase {
             Phase::Idle => self.idle_view(state),
-            Phase::Connecting { host } => column![
-                live(
-                    column![
-                        title(format!("Connecting to {}…", who(state, host))),
-                        subtitle("Waiting for the other computer to answer."),
-                    ]
-                    .spacing(8)
-                    .align_x(Alignment::Center)
-                ),
-                Space::new().height(18),
+            Phase::Connecting { host } => status_page(
+                format!("Connecting to {}…", who(state, host)),
+                "Waiting for the other computer to answer.",
                 cancel(big("Cancel")),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center)
-            .into(),
+            ),
             // By address only: a stranger can announce a paired device's address, so no name is matched to it.
             Phase::Pairing { peer, code } => self.pairing_view(&format!("the other computer ({peer})"), *code),
             Phase::Connected { peer, mode } => self.connected_view(state, peer, *mode),
-            Phase::Lost { peer } => column![
-                live(
-                    column![
-                        title(format!("Lost connection to {peer}")),
-                        subtitle(format!(
-                            "Your keyboard and mouse are back on {me}. Overdesk will keep trying."
-                        )),
-                    ]
-                    .spacing(8)
-                    .align_x(Alignment::Center)
-                ),
-                Space::new().height(18),
+            Phase::Lost { peer } => status_page(
+                format!("Lost connection to {peer}"),
+                format!("Your keyboard and mouse are back on {me}. Overdesk will keep trying."),
                 cancel(big("Done")),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center)
-            .into(),
-            Phase::Error(message) => column![
-                live(
-                    column![title("That didn't work"), subtitle(message.as_str())]
-                        .spacing(8)
-                        .align_x(Alignment::Center)
-                ),
-                Space::new().height(18),
+            ),
+            Phase::Error(message) => status_page(
+                "That didn't work",
+                message.as_str(),
                 big("OK")
                     .style(style::primary)
                     .on_press(Message::Send(Command::Disconnect)),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center)
-            .into(),
+            ),
         }
     }
 
@@ -297,7 +266,7 @@ impl App {
             .padding(6)
             .style(style::panel),
             Space::new().height(16),
-            live(text(status).size(17).font(bold())),
+            live(Motion::new(text(status).size(17).font(bold())).heading()),
             text(hint).style(muted),
             Space::new().height(12),
             self.gestures_section(mac),
@@ -345,21 +314,19 @@ impl App {
             text(format!("Gestures from {mac}")).size(14).font(bold()),
         );
         if !self.pro {
-            return column![title, text("Gestures need Overdesk Pro.").size(13).style(muted)]
-                .spacing(2)
-                .into();
+            return column![title, aside("Gestures need Overdesk Pro.")].spacing(2).into();
         }
         let desktop = gestures::desktop();
         // Built once for the run (the desktop never changes), shared by every frame.
         static CHOICES: OnceLock<Vec<GestureAction>> = OnceLock::new();
         let choices = CHOICES.get_or_init(|| desktop.actions());
-        let mut section = column![title, text("Press a choice to change it.").size(13).style(muted)].spacing(4);
+        let mut section = column![title, aside("Press a choice to change it.")].spacing(4);
         for t in Trigger::ALL {
             let open = self.picking == Some(t);
             let action = self.gestures.map.get(t, desktop).label(desktop);
             section = section.push(
                 row![
-                    text(t.label()).size(13).style(muted).width(170),
+                    aside(t.label()).width(170),
                     small(action)
                         .id(gesture_id(t))
                         .named(format!("{}: {action}", t.label()))
@@ -412,19 +379,15 @@ impl App {
             subtitle(format!("Share {me}'s keyboard and mouse with another computer.")),
             if let Some(name) = &self.forgot {
                 // Said once the row is gone, so a screen reader hears that the Forget worked; the slot is the same one.
-                live(text(format!("Forgot {name}")).size(13).style(muted))
+                live(aside(format!("Forgot {name}")))
             } else if state.pairing_open {
                 // Pairing is only open while this window is focused: say so, so a code prompt is no surprise.
-                live(text("Ready to pair").size(13).style(|t: &Theme| text::Style {
-                    color: Some(style::teal_text(t)),
-                }))
+                live(text("Ready to pair").size(13).style(style::teal))
             } else {
                 Space::new().height(16).into() // the line's height, so the page does not jump
             },
             Space::new().height(10),
-            text(format!("Which side of {me} is the other computer on?"))
-                .size(13)
-                .style(muted),
+            aside(format!("Which side of {me} is the other computer on?")),
             row![side(Side::Left, "On the left"), side(Side::Right, "On the right")].spacing(8),
             Space::new().height(6),
             column![text("Nearby devices").font(bold()), self.nearby_view(state)]
@@ -438,9 +401,7 @@ impl App {
         // A quiet line, only while the build's extension publishes one. It is always one child of the page, with
         // the 8 px above and below it in the slot, so the controls after it keep their keyboard focus when it appears.
         page = page.push(if let Some(line) = &self.status {
-            let mut status = row![text(line.text.as_str()).size(13).style(muted)]
-                .spacing(10)
-                .align_y(Alignment::Center);
+            let mut status = row![aside(line.text.as_str())].spacing(10).align_y(Alignment::Center);
             if let Some((label, enabled)) = &line.button {
                 status = status.push(
                     small(label.as_str())
@@ -471,7 +432,7 @@ impl App {
         .align_y(Alignment::Center);
         settings = settings.push(help_buttons());
         if let Some(e) = &self.login_error {
-            settings = settings.push(live(text(e.as_str()).size(13).style(muted)));
+            settings = settings.push(live(aside(e.as_str())));
         }
         // The extension's row (Pro's proxy) joins the settings in one child, so its coming and going moves nothing.
         let slot = self.ext_view(Slot::Settings, state, None);
@@ -552,42 +513,19 @@ impl App {
         } else {
             Space::new().into()
         };
-        let mut info = row![text(os_word(d.os)).style(muted)].spacing(8);
-        if d.paired {
-            info = info.push(text("Paired").style(|t: &Theme| text::Style {
-                color: Some(style::teal_text(t)),
-            }));
-        }
         let initial = match d.os {
             Os::Windows => 'W',
             Os::MacOs => 'M',
             _ => d.name.chars().next().map_or(' ', |c| c.to_ascii_uppercase()),
         };
-        row_fx(
-            container(
-                row![
-                    Motion::new(
-                        container(text(initial.to_string()).size(15).font(bold()))
-                            .center(38)
-                            .style(style::glyph)
-                    )
-                    .decorative(),
-                    column![named_quiet(Some(d.os), text(d.name.as_str()).font(bold())), info].spacing(2),
-                    Space::new().width(Fill),
-                    forget,
-                    // Asking first: the row offers only the answer to the question.
-                    if confirming {
-                        Space::new().into()
-                    } else {
-                        Element::from(go)
-                    },
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
-            )
-            .padding([12, 16])
-            .width(Fill)
-            .style(style::panel),
+        device_card(
+            initial,
+            named_quiet(Some(d.os), text(d.name.as_str()).font(bold())),
+            os_word(d.os),
+            d.paired,
+            forget,
+            // Asking first: the row offers only the answer to the question.
+            (!confirming).then(|| go.into()),
             Some(fade),
         )
     }
@@ -618,9 +556,9 @@ impl App {
         .align_x(Alignment::Center);
         if self.form.open {
             if let Some(line) = address_line(state.address, self.form.lan_ip) {
-                fallback = fallback.push(text(line).size(13).style(muted));
+                fallback = fallback.push(aside(line));
             }
-            fallback = fallback.push(text("Address of the other computer").size(13).style(muted));
+            fallback = fallback.push(aside("Address of the other computer"));
             fallback = fallback.push(
                 row![
                     field(
@@ -638,9 +576,7 @@ impl App {
             );
             // Text that is not an address (and that no extension took): say what is expected.
             if typed && self.form.target().is_none() && (self.ext_ui().is_none() || self.form.declined) {
-                fallback = fallback.push(live(
-                    text("Type an IPv4 address like 192.168.1.50").size(13).style(muted),
-                ));
+                fallback = fallback.push(live(aside("Type an IPv4 address like 192.168.1.50")));
             }
             fallback = fallback.extend(self.ext_view(Slot::Address, state, None));
         }
@@ -694,15 +630,13 @@ impl App {
     /// The "Overdesk Pro" row: the licensee, a restart prompt after activating, the wait for the
     /// browser, or the Activate Pro button.
     fn licence_view<'a>(&'a self, edition: &'a Edition) -> Element<'a, Message> {
-        let aside = |note: &'a str| text(note).size(13).style(muted);
-        let note = |t: String| -> Element<'a, Message> { text(t).size(13).style(muted).into() };
         let pair = |a: Element<'a, Message>, b: Element<'a, Message>| -> Element<'a, Message> {
             row![a, b].spacing(10).align_y(Alignment::Center).into()
         };
         let (waiting, failed) = match &self.licence {
             Activation::Activated(email) => {
                 return pair(
-                    note(format!("Pro, licensed to {email}")),
+                    aside(format!("Pro, licensed to {email}")).into(),
                     small("Restart to finish")
                         .style(style::primary)
                         .on_press(Message::Relaunch)
@@ -715,7 +649,7 @@ impl App {
         };
         let main: Element<'a, Message> = match (waiting, &edition.licensed_to) {
             (Some(code), _) => pair(
-                note(format!("Finish in your browser: sign in and type the code {code}")),
+                aside(format!("Finish in your browser: sign in and type the code {code}")).into(),
                 small("Cancel")
                     .style(style::secondary)
                     .on_press(Message::CancelActivate)
@@ -724,7 +658,7 @@ impl App {
             // Activate again: a computer removed from the licence, or a switch to another account (which,
             // like any activation, ends with "Restart to finish": the running licence changes on restart).
             (None, Some(email)) => pair(
-                note(format!("Pro, licensed to {email}")),
+                aside(format!("Pro, licensed to {email}")).into(),
                 small("Activate again")
                     .style(style::secondary)
                     .on_press(Message::Activate)
@@ -735,17 +669,37 @@ impl App {
                     .style(style::primary)
                     .on_press(Message::Activate)
                     .into(),
-                note("Sign in with the email you bought Pro with".into()),
+                aside("Sign in with the email you bought Pro with").into(),
             ),
         };
         // Always a column, so a failed activation does not swap the row's kind and drop its focus.
         column![
             main,
-            failed.map_or_else(|| Space::new().into(), |e| Element::from(aside(e)))
+            failed.map_or_else(|| Element::from(Space::new()), |e| aside(e).into())
         ]
         .spacing(if failed.is_some() { 4 } else { 0 })
         .into()
     }
+}
+
+/// A page that says what happened (a live title and line) and offers one `action` below it.
+fn status_page<'a>(
+    head: impl text::IntoFragment<'a>,
+    line: impl text::IntoFragment<'a>,
+    action: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![
+        live(
+            column![title(head), subtitle(line)]
+                .spacing(8)
+                .align_x(Alignment::Center)
+        ),
+        Space::new().height(18),
+        action.into(),
+    ]
+    .spacing(8)
+    .align_x(Alignment::Center)
+    .into()
 }
 
 /// A notice banner with its gap, or an empty slot: the page column always has the same children, so
@@ -774,32 +728,19 @@ fn help_buttons<'a>() -> Element<'a, Message> {
 
 /// The lockup for the current theme and its native size in pixels.
 fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
-    if theme == ThemeMode::Dark {
-        (
-            LOCKUP_DARK_HANDLE
-                .get_or_init(|| image::Handle::from_bytes(LOCKUP_DARK))
-                .clone(),
-            (424, 60),
-        )
+    let (bytes, size, cell) = if theme == ThemeMode::Dark {
+        (LOCKUP_DARK, (424, 60), &LOCKUPS[1])
     } else {
-        (
-            LOCKUP_LIGHT_HANDLE
-                .get_or_init(|| image::Handle::from_bytes(LOCKUP_LIGHT))
-                .clone(),
-            (430, 58),
-        )
-    }
+        (LOCKUP_LIGHT, (430, 58), &LOCKUPS[0])
+    };
+    (cell.get_or_init(|| image::Handle::from_bytes(bytes)).clone(), size)
 }
 
 /// The macOS permissions screen: one row per permission, then a button to reopen.
 fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: bool) -> Element<'a, Message> {
     let item = |granted: bool, name: &'a str, why: &'a str, which: Permission| {
         let state: Element<'a, Message> = if granted {
-            text("Granted")
-                .style(|t: &Theme| text::Style {
-                    color: Some(style::teal_text(t)),
-                })
-                .into()
+            text("Granted").style(style::teal).into()
         } else {
             button(text("Open Settings"))
                 .named(format!("Open Settings, {name}"))

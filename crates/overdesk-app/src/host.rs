@@ -287,10 +287,7 @@ impl App {
                 let shown = if self.visible { Task::none() } else { Task::done(show()) };
                 // A panel that starts late is found without a focus change: one timed retry, after the first refusal only.
                 let later = if first {
-                    Task::perform(async { tokio::time::sleep(TRAY_RETRY_GAP).await }, |()| {
-                        HostMsg::TrayRetry
-                    })
-                    .map(Message::Host)
+                    tray_timer(TRAY_RETRY_GAP)
                 } else {
                     Task::none()
                 };
@@ -350,6 +347,13 @@ impl App {
             tray.set_login(self.login);
         }
     }
+}
+
+/// A task that says [`HostMsg::TrayRetry`] after `gap`.
+fn tray_timer(gap: Duration) -> Task<Message> {
+    Task::perform(async move { tokio::time::sleep(gap).await }, |()| {
+        Message::Host(HostMsg::TrayRetry)
+    })
 }
 
 #[cfg(test)]

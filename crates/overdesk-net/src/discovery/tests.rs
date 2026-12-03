@@ -228,7 +228,15 @@ fn an_advertiser_announces_one_instance_per_paired_peer_and_a_random_one_while_p
     let own = |n: usize| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            let ids: Vec<PeerId> = mdns.0.own.relock().iter().copied().collect();
+            // Live announcements only: a withdrawn one stays listed until its goodbye has looped back.
+            let ids: Vec<PeerId> = mdns
+                .0
+                .own
+                .relock()
+                .iter()
+                .filter(|(_, until)| until.is_none())
+                .map(|(id, _)| *id)
+                .collect();
             if ids.len() == n {
                 return ids;
             }
@@ -298,7 +306,7 @@ fn a_browser_reports_a_neighbour_and_its_removal_but_never_our_own_announcements
         "one browser at a time, and the refusal leaves the first running"
     );
     let (ourselves, other) = (PeerId([0x5e; 16]), PeerId([0x7f; 16]));
-    mdns.0.own.relock().insert(ourselves);
+    mdns.0.own.relock().insert(ourselves, None);
     assert!(mdns.is_own(&ourselves) && !mdns.is_own(&other));
     announce(&mdns, ourselves, "Ourselves", neighbour);
     let full = announce(&mdns, other, "Neighbour", neighbour);
@@ -330,13 +338,13 @@ fn a_browser_reports_a_neighbour_and_its_removal_but_never_our_own_announcements
     // A browser whose receiver is gone stops listening at the next sighting, and lets go of the engine's state.
     let (_browser, rx) = Browser::start(&mdns).expect("dropping the browser freed the engine for the next");
     drop(rx);
-    let sharing = Arc::strong_count(&mdns.0.own);
+    let sharing = Arc::strong_count(&mdns.0);
     announce(&mdns, PeerId([0x7e; 16]), "Another", neighbour);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Arc::strong_count(&mdns.0.own) >= sharing && Instant::now() < deadline {
+    while Arc::strong_count(&mdns.0) >= sharing && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(Arc::strong_count(&mdns.0.own) < sharing, "the listener thread ended");
+    assert!(Arc::strong_count(&mdns.0) < sharing, "the listener thread ended");
     mdns.0.own.relock().remove(&ourselves);
 }
 
@@ -555,13 +563,14 @@ fn every_goodbye_is_held_until_its_grace_and_dropped_when_the_device_announces()
     let (a, b, now) = (id(1), id(2), Instant::now());
     let mut holds = Holds::default();
     assert_eq!(holds.next(), None, "nothing held, nothing to wake for");
-    assert_eq!(holds.hold(a, now), Held::New, "an id never heard is held too");
+    holds.hold(a, now); // an id never heard is held too
+    holds.hold(a, now + GOODBYE_GRACE / 2);
     assert_eq!(
-        holds.hold(a, now + GOODBYE_GRACE / 2),
-        Held::Again,
-        "a repeat is not held again"
+        holds.held[&a],
+        now + GOODBYE_GRACE,
+        "a repeat keeps the earlier deadline"
     );
-    assert_eq!(holds.hold(b, now), Held::New);
+    holds.hold(b, now);
     holds.present(&b);
     assert!(holds.due(now + GOODBYE_GRACE - Duration::from_millis(1)).is_empty());
     assert_eq!(
@@ -575,11 +584,11 @@ fn every_goodbye_is_held_until_its_grace_and_dropped_when_the_device_announces()
 #[test]
 fn a_full_set_of_holds_ignores_a_further_goodbye_and_made_up_announcements_cancel_nothing() {
     let (real, now, mut holds) = (id(0xffff), Instant::now(), Holds::default());
-    assert_eq!(holds.hold(real, now), Held::New);
+    holds.hold(real, now);
     for i in 0..MAX_HELD as u16 - 1 {
-        assert_eq!(holds.hold(id(i), now), Held::New);
+        holds.hold(id(i), now);
     }
-    assert_eq!(holds.hold(id(5000), now), Held::Full);
+    holds.hold(id(5000), now);
     assert_eq!(holds.held.len(), MAX_HELD, "ignored: neither held nor reported");
     for i in 6000..7000 {
         holds.present(&id(i)); // a flood of resolved made-up ids
@@ -712,4 +721,31 @@ fn a_forged_goodbye_does_not_remove_a_device_that_is_still_there() {
         wait(&|c| *c == Change::Lost(other), 10).is_some(),
         "a real goodbye still removes it"
     );
+}
+
+#[test]
+fn a_withdrawn_announcement_is_still_ours_until_its_goodbye_has_looped_back() {
+    let _one = ENGINE.relock();
+    let (mdns, gone) = (Mdns::start().expect("engine"), PeerId([0x3c; 16]));
+    let mut live = Live {
+        ann: Announcement {
+            fp: [1; 32],
+            name: "n".into(),
+            os: Os::Linux,
+            port: 4433,
+        },
+        mdns: mdns.clone(),
+        keys: BTreeSet::new(),
+        pairing: None,
+        up: BTreeMap::from([(gone, "not.registered".into())]),
+    };
+    mdns.0.own.relock().insert(gone, None);
+    live.sync();
+    assert!(
+        live.up.is_empty() && mdns.is_own(&gone),
+        "our own goodbye must still be filtered"
+    );
+    mdns.0.own.relock().insert(gone, Some(Instant::now()));
+    assert!(!mdns.is_own(&gone), "and forgotten once that time has passed");
+    mdns.0.own.relock().clear();
 }

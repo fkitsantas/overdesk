@@ -174,20 +174,12 @@ impl PinLater {
     }
 }
 
-impl Expect {
-    /// [`PinLater::verify_signature`].
-    fn verify_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_signature(message, cert, dss)
-    }
+/// Lets [`signature_methods!`] reach the signature checks of the [`PinLater`] inside.
+impl std::ops::Deref for Expect {
+    type Target = PinLater;
 
-    /// [`PinLater::schemes`].
-    fn schemes(&self) -> Vec<SignatureScheme> {
-        self.0.schemes()
+    fn deref(&self) -> &PinLater {
+        &self.0
     }
 }
 
