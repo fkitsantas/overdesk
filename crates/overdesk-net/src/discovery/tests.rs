@@ -47,6 +47,13 @@ fn a_replaced_stream_is_read_first_and_only_its_disconnect_ends_it() {
     assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(2)));
     assert!(stale.is_some() && later.is_none());
     assert_eq!(next_event(&mut stale, &new, Some(Instant::now()), &mut later), Ok(None));
+    // A current event parked behind a stale one still yields to every further stale one.
+    later = Some(10);
+    old_tx.send(12).unwrap();
+    old_tx.send(13).unwrap();
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(12)));
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(13)));
+    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(10)));
     drop(old_tx);
     new_tx.send(3).unwrap();
     assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(3)));

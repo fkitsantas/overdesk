@@ -1064,3 +1064,10 @@ fn with_an_extension_any_typed_text_can_be_connected_and_the_ipv4_hint_waits_for
         "it did not"
     );
 }
+
+#[test]
+fn the_address_button_carries_the_id_a_lost_focus_falls_back_to() {
+    let app = idle(|_| {});
+    let id = Some(iced::advanced::widget::Id::new(ADDRESS_TOGGLE));
+    assert!(crate::motion::tests::focus_ids(app.view()).contains(&id));
+}

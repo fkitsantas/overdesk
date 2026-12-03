@@ -35,6 +35,9 @@ pub const FEATURE_GESTURES: u64 = 4;
 pub const FEATURE_MAGIC_MOUSE: u64 = 8;
 /// [`Control::Hello`] feature bit: the sender has a trackpad (built in or Magic Trackpad).
 pub const FEATURE_TRACKPAD: u64 = 16;
+/// [`Control::Hello`] feature bit: the sender is a build that can exchange [`Control::Lease`] statements,
+/// whether or not it has one to offer right now. Announced alongside [`FEATURE_LEASE`] or instead of it.
+pub const FEATURE_LEASE_BUILD: u64 = 32;
 /// Most bytes a [`Control::Lease`] may carry; larger is rejected on both encode and decode.
 pub const MAX_LEASE_LEN: usize = 1024;
 /// Frames above this are rejected before allocating, so a peer cannot exhaust memory.

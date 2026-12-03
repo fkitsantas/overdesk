@@ -550,3 +550,25 @@ fn a_wrapped_widget_keeps_its_size_and_its_own_cursor_and_state() {
             .is_none()
     );
 }
+
+/// The ids of the focusable controls of `el`, in order, `None` for one without an id.
+pub(crate) fn focus_ids<'a, M>(
+    el: impl Into<Element<'a, M, Theme, Renderer>>,
+) -> Vec<Option<iced::advanced::widget::Id>> {
+    use iced::advanced::widget::{Id, Operation, operation::Focusable};
+    struct Ids(Vec<Option<Id>>);
+    impl Operation for Ids {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, _: &mut dyn Focusable) {
+            self.0.push(id.cloned());
+        }
+    }
+    let mut rig = Rig::new(el, Size::new(900.0, 3000.0));
+    let mut ids = Ids(Vec::new());
+    rig.el
+        .as_widget_mut()
+        .operate(&mut rig.tree, Layout::new(&rig.node), &rig.r, &mut ids);
+    ids.0
+}

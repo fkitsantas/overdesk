@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::ffi::session_is_x11;
 use super::keymap::x11_code_to_keycode as code_to_keycode;
-use super::keysym::{Sym, classify, mods_from_xkb, pick};
+use super::keysym::{KeyMap, Sym, classify, mods_from_xkb, pick};
 use crate::text::{Layout, Mods, OsMods, Raw, compose_pending, press_dead};
 
 mod live;
@@ -48,6 +48,17 @@ fn key_for(pending: &mut Option<char>, sym: u32) -> Raw {
         Sym::Dead(accent) => press_dead(pending, accent),
         Sym::Char(c) => Raw::Text(compose_pending(pending, c.to_string())),
     }
+}
+
+/// Whether any key of `map` has a level-3 keysym in `group`, the level AltGr selects. Only the
+/// first group has levels past two in the core mapping (see `keysym::pick`), so any other group
+/// reports none.
+fn has_level_three(map: &KeyMap, group: usize) -> bool {
+    group == 0
+        && map
+            .syms
+            .chunks(map.per.max(1))
+            .any(|k| k.get(4).is_some_and(|&s| s != 0))
 }
 
 /// The X11 layout lookup.
@@ -106,6 +117,12 @@ impl Layout for X11Layout {
 
     fn os_mods(&mut self) -> Option<OsMods> {
         self.with_live(Live::os_mods)
+    }
+
+    /// Right Alt is a plain Alt (so Alt+F stays a shortcut) unless the layout has an AltGr level.
+    /// Without a server the default holds: AltGr types.
+    fn alt_gr_types(&mut self) -> bool {
+        self.with_live(Live::has_alt_gr_level).unwrap_or(true)
     }
 }
 

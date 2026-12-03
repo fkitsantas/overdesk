@@ -766,6 +766,16 @@ fn next_event<T>(
     due: Option<Instant>,
     later: &mut Option<T>,
 ) -> Result<Option<T>, ()> {
+    if let Some(parked) = later.take() {
+        // Any further stale event still goes before the parked one.
+        return Ok(Some(match stale.as_ref().and_then(|s| s.try_recv().ok()) {
+            Some(older) => {
+                *later = Some(parked);
+                older
+            }
+            None => parked,
+        }));
+    }
     match stale.as_ref().map(|s| s.recv_timeout(STALE_POLL)) {
         Some(Ok(event)) => return Ok(Some(event)),
         Some(Err(mdns_sd::RecvTimeoutError::Timeout)) => {
@@ -829,13 +839,10 @@ pub fn forward_browse<T: Send + 'static>(
                     None => holds.ask_at = Some(now + ASK_GAP), // no query went out: asked again well before the goodbyes fall due
                 }
             }
-            let event = match later.take() {
-                Some(event) => event,
-                None => match next_event(&mut stale, &events, holds.next(), &mut later) {
-                    Ok(Some(event)) => event,
-                    Ok(None) => continue,
-                    Err(()) => break,
-                },
+            let event = match next_event(&mut stale, &events, holds.next(), &mut later) {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(()) => break,
             };
             let change = match event {
                 // The instance name is the hex id, so removal needs no cached state.

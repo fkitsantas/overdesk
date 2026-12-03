@@ -335,6 +335,10 @@ struct App {
     tray: Option<Box<dyn tray::TrayMenu>>,
     /// Whether the system refused a tray icon once: a later try says nothing again.
     tray_refused: bool,
+    /// Whether a tray probe is running: at most one is, so overlapping asks cannot build two icons.
+    probing: bool,
+    /// How many times the desktop had no tray to give; the retries on focus stop after a few.
+    tray_misses: u8,
     /// The build's extension, if any.
     ext: Option<Arc<dyn Extension>>,
     /// The status line the extension published.
@@ -475,6 +479,8 @@ impl App {
             focused: false,
             tray: None,
             tray_refused: false,
+            probing: false,
+            tray_misses: 0,
             ext: EXTENSION.get().cloned(),
             status: None,
             host: HOST.get().cloned(),
@@ -583,7 +589,8 @@ impl App {
     /// session cannot open hidden.
     fn begin(screen: Screen, background: bool, wayland: bool) -> (Self, Task<Message>) {
         let starting = matches!(screen, Screen::Starting);
-        let app = Self::new(screen, ThemeMode::Light);
+        let mut app = Self::new(screen, ThemeMode::Light);
+        app.probing = true; // the probe below is the first
         let mut theme = Task::batch([
             iced::system::theme().map(Message::Theme),
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
@@ -649,6 +656,11 @@ impl App {
                 self.screen = Screen::Running { commands, state };
                 // A later failure is a plain failure, not a permissions one.
                 self.late_start = false;
+                // What belonged to the last controller's session must not carry into this one.
+                self.confirm_forget = None;
+                self.answered = None;
+                self.picking = None;
+                self.form.picked = false;
                 let _ = self.sync_nearby(false);
             }
             Message::Started(Err(e)) if self.late_start => {
@@ -679,7 +691,7 @@ impl App {
             Message::TogglePaired => self.show_paired = !self.show_paired,
             Message::AskForget(id) => {
                 self.confirm_forget = Some(id);
-                return focus::to(view::CONFIRM_FORGET); // the Forget button is gone: keep Tab where the user is
+                return focus::to(view::CONFIRM_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
             }
             Message::CancelForget => {
                 if let Some(id) = self.confirm_forget.take() {
@@ -769,16 +781,10 @@ impl App {
                 }
                 let forgotten = if let Command::Forget(id) = &c { Some(*id) } else { None };
                 self.send(c);
-                // The confirming Forget button is gone, in this app's lists and Pro's alike: keep Tab at the
-                // device (its row stays while it is listed), or at the paired list when that was its only row.
+                // The confirming Forget button is gone, in this app's nearby and paired lists (Pro's
+                // TV rows hand on their own focus).
                 if let Some(id) = forgotten {
-                    let away = matches!(&self.screen, Screen::Running { state, .. }
-                        if state.paired.iter().any(|d| d.id == id && !d.online));
-                    return focus::to(if away {
-                        view::PAIRED_TOGGLE.to_string()
-                    } else {
-                        format!("connect:{}", tray::peer_key(&id))
-                    });
+                    return focus::to(self.focus_after_forget(&id));
                 }
             }
             Message::Activate => {
@@ -852,6 +858,21 @@ impl App {
         }
         self.sync_tray();
         Task::batch([saving, self.sync_nearby(true)])
+    }
+
+    /// Where Tab goes once the confirming Forget button for `id` is gone: the device's own row while it is listed.
+    /// An offline device sits in the paired list, which the view draws as nothing once it is empty, so when `id`
+    /// was the only one the always-present address button takes the focus (the paired toggle would vanish).
+    fn focus_after_forget(&self, id: &PeerId) -> String {
+        let Screen::Running { state, .. } = &self.screen else {
+            return format!("connect:{}", tray::peer_key(id));
+        };
+        let offline = state.paired.iter().filter(|d| !d.online).count();
+        match (state.paired.iter().any(|d| d.id == *id && !d.online), offline) {
+            (false, _) => format!("connect:{}", tray::peer_key(id)),
+            (true, 1) => view::ADDRESS_TOGGLE.to_string(),
+            (true, _) => view::PAIRED_TOGGLE.to_string(),
+        }
     }
 
     /// Shows the controller's state in the tray menu: idle while it is not running.

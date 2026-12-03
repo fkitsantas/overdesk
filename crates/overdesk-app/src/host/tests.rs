@@ -609,16 +609,64 @@ fn a_tray_that_opens_is_kept_and_one_that_cannot_shows_a_hidden_window() {
 }
 
 #[test]
-fn a_missing_tray_is_asked_for_again_once_and_a_refusal_is_only_logged_the_first_time() {
+fn a_missing_tray_is_asked_for_again_one_probe_at_a_time_and_a_refusal_is_remembered() {
     let (mut app, _rx) = running("host-retry");
     assert_eq!(app.retry_tray().units(), 1, "no tray yet: probe again");
+    assert_eq!(app.retry_tray().units(), 0, "a probe is already running");
     app.visible = true;
     let _ = app.create_tray(false, open_fake);
-    assert!(app.tray_refused);
+    assert!(app.tray_refused && !app.probing);
     let _ = app.create_tray(false, open_fake);
     assert!(app.tray.is_none() && app.tray_refused);
     let _ = app.create_tray(true, open_fake);
     assert_eq!(app.retry_tray().units(), 0, "a tray is there: nothing to ask");
+}
+
+#[test]
+fn a_second_answer_does_not_build_a_second_tray() {
+    let (mut app, _rx) = running("host-two");
+    let _ = app.create_tray(true, open_fake);
+    let (first, _) = FakeTray::showing(Some(1));
+    app.tray = Some(first);
+    let opened = |_: bool,
+                  _: Option<&AppState>,
+                  _: bool,
+                  _: &[crate::ext::MenuItemSpec]|
+     -> Result<Box<dyn tray::TrayMenu>, String> { panic!("opened a second tray") };
+    let _ = app.create_tray(true, opened);
+    assert_eq!(
+        app.tray.as_ref().and_then(|t| t.shown_code()),
+        Some(1),
+        "the first tray stays"
+    );
+}
+
+#[test]
+fn a_desktop_without_a_tray_is_asked_only_a_few_times() {
+    let (mut app, _rx) = running("host-cap");
+    app.visible = true;
+    let mut probes = 0;
+    for _ in 0..10 {
+        probes += app.retry_tray().units();
+        let _ = app.create_tray(false, open_fake);
+    }
+    assert_eq!(probes, usize::from(MAX_TRAY_MISSES));
+}
+
+/// A focus gain asks for a tray again on Linux/BSD, and reads the reduce-motion setting elsewhere.
+#[test]
+fn a_focus_gain_asks_for_a_tray_only_where_the_tray_may_start_late() {
+    let (mut app, _rx) = running("host-focus");
+    app.visible = true;
+    assert_eq!(app.apply(Message::Focus(true)).units(), 1);
+    assert_eq!(app.probing, cfg!(free_unix), "a probe starts only on Linux/BSD");
+    let _ = app.apply(Message::Focus(false));
+    let again = app.apply(Message::Focus(true)).units();
+    assert_eq!(
+        again,
+        usize::from(cfg!(not(free_unix))),
+        "one probe at a time on Linux/BSD"
+    );
 }
 
 #[test]

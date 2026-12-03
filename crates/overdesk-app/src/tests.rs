@@ -1032,3 +1032,45 @@ fn text_the_extension_declines_is_marked_until_the_next_edit() {
         assert_eq!(app.form.declined, declined, "{typed}");
     }
 }
+
+#[test]
+fn after_a_forget_the_focus_lands_on_a_control_that_is_still_there() {
+    let paired = |n: u8, online| overdeskd::controller::PairedDevice {
+        id: id_of(n),
+        name: format!("PC{n}"),
+        online,
+        os: None,
+    };
+    let (mut app, _rx) = running("forget-focus");
+    let set = |app: &mut App, devices| {
+        let Screen::Running { state, .. } = &mut app.screen else {
+            unreachable!()
+        };
+        state.paired = devices;
+    };
+    set(&mut app, vec![paired(1, false)]);
+    assert_eq!(
+        app.focus_after_forget(&id_of(1)),
+        view::ADDRESS_TOGGLE,
+        "the only offline one: its list disappears with it"
+    );
+    set(&mut app, vec![paired(1, false), paired(2, false)]);
+    assert_eq!(app.focus_after_forget(&id_of(1)), view::PAIRED_TOGGLE);
+    set(&mut app, vec![paired(1, true), paired(2, false)]);
+    assert!(
+        app.focus_after_forget(&id_of(1)).starts_with("connect:"),
+        "a listed device keeps its own row"
+    );
+}
+
+#[test]
+fn a_new_controller_starts_without_the_last_sessions_choices() {
+    let (mut app, _rx) = running("restart-reset");
+    app.confirm_forget = Some(id_of(1));
+    app.answered = Some(1);
+    app.picking = Some(Trigger::DoubleTap);
+    app.form.picked = true;
+    let (tx, _rx2) = mpsc::unbounded_channel();
+    let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    assert!(app.confirm_forget.is_none() && app.answered.is_none() && app.picking.is_none() && !app.form.picked);
+}

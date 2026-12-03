@@ -164,7 +164,8 @@ fn press<T: std::hash::Hash + Eq>(set: &mut std::collections::HashSet<T>, v: T) 
 
 impl Held {
     /// Whether `action` is queued, noting what it presses or ends. A release or end of what is not
-    /// held is dropped (a no-op on the OS), and so is a press once [`HELD_MAX`] are held.
+    /// held is dropped (a no-op on the OS), and so is a press once [`HELD_MAX`] are held. A step
+    /// (changed, momentum) of a scroll or gesture that has not begun is dropped as well.
     fn admit(&mut self, action: &Inject) -> bool {
         use overdesk_proto::Phase;
         let open = |phase| matches!(phase, Phase::Began | Phase::MayBegin | Phase::MomentumBegan);
@@ -179,11 +180,19 @@ impl Held {
                 true
             }
             Inject::Scroll { phase, .. } if end(*phase) => std::mem::take(&mut self.scroll),
+            // A step of a begin that was dropped is dropped too, or its end would find nothing held.
+            Inject::Scroll {
+                phase: Phase::Changed | Phase::Momentum,
+                ..
+            } => self.scroll,
             Inject::Gesture { phase, .. } if open(*phase) => {
                 self.gesture = true;
                 true
             }
             Inject::Gesture { phase, .. } if end(*phase) => std::mem::take(&mut self.gesture),
+            Inject::Gesture {
+                phase: Phase::Changed, ..
+            } => self.gesture,
             Inject::ReleaseAll => {
                 *self = Self::default();
                 true

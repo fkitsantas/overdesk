@@ -131,6 +131,27 @@ fn releases_and_ends_of_what_is_not_held_are_dropped_so_a_peer_cannot_grow_the_q
         queue_inject(&q, scroll(Phase::MomentumEnded));
     }
     assert_eq!(rx.try_iter().count(), 0);
+    // Steps of a scroll or gesture whose begin was dropped are dropped, and pass once it began.
+    let gesture = |phase| Inject::Gesture {
+        gesture: overdesk_proto::Gesture::Magnify { milli: 1 },
+        phase,
+    };
+    for a in [scroll(Phase::Changed), scroll(Phase::Momentum), gesture(Phase::Changed)] {
+        assert!(queue_inject(&q, a));
+    }
+    assert_eq!(rx.try_iter().count(), 0);
+    for a in [
+        scroll(Phase::Began),
+        scroll(Phase::Changed),
+        gesture(Phase::Began),
+        gesture(Phase::Changed),
+    ] {
+        queue_inject(&q, a);
+    }
+    assert_eq!(rx.try_iter().count(), 4);
+    queue_inject(&q, scroll(Phase::Ended));
+    queue_inject(&q, gesture(Phase::Ended));
+    assert_eq!(rx.try_iter().count(), 2);
     // Presses past the held cap are dropped; ReleaseAll always goes through and forgets them all.
     for code in 0..HELD_MAX as u32 + 10 {
         queue_inject(&q, Inject::Key { code, pressed: true });

@@ -106,3 +106,16 @@ fn bold_is_semibold_and_muted_text_takes_the_themes_muted_ink() {
     let theme = style::theme(iced::theme::Mode::Light);
     assert_eq!(muted(&theme).color, Some(style::muted(&theme)));
 }
+
+#[test]
+fn the_forget_question_puts_its_focus_id_on_cancel_not_on_forget() {
+    use crate::motion::tests::focus_ids;
+    let id = |s: &'static str| Some(iced::advanced::widget::Id::new(s));
+    let row = |confirming| forget_row("PC", confirming, ("q", "f".to_string()), [1u8, 2, 3]);
+    assert_eq!(
+        focus_ids(row(true)),
+        [None, id("q")],
+        "Forget, then Cancel carrying the id"
+    );
+    assert_eq!(focus_ids(row(false)), [id("f")]);
+}

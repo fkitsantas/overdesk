@@ -272,7 +272,7 @@ pub fn forget_prompt(name: &str) -> String {
 }
 
 /// A Forget button for the device `name`, or once `confirming` the question with its Forget and Cancel. `ids`
-/// are the confirming button's and the Forget button's, so the keyboard focus can follow the swap; `messages` are
+/// are the question's safe button's (Cancel, so a quick double Enter cannot confirm) and the Forget button's, so the keyboard focus can follow the swap; `messages` are
 /// what Forget asks, what the confirming Forget sends, and what Cancel sends. One flow for every build and list.
 pub fn forget_row<'a, M: Clone + 'a>(
     name: &str,
@@ -287,10 +287,9 @@ pub fn forget_row<'a, M: Clone + 'a>(
             row![
                 small("Forget")
                     .named(format!("Forget {name}"))
-                    .id(ids.0)
                     .style(style::primary)
                     .on_press(confirm),
-                small("Cancel").style(style::secondary).on_press(cancel),
+                small("Cancel").id(ids.0).style(style::secondary).on_press(cancel),
             ]
             .spacing(8),
         ]

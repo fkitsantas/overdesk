@@ -59,6 +59,9 @@ pub(super) fn login_at_start() -> Task<Message> {
     )
 }
 
+/// How many times the desktop may answer "no tray" before focus gains stop asking again.
+const MAX_TRAY_MISSES: u8 = 3;
+
 /// Brings the window `id` back from the tray or from minimised, and focuses it.
 fn bring_forward(id: iced::window::Id) -> Task<Message> {
     Task::batch([
@@ -237,15 +240,22 @@ impl App {
 
     /// Asks again whether a tray can be had, on Linux, where the panel that hosts it may start after this app
     /// does (at login): the window just got the focus, so the user is there and a first tray is welcome.
-    pub(super) fn retry_tray(&self) -> Task<Message> {
-        if self.tray.is_some() {
+    /// At most one probe runs, and a desktop that kept answering "no tray" is left alone: each probe costs a thread,
+    /// a runtime and a D-Bus connection.
+    pub(super) fn retry_tray(&mut self) -> Task<Message> {
+        if self.tray.is_some() || self.probing || self.tray_misses >= MAX_TRAY_MISSES {
             return Task::none();
         }
+        self.probing = true;
         Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host)
     }
 
     /// Creates the tray icon through `open` ([`tray::open`]), or copes without it.
     fn create_tray(&mut self, host: bool, open: tray::Opener) -> Task<Message> {
+        self.probing = false;
+        if self.tray.is_some() {
+            return Task::none(); // a second answer must not build a second icon
+        }
         let state = match &self.screen {
             Screen::Running { state, .. } => Some(state),
             _ => None,
@@ -259,6 +269,7 @@ impl App {
             Ok(tray) => self.tray = Some(tray),
             // Without a tray the window still works; closing it simply quits no more.
             Err(e) => {
+                self.tray_misses = self.tray_misses.saturating_add(1);
                 if !std::mem::replace(&mut self.tray_refused, true) {
                     overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
                 }

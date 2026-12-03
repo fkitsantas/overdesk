@@ -607,6 +607,7 @@ impl App {
                 "Enter an address instead"
             })
             .named("Enter an address instead")
+            .id(ADDRESS_TOGGLE)
             .expanded(self.form.open)
             .style(style::secondary)
             .on_press(Message::ToggleAddress)
@@ -873,11 +874,15 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
     Some(format!("This computer: {}", SocketAddrV4::new(ip, bound.port())))
 }
 
-/// The id of the button that confirms a Forget: there is one question on screen at a time.
+/// The id of the Forget question's Cancel button, where the focus lands when it opens (Forget itself would let a
+/// quick double Enter confirm): there is one question on screen at a time.
 pub(crate) const CONFIRM_FORGET: &str = "forget-confirm";
 
 /// The id of the button that shows or hides the paired devices: where the focus goes when a Forget removes the row it was on.
 pub(crate) const PAIRED_TOGGLE: &str = "paired-toggle";
+
+/// The id of the button that shows or hides the address field: always on screen, so a focus that lost its target can land here.
+pub(crate) const ADDRESS_TOGGLE: &str = "address-toggle";
 
 /// The id of a device's Forget button.
 pub(crate) fn forget_id(id: &PeerId) -> String {

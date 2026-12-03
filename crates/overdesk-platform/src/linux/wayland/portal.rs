@@ -26,7 +26,7 @@ pub(super) async fn arm(
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
-    let list: Vec<Zone> = zones
+    let mut list: Vec<Zone> = zones
         .regions()
         .iter()
         .map(|r| Zone {
@@ -36,6 +36,8 @@ pub(super) async fn arm(
             h: r.height(),
         })
         .collect();
+    // An empty region has no pixel; left in, it would shift every edge, box and corner below.
+    list.retain(|z| z.w > 0 && z.h > 0);
     let primary = desk_bounds(&list).ok_or("the compositor reported no screens")?;
     let barriers: Vec<Barrier> = plan_barriers(primary, &list, neighbours)
         .into_iter()
