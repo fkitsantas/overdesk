@@ -43,7 +43,7 @@ use iced::theme::Mode as ThemeMode;
 use iced::{Font, Subscription, Task, Theme};
 use overdesk_net::sync::Relock;
 use overdesk_proto::PeerId;
-use overdeskd::controller::{self, AppState, Command, PairedDevice, Phase, StartError};
+use overdeskd::controller::{self, AppState, Command, Phase, StartError};
 use overdeskd::gestures::Trigger;
 use overdeskd::native::NativePlatform;
 use overdeskd::{Mode, Side};
@@ -325,13 +325,9 @@ struct App {
     /// The controller was started by the permissions poll and failed: macOS often wants a relaunch
     /// before an event tap works, so the permissions screen then asks for one instead of retrying.
     late_start: bool,
-    /// The paired device whose Forget is waiting for the user's confirmation.
-    confirm_forget: Option<PeerId>,
-    /// The name of the device just forgotten, said by the quiet line on the idle page until the screen changes or the window loses focus.
-    forgot: Option<String>,
-    /// The device whose Forget was confirmed and its name: it becomes [`forgot`](Self::forgot) once the controller's
-    /// state no longer lists it (a failed write keeps it paired, and the notice says so).
-    forgetting: Option<(PeerId, String)>,
+    /// Which device is being forgotten and how far it is: asked, sent, or said by the quiet line on the idle page
+    /// until the screen changes or the window loses focus.
+    forget: kit::Forget,
     /// Whether the window has focus. Pairing opens only while it does: pairing needs
     /// both people looking at both screens anyway, and an unattended machine must
     /// never let a LAN device pop a code prompt. Starts `false`, so it fails closed.
@@ -481,9 +477,7 @@ impl App {
             answered: None,
             show_paired: false,
             late_start: false,
-            confirm_forget: None,
-            forgot: None,
-            forgetting: None,
+            forget: kit::Forget::Idle,
             focused: false,
             tray: None,
             tray_refused: false,
@@ -654,7 +648,7 @@ impl App {
         let task = Task::batch([task, self.apply(message)]);
         if self.screen_key() != self.key {
             (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
-            self.forgot = None; // said on the idle page it was set for; later it would hide "Ready to pair"
+            self.forget.clear_said(); // said on the idle page it was set for; later it would hide "Ready to pair"
             self.sync_tray(); // a failed or restarting controller must not leave "Connected" in the menu
         }
         let after = self.pairing_wanted();
@@ -675,9 +669,7 @@ impl App {
                 // A later failure is a plain failure, not a permissions one.
                 self.late_start = false;
                 // What belonged to the last controller's session must not carry into this one.
-                self.confirm_forget = None;
-                self.forgot = None;
-                self.forgetting = None;
+                self.forget = kit::Forget::Idle;
                 self.answered = None;
                 self.picking = None;
                 self.form.picked = false;
@@ -710,21 +702,22 @@ impl App {
             Message::ToggleAddress => self.form.toggle(),
             Message::TogglePaired => self.show_paired = !self.show_paired,
             Message::AskForget(id) => {
-                self.confirm_forget = Some(id);
-                self.forgot = None;
-                self.forgetting = None;
+                self.forget = kit::Forget::Asking(id);
                 return focus::to(view::CANCEL_FORGET); // the Forget button is gone: Cancel takes the focus, not the destructive button
             }
             Message::CancelForget => {
-                if let Some(id) = self.confirm_forget.take() {
+                if let Some(id) = self.forget.cancel() {
                     return focus::to(view::forget_id(&id));
                 }
             }
             Message::ConfirmForget => {
-                if let Some(id) = self.confirm_forget.take() {
-                    if let Screen::Running { state, .. } = &self.screen {
-                        self.forgetting = state.paired.iter().find(|d| d.id == id).map(|d| (id, d.name.clone()));
+                let name = match (&self.screen, self.forget.asking()) {
+                    (Screen::Running { state, .. }, Some(id)) => {
+                        state.paired.iter().find(|d| d.id == id).map(|d| d.name.clone())
                     }
+                    _ => None,
+                };
+                if let Some(id) = self.forget.confirm(name) {
                     return self.apply(Message::Send(Command::Forget(id)));
                 }
             }
@@ -735,7 +728,7 @@ impl App {
                 // Minimising sends no event of its own but takes the focus: ask whether that is why.
                 if !f {
                     // The user looked away: it was seen.
-                    (self.forgot, self.forgetting) = (None, None);
+                    self.forget.dismiss();
                     return iced::window::oldest()
                         .and_then(iced::window::is_minimized)
                         .map(|m| Message::Minimized(m.unwrap_or(false)));
@@ -803,6 +796,7 @@ impl App {
             }
             Message::Send(c) => {
                 // A "no" ends the prompt: only a match waits for the other side.
+                let waits = matches!(&c, Command::Answer { matches: true, .. });
                 if let Command::Answer { code, matches: true } = &c {
                     self.answered = Some(*code);
                 }
@@ -812,6 +806,11 @@ impl App {
                 // TV rows hand on their own focus).
                 if let Some(id) = forgotten {
                     return focus::to(self.focus_after_forget(&id));
+                }
+                // "Codes match" is replaced by the waiting line's Cancel: it takes the focus (only a window the
+                // user is in: the tray can answer too).
+                if waits && self.focused {
+                    return focus::to(view::PAIRING_CANCEL);
                 }
             }
             Message::Activate => {
@@ -871,7 +870,7 @@ impl App {
     /// Takes a state the controller published.
     fn on_state(&mut self, new: AppState) -> Task<Message> {
         self.refresh_pro();
-        self.drop_stale(&new.phase, &new.paired);
+        self.drop_stale(&new.phase);
         // Said once the device is really gone; a notice that was not already showing, with it still paired,
         // means the Forget failed.
         let old = match &self.screen {
@@ -879,12 +878,7 @@ impl App {
             _ => None,
         };
         let fresh = new.notice.is_some() && new.notice.as_ref() != old;
-        if let Some((id, name)) = self
-            .forgetting
-            .take_if(|(id, _)| fresh || !new.paired.iter().any(|d| d.id == *id))
-        {
-            self.forgot = (!new.paired.iter().any(|d| d.id == id)).then_some(name);
-        }
+        self.forget.settle(|id| new.paired.iter().any(|d| d.id == id), fresh);
         if let Some(ext) = &self.ext {
             ext.on_state(&new);
         }
@@ -947,9 +941,11 @@ impl App {
         let (seq, store) = (self.save_seq, self.store.clone());
         Task::perform(
             async move {
-                let saved = tokio::task::spawn_blocking(move || save_newest(&LAST_SAVED, seq, &settings, &store))
-                    .await
-                    .unwrap_or_else(|e| Err(overdesk_net::transport::NetError::Io(e.to_string())));
+                let saved = host::off_thread(
+                    move || save_newest(&LAST_SAVED, seq, &settings, &store),
+                    |e| Err(overdesk_net::transport::NetError::Io(e)),
+                )
+                .await;
                 if let Err(e) = &saved {
                     overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
                 }
@@ -959,14 +955,10 @@ impl App {
         )
     }
 
-    /// Drops what a new `phase` and list of `paired` devices made stale.
-    fn drop_stale(&mut self, phase: &Phase, paired: &[PairedDevice]) {
+    /// Drops what a new `phase` made stale.
+    fn drop_stale(&mut self, phase: &Phase) {
         if !matches!(phase, Phase::Pairing { .. }) {
             self.answered = None;
-        }
-        // A device that is gone (forgotten here or by the other side) has nothing left to confirm.
-        if self.confirm_forget.is_some_and(|id| !paired.iter().any(|d| d.id == id)) {
-            self.confirm_forget = None;
         }
     }
 
@@ -1157,9 +1149,7 @@ fn save_newest(
 
 /// The OS's "reduce motion" setting, read off the UI thread (on Linux it asks the desktop portal).
 async fn read_reduce_motion() -> bool {
-    tokio::task::spawn_blocking(overdesk_platform::reduce_motion)
-        .await
-        .unwrap_or(false)
+    host::off_thread(overdesk_platform::reduce_motion, |_| false).await
 }
 
 /// Streams what the extension asks for as [`HostMsg::Request`].

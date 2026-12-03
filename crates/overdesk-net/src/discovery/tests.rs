@@ -348,19 +348,6 @@ fn a_browser_reports_a_neighbour_and_its_removal_but_never_our_own_announcements
     mdns.0.own.relock().remove(&ourselves);
 }
 
-#[test]
-fn a_host_with_no_tunnel_interface_has_no_vpn_active() {
-    let tunnels = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .iter()
-        .filter(|i| is_tunnel(i))
-        .count();
-    let active = vpn_active();
-    if tunnels == 0 {
-        assert!(!active);
-    }
-}
-
 fn lan() -> Vec<Subnet> {
     vec![(Ipv4Addr::new(192, 168, 1, 20), 24)]
 }

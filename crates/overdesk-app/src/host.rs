@@ -48,17 +48,31 @@ pub(super) fn show() -> Message {
     Message::Host(HostMsg::Tray(tray::Action::Show))
 }
 
+/// Runs `f` on the blocking pool; if that thread panicked or was cancelled, `failed` makes the result from the reason.
+pub(super) async fn off_thread<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+    failed: impl FnOnce(String) -> T,
+) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| failed(e.to_string()))
+}
+
+/// The message that brings the window forward, when `wanted`: nothing otherwise.
+fn show_if(wanted: bool) -> Task<Message> {
+    if wanted { Task::done(show()) } else { Task::none() }
+}
+
 /// Registers the app to open at login on the first packaged run, then reads whether it is on, off the UI thread.
 pub(super) fn login_at_start() -> Task<Message> {
     Task::perform(
-        async {
-            tokio::task::spawn_blocking(|| {
+        off_thread(
+            || {
                 login::apply_default(&store_dir());
                 login::is_enabled()
-            })
-            .await
-            .unwrap_or(false)
-        },
+            },
+            |_| false,
+        ),
         |on| Message::Host(HostMsg::LoginKnown(on)),
     )
 }
@@ -142,7 +156,7 @@ impl App {
                     }
                 });
                 // The notice is in the window, which may be hidden in the tray.
-                if forward { Task::done(show()) } else { Task::none() }
+                show_if(forward)
             }
             HostMsg::ToggleLogin | HostMsg::Tray(tray::Action::ToggleLogin) => {
                 self.toggle_login(matches!(message, HostMsg::Tray(_)), login::change)
@@ -150,11 +164,7 @@ impl App {
             HostMsg::LoginDone { from_tray, result } => {
                 self.finish_login(result);
                 // The error is in the window, which may be hidden in the tray.
-                if from_tray && self.login_error.is_some() && !self.visible {
-                    Task::done(show())
-                } else {
-                    Task::none()
-                }
+                show_if(from_tray && self.login_error.is_some() && !self.visible)
             }
             HostMsg::Tray(tray::Action::Disconnect) => {
                 self.send(Command::Disconnect);
@@ -203,14 +213,9 @@ impl App {
         let mut facts = diag::facts(state, edition);
         facts.lines.extend(self.app_lines());
         let store = self.store.clone();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || save(facts, &store, report))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            |r| Message::Host(HostMsg::Diagnosed(r)),
-        )
+        Task::perform(off_thread(move || save(facts, &store, report), Err), |r| {
+            Message::Host(HostMsg::Diagnosed(r))
+        })
     }
 
     /// Header lines about the app itself: the screen, the tray, Open at login and, on a Mac, the permissions.
@@ -284,7 +289,7 @@ impl App {
                     overdesk_proto::log::warn(format_args!("tray icon unavailable: {e}"));
                 }
                 // Started hidden with no tray to bring it back: show it, or the app is invisible.
-                let shown = if self.visible { Task::none() } else { Task::done(show()) };
+                let shown = show_if(!self.visible);
                 // A panel that starts late is found without a focus change: one timed retry, after the first refusal only.
                 let later = if first {
                     tray_timer(TRAY_RETRY_GAP)
@@ -319,14 +324,9 @@ impl App {
     /// writes the OS's login items); [`HostMsg::LoginDone`] says what really happened.
     fn toggle_login(&self, from_tray: bool, change: fn(bool) -> Result<bool, String>) -> Task<Message> {
         let on = !self.login;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || change(on))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            move |result| Message::Host(HostMsg::LoginDone { from_tray, result }),
-        )
+        Task::perform(off_thread(move || change(on), Err), move |result| {
+            Message::Host(HostMsg::LoginDone { from_tray, result })
+        })
     }
 
     /// Shows what the change to "Open at login" really did.

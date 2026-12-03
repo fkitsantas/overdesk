@@ -25,6 +25,8 @@ fn ctx(swallowing: bool) -> (TapCtx, std::sync::mpsc::Receiver<Captured>) {
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
         wanted: Cell::new(false),
+        ours: Cell::new(0),
+        asked: Cell::new(None),
         probe: false,
     };
     (ctx, rx)
@@ -408,6 +410,7 @@ fn a_disabled_tap_notice_hands_swallowed_input_back_and_keeps_the_event() {
         assert!(passes(&ctx, ty, &ev));
         assert!(!ctx.swallow.load(Ordering::Relaxed));
         assert_eq!(sent(&rx), [Captured::Escape]);
+        assert_eq!(ctx.asked.take(), Some(true), "the tap was asked to come back on");
     }
     assert!(ctx.disabled_logged.get().is_some(), "the notice was logged");
 }
@@ -423,6 +426,7 @@ fn our_own_disable_notice_is_not_answered() {
             "nothing was lost, so nothing is handed back"
         );
         assert!(sent(&rx).is_empty());
+        assert_eq!(ctx.asked.get(), None, "and the tap is not switched back on");
     }
     assert!(ctx.disabled_logged.get().is_none(), "and nothing is logged");
 }
@@ -431,13 +435,63 @@ fn our_own_disable_notice_is_not_answered() {
 fn a_disable_notice_is_ours_only_while_the_tap_is_not_wanted() {
     let disables = [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput];
     for ty in disables {
-        assert_eq!(notice(ty, true), Notice::Lost);
-        assert_eq!(notice(ty, false), Notice::Ours);
+        assert_eq!(notice(ty, true, &Cell::new(0)), Notice::Lost);
+        assert_eq!(notice(ty, false, &Cell::new(0)), Notice::Ours);
     }
     for wanted in [true, false] {
-        assert_eq!(notice(CGEventType::KeyDown, wanted), Notice::Event);
-        assert_eq!(notice(CGEventType(0), wanted), Notice::Event);
+        assert_eq!(notice(CGEventType::KeyDown, wanted, &Cell::new(1)), Notice::Event);
+        assert_eq!(notice(CGEventType(0), wanted, &Cell::new(1)), Notice::Event);
     }
+}
+
+#[test]
+fn a_notice_owed_by_our_own_disable_is_ours_once_even_when_the_tap_is_wanted_again() {
+    let owed = Cell::new(2);
+    for ty in [CGEventType::TapDisabledByTimeout, CGEventType::TapDisabledByUserInput] {
+        assert_eq!(notice(ty, true, &owed), Notice::Ours);
+    }
+    assert_eq!(owed.get(), 0);
+    assert_eq!(
+        notice(CGEventType::TapDisabledByUserInput, true, &owed),
+        Notice::Lost,
+        "a real one after"
+    );
+}
+
+#[test]
+fn choosing_the_tap_state_sets_wanted_first_and_a_disable_owes_a_notice() {
+    let (ctx, _rx) = ctx(false);
+    ctx.choose(true);
+    assert_eq!(
+        (ctx.wanted.get(), ctx.ours.get(), ctx.asked.get()),
+        (true, 0, Some(true))
+    );
+    ctx.choose(false);
+    assert_eq!(
+        (ctx.wanted.get(), ctx.ours.get(), ctx.asked.get()),
+        (false, 1, Some(false))
+    );
+}
+
+#[test]
+fn a_late_notice_for_our_idle_disable_does_not_hand_back_a_new_swallow() {
+    let (ctx, rx) = ctx(false);
+    let ev = key_event(0, true);
+    ctx.choose(false);
+    ctx.choose(true); // a session starts before the notice for the disable is delivered
+    ctx.swallow.store(true, Ordering::Relaxed);
+    ctx.asked.set(None);
+    assert!(passes(&ctx, CGEventType::TapDisabledByUserInput, &ev));
+    assert!(ctx.swallow.load(Ordering::Relaxed), "the swallow just begun stays");
+    assert_eq!(
+        (sent(&rx), ctx.asked.get()),
+        (vec![], None),
+        "nothing handed back, no enable"
+    );
+    // A real loss after that is answered, and the tap asked to come back on.
+    assert!(passes(&ctx, CGEventType::TapDisabledByTimeout, &ev));
+    assert!(!ctx.swallow.load(Ordering::Relaxed));
+    assert_eq!((sent(&rx), ctx.asked.get()), (vec![Captured::Escape], Some(true)));
 }
 
 #[test]

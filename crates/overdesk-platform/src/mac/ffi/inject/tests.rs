@@ -277,6 +277,26 @@ fn an_open_rotation_is_ended_without_movement_and_a_finished_one_is_not_ended_ag
 }
 
 #[test]
+fn a_pinch_twist_has_both_gestures_ended_and_one_ending_first_leaves_the_other_open() {
+    let mut inj = injector();
+    inj.gesture(Gesture::Magnify { milli: 100 }, Phase::Began);
+    inj.gesture(Gesture::Rotate { millideg: 500 }, Phase::Began);
+    inj.gesture(Gesture::Magnify { milli: 0 }, Phase::Ended);
+    posted();
+    inj.release_all();
+    let evs = posted();
+    assert_eq!(evs.len(), 1, "only the rotate was still open");
+    assert_eq!(int(&evs[0], CGEventField(132)), phase_to_cg(Phase::Ended).0);
+    // Both open: both are ended.
+    inj.gesture(Gesture::Magnify { milli: 100 }, Phase::Changed);
+    inj.gesture(Gesture::Rotate { millideg: 500 }, Phase::Changed);
+    inj.gesture(Gesture::SmartZoom, Phase::Began); // another kind leaves them be
+    posted();
+    inj.release_all();
+    assert_eq!(posted().len(), 2);
+}
+
+#[test]
 fn dropping_an_injector_releases_what_it_holds() {
     let mut inj = injector();
     inj.key(0x04, true);

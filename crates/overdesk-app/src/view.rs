@@ -18,8 +18,8 @@ use super::form::Activation;
 use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row, keyed_column,
-    live, muted, named, named_quiet, os_word, row_fx, small, subtitle, title, wide,
+    Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row, forgot_line,
+    keyed_column, live, muted, named, named_quiet, os_word, row_fx, small, subtitle, ticked, title, wide,
 };
 use crate::rows::Listed;
 use crate::sys::mid;
@@ -227,7 +227,7 @@ impl App {
                 Element::from(
                     column![
                         live(subtitle(format!("Waiting for {peer} to confirm…"))),
-                        cancel(wide("Cancel")),
+                        cancel(wide("Cancel").id(PAIRING_CANCEL)),
                     ]
                     .spacing(10)
                     .align_x(Alignment::Center),
@@ -342,15 +342,11 @@ impl App {
                 let current = self.gestures.map.get(t, desktop);
                 let options = choices.iter().map(|&a| {
                     let label = a.label(desktop);
-                    small(if a == current {
-                        format!("\u{2713} {label}")
-                    } else {
-                        label.to_owned()
-                    })
-                    .style(style::segment(a == current))
-                    .selected(a == current)
-                    .on_press(Message::Gesture(t, a))
-                    .into()
+                    small(ticked(label, a == current))
+                        .style(style::segment(a == current))
+                        .selected(a == current)
+                        .on_press(Message::Gesture(t, a))
+                        .into()
                 });
                 section = section.push(row(options).spacing(6).wrap());
             }
@@ -364,22 +360,18 @@ impl App {
         let me = mid(&state.name);
         let side = |s: Side, label: &'static str| {
             // The selected one also carries a check mark, so colour is not the only cue.
-            button(text(if self.form.side == s {
-                format!("\u{2713} {label}")
-            } else {
-                label.to_string()
-            }))
-            .padding([8, 20])
-            .style(style::segment(self.form.side == s))
-            .selected(self.form.side == s)
-            .on_press(Message::Side(s))
+            button(text(ticked(label, self.form.side == s)))
+                .padding([8, 20])
+                .style(style::segment(self.form.side == s))
+                .selected(self.form.side == s)
+                .on_press(Message::Side(s))
         };
         let mut page = column![
             title("Pair a device"),
             subtitle(format!("Share {me}'s keyboard and mouse with another computer.")),
-            if let Some(name) = &self.forgot {
+            if let Some(name) = self.forget.said() {
                 // Said once the row is gone, so a screen reader hears that the Forget worked; the slot is the same one.
-                live(aside(format!("Forgot {name}")))
+                live(aside(forgot_line(name)))
             } else if state.pairing_open {
                 // Pairing is only open while this window is focused: say so, so a code prompt is no surprise.
                 live(text("Ready to pair").size(13).style(style::teal))
@@ -398,10 +390,12 @@ impl App {
         ]
         .spacing(6)
         .align_x(Alignment::Center);
-        // A quiet line, only while the build's extension publishes one. It is always one child of the page, with
+        // A quiet line, only while the build's extension publishes one; said politely when it changes ("Updating…"). It is always one child of the page, with
         // the 8 px above and below it in the slot, so the controls after it keep their keyboard focus when it appears.
         page = page.push(if let Some(line) = &self.status {
-            let mut status = row![aside(line.text.as_str())].spacing(10).align_y(Alignment::Center);
+            let mut status = row![live(aside(line.text.as_str()))]
+                .spacing(10)
+                .align_y(Alignment::Center);
             if let Some((label, enabled)) = &line.button {
                 status = status.push(
                     small(label.as_str())
@@ -488,7 +482,7 @@ impl App {
             slide: 0.0,
             scroll: self.scroll,
         };
-        let confirming = self.confirm_forget == Some(d.id) && !l.leaving;
+        let confirming = self.forget.asking() == Some(d.id) && !l.leaving;
         let (verb, key) = (if d.paired { "Connect" } else { "Pair" }, crate::tray::peer_key(&d.id));
         let go = button(text(verb))
             .id(format!("{}:{key}", verb.to_lowercase()))
@@ -601,7 +595,7 @@ impl App {
         let mut section = column![toggle].spacing(8).align_x(Alignment::Center).width(Fill);
         if self.show_paired {
             for d in away {
-                let action = forget_control(&d.name, d.id, self.confirm_forget == Some(d.id));
+                let action = forget_control(&d.name, d.id, self.forget.asking() == Some(d.id));
                 section = section.push(row_fx(
                     container(
                         row![
@@ -815,6 +809,8 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
 /// The id of the Forget question's Cancel button, where the focus lands when it opens (Forget itself would let a
 /// quick double Enter confirm): there is one question on screen at a time.
 pub const CANCEL_FORGET: &str = "forget-confirm";
+/// The id of the Cancel that waits for the other side's answer to the pairing code.
+pub const PAIRING_CANCEL: &str = "pairing-cancel";
 
 /// The id of the button that shows or hides the paired devices: where the focus goes when a Forget removes the row it was on.
 pub(crate) const PAIRED_TOGGLE: &str = "paired-toggle";

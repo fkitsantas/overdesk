@@ -239,3 +239,38 @@ fn a_flood_of_scroll_steps_is_capped_but_a_scrolls_end_always_gets_through() {
     );
     assert_eq!(got.last(), Some(&scroll(overdesk_proto::Phase::Ended)));
 }
+
+/// Which arboard errors are "no text" and which a failed read.
+#[test]
+fn a_text_that_can_never_convert_is_no_text_and_a_held_clipboard_is_a_failed_read() {
+    use arboard::Error;
+    assert_eq!(text_reading(Ok("t".into())), Some(Some("t".into())));
+    assert_eq!(text_reading(Err(Error::ContentNotAvailable)), Some(None));
+    assert_eq!(
+        text_reading(Err(Error::ConversionFailure)),
+        Some(None),
+        "not UTF-8 stays so; retrying it only waits"
+    );
+    assert_eq!(text_reading(Err(Error::ClipboardOccupied)), None);
+    assert_eq!(
+        text_reading(Err(Error::Unknown {
+            description: "x".into()
+        })),
+        None
+    );
+}
+
+/// One rebuild at a time, and not again within the interval after it.
+#[test]
+fn a_revival_is_one_at_a_time_and_spaced() {
+    let mut r = Revival::default();
+    assert!(r.due(), "the first one may start at once");
+    r.last = std::time::Instant::now().checked_sub(REBUILD_EVERY * 2);
+    assert!(!r.due(), "not while one runs, however long ago it began");
+    r.finish();
+    assert!(r.due(), "an old one that ended allows the next");
+    r.finish();
+    assert!(!r.due(), "but not right after");
+    r.last = std::time::Instant::now().checked_sub(REBUILD_EVERY * 2);
+    assert!(r.due(), "once the interval has passed");
+}

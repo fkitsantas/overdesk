@@ -16,6 +16,8 @@ fn a_tap_that_ends_unasked_tells_the_engine_even_when_not_swallowing() {
         secure_checked: Cell::new(Instant::now()),
         disabled_logged: Cell::new(None),
         wanted: Cell::new(false),
+        ours: Cell::new(0),
+        asked: Cell::new(None),
         probe: false,
     };
     let stop = AtomicBool::new(true);

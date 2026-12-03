@@ -119,3 +119,75 @@ fn the_forget_question_puts_its_focus_id_on_cancel_not_on_forget() {
     );
     assert_eq!(focus_ids(row(false)), [id("f")]);
 }
+
+fn peer(n: u8) -> PeerId {
+    PeerId([n; 16])
+}
+
+#[test]
+fn a_forget_goes_from_asked_to_sent_to_said_and_a_question_can_be_cancelled() {
+    let mut f = Forget::default();
+    assert_eq!(
+        (f.asking(), f.cancel(), f.confirm(Some("A".into()))),
+        (None, None, None)
+    );
+    f = Forget::Asking(peer(1));
+    assert_eq!(f.cancel(), Some(peer(1)));
+    assert_eq!(f, Forget::Idle);
+    f = Forget::Asking(peer(1));
+    assert_eq!(
+        f.confirm(None),
+        Some(peer(1)),
+        "an unlisted device is still forgotten, but never said"
+    );
+    assert_eq!(f, Forget::Idle);
+    f = Forget::Asking(peer(1));
+    f.confirm(Some("A".into()));
+    assert_eq!(f, Forget::Sent(peer(1), "A".into()));
+    f.settle(|_| true, false);
+    assert_eq!(f, Forget::Sent(peer(1), "A".into()), "still listed: still waiting");
+    f.settle(|_| false, false);
+    assert_eq!((f.said(), f.asking()), (Some("A"), None));
+    assert_eq!(forgot_line("A"), "Forgot A");
+}
+
+#[test]
+fn a_failed_forget_ends_unsaid_and_what_is_gone_ends_its_question() {
+    let mut f = Forget::Sent(peer(1), "A".into());
+    f.settle(|_| true, true);
+    assert_eq!(f, Forget::Idle, "a fresh notice with the device still listed");
+    f = Forget::Sent(peer(1), "A".into());
+    f.settle(|_| false, true);
+    assert_eq!(f.said(), Some("A"), "gone wins over a notice");
+    f = Forget::Asking(peer(1));
+    f.settle(|_| true, true);
+    assert_eq!(f.asking(), Some(peer(1)), "a notice does not end a question");
+    f.settle(|_| false, false);
+    assert_eq!(f, Forget::Idle);
+}
+
+#[test]
+fn looking_away_ends_what_was_sent_or_said_but_not_a_question() {
+    let mut f = Forget::Asking(peer(1));
+    f.dismiss();
+    f.clear_said();
+    assert_eq!(f.asking(), Some(peer(1)));
+    for mut f in [Forget::Sent(peer(1), "A".into()), Forget::Said("A".into())] {
+        f.dismiss();
+        assert_eq!(f, Forget::Idle);
+    }
+    let mut sent = Forget::Sent(peer(1), "A".into());
+    sent.clear_said();
+    assert!(matches!(sent, Forget::Sent(..)), "a list change leaves a sent one");
+    let mut said = Forget::Said("A".into());
+    said.clear_said();
+    assert_eq!(said, Forget::Idle);
+}
+
+#[test]
+fn a_tick_marks_only_what_is_on() {
+    assert_eq!(
+        (ticked("Left", true).as_str(), ticked("Left", false).as_str()),
+        ("\u{2713} Left", "Left")
+    );
+}

@@ -7,7 +7,7 @@
 
 use iced::widget::{self, Space, canvas, column, container, row, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Padding, Theme, font};
-use overdesk_proto::Os;
+use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::Command;
 
 use crate::INTER;
@@ -312,6 +312,99 @@ pub fn muted(theme: &Theme) -> text::Style {
 /// A small muted line under a heading or beside a control.
 pub fn aside<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(s).size(13).style(muted)
+}
+
+/// Where a Forget is: one device at a time is asked about, sent, or said as forgotten. Shared so the app and
+/// Pro's panel keep the same rules: asking or sending replaces what was there, and only [`Forget::Said`] shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Forget {
+    /// Nothing is being forgotten.
+    #[default]
+    Idle,
+    /// The user was asked to confirm forgetting this device.
+    Asking(PeerId),
+    /// The Forget of this device (with its name) was sent: it is said once the controller no longer lists it.
+    Sent(PeerId, String),
+    /// The device with this name is gone: a quiet "Forgot {name}" line says so until the user moves on.
+    Said(String),
+}
+
+impl Forget {
+    /// The device whose Forget waits for the user's answer.
+    pub fn asking(&self) -> Option<PeerId> {
+        match self {
+            Self::Asking(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The name of the device just forgotten, for [`forgot_line`].
+    pub fn said(&self) -> Option<&str> {
+        match self {
+            Self::Said(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Backs out of the question: the device it was about, if one was asked.
+    pub fn cancel(&mut self) -> Option<PeerId> {
+        let id = self.asking();
+        if id.is_some() {
+            *self = Self::Idle;
+        }
+        id
+    }
+
+    /// The user confirmed: the device asked about, now [`Sent`](Self::Sent) when its `name` is known (a device
+    /// the state no longer lists has nothing to say afterwards).
+    pub fn confirm(&mut self, name: Option<String>) -> Option<PeerId> {
+        let id = self.cancel()?;
+        if let Some(name) = name {
+            *self = Self::Sent(id, name);
+        }
+        Some(id)
+    }
+
+    /// The user has seen the line, or looked away: a sent Forget or a said one ends (a question stays).
+    pub fn dismiss(&mut self) {
+        if matches!(self, Self::Sent(..) | Self::Said(_)) {
+            *self = Self::Idle;
+        }
+    }
+
+    /// The list changed: a said line ends, anything else stays.
+    pub fn clear_said(&mut self) {
+        if self.said().is_some() {
+            *self = Self::Idle;
+        }
+    }
+
+    /// Takes in the controller's list: a question about a device `listed` no longer has nothing left to
+    /// confirm. A sent Forget is said once the device is gone, and ends unsaid when `failed` (a notice the user
+    /// has not seen, with the device still listed: the write failed).
+    pub fn settle(&mut self, listed: impl Fn(PeerId) -> bool, failed: bool) {
+        *self = match std::mem::take(self) {
+            Self::Asking(id) if !listed(id) => Self::Idle,
+            Self::Sent(id, name) if !listed(id) => Self::Said(name),
+            Self::Sent(id, name) if !failed => Self::Sent(id, name),
+            Self::Sent(..) => Self::Idle,
+            kept => kept,
+        };
+    }
+}
+
+/// `label`, with a check mark in front while `on`, so a selected choice is not told by colour alone.
+pub fn ticked(label: &str, on: bool) -> String {
+    if on {
+        format!("\u{2713} {label}")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// The quiet line that says the device `name` was forgotten. Shared so every build words it alike.
+pub fn forgot_line(name: &str) -> String {
+    format!("Forgot {name}")
 }
 
 /// The question a Forget button asks about the device `name`. Shared so every build words it alike.

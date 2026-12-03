@@ -307,15 +307,39 @@ fn coalesce_moves(batch: &mut Vec<Inject>) -> impl Iterator<Item = Inject> + '_ 
 /// Least time between two attempts to build a dead injector or capture again.
 const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The gate of reviving something dead (the capture or the injector): one rebuild at a time, and
+/// at most one every [`REBUILD_EVERY`], so a refusing portal is not asked in a loop.
+#[derive(Default)]
+struct Revival {
+    /// When a rebuild was last started.
+    last: Option<std::time::Instant>,
+    /// A rebuild is running.
+    building: bool,
+}
+
+impl Revival {
+    /// Whether a rebuild may start now; if so, it is counted as started and [`Revival::finish`] ends it.
+    fn due(&mut self) -> bool {
+        if self.building || self.last.is_some_and(|t| t.elapsed() < REBUILD_EVERY) {
+            return false;
+        }
+        (self.last, self.building) = (Some(std::time::Instant::now()), true);
+        true
+    }
+
+    /// The rebuild that [`Revival::due`] allowed has ended, built or not.
+    fn finish(&mut self) {
+        self.building = false;
+    }
+}
+
 /// State of rebuilding a dead capture on its own thread, shared by every clone.
 #[derive(Default)]
 struct Rebuild {
-    /// A rebuild thread is running.
-    building: std::sync::atomic::AtomicBool,
     /// The newest swallow state asked for, applied to the capture once built.
     wanted: std::sync::atomic::AtomicBool,
-    /// When a rebuild was last started, so a refusing portal is asked at most every [`REBUILD_EVERY`].
-    last: Mutex<Option<std::time::Instant>>,
+    /// Whether a rebuild may start.
+    gate: Mutex<Revival>,
     /// The edges with a neighbour last told to the capture, applied again to a rebuilt one.
     #[cfg(free_unix)]
     neighbours: Mutex<Neighbours>,
@@ -362,10 +386,12 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
         }
     };
     let mut batch = Vec::new();
-    // When a rebuild of a dead injector was last tried, so a refusing portal is
-    // asked at most every few seconds.
+    // The first rebuild waits a full interval; see [`Revival`].
     #[cfg(free_unix)]
-    let mut tried = std::time::Instant::now();
+    let mut revival = Revival {
+        last: Some(std::time::Instant::now()),
+        ..Revival::default()
+    };
     // A replacement injector being built on a helper thread: the Wayland portal may
     // wait on a consent dialog, and this loop must keep draining its queue meanwhile.
     #[cfg(free_unix)]
@@ -378,12 +404,15 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
                 Ok(fresh) => {
                     injector = fresh;
                     building = None;
+                    revival.finish();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => building = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    building = None;
+                    revival.finish();
+                }
             }
-        } else if !injector.is_alive() && tried.elapsed() >= REBUILD_EVERY {
-            tried = std::time::Instant::now();
+        } else if !injector.is_alive() && revival.due() {
             let (done, rx) = channel();
             let spawned = rebuild_on_thread(
                 "overdesk-inject-build",
@@ -396,6 +425,9 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
                 },
             );
             building = spawned.then_some(rx);
+            if building.is_none() {
+                revival.finish();
+            }
         }
         // Take everything queued: if the injector fell behind, only the newest
         // of a run of moves matters (each is an absolute position).
@@ -438,11 +470,9 @@ impl NativePlatform {
         if self.capture.relock().is_alive() {
             return;
         }
-        let mut last = r.last.relock();
-        if last.is_some_and(|t| t.elapsed() < REBUILD_EVERY) || r.building.swap(true, SeqCst) {
+        if !r.gate.relock().due() {
             return;
         }
-        *last = Some(std::time::Instant::now());
         let (sink, capture, r) = (self.sink.clone(), self.capture.clone(), r.clone());
         let spawned = rebuild_on_thread("overdesk-capture", "input capture", || Capture::start_with(sink), {
             let r = r.clone();
@@ -458,11 +488,11 @@ impl NativePlatform {
                     };
                     drop(old); // its Drop may wait; never under the lock
                 }
-                r.building.store(false, SeqCst);
+                r.gate.relock().finish();
             }
         });
         if !spawned {
-            r.building.store(false, SeqCst);
+            r.gate.relock().finish();
         }
     }
 
@@ -553,15 +583,41 @@ impl NativePlatform {
     }
 }
 
+/// What a text read came to. Only "nothing there" is an empty clipboard, and text that is not UTF-8
+/// is too (it can never be converted, so reading it again would only wait): a clipboard held by
+/// another app is a failure (`None`). A read that timed out may look like "nothing there" on X11 and
+/// Windows, since arboard gives both the same error; the session's first look is made twice for that.
+fn text_reading(r: Result<String, arboard::Error>) -> Option<Option<String>> {
+    match r {
+        Ok(t) => Some(Some(t)),
+        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => Some(None),
+        Err(_) => None,
+    }
+}
+
+impl NativePlatform {
+    /// Runs the clipboard write `f`, and logs a failure: the peer's copy is then lost, and the
+    /// session carries on.
+    fn put(&self, f: impl FnOnce(&mut arboard::Clipboard) -> Result<(), arboard::Error>) {
+        if let Err(e) = self.board(f) {
+            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
+        }
+    }
+
+    /// Runs the clipboard read `f` unless the copy is private; `None` for that and for a failure.
+    #[cfg(feature = "pro-clipboard")]
+    fn read<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Option<T> {
+        if overdesk_platform::clipboard_is_private() {
+            return None;
+        }
+        self.board(f).ok()
+    }
+}
+
 impl Clipboard for NativePlatform {
-    // Only "nothing there" is an empty clipboard; a clipboard held by another app is a failure.
     // The loop in `run` checks privacy around this read, so it does not repeat it here.
     fn try_clipboard_text(&self) -> Option<Option<String>> {
-        match self.board(|c| c.get_text()) {
-            Ok(t) => Some(Some(t)),
-            Err(arboard::Error::ContentNotAvailable) => Some(None),
-            Err(_) => None,
-        }
+        text_reading(self.board(|c| c.get_text()))
     }
 
     fn clipboard_is_private(&self) -> bool {
@@ -569,46 +625,34 @@ impl Clipboard for NativePlatform {
     }
 
     fn set_clipboard_text(&self, text: &str) {
-        if let Err(e) = self.board(|c| c.set_text(text)) {
-            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
-        }
+        self.put(|c| c.set_text(text));
     }
 
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
-        if overdesk_platform::clipboard_is_private() {
-            return None;
-        }
-        let img = self.board(|c| c.get_image()).ok()?;
+        let img = self.read(|c| c.get_image())?;
         Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
     }
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_image(&self, width: u32, height: u32, rgba: Vec<u8>) {
-        if let Err(e) = self.board(|c| {
+        self.put(|c| {
             c.set_image(arboard::ImageData {
                 width: width as usize,
                 height: height as usize,
                 bytes: rgba.into(),
             })
-        }) {
-            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
-        }
+        });
     }
 
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_files(&self) -> Option<Vec<PathBuf>> {
-        if overdesk_platform::clipboard_is_private() {
-            return None;
-        }
-        self.board(|c| c.get().file_list()).ok()
+        self.read(|c| c.get().file_list())
     }
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_files(&self, files: &[PathBuf]) {
-        if let Err(e) = self.board(|c| c.set().file_list(files)) {
-            overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
-        }
+        self.put(|c| c.set().file_list(files));
     }
 
     fn watch_clipboard(&self, on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn Send>> {

@@ -50,28 +50,19 @@ fn ease<T: iced::animation::Float + Copy + PartialEq>(at: T, d: Duration) -> Ani
     Animation::new(at).duration(d).easing(Easing::EaseOut)
 }
 
-/// How far a change that began at `since` has come at `now`: 0.0 to 1.0, eased, and 1.0 when `reduced`.
-fn progress_with(reduced: bool, since: Instant, now: Instant) -> f32 {
+/// How far a change that began at `since` has come at `now`: 0.0 to 1.0, eased, and 1.0 when `reduced` (the OS's
+/// reduce-motion setting, see [`reduced`]).
+fn progress(reduced: bool, since: Instant, now: Instant) -> f32 {
     if reduced {
         return 1.0;
     }
     ease(false, CHANGE).go(true, since).interpolate(0.0, 1.0, now)
 }
 
-/// How far a change that began at `since` has come at `now`, with the OS's reduce-motion setting applied.
-pub fn progress(since: Instant, now: Instant) -> f32 {
-    progress_with(reduced(), since, now)
-}
-
 /// Whether a change that began at `since` still needs frames at `now`: the one question every
-/// animation in the app asks before it requests a redraw.
-fn busy_with(reduced: bool, since: Instant, now: Instant) -> bool {
+/// animation in the app asks before it requests a redraw. Never when `reduced`.
+pub fn busy(reduced: bool, since: Instant, now: Instant) -> bool {
     !reduced && ease(false, CHANGE).go(true, since).is_animating(now)
-}
-
-/// Whether a change that began at `since` still needs frames at `now`, with the reduce-motion setting applied.
-pub fn busy(since: Instant, now: Instant) -> bool {
-    busy_with(reduced(), since, now)
 }
 
 /// Sends `warmth` toward `target` from `now`: gliding, or at once when `reduced`.
@@ -124,13 +115,13 @@ impl<K: Copy + PartialEq> Shift<K> {
         let Some(to) = self.to else {
             return f32::from(u8::from(k == current));
         };
-        let p = progress(self.since, now);
+        let p = progress(reduced(), self.since, now);
         f32::from(u8::from(Some(k) == self.to)) * p + f32::from(u8::from(Some(k) == self.from && k != to)) * (1.0 - p)
     }
 
     /// Whether the glide still needs frames at `now`.
     pub fn busy(&self, now: Instant) -> bool {
-        busy(self.since, now)
+        busy(reduced(), self.since, now)
     }
 }
 
@@ -398,7 +389,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             _ => None,
         };
         if let (Some(fade), Some(now)) = (self.fade, redraw)
-            && busy(fade.since, now)
+            && busy(reduced(), fade.since, now)
         {
             shell.request_redraw();
         }
@@ -485,7 +476,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         let bounds = layout.bounds();
         let now = Instant::now();
         let cover = self.fade.map(|f| {
-            let p = progress(f.since, now);
+            let p = progress(reduced(), f.since, now);
             (1.0 - if f.out { 1.0 - p } else { p }, f)
         });
         // A slide moves what is drawn, not what is hit: a few pixels for a fifth of a second.

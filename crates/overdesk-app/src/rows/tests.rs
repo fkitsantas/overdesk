@@ -18,12 +18,12 @@ fn a_new_device_fades_in_and_a_gone_one_stays_fading_in_place() {
     let mut shown = Vec::new();
     assert!(!reconcile(&mut shown, &[dev(1), dev(2)], t0, false));
     assert!(
-        shown.iter().all(|l| !motion::busy(l.since, t0)),
+        shown.iter().all(|l| !motion::busy(false, l.since, t0)),
         "the first list is not animated"
     );
     let t1 = t0 + Duration::from_secs(5);
     assert!(!reconcile(&mut shown, &[dev(1), dev(2), dev(3)], t1, true));
-    assert!(motion::busy(shown[2].since, t1) && !motion::busy(shown[0].since, t1));
+    assert!(motion::busy(false, shown[2].since, t1) && !motion::busy(false, shown[0].since, t1));
     let t2 = t1 + Duration::from_secs(5);
     assert!(reconcile(&mut shown, &[dev(1), dev(3)], t2, true), "someone is leaving");
     assert_eq!(

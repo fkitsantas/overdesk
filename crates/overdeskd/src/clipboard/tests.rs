@@ -42,7 +42,7 @@ fn held(text: String) -> Arc<Held> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocked_clipboard_keeps_only_the_newest_pending_text() {
     let p = held(String::new());
-    let writer = ClipboardWriter::spawn(p.clone());
+    let writer = LatestWriter::spawn(p.clone());
     for i in 0..1000 {
         writer.write(format!("t{i}"));
     }
@@ -175,7 +175,7 @@ fn a_peer_text_replaced_before_it_was_written_is_not_an_echo_later() {
 fn writing_over_a_pending_text_reports_the_one_replaced() {
     // Closed: the thread takes "a" and blocks in the write, so "b" and "c" queue behind it.
     let p = held(String::new());
-    let writer = ClipboardWriter::spawn(p.clone());
+    let writer = LatestWriter::spawn(p.clone());
     assert_eq!(writer.write("a".into()), None);
     // Until the thread has taken "a", "b" would replace it in the queue instead of waiting behind it.
     while p.entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -213,7 +213,7 @@ fn the_peers_text_is_written_at_most_once_per_interval_and_the_newest_wins() {
     use std::time::Instant;
     let (started, begun) = channel();
     let (release, gate) = sync_channel::<()>(1);
-    let writer = ClipboardWriter::with(move |t: String| {
+    let writer = LatestWriter::paced("overdesk-clipboard", WRITE_EVERY, move |t: String| {
         let first = t == "a";
         started.send((t, Instant::now())).unwrap();
         if first {
@@ -522,7 +522,7 @@ fn dropping_the_writer_ends_its_thread() {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let gone = Gone(tx);
-    let writer = ClipboardWriter::with(move |_: String| {
+    let writer = LatestWriter::paced("overdesk-clipboard", WRITE_EVERY, move |_: String| {
         let _ = &gone;
         false
     });
@@ -645,4 +645,137 @@ async fn an_empty_start_is_looked_at_twice_before_it_counts_as_empty() {
     // Empty both times is empty.
     let mut pump = ClipboardPump::start(Scripted::new(vec![Some(None)]));
     assert_eq!(pump.next_reading().await, Some(Reading::Text(None)));
+}
+
+/// A clipboard without a change counter that answers from a script, the last answer repeating.
+struct NoCounter(Mutex<VecDeque<Option<Option<String>>>>);
+impl Clipboard for NoCounter {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        let mut a = self.0.lock().unwrap();
+        if a.len() > 1 {
+            a.pop_front().unwrap()
+        } else {
+            a[0].clone()
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_with_one_failed_half_is_a_failed_read_not_a_changing_one() {
+    // No counter, so the stability check reads twice: the first failed, the second is fine.
+    let p = Arc::new(NoCounter(Mutex::new(vec![None, some_text("A")].into())));
+    assert_eq!(read_clean(p, None).await, Err(true), "worth trying again");
+    // Two clean reads that differ are a copy in motion: not retried.
+    let p = Arc::new(NoCounter(Mutex::new(vec![some_text("A"), some_text("B")].into())));
+    assert_eq!(read_clean(p, None).await, Err(false));
+}
+
+/// `Some(Some(text))`, a clean read of `text`.
+fn some_text(t: &str) -> Option<Option<String>> {
+    Some(some(t))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_is_made_again_only_up_to_the_retry_limit() {
+    let calls = std::cell::Cell::new(0u32);
+    let always = || {
+        calls.set(calls.get() + 1);
+        std::future::ready(Err::<u8, _>(true))
+    };
+    assert_eq!(retrying(always).await, None);
+    assert_eq!(calls.get(), READ_RETRIES + 1, "the first read and the retries, no more");
+    calls.set(0);
+    let busy = || {
+        calls.set(calls.get() + 1);
+        std::future::ready(Err::<u8, _>(false))
+    };
+    assert_eq!(retrying(busy).await, None);
+    assert_eq!(calls.get(), 1, "a private or changing copy is not retried");
+    calls.set(0);
+    let heals = || {
+        calls.set(calls.get() + 1);
+        std::future::ready(if calls.get() < 3 { Err(true) } else { Ok(7u8) })
+    };
+    assert_eq!(retrying(heals).await, Some(7));
+    assert_eq!(calls.get(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_empty_first_look_is_looked_at_again() {
+    let looks = std::cell::Cell::new(0u32);
+    let read = || {
+        looks.set(looks.get() + 1);
+        std::future::ready(Some(if looks.get() == 1 { 0u8 } else { 5 }))
+    };
+    assert_eq!(
+        baseline(read, |v| *v == 0).await,
+        Some(5),
+        "empty, so the second look counts"
+    );
+    looks.set(0);
+    let read = || {
+        looks.set(looks.get() + 1);
+        std::future::ready(Some(9u8))
+    };
+    assert_eq!(baseline(read, |v| *v == 0).await, Some(9));
+    assert_eq!(looks.get(), 1, "text at once is the baseline");
+    looks.set(0);
+    assert_eq!(
+        baseline(
+            || {
+                looks.set(looks.get() + 1);
+                std::future::ready(None::<u8>)
+            },
+            |v| *v == 0
+        )
+        .await,
+        None
+    );
+    assert_eq!(looks.get(), 1, "no reading is not an empty one");
+}
+
+/// A clipboard with a counter that never moves; its first read gives `"A"` and every later one fails.
+struct DiesAfterBaseline(std::sync::atomic::AtomicUsize, Mutex<Option<Box<dyn Fn() + Send>>>);
+impl Clipboard for DiesAfterBaseline {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        (self.0.fetch_add(1, Ordering::SeqCst) == 0).then(|| some("A"))
+    }
+    fn clipboard_change_count(&self) -> Option<i64> {
+        Some(1)
+    }
+    fn watch_clipboard(&self, on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn Send>> {
+        *self.1.lock().unwrap() = Some(on_change);
+        Some(Box::new(()))
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_keeps_failing_is_tried_the_limit_and_publishes_nothing() {
+    let p = Arc::new(DiesAfterBaseline(0.into(), Mutex::default()));
+    let mut pump = ClipboardPump::start(p.clone());
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(some("A"))));
+    (p.1.lock().unwrap().as_ref().unwrap())();
+    let wait = RETRY_AFTER * (READ_RETRIES + 2);
+    assert!(
+        tokio::time::timeout(wait, pump.next_reading()).await.is_err(),
+        "nothing published"
+    );
+    assert_eq!(
+        p.0.load(Ordering::SeqCst),
+        1 + READ_RETRIES as usize + 1,
+        "the baseline, then the read and its retries"
+    );
+}
+
+#[tokio::test]
+async fn a_text_the_peer_sent_before_the_baseline_is_still_not_echoed_back() {
+    for baseline in [Reading::Text(None), Reading::Unreadable, Reading::TooLarge((1, 9))] {
+        let mut pump = ClipboardPump::start(Arc::new(crate::testing::Silent));
+        let mut notice = |_| {};
+        pump.received("from peer".into());
+        assert_eq!(pump.on_reading(baseline, &mut notice), None);
+        // The peer's text lands on the clipboard and is read back: that is the echo, not a copy.
+        assert_eq!(pump.on_reading(Reading::Text(some("from peer")), &mut notice), None);
+        assert_eq!(pump.on_reading(Reading::Text(some("mine")), &mut notice), some("mine"));
+    }
 }

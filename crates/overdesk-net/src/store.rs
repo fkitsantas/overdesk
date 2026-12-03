@@ -59,6 +59,10 @@ pub enum StoreWarning {
     /// The OS store refused the key; `key.der` is kept.
     #[error("key import failed, keeping key.der: {0}")]
     ImportFailed(String),
+    /// A `key.der` that is not this device's key, or that others could have written, was left
+    /// alone: the key in the system keyring stays in use.
+    #[error("a stray key.der differs from the keyring key and was ignored; delete it if it is not yours")]
+    StrayKeyFile,
     /// The system keyring could not be used, so a secret is kept in a private file instead.
     #[error("The system keyring could not be reached, so a secret is kept in a private file instead.")]
     KeptInFile,
@@ -93,6 +97,22 @@ fn effective_uid() -> u32 {
     }
     // SAFETY: `geteuid` takes nothing, touches no memory and always succeeds.
     unsafe { geteuid() }
+}
+
+/// Why `paths` (the store folder and a file in it) cannot be trusted by `me`: one belongs to another
+/// user, or is writable by group or others, so someone else may have written it. Paths that do not
+/// exist are skipped.
+#[cfg(unix)]
+fn shared_with_others(paths: &[PathBuf], me: u32) -> Option<StoreWarning> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
+    if metas.iter().any(|m| m.uid() != me) {
+        Some(StoreWarning::PinsOwnedByOther)
+    } else if metas.iter().any(|m| m.permissions().mode() & 0o022 != 0) {
+        Some(StoreWarning::PinsOpenToOthers(paths[0].clone()))
+    } else {
+        None
+    }
 }
 
 /// Largest `pins.txt` read: some 500 keyed pins (130 bytes a line), far more than a desk has.
@@ -373,8 +393,14 @@ impl Store {
         // Warnings are collected apart and merged after: the mutex is not held across a Keychain
         // wait (a prompt may take a person's time), and the directory lock is, so two processes
         // still cannot generate two identities.
+        self.warned(|w| self.identity_locked(w))
+    }
+
+    /// Runs `f` with a list for the key store's warnings and keeps them for [`Store::take_warnings`]
+    /// once it returns, so the mutex is never held across a key store wait.
+    fn warned<T>(&self, f: impl FnOnce(&mut Vec<StoreWarning>) -> T) -> T {
         let mut w = Vec::new();
-        let result = self.identity_locked(&mut w);
+        let result = f(&mut w);
         self.warnings.relock().append(&mut w);
         result
     }
@@ -432,10 +458,7 @@ impl Store {
     /// [`NetError::Io`] if `name` is not allowed or the secret cannot be protected or written.
     pub fn save_secret(&self, name: &str, secret: &[u8]) -> Result<(), NetError> {
         check_secret_name(name)?;
-        let mut w = Vec::new();
-        let result = keystore::save(&self.dir, Some(name), secret, &mut w);
-        self.warnings.relock().append(&mut w);
-        result
+        self.warned(|w| keystore::save(&self.dir, Some(name), secret, w))
     }
 
     /// The secret kept under `name`, or `None` if there is none (including a locked or
@@ -447,9 +470,7 @@ impl Store {
     pub fn load_secret(&self, name: &str) -> Result<Option<Vec<u8>>, NetError> {
         check_secret_name(name)?;
         // Moves the buffer out, so the caller owns the one copy (it is not wiped from here).
-        let mut w = Vec::new();
-        let result = keystore::load(&self.dir, Some(name), &mut w);
-        self.warnings.relock().append(&mut w);
+        let result = self.warned(|w| keystore::load(&self.dir, Some(name), w));
         result.map(|s| s.map(|mut s| std::mem::take(&mut *s)))
     }
 
@@ -505,16 +526,7 @@ impl Store {
     /// [`Self::pins_refusal`] for the user `me`.
     #[cfg(unix)]
     fn pins_refusal_for(&self, me: u32) -> Option<StoreWarning> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let paths = [self.dir.clone(), self.dir.join("pins.txt")];
-        let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
-        if metas.iter().any(|m| m.uid() != me) {
-            Some(StoreWarning::PinsOwnedByOther)
-        } else if metas.iter().any(|m| m.permissions().mode() & 0o022 != 0) {
-            Some(StoreWarning::PinsOpenToOthers(self.dir.clone()))
-        } else {
-            None
-        }
+        shared_with_others(&[self.dir.clone(), self.dir.join("pins.txt")], me)
     }
 
     /// Why the pins are not trusted; never on Windows, whose profile folder is already per-user.

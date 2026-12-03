@@ -117,9 +117,11 @@ async fn clipboard_text_follows_copies_without_echo() {
     let _a = tokio::spawn(run(a, a_capture, a_fake.clone(), |_| {}));
     let _b = tokio::spawn(run(b, b_capture, b_fake.clone(), |_| {}));
 
-    // Both sessions must take their baseline reading before the first in-session copy.
+    // Both sessions must take their baseline reading before the first in-session copy. Without a change
+    // counter a read is made twice (the second confirms the first): A's text is the baseline after 2
+    // reads, and B's empty clipboard is looked at twice, 200 ms apart, so after 4.
     wait_for("both baselines", || {
-        a_fake.reads.load(Ordering::SeqCst) > 0 && b_fake.reads.load(Ordering::SeqCst) > 0
+        a_fake.reads.load(Ordering::SeqCst) >= 2 && b_fake.reads.load(Ordering::SeqCst) >= 4
     })
     .await;
     *a_fake.clipboard.lock().unwrap() = Some("hello".into());

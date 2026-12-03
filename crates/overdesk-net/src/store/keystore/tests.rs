@@ -1,21 +1,84 @@
+#[cfg(unix)]
+use super::StoreWarning;
 #[cfg(any(free_unix, target_os = "macos"))]
 use super::Zeroizing;
-use super::{Plan, plan};
 #[cfg(free_unix)]
-use super::{StoreWarning, finish_import};
+use super::finish_import;
+use super::{Plan, plan};
 
 /// The backend choice for every combination of Secret Service state and file key.
 #[test]
 fn plan_covers_all_states() {
     let (a, b): (&[u8], &[u8]) = (b"a", b"b");
-    assert_eq!(plan(Some(Some(a)), Some(a)), Plan::UseSecretService);
-    assert_eq!(plan(Some(Some(a)), None), Plan::UseSecretService);
-    assert_eq!(plan(Some(None), Some(a)), Plan::Migrate);
-    assert_eq!(plan(Some(None), None), Plan::UseFile);
-    assert_eq!(plan(None, Some(a)), Plan::UseFile);
-    assert_eq!(plan(None, None), Plan::UseFile);
+    assert_eq!(plan(Some(Some(a)), Some(a), true), Plan::UseSecretService);
+    assert_eq!(plan(Some(Some(a)), None, true), Plan::UseSecretService);
+    assert_eq!(plan(Some(None), Some(a), true), Plan::Migrate);
+    assert_eq!(plan(Some(None), None, true), Plan::UseFile);
+    assert_eq!(plan(None, Some(a), true), Plan::UseFile);
+    assert_eq!(plan(None, None, true), Plan::UseFile);
     // A reset while the keyring was locked wrote key.der: it beats the stale Secret Service key.
-    assert_eq!(plan(Some(Some(a)), Some(b)), Plan::Migrate);
+    assert_eq!(plan(Some(Some(a)), Some(b), true), Plan::Migrate);
+    // ... but a file that is not this device's key, or that others could have written, never does.
+    assert_eq!(plan(Some(Some(a)), Some(b), false), Plan::UseSecretService);
+    assert_eq!(
+        plan(Some(None), Some(b), false),
+        Plan::Migrate,
+        "nothing in the keyring is replaced"
+    );
+}
+
+/// A scratch store folder holding a fresh `cert.der` and the `key.der` of the same identity.
+#[cfg(unix)]
+fn store_with_key() -> (tempfile::TempDir, Zeroizing<Vec<u8>>) {
+    use std::os::unix::fs::PermissionsExt;
+    let (cert, key) = crate::transport::Identity::generate().unwrap().to_der();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(scratch.path().join("cert.der"), cert).unwrap();
+    std::fs::write(scratch.path().join("key.der"), &*key).unwrap();
+    std::fs::set_permissions(scratch.path().join("key.der"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    (scratch, key)
+}
+
+/// Only this device's own key, in a plain private file of a private folder, may replace the keyring's.
+#[cfg(unix)]
+#[test]
+fn a_key_file_replaces_the_keyring_key_only_when_it_is_ours_and_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let (scratch, key) = store_with_key();
+    let (dir, file) = (scratch.path(), scratch.path().join("key.der"));
+    assert!(super::file_may_replace(dir, &key), "the legitimate case");
+    // Garbage, empty, and another device's key do not match cert.der.
+    let other = crate::transport::Identity::generate().unwrap().to_der().1;
+    for bad in [&b"garbage"[..], &[][..], &other[..]] {
+        assert!(!super::file_may_replace(dir, bad));
+    }
+    mode(&file, 0o660);
+    assert!(!super::file_may_replace(dir, &key), "a group-writable file");
+    mode(&file, 0o600);
+    mode(dir, 0o770);
+    assert!(!super::file_may_replace(dir, &key), "a group-writable folder");
+    mode(dir, 0o700);
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(dir.join("cert.der"), &file).unwrap();
+    assert!(!super::file_may_replace(dir, &key), "a link is not a plain file");
+}
+
+/// A `key.der` that cannot be deleted says so, so `save` can empty it instead.
+#[cfg(unix)]
+#[test]
+fn a_key_file_that_cannot_be_removed_is_reported() {
+    let (scratch, _) = store_with_key();
+    let mut w = Vec::new();
+    assert!(super::remove_stale_key_file(scratch.path(), &mut w) && w.is_empty());
+    assert!(
+        super::remove_stale_key_file(scratch.path(), &mut w),
+        "already gone is fine"
+    );
+    std::fs::create_dir(scratch.path().join("key.der")).unwrap(); // remove_file fails on a folder
+    assert!(!super::remove_stale_key_file(scratch.path(), &mut w));
+    assert!(matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
 }
 
 /// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.
@@ -34,6 +97,7 @@ fn ask(frame: &[u8]) -> (u8, Vec<u8>) {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "uses the real login Keychain; run with --ignored on a test machine"]
 fn the_helper_serves_its_own_code_one_item_at_a_time_and_refuses_any_other_item() {
     use super::helper::{FAILED, NOT_FOUND, OK, Op, encode_request as req};
     let account = format!("/overdesk-serve-test-{}", std::process::id());
@@ -150,6 +214,7 @@ fn a_helper_that_is_missing_or_silent_never_yields_a_secret() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "uses the real login Keychain; run with --ignored on a test machine"]
 fn a_helper_that_cannot_start_falls_back_to_the_keychain_in_this_process() {
     use super::helper::{NOT_FOUND, Op, Request};
     let account = format!("/overdesk-fallback-test-{}", std::process::id());

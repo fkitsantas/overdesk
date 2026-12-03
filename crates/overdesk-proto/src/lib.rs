@@ -126,6 +126,25 @@ pub enum ScrollUnit {
     Notch120,
 }
 
+/// Logical pixels one wheel notch scrolls when a notched delta is replayed as pixels.
+pub const PX_PER_NOTCH: i32 = 240;
+
+impl ScrollUnit {
+    /// `v` of this unit in pixels: pixels as they are, a [`ScrollUnit::Notch120`] delta at
+    /// [`PX_PER_NOTCH`] pixels a notch (saturating).
+    pub const fn pixels(self, v: i32) -> i32 {
+        match self {
+            Self::Pixel => v,
+            Self::Notch120 => v.saturating_mul(PX_PER_NOTCH) / 120,
+        }
+    }
+}
+
+/// `base` doubled `step` times, at most `max`: the wait before a retry, for back-offs that grow.
+pub fn doubled(base: std::time::Duration, step: u32, max: std::time::Duration) -> std::time::Duration {
+    base.saturating_mul(1u32.checked_shl(step).unwrap_or(u32::MAX)).min(max)
+}
+
 /// Phase of a continuous scroll or gesture; lets the receiving Mac reproduce
 /// rubber-banding and momentum (inertial) scrolling. Gestures never use `Momentum*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

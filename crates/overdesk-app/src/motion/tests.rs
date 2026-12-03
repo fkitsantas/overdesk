@@ -185,25 +185,25 @@ const BG: [u8; 3] = [0, 0, 0];
 #[test]
 fn a_change_needs_frames_only_until_it_is_done_and_never_when_reduced() {
     let t0 = Instant::now();
-    assert!(busy_with(false, t0, t0 + CHANGE / 2));
+    assert!(busy(false, t0, t0 + CHANGE / 2));
     assert!(
-        !busy_with(false, t0, t0 + CHANGE + Duration::from_millis(1)),
+        !busy(false, t0, t0 + CHANGE + Duration::from_millis(1)),
         "settled: no frames"
     );
-    assert!(!busy_with(true, t0, t0), "reduced motion: never");
+    assert!(!busy(true, t0, t0), "reduced motion: never");
 }
 
 #[test]
 fn progress_eases_out_from_0_to_1_and_reduced_is_already_there() {
     let t0 = Instant::now();
     let (a, mid, end) = (
-        progress_with(false, t0, t0),
-        progress_with(false, t0, t0 + CHANGE / 2),
-        progress_with(false, t0, t0 + CHANGE * 2),
+        progress(false, t0, t0),
+        progress(false, t0, t0 + CHANGE / 2),
+        progress(false, t0, t0 + CHANGE * 2),
     );
     assert!(a < 0.01 && end > 0.99);
     assert!(mid > 0.5, "ease-out is past halfway at half the time: {mid}");
-    assert_eq!(progress_with(true, t0, t0), 1.0);
+    assert_eq!(progress(true, t0, t0), 1.0);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn reduced_motion_sends_the_warmth_at_once_and_otherwise_glides() {
 fn the_reduced_setting_is_read_back() {
     // Only the unchanged value is stored, so tests running beside this one see no change.
     set_reduced(reduced());
-    assert_eq!(progress(Instant::now(), Instant::now()) == 1.0, reduced());
+    assert_eq!(progress(reduced(), Instant::now(), Instant::now()) == 1.0, reduced());
 }
 
 #[test]
@@ -417,7 +417,9 @@ fn a_focused_control_that_goes_dead_loses_its_ring_and_does_not_wake_with_it() {
     let dead = container(Fx::new(face).hover(8.0, true)).padding(Padding::new(20.0));
     rig.el = dead.into();
     rig.tree.diff(&rig.el);
-    rig.send(key(keyboard::key::Named::Escape, false));
+    let (redraw, captured) = rig.send(key(keyboard::key::Named::Escape, false));
+    assert_eq!(redraw, RedrawRequest::Wait, "dropping the ring asks for no frame");
+    assert!(!captured && rig.msgs.is_empty(), "and takes no key");
     assert_eq!(rig.pixels(&dark).at(17, 40), BG, "no ring on a dead control");
 }
 

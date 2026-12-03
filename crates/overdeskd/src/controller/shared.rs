@@ -47,9 +47,12 @@ fn add_notice(slot: &mut Option<String>, text: String) -> bool {
 /// The wait after the `strikes`-th failed automatic dial in a row to one peer: 5, 10, 20, 40, then
 /// 60 s, and never less than `floor`.
 pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
-    (super::RETRY_AFTER * 2u32.saturating_pow(strikes.saturating_sub(1)))
-        .min(super::RETRY_AFTER_UNEXPECTED)
-        .max(floor)
+    overdesk_proto::doubled(
+        super::RETRY_AFTER,
+        strikes.saturating_sub(1),
+        super::RETRY_AFTER_UNEXPECTED,
+    )
+    .max(floor)
 }
 
 /// Opens `window` until `until`, or closes it with `None`, and tells the UI through `state`. Shared

@@ -27,7 +27,7 @@ pub struct Listed {
 /// from `now` (at once when `!animate`); one that left stays, in place, fading out. Returns whether
 /// anyone is leaving, so the caller sweeps once they are gone. Does nothing when nothing changed.
 pub fn reconcile(shown: &mut Vec<Listed>, nearby: &[NearbyDevice], now: Instant, animate: bool) -> bool {
-    shown.retain(|l| !l.leaving || motion::busy(l.since, now));
+    shown.retain(|l| !l.leaving || motion::busy(motion::reduced(), l.since, now));
     if shown.len() == nearby.len() && shown.iter().zip(nearby).all(|(l, d)| !l.leaving && l.dev == *d) {
         return false;
     }

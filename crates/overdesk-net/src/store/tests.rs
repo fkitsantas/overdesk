@@ -82,6 +82,7 @@ fn secret_names_cannot_escape_the_directory() {
 }
 
 #[test]
+#[ignore = "uses the real login Keychain; run with --ignored on a test machine"]
 fn identity_survives_restart() {
     keystore::use_real();
     let dir = temp_dir("id");
@@ -150,11 +151,9 @@ fn directory_is_owner_only() {
     Store::open(&dir).unwrap().identity().unwrap();
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&dir), 0o700);
-    // Only the file backend keeps key.der: the OS stores hold the key elsewhere.
-    #[cfg(not(any(target_os = "macos", windows)))]
-    if dir.join("key.der").exists() {
-        assert_eq!(mode(&dir.join("key.der")), 0o600);
-    }
+    // The test key store keeps keys in memory, so write a key.der the way the file backend does.
+    write_private(&dir.join("key.der"), b"k").unwrap();
+    assert_eq!(mode(&dir.join("key.der")), 0o600);
     cleanup(dir);
 }
 
@@ -345,13 +344,8 @@ fn a_pins_file_swapped_for_a_fifo_in_a_folder_others_can_write_never_hangs_the_o
     let dir = temp_dir("fifo");
     Store::open(&dir).unwrap().identity().unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
-    if !std::process::Command::new("mkfifo")
-        .arg(dir.join("pins.txt"))
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return cleanup(dir);
-    }
+    let made = std::process::Command::new("mkfifo").arg(dir.join("pins.txt")).status();
+    assert!(made.is_ok_and(|s| s.success()), "mkfifo is part of every Unix");
     let d = dir.clone();
     let (done, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(Store::open(&d).is_ok()));

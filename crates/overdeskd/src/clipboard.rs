@@ -321,13 +321,20 @@ pub const RETRY_AFTER: Duration = Duration::from_millis(200);
 /// will not publish it again.
 async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<Reading, bool> {
     tokio::task::spawn_blocking(move || {
+        // A read that failed at all makes the copy "failed", not "changing": with no change counter
+        // a failed half and a good half differ, and that must not end the retries.
+        let failed = std::cell::Cell::new(false);
         match read_checked_unless(
             &*p,
-            |q: &(dyn Clipboard + Sync)| q.try_clipboard_text(),
+            |q: &(dyn Clipboard + Sync)| {
+                let r = q.try_clipboard_text();
+                failed.set(failed.get() || r.is_none());
+                r
+            },
             |t| matches!(t, Some(Some(t)) if !fits_frame(t)),
             |t| matches!(t, Some(t) if last == Some((0, t.as_deref().map(digest)))),
         ) {
-            None => Err(false),
+            None => Err(failed.get()),
             Some(None) => Err(true),
             Some(Some(Some(t))) if !fits_frame(&t) => Ok(Reading::TooLarge(digest(&t))),
             Some(Some(t)) => Ok(Reading::Text(t)),
@@ -340,18 +347,37 @@ async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<R
     })
 }
 
-/// [`read_clean`], made again up to [`READ_RETRIES`] times, [`RETRY_AFTER`] apart, while the read
-/// failed: the OS gives no second notice of a copy it could not be read for. A private copy is not retried.
-async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
-    let mut r = read_clean(p.clone(), last).await;
+/// Makes `read` again up to [`READ_RETRIES`] times, [`RETRY_AFTER`] apart, while it fails with
+/// `Err(true)` (worth trying again): the OS gives no second notice of a copy it could not be read
+/// for. `Err(false)` (a private or changing copy) is not retried. The Pro hub's reads use it too.
+#[doc(hidden)]
+pub async fn retrying<T, F: Future<Output = Result<T, bool>>>(mut read: impl FnMut() -> F) -> Option<T> {
+    let mut r = read().await;
     for _ in 0..READ_RETRIES {
-        if r != Err(true) {
+        if !matches!(r, Err(true)) {
             break;
         }
         tokio::time::sleep(RETRY_AFTER).await;
-        r = read_clean(p.clone(), last).await;
+        r = read().await;
     }
     r.ok()
+}
+
+/// The session's first look made twice: when the first reading is `empty`, it is
+/// read once more after [`RETRY_AFTER`], and the second is the baseline (no reading at all is returned as it is). The OS reports a read that
+/// timed out or failed (X11, Windows) as "nothing there" too, and taking that for empty would send the
+/// text that was on the clipboard before the session as a new copy. The Pro hub's baseline uses it too.
+#[doc(hidden)]
+pub async fn baseline<T, F: Future<Output = Option<T>>>(
+    mut read: impl FnMut() -> F,
+    empty: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let first = read().await;
+    if !first.as_ref().is_some_and(&empty) {
+        return first;
+    }
+    tokio::time::sleep(RETRY_AFTER).await;
+    read().await
 }
 
 /// The clipboard's change counter, read on the blocking pool: on macOS it takes the clipboard lock,
@@ -412,17 +438,15 @@ async fn watch_clipboard(
     }
 }
 
-/// The session's first reading. "No text" is looked at twice, [`RETRY_AFTER`] apart: the OS reports
-/// a read that timed out or failed (X11, Windows) as "nothing there" too, and taking that for empty
-/// would send the text that was on the clipboard before the session as a new copy. Only a second
+/// The session's first reading: "no text" is looked at twice (see [`baseline`]), so only a second
 /// empty reading counts as empty; a text found then becomes the baseline.
 async fn baseline_reading(p: &Arc<dyn Clipboard + Sync>) -> Option<Reading> {
-    let first = read_retrying(p, None).await;
-    if first != Some(Reading::Text(None)) {
-        return first;
-    }
-    tokio::time::sleep(RETRY_AFTER).await;
-    read_retrying(p, None).await
+    baseline(|| read_retrying(p, None), |r| *r == Reading::Text(None)).await
+}
+
+/// [`read_clean`], made again while the read failed (see [`retrying`]).
+async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
+    retrying(|| read_clean(p.clone(), last)).await
 }
 
 /// The clipboard poll clock: ticks every `every` (a late tick delays the next, never bursts), and
@@ -485,17 +509,14 @@ struct WriteSlot<W> {
 
 /// Applies payloads on a thread of its own through a latest-wins slot: a blocked apply holds at most one
 /// pending payload, and a pause after each apply bounds how fast they are applied. The thread ends
-/// when this drops. The clipboard and the Pro cursor both use it.
+/// when this drops. The clipboards (the open daemon's texts, Pro's payloads) and the Pro cursor use it.
 pub struct LatestWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
 /// Applies what the peer sent to the OS clipboard off the async threads. The open daemon writes texts;
-/// the Pro hub writes its own payload type through [`LatestWriter::with`].
-pub type ClipboardWriter<W> = LatestWriter<W>;
-
 impl LatestWriter<String> {
     /// Starts a writer of texts for `platform`.
     fn spawn(platform: Arc<dyn Clipboard + Sync>) -> Self {
-        Self::with(move |text: String| {
+        Self::paced("overdesk-clipboard", WRITE_EVERY, move |text: String| {
             platform.set_clipboard_text(&text);
             true
         })
@@ -503,12 +524,6 @@ impl LatestWriter<String> {
 }
 
 impl<W: Send + 'static> LatestWriter<W> {
-    /// Starts a clipboard writer thread. `apply` puts one payload on the clipboard and says whether to
-    /// pause [`WRITE_EVERY`] before the next.
-    pub fn with(apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
-        Self::paced("overdesk-clipboard", WRITE_EVERY, apply)
-    }
-
     /// Starts the writer thread `name`. `apply` handles one payload and says whether to pause `gap`
     /// before the next; a close cuts the pause short. A thread the OS refuses is logged, and writes are then dropped.
     pub fn paced(name: &str, gap: Duration, mut apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
@@ -570,7 +585,7 @@ impl<W> Drop for LatestWriter<W> {
 /// the peer's text, and the [`ClipboardSync`] that decides what is worth sending.
 pub(crate) struct ClipboardPump {
     /// Applies the peer's text off the async threads; ends when this drops.
-    writes: ClipboardWriter<String>,
+    writes: LatestWriter<String>,
     /// Watches or polls the local clipboard; aborted on drop.
     _poll: AbortOnDrop,
     /// The newest reading of the local clipboard, from [`watch_clipboard`]; a newer one replaces
@@ -597,7 +612,7 @@ impl ClipboardPump {
             wake,
             readings.clone(),
         )));
-        let writes = ClipboardWriter::spawn(platform);
+        let writes = LatestWriter::spawn(platform);
         Self {
             writes,
             _poll: poll,
@@ -625,14 +640,15 @@ impl ClipboardPump {
     /// `on_notice` hears when a copy is too large to share.
     pub(crate) fn on_reading(&mut self, now: Reading, on_notice: &mut dyn FnMut(String)) -> Option<String> {
         if std::mem::take(&mut self.baseline) {
-            self.sync = match now {
-                Reading::Unreadable => ClipboardSync::unknown(),
-                Reading::Text(t) => ClipboardSync::new(t),
-                Reading::TooLarge(d) => ClipboardSync {
-                    seen: Some(d),
-                    ..ClipboardSync::new(None)
-                },
-            };
+            // `rebase` keeps the texts a peer already sent, so one that arrived before the baseline is not echoed back.
+            match now {
+                Reading::Unreadable => self.sync.rebase_unknown(),
+                Reading::Text(t) => self.sync.rebase(t),
+                Reading::TooLarge(d) => {
+                    self.sync.rebase(None);
+                    self.sync.seen = Some(d);
+                }
+            }
             return None;
         }
         let to_send = match now {

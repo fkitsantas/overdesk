@@ -246,6 +246,10 @@ fn the_extension_status_line_has_a_button_only_when_it_can_be_pressed() {
     });
     let mut ui = page(&app);
     assert!(has(&mut ui, "Just text") && !has(&mut ui, "Manage"));
+    // A change of the line ("Updating…" after Restart) is said, as its button may just have gone dead.
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    let items = crate::a11y::tests::walked(&mut rig, None);
+    assert!(items.iter().any(|i| i.label == "Just text" && i.live));
 }
 
 #[test]
@@ -309,7 +313,7 @@ fn forgetting_a_nearby_device_asks_first_and_the_question_offers_only_its_answer
     let mut app = idle(|s| s.nearby = vec![device("Kitchen Mac", Os::MacOs, 6, true)]);
     let sent = press(app.view(), "Forget");
     assert!(matches!(sent.as_slice(), [Message::AskForget(id)] if *id == id_of(6)));
-    app.confirm_forget = Some(id_of(6));
+    app.forget = crate::kit::Forget::Asking(id_of(6));
     let mut ui = page(&app);
     assert!(has(&mut ui, "Forget Kitchen Mac? You'll need to pair again."));
     assert!(
@@ -361,7 +365,7 @@ fn paired_devices_that_are_away_are_collapsed_until_asked_for() {
     assert!(has(&mut ui, "Old laptop") && has(&mut ui, "Mystery") && has(&mut ui, "Linux"));
     assert!(!has(&mut ui, "Online one"), "a device that is nearby is listed there");
     drop(ui);
-    app.confirm_forget = Some(id_of(9));
+    app.forget = crate::kit::Forget::Asking(id_of(9));
     assert!(has(&mut page(&app), "Forget Old laptop? You'll need to pair again."));
     assert!(matches!(
         press(app.view(), "Forget").as_slice(),
@@ -1091,11 +1095,12 @@ fn accessible_names_contain_the_visible_text_and_a_forget_is_said() {
     };
     let mut app = idle(|s| s.paired = vec![away]);
     app.form.open = true;
-    app.confirm_forget = Some(id_of(9));
+    app.forget = crate::kit::Forget::Asking(id_of(9));
     app.show_paired = true;
-    app.forgot = Some("Ada's PC".into());
-    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
-    let items = walked(&mut rig, None);
+    let items = {
+        let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+        walked(&mut rig, None)
+    };
     let said = |kind, label: &str| items.iter().any(|i| i.kind == kind && i.label == label);
     assert!(said(Kind::Button, "Hide address"), "the toggle is named as it reads");
     assert!(said(Kind::Button, "Hide paired devices (1)"));
@@ -1103,7 +1108,16 @@ fn accessible_names_contain_the_visible_text_and_a_forget_is_said() {
         said(Kind::Button, "Cancel, keep Old laptop"),
         "Cancel carries the question's subject"
     );
-    assert!(said(Kind::Status, "Forgot Ada's PC"), "a forget is said politely");
+    // A question and a said forget never show together: the line is its own state.
+    app.forget = crate::kit::Forget::Said("Ada's PC".into());
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    let items = walked(&mut rig, None);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.kind == Kind::Status && i.label == "Forgot Ada's PC"),
+        "a forget is said politely"
+    );
 }
 
 #[test]

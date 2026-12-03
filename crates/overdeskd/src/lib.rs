@@ -19,11 +19,11 @@ mod task;
 pub mod testing;
 
 pub use clipboard::{
-    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, ClipboardWriter, LatestWriter, Pacer, WRITE_EVERY,
-    blind_period, clipboard_moved, poll_interval, read_checked,
+    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, blind_period,
+    clipboard_moved, poll_interval, read_checked,
 };
 #[doc(hidden)]
-pub use clipboard::{CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER};
+pub use clipboard::{CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, baseline, retrying};
 pub use controller::Side;
 #[doc(hidden)]
 pub use controller::{forward_notices, sparse_due};

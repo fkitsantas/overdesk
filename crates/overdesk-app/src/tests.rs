@@ -48,7 +48,7 @@ fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
     let state = AppState::new("Me".into(), Os::MacOs);
     app.screen = Screen::Running { commands: tx, state };
     let _ = app.apply(Message::AskForget(id));
-    assert_eq!(app.confirm_forget, Some(id));
+    assert_eq!(app.forget.asking(), Some(id));
     assert!(rx.try_recv().is_err(), "asking forgets nothing");
     let _ = app.apply(Message::CancelForget);
     let _ = app.apply(Message::ConfirmForget);
@@ -56,7 +56,7 @@ fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
     let _ = app.apply(Message::AskForget(id));
     let _ = app.apply(Message::ConfirmForget);
     assert_eq!(rx.try_recv().unwrap(), Command::Forget(id));
-    assert_eq!(app.confirm_forget, None);
+    assert_eq!(app.forget.asking(), None);
 }
 
 #[test]
@@ -107,10 +107,10 @@ fn a_pending_forget_is_dropped_when_the_device_leaves_the_paired_list() {
     };
     let _ = app.apply(Message::AskForget(id));
     let _ = app.apply(Message::State(state.clone()));
-    assert_eq!(app.confirm_forget, Some(id), "still paired: the question stays");
+    assert_eq!(app.forget.asking(), Some(id), "still paired: the question stays");
     state.paired.clear();
     let _ = app.apply(Message::State(state));
-    assert_eq!(app.confirm_forget, None, "the other side forgot us meanwhile");
+    assert_eq!(app.forget.asking(), None, "the other side forgot us meanwhile");
 }
 #[test]
 fn the_app_moves_to_failed_when_the_controller_ends() {
@@ -607,6 +607,29 @@ fn a_new_state_clears_what_it_made_stale_and_follows_the_nearby_list() {
 }
 
 #[test]
+fn answering_a_match_hands_the_focus_to_the_waiting_cancel() {
+    let (mut app, _rx) = running("answer-focus");
+    let yes = || Message::Send(Command::Answer { code: 7, matches: true });
+    let no = Message::Send(Command::Answer {
+        code: 7,
+        matches: false,
+    });
+    app.focused = true;
+    assert_eq!(app.apply(no).units(), 0, "a no leaves the page as it is");
+    assert_eq!(
+        app.apply(yes()).units(),
+        1,
+        "Codes match is gone: Cancel takes the focus"
+    );
+    app.focused = false;
+    assert_eq!(
+        app.apply(yes()).units(),
+        0,
+        "the tray's answer moves no focus in an unfocused window"
+    );
+}
+
+#[test]
 fn a_code_answered_with_a_match_waits_and_a_no_does_not() {
     let (mut app, mut rx) = running("answer");
     let _ = app.apply(Message::Send(Command::Answer {
@@ -1071,13 +1094,13 @@ fn after_a_forget_the_focus_lands_on_a_control_that_is_still_there() {
 #[test]
 fn a_new_controller_starts_without_the_last_sessions_choices() {
     let (mut app, _rx) = running("restart-reset");
-    app.confirm_forget = Some(id_of(1));
+    app.forget = kit::Forget::Asking(id_of(1));
     app.answered = Some(1);
     app.picking = Some(Trigger::DoubleTap);
     app.form.picked = true;
     let (tx, _rx2) = mpsc::unbounded_channel();
     let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
-    assert!(app.confirm_forget.is_none() && app.answered.is_none() && app.picking.is_none() && !app.form.picked);
+    assert!(app.forget == kit::Forget::Idle && app.answered.is_none() && app.picking.is_none() && !app.form.picked);
 }
 
 #[test]
@@ -1101,13 +1124,13 @@ fn the_forgot_line_is_said_only_once_the_controller_has_dropped_the_device() {
     shown.paired = vec![device.clone()];
     let _ = app.apply(Message::AskForget(id));
     let _ = app.apply(Message::ConfirmForget);
-    assert_eq!(app.forgot, None, "not yet: the controller has not answered");
+    assert_eq!(app.forget.said(), None, "not yet: the controller has not answered");
     let _ = app.apply(Message::State(state(vec![device.clone()], None)));
-    assert_eq!(app.forgot, None, "still paired, still waiting");
+    assert_eq!(app.forget.said(), None, "still paired, still waiting");
     let _ = app.apply(Message::State(state(vec![], None)));
-    assert_eq!(app.forgot.as_deref(), Some("Old laptop"));
+    assert_eq!(app.forget.said(), Some("Old laptop"));
     let _ = app.apply(Message::AskForget(id));
-    assert_eq!(app.forgot, None, "a new question clears the old line");
+    assert_eq!(app.forget.said(), None, "a new question clears the old line");
     // A refused Forget (the notice, and the device kept) is never said.
     let _ = app.apply(Message::AskForget(id));
     app.screen = Screen::Running {
@@ -1120,7 +1143,7 @@ fn the_forgot_line_is_said_only_once_the_controller_has_dropped_the_device() {
         Some("Couldn't forget that computer. Try again."),
     )));
     let _ = app.apply(Message::State(state(vec![], None)));
-    assert_eq!(app.forgot, None, "the failure ended the wait");
+    assert_eq!(app.forget.said(), None, "the failure ended the wait");
 }
 
 #[test]
@@ -1146,11 +1169,7 @@ fn a_notice_already_on_screen_is_not_taken_for_a_failed_forget() {
     let _ = app.apply(Message::ConfirmForget);
     let _ = app.apply(Message::State(state(vec![device])));
     let _ = app.apply(Message::State(state(vec![])));
-    assert_eq!(
-        app.forgot.as_deref(),
-        Some("Old laptop"),
-        "the banner was not the Forget's"
-    );
+    assert_eq!(app.forget.said(), Some("Old laptop"), "the banner was not the Forget's");
 }
 
 #[test]
@@ -1181,19 +1200,19 @@ fn confirming_a_forget_leaves_the_snapshot_to_the_focus_move_it_ends_in() {
 #[test]
 fn the_forgot_line_ends_when_the_screen_changes_or_the_window_loses_focus() {
     let (mut app, _rx) = testing::running("forgot-ends");
-    app.forgot = Some("Ada's PC".into());
+    app.forget = kit::Forget::Said("Ada's PC".into());
     let _ = app.update(Message::DismissNotice);
-    assert!(app.forgot.is_some(), "nothing changed: still said");
+    assert!(app.forget.said().is_some(), "nothing changed: still said");
     let Screen::Running { state, .. } = &mut app.screen else {
         unreachable!()
     };
     state.phase = Phase::Connecting { host: "h".into() };
     let _ = app.update(Message::DismissNotice);
-    assert_eq!(app.forgot, None, "the screen changed");
-    app.forgot = Some("Ada's PC".into());
+    assert_eq!(app.forget.said(), None, "the screen changed");
+    app.forget = kit::Forget::Said("Ada's PC".into());
     // `apply`, not `update`: only `update` writes the process-wide focus flag other tests read.
     let _ = app.apply(Message::Focus(true));
-    assert!(app.forgot.is_some(), "gaining focus keeps it");
+    assert!(app.forget.said().is_some(), "gaining focus keeps it");
     let _ = app.apply(Message::Focus(false));
-    assert_eq!(app.forgot, None, "losing focus clears it");
+    assert_eq!(app.forget.said(), None, "losing focus clears it");
 }

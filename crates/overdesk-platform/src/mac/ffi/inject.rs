@@ -126,8 +126,9 @@ pub struct Injector {
     /// Last position this injector moved the pointer to (global points); presses and
     /// releases are posted here.
     pos: CGPoint,
-    /// Magnify or rotate gesture begun but not yet ended; `release_all` ends it.
-    open_gesture: Option<Gesture>,
+    /// A magnify gesture begun but not yet ended, and a rotate one: a pinch-twist has both open at
+    /// once, and `release_all` ends each.
+    open_gesture: [bool; 2],
     /// Time origin for the click counter's millisecond timestamps.
     epoch: Instant,
     /// Double-click interval in ms, read once at creation.
@@ -166,7 +167,7 @@ impl Injector {
             clicks: ClickCounter::default(),
             last_click_count: 1,
             pos,
-            open_gesture: None,
+            open_gesture: [false; 2],
             epoch: Instant::now(),
             double_click_ms: double_click_ms(),
             notches: Notches::default(),
@@ -227,15 +228,16 @@ impl Injector {
         (p.x - f64::from(ox), p.y - f64::from(oy))
     }
 
-    /// Ends the gesture left open, if any.
+    /// Ends the gestures left open, if any. An end carries no movement: the last Changed value would
+    /// apply a second time.
     fn end_gesture(&mut self) {
-        // Ended carries no movement: the last Changed value would apply a second time.
-        let ended = match self.open_gesture {
-            Some(Gesture::Magnify { .. }) => Gesture::Magnify { milli: 0 },
-            Some(Gesture::Rotate { .. }) => Gesture::Rotate { millideg: 0 },
-            _ => return,
-        };
-        self.gesture(ended, Phase::Ended);
+        let [magnify, rotate] = self.open_gesture;
+        if magnify {
+            self.gesture(Gesture::Magnify { milli: 0 }, Phase::Ended);
+        }
+        if rotate {
+            self.gesture(Gesture::Rotate { millideg: 0 }, Phase::Ended);
+        }
     }
 
     /// Presses or releases `button` at the injector's pointer position, with the
@@ -291,9 +293,12 @@ impl Injector {
     /// Posts a trackpad magnify, rotate or smart-zoom gesture event (see `private_gesture_event`),
     /// remembering an unfinished gesture so [`Self::release_all`] can end it.
     pub fn gesture(&mut self, gesture: Gesture, phase: Phase) {
-        self.open_gesture = matches!(phase, Phase::Began | Phase::Changed | Phase::MayBegin)
-            .then_some(gesture)
-            .filter(|g| matches!(g, Gesture::Magnify { .. } | Gesture::Rotate { .. }));
+        let open = matches!(phase, Phase::Began | Phase::Changed | Phase::MayBegin);
+        match gesture {
+            Gesture::Magnify { .. } => self.open_gesture[0] = open,
+            Gesture::Rotate { .. } => self.open_gesture[1] = open,
+            _ => {}
+        }
         if let Some(ev) = private_gesture_event(&self.source, gesture, phase) {
             self.post(&ev);
         }
