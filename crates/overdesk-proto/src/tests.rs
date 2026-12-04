@@ -97,6 +97,7 @@ fn all_controls() -> Vec<Control> {
             text: "é€ж".into(),
         },
         Control::Lease(vec![0xAB; MAX_LEASE_LEN]),
+        Control::Phone(vec![0xCD; MAX_PHONE_LEN]),
     ]
 }
 
@@ -667,9 +668,10 @@ fn one_of_every_control() -> Vec<Control> {
         Control::KeyText { .. } => 11,
         Control::Lease(_) => 12,
         Control::Monitors { .. } => 13,
+        Control::Phone(_) => 14,
     };
     let seen: std::collections::BTreeSet<_> = all.iter().map(index).collect();
-    assert_eq!(seen.len(), 14, "a Control variant has no sample frame");
+    assert_eq!(seen.len(), 15, "a Control variant has no sample frame");
     all
 }
 
@@ -689,7 +691,7 @@ fn a_corrupted_prefix_of_every_frame_never_panics() {
     // Same frames with every payload byte flipped in turn: any outcome but a panic is fine.
     for msg in one_of_every_control()
         .iter()
-        .filter(|m| !matches!(m, Control::Lease(_)))
+        .filter(|m| !matches!(m, Control::Lease(_) | Control::Phone(_)))
     {
         let frame = encode_frame(msg).unwrap();
         for i in LEN_PREFIX..frame.len() {
@@ -851,4 +853,50 @@ fn the_higher_version_then_the_higher_author_outranks() {
     assert!(desk(1, 2).outranks(&desk(1, 1)), "then author");
     assert!(!desk(1, 1).outranks(&desk(1, 2)));
     assert!(!desk(1, 1).outranks(&desk(1, 1)), "equal does not outrank");
+}
+
+#[test]
+fn phone_is_appended_last_and_capped_on_both_sides() {
+    // Frame: 4-byte length, variant 14 (after Monitors at 13), the byte count, the bytes.
+    assert_eq!(
+        encode_frame(&Control::Phone(vec![1, 2, 200])).unwrap(),
+        [0, 0, 0, 5, 14, 3, 1, 2, 200]
+    );
+    assert_eq!((FEATURE_PHONE, MAX_PHONE_LEN), (128, 4096));
+    assert!(encode_frame(&Control::Phone(vec![])).is_err());
+    assert!(encode_frame(&Control::Phone(vec![0; MAX_PHONE_LEN + 1])).is_err());
+    assert!(encode_frame(&Control::Phone(vec![0; MAX_PHONE_LEN])).is_ok());
+    let mut payload = vec![14, 0x81, 0x20]; // varint 4097
+    payload.extend(vec![0; MAX_PHONE_LEN + 1]);
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend(payload);
+    assert!(matches!(decode_frame::<Control>(&frame), Err(FrameError::Malformed(_))));
+    assert!(matches!(
+        decode_frame::<Control>(&[0, 0, 0, 2, 14, 0]),
+        Err(FrameError::Malformed(_))
+    ));
+}
+
+#[test]
+fn an_old_shape_hello_is_unaffected_by_the_phone_bit() {
+    let hello = |features| Control::Hello {
+        version: PROTOCOL_VERSION,
+        peer: PEER,
+        name: "a".into(),
+        os: Os::Linux,
+        width: 1,
+        height: 1,
+        features,
+    };
+    let bytes = |c| encode_frame(&c).unwrap();
+    // Only the features varint changes: 64 stays one byte, 128 takes two.
+    let (old, new) = (
+        bytes(hello(FEATURE_ARRANGE)),
+        bytes(hello(FEATURE_ARRANGE | FEATURE_PHONE)),
+    );
+    assert_eq!(
+        decode_frame::<Control>(&old).unwrap().unwrap().0,
+        hello(FEATURE_ARRANGE)
+    );
+    assert_eq!(decode_frame::<Control>(&new).unwrap().unwrap().0, hello(192));
 }

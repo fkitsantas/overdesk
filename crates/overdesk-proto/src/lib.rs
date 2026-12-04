@@ -42,6 +42,11 @@ pub const FEATURE_LEASE_BUILD: u64 = 32;
 /// [`Control::Hello`] feature bit: the peer takes [`Control::Monitors`] and mid-session
 /// [`Control::Desk`] edits. A sender must not send either to a peer that did not announce it.
 pub const FEATURE_ARRANGE: u64 = 64;
+/// [`Control::Hello`] feature bit: the peer takes [`Control::Phone`]. A sender must not send
+/// `Phone` to a peer that did not announce it.
+pub const FEATURE_PHONE: u64 = 128;
+/// Most bytes a [`Control::Phone`] may carry; larger or empty is rejected on both encode and decode.
+pub const MAX_PHONE_LEN: usize = 4096;
 /// Most bytes a [`Control::Lease`] may carry; larger is rejected on both encode and decode.
 pub const MAX_LEASE_LEN: usize = 1024;
 /// Frames above this are rejected before allocating, so a peer cannot exhaust memory.
@@ -332,6 +337,10 @@ pub enum Control {
         )]
         list: Vec<Rect>,
     },
+    /// An opaque message for the official app (1 to [`MAX_PHONE_LEN`] bytes; this crate never
+    /// looks inside). Only sent to a peer that announced [`FEATURE_PHONE`]; the open controller
+    /// ignores it.
+    Phone(#[serde(deserialize_with = "phone_bytes", serialize_with = "check_phone_bytes")] Vec<u8>),
 }
 
 /// Whether a lease has a legal size: 1 to [`MAX_LEASE_LEN`] bytes.
@@ -353,6 +362,23 @@ fn lease_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Err
     let b = capped::<_, u8, MAX_LEASE_LEN>(d)?;
     if b.is_empty() {
         return Err(serde::de::Error::custom("lease size out of range"));
+    }
+    Ok(b)
+}
+
+/// Serde hook: refuses to write a phone payload over [`MAX_PHONE_LEN`] or empty.
+fn check_phone_bytes<S: serde::Serializer>(b: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+    if !(1..=MAX_PHONE_LEN).contains(&b.len()) {
+        return Err(serde::ser::Error::custom("phone size out of range"));
+    }
+    b.serialize(s)
+}
+
+/// Serde hook: reads the bytes and refuses an empty or over-long phone payload.
+fn phone_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    let b = capped::<_, u8, MAX_PHONE_LEN>(d)?;
+    if b.is_empty() {
+        return Err(serde::de::Error::custom("phone size out of range"));
     }
     Ok(b)
 }
