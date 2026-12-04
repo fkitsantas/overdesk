@@ -19,7 +19,8 @@ pub mod kit;
 mod launch;
 mod login;
 mod motion;
-mod moves;
+#[doc(hidden)]
+pub mod moves;
 #[cfg(feature = "preview")]
 mod preview;
 mod rows;
@@ -734,7 +735,7 @@ impl App {
             Message::Focus(f) => {
                 self.focused = f;
                 if !f {
-                    self.moves.cancel(); // looking away puts a picked-up computer back, as Escape does
+                    self.cancel_moves(); // looking away puts a picked-up computer back, as Escape does
                 }
                 // A focused window is on screen, whatever hid it (the tray cannot always say).
                 self.visible |= f;
@@ -764,7 +765,7 @@ impl App {
                 return toggle.map_or_else(Task::none, |t| focus::to(view::gesture_id(t)));
             }
             Message::Tab(back) => {
-                self.moves.cancel(); // leaving the Move button ends the pick-up
+                self.cancel_moves(); // leaving the Move button ends the pick-up
                 return focus::step(back);
             }
             Message::Page(by) => return focus::page(by),
@@ -795,8 +796,11 @@ impl App {
                 if let Some(d) = self.desk() {
                     self.moves.nudge(&d, dir, fine);
                 }
+                if let Some(ui) = self.ext_ui() {
+                    ui.nudge(dir, fine);
+                }
             }
-            Message::CancelMove => self.moves.cancel(),
+            Message::CancelMove => self.cancel_moves(),
             Message::Arrange(peer, placement) => {
                 let command = self.desk().map(|d| self.moves.arranged(&d, peer, placement));
                 self.send_some(command);
@@ -1028,6 +1032,14 @@ impl App {
         Task::none()
     }
 
+    /// Puts back any computer picked up, here or in the extension's own desk.
+    fn cancel_moves(&mut self) {
+        self.moves.cancel();
+        if let Some(ui) = self.ext_ui() {
+            ui.cancel_move();
+        }
+    }
+
     /// The desk as the controller last published it.
     fn desk(&self) -> Option<controller::DeskView> {
         match &self.screen {
@@ -1080,7 +1092,7 @@ impl App {
         ];
         // Arrows move the computer picked up, Escape puts it back: only while one is held, so they
         // are free for everything else the rest of the time.
-        if self.moves.held().is_some() {
+        if self.moves.held().is_some() || self.ext_ui().is_some_and(|ui| ui.holding()) {
             subs.push(iced::event::listen_with(move_key));
         }
         #[cfg(target_os = "macos")]

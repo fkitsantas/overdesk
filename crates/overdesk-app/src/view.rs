@@ -714,6 +714,9 @@ impl App {
         height: u32,
         heading: bool,
     ) -> Element<'a, Message> {
+        if let Some(own) = self.ext_view(Slot::Desk, state, None) {
+            return own;
+        }
         let Some(desk) = state.desk.as_ref() else {
             return column![desk_heading(heading), aside(DESK_HINT)]
                 .spacing(8)

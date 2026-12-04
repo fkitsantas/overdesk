@@ -38,9 +38,6 @@ pub struct Spot<M> {
 /// A caller's snap policy: the computer dragged and how far the pointer has moved in Desk pixels, to where it lands; `None` when nowhere fits.
 pub type Snap<'a, M> = Box<dyn Fn(PeerId, (i32, i32)) -> Option<Spot<M>> + 'a>;
 
-/// A caller's step policy for the keyboard: the computer, where it sits, the arrow and whether it is a fine step, to where it sits next.
-pub type Step<'a> = Box<dyn Fn(PeerId, Placement, Side, bool) -> Placement + 'a>;
-
 /// The Desk widget: draws the blocks it is given and lets the pointer move any but the first.
 pub struct Arranger<'a, M> {
     /// The computers, this one first. It is never moved; any other can be.
@@ -557,7 +554,8 @@ impl<M> Program<M> for Arranger<'_, M> {
                         frame,
                         theme,
                         *r,
-                        i + 1,
+                        // A computer with one monitor has no number to tell apart: it may give it up for its name.
+                        (rs.len() > 1).then_some(i + 1),
                         (largest == Some(i)).then_some(name.as_str()),
                         *glow,
                         away,
@@ -613,7 +611,7 @@ fn draw_monitor(
     frame: &mut Frame,
     theme: &Theme,
     r: Rectangle,
-    number: usize,
+    number: Option<usize>,
     name: Option<&str>,
     glow: f32,
     away: bool,
@@ -621,17 +619,31 @@ fn draw_monitor(
     screen_chrome(frame, theme, r, if away { 0.0 } else { glow });
     let colour = if away { muted(theme) } else { ink(theme) };
     // Room for the name along the inside bottom edge, shortened with an ellipsis; none in a monitor too small to hold it.
-    let named = name.filter(|_| r.height >= 40.0 && r.width >= 48.0);
+    // A monitor without a number (the only one of its computer) shows its name alone, centred, down to a smaller size.
+    let named = match number {
+        Some(_) => name.filter(|_| r.height >= 40.0 && r.width >= 48.0),
+        None => name.filter(|_| r.height >= 18.0 && r.width >= 40.0),
+    };
     let top = Rectangle {
         height: if named.is_some() { r.height - 18.0 } else { r.height },
         ..r
     };
-    draw_number(frame, top, number, colour);
+    let name_y = match number {
+        Some(n) => {
+            draw_number(frame, top, n, colour);
+            r.y + r.height - 20.0
+        }
+        None if named.is_none() => {
+            draw_number(frame, top, 1, colour);
+            0.0
+        }
+        None => r.center_y() - 7.0,
+    };
     if let Some(name) = named {
         let font = crate::kit::bold();
         frame.fill_text(Text {
             content: fit(name, r.width - 12.0, 11.0, font),
-            position: Point::new(r.center_x(), r.y + r.height - 20.0),
+            position: Point::new(r.center_x(), name_y),
             color: ink(theme),
             size: 11.0.into(),
             font,

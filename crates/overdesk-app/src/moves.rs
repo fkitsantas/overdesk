@@ -4,11 +4,69 @@
 //! button again drops it, Escape puts it back. Everything said about it is kept here as one line, which
 //! the page shows as a live region, so a screen reader hears each step.
 
-use overdesk_proto::{PeerId, Rect};
+use overdesk_proto::PeerId;
 use overdeskd::controller::{BlockView, Command, DeskView};
 use overdeskd::{Placement, Side};
 
 use crate::arranger::{boxed, offset_words, place_words, placed_at, sits};
+
+/// What [`Moves`] asks of a desk: this computer, the others that can be picked up, and where a placement puts one.
+/// A [`DeskView`] answers against this computer; a build that places a computer against any other answers its own way,
+/// so [`Moves`] holds no rule about how many computers there are or which one a placement is against.
+#[doc(hidden)]
+pub trait Seats {
+    /// This computer.
+    fn mine(&self) -> &BlockView;
+    /// The other computers, which can be picked up.
+    fn others(&self) -> &[BlockView];
+    /// Where `peer` sits now; `None` when that cannot be worked out, which makes it unmovable.
+    fn placement(&self, peer: PeerId) -> Option<Placement>;
+    /// One keyboard step of `peer`, sitting at `at`, towards `dir` (a small one when `fine`): a valid placement, `at` itself when none is.
+    fn step(&self, peer: PeerId, at: Placement, dir: Side, fine: bool) -> Option<Placement>;
+    /// `peer` as it would sit at `at`; `None` if `at` does not fit.
+    fn place(&self, peer: PeerId, at: Placement) -> Option<BlockView>;
+    /// Where `at` puts `peer`, in words: "left of your monitor 1".
+    fn words(&self, peer: PeerId, at: Placement) -> String;
+    /// `other` in words for the live line: its name, and where it sits.
+    fn sits(&self, other: &BlockView) -> String;
+}
+
+/// The desk of two computers: everything is against this computer.
+impl Seats for DeskView {
+    fn mine(&self) -> &BlockView {
+        &self.me
+    }
+
+    fn others(&self) -> &[BlockView] {
+        self.other.as_slice()
+    }
+
+    fn placement(&self, peer: PeerId) -> Option<Placement> {
+        let other = self.other.as_ref().filter(|b| b.id == peer)?;
+        other.placement.or_else(|| {
+            let ((mine, mo), (theirs, to)) = (boxed(&self.me)?, boxed(other)?);
+            Placement::of(&mine, &theirs, (to.0 - mo.0, to.1 - mo.1))
+        })
+    }
+
+    fn step(&self, peer: PeerId, at: Placement, dir: Side, fine: bool) -> Option<Placement> {
+        let other = self.other.as_ref().filter(|b| b.id == peer)?;
+        let ((mine, _), (theirs, _)) = (boxed(&self.me)?, boxed(other)?);
+        Some(at.step(&mine, &theirs, dir, fine))
+    }
+
+    fn place(&self, peer: PeerId, at: Placement) -> Option<BlockView> {
+        placed_at(&self.me, self.other.as_ref().filter(|b| b.id == peer)?, at)
+    }
+
+    fn words(&self, _: PeerId, at: Placement) -> String {
+        place_words(at, self.me.monitors.len())
+    }
+
+    fn sits(&self, other: &BlockView) -> String {
+        sits(other, self.me.monitors.len())
+    }
+}
 
 /// A computer picked up from the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +81,9 @@ struct Held {
 
 /// What the desk keeps between events: the computer picked up, what was last said about it, and the
 /// move this app asked for that the controller has not yet published.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(super) struct Moves {
+pub struct Moves {
     /// The computer picked up, if any.
     held: Option<Held>,
     /// The live line: what the last change did, or empty for where the computer sits now.
@@ -35,59 +94,50 @@ pub(super) struct Moves {
 
 impl Moves {
     /// The computer picked up, if any.
-    pub(super) fn held(&self) -> Option<PeerId> {
+    pub fn held(&self) -> Option<PeerId> {
         self.held.map(|h| h.peer)
     }
 
-    /// The other computer of `desk` if it is `peer`.
-    fn other(desk: &DeskView, peer: PeerId) -> Option<&BlockView> {
-        desk.other.as_ref().filter(|b| b.id == peer)
-    }
-
-    /// Where `other` sits against this computer: as the controller says, else worked out from its monitors.
+    /// Where `other` sits against this computer of `desk`: as the controller says, else worked out from its monitors.
     pub(super) fn placement_of(desk: &DeskView, other: &BlockView) -> Option<Placement> {
-        other.placement.or_else(|| {
-            let ((mine, mo), (theirs, to)) = (boxed(&desk.me)?, boxed(other)?);
-            Placement::of(&mine, &theirs, (to.0 - mo.0, to.1 - mo.1))
-        })
+        desk.placement(other.id)
     }
 
-    /// The line to show: the last thing said, else where the computer sits.
-    pub(super) fn line(&self, desk: &DeskView) -> String {
+    /// The line to show: the last thing said, else where the first other computer sits.
+    pub fn line(&self, desk: &(impl Seats + ?Sized)) -> String {
         if !self.said.is_empty() {
             return self.said.clone();
         }
-        desk.other
-            .as_ref()
-            .map_or_else(String::new, |o| sits(o, desk.me.monitors.len()))
+        desk.others().first().map_or_else(String::new, |o| desk.sits(o))
     }
 
-    /// The computers as the desk draws them: the other one where it would be dropped while it is picked up.
-    pub(super) fn blocks(&self, desk: &DeskView) -> Vec<BlockView> {
-        let other = desk.other.as_ref().map(|o| match self.held {
-            Some(h) if h.peer == o.id => placed_at(&desk.me, o, h.at).unwrap_or_else(|| o.clone()),
+    /// The computers as the desk draws them: the one picked up where it would be dropped.
+    pub fn blocks(&self, desk: &(impl Seats + ?Sized)) -> Vec<BlockView> {
+        let moved = |o: &BlockView| match self.held {
+            Some(h) if h.peer == o.id => desk.place(o.id, h.at).unwrap_or_else(|| o.clone()),
             _ => o.clone(),
-        });
-        std::iter::once(desk.me.clone()).chain(other).collect()
+        };
+        std::iter::once(desk.mine().clone())
+            .chain(desk.others().iter().map(moved))
+            .collect()
     }
 
     /// The Move button was pressed: picks the computer up, or (when it is the one held) drops it where it is.
     /// The command to send, when it moved.
-    pub(super) fn press(&mut self, desk: &DeskView, peer: PeerId) -> Option<Command> {
-        let other = Self::other(desk, peer)?;
-        let mine = desk.me.monitors.len();
+    pub fn press(&mut self, desk: &(impl Seats + ?Sized), peer: PeerId) -> Option<Command> {
+        let other = desk.others().iter().find(|b| b.id == peer)?;
         if let Some(h) = self.held.take()
             && h.peer == peer
         {
             if h.at == h.from {
-                self.said = format!("{} stays {}.", other.name, place_words(h.at, mine));
+                self.said = format!("{} stays {}.", other.name, desk.words(peer, h.at));
                 return None;
             }
-            self.said = format!("{} is now {}.", other.name, place_words(h.at, mine));
+            self.said = format!("{} is now {}.", other.name, desk.words(peer, h.at));
             self.sent = Some((peer, h.at));
             return Some(Command::Arrange { peer, placement: h.at });
         }
-        let Some(from) = Self::placement_of(desk, other) else {
+        let Some(from) = desk.placement(peer) else {
             self.said = format!("{} can't be moved yet.", other.name);
             return None;
         };
@@ -100,30 +150,14 @@ impl Moves {
     }
 
     /// An arrow key while a computer is picked up: one step towards `dir` (a small one when `fine`).
-    pub(super) fn nudge(&mut self, desk: &DeskView, dir: Side, fine: bool) {
-        self.nudge_with(desk, dir, fine, None);
-    }
-
-    /// [`Moves::nudge`] stepping by the caller's policy when given, else against this computer by [`Placement::step`].
-    pub(super) fn nudge_with(
-        &mut self,
-        desk: &DeskView,
-        dir: Side,
-        fine: bool,
-        step: Option<&crate::arranger::Step<'_>>,
-    ) {
+    pub fn nudge(&mut self, desk: &(impl Seats + ?Sized), dir: Side, fine: bool) {
         let Some(h) = self.held.as_mut() else { return };
-        let Some(other) = Self::other(desk, h.peer) else {
+        let Some(other) = desk.others().iter().find(|b| b.id == h.peer) else {
             self.held = None;
             return;
         };
-        let next = if let Some(step) = step {
-            step(h.peer, h.at, dir, fine)
-        } else {
-            let (Some((mine, _)), Some((theirs, _))) = (boxed(&desk.me), boxed(other)) else {
-                return;
-            };
-            h.at.step(&mine, &theirs, dir, fine)
+        let Some(next) = desk.step(h.peer, h.at, dir, fine) else {
+            return;
         };
         self.said = if next == h.at {
             let way = match dir {
@@ -135,7 +169,7 @@ impl Moves {
             format!("Nothing further {way}.")
         } else {
             h.at = next;
-            let mut said = format!("{}, {}", other.name, place_words(next, desk.me.monitors.len()));
+            let mut said = format!("{}, {}", other.name, desk.words(h.peer, next));
             if let Some(by) = offset_words(next) {
                 said.push_str(&format!(", {by}"));
             }
@@ -144,54 +178,60 @@ impl Moves {
     }
 
     /// Escape, or the window lost the focus: puts the computer back.
-    pub(super) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         if self.held.take().is_some() {
             self.said = "Move cancelled.".into();
         }
     }
 
     /// A drop by pointer: the command to send, and what is said.
-    pub(super) fn arranged(&mut self, desk: &DeskView, peer: PeerId, placement: Placement) -> Command {
+    pub fn arranged(&mut self, desk: &(impl Seats + ?Sized), peer: PeerId, placement: Placement) -> Command {
         self.held = None;
         self.sent = Some((peer, placement));
-        let name = Self::other(desk, peer).map_or("The computer", |o| o.name.as_str());
-        self.said = format!("{name} is now {}.", place_words(placement, desk.me.monitors.len()));
+        let name = desk
+            .others()
+            .iter()
+            .find(|b| b.id == peer)
+            .map_or("The computer", |o| o.name.as_str());
+        self.said = format!("{name} is now {}.", desk.words(peer, placement));
         Command::Arrange { peer, placement }
     }
 
-    /// The controller published a new desk. Another computer, or one that moved by itself (the other
-    /// computer moved it), ends a pick-up; a move not made here is said.
-    pub(super) fn settle(&mut self, old: Option<&DeskView>, new: Option<&DeskView>) {
-        let (before, after) = (old.and_then(|d| d.other.as_ref()), new.and_then(|d| d.other.as_ref()));
-        let (Some(before), Some(after), Some(desk)) = (before, after, new) else {
+    /// The controller published a new desk. Other computers than before, or one that moved by itself (the
+    /// other computer moved it), end a pick-up; a move not made here is said.
+    pub fn settle<S: Seats + ?Sized>(&mut self, old: Option<&S>, new: Option<&S>) {
+        let (Some(old), Some(new)) = (old, new) else {
             *self = Self::default();
             return;
         };
-        if before.id != after.id {
+        let ids = |s: &S| s.others().iter().map(|b| b.id).collect::<Vec<_>>();
+        if ids(old).is_empty() || ids(old) != ids(new) {
             *self = Self::default();
             return;
         }
-        let ours = |monitors: &[Rect]| {
-            self.sent
-                .and_then(|(peer, p)| placed_at(&desk.me, after, p).filter(|b| b.id == peer))
-                .is_some_and(|b| b.monitors == monitors)
-        };
-        if before.monitors == after.monitors {
+        for (before, after) in old.others().iter().zip(new.others()) {
+            if before.monitors == after.monitors {
+                continue;
+            }
+            let ours = self
+                .sent
+                .and_then(|(peer, p)| new.place(peer, p).filter(|b| b.id == after.id))
+                .is_some_and(|b| b.monitors == after.monitors);
+            if ours {
+                self.sent = None;
+                return;
+            }
+            let held = self.held.take().is_some();
+            let place = new
+                .placement(after.id)
+                .map_or_else(String::new, |p| format!(" It is now {}.", new.words(after.id, p)));
+            self.said = format!(
+                "{}{} was moved on the other computer.{place}",
+                if held { "Move cancelled. " } else { "" },
+                after.name
+            );
             return;
         }
-        if ours(&after.monitors) {
-            self.sent = None;
-            return;
-        }
-        let held = self.held.take().is_some();
-        let place = Self::placement_of(desk, after).map_or_else(String::new, |p| {
-            format!(" It is now {}.", place_words(p, desk.me.monitors.len()))
-        });
-        self.said = format!(
-            "{}{} was moved on the other computer.{place}",
-            if held { "Move cancelled. " } else { "" },
-            after.name
-        );
     }
 }
 

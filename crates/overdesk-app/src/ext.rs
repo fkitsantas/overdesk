@@ -181,6 +181,8 @@ pub enum Slot {
     Address,
     /// Rows under the app's own settings ("Open at login").
     Settings,
+    /// The desk of the idle page, in place of the app's own of two computers; `None` keeps it.
+    Desk,
 }
 
 /// What the app lends a view of the extension: its own state and the few facts of the window the
@@ -237,6 +239,14 @@ pub trait ProUi: Send + Sync {
     }
     /// A message made with [`Msg::ext`] came back from a view.
     fn update(&self, _msg: &dyn Any, _host: &Host) {}
+    /// Whether a computer is picked up on the extension's own desk, so the app passes it the arrow keys.
+    fn holding(&self) -> bool {
+        false
+    }
+    /// An arrow key while [`ProUi::holding`]: a step towards `side`, a small one when `fine`.
+    fn nudge(&self, _side: overdeskd::Side, _fine: bool) {}
+    /// Escape, Tab or the window losing the focus: the extension puts back what it holds.
+    fn cancel_move(&self) {}
     /// The user asked to connect to `text`, which the app could not read as an address. `true` if the
     /// extension reads it and dials it; otherwise nothing happens.
     fn connect_text(&self, _text: &str) -> bool {

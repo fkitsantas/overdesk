@@ -1,4 +1,5 @@
 use super::*;
+use overdesk_proto::Rect;
 
 const OTHER: PeerId = PeerId([2; 16]);
 
@@ -241,15 +242,68 @@ fn another_computer_or_none_on_the_desk_clears_what_was_held_and_said() {
     );
 }
 
+/// A desk of this computer and two others, where `Studio`'s placement is against the first of them: the caller's own rule.
+struct Three(DeskView);
+
+impl Seats for Three {
+    fn mine(&self) -> &BlockView {
+        self.0.mine()
+    }
+    fn others(&self) -> &[BlockView] {
+        self.0.others()
+    }
+    fn placement(&self, _: PeerId) -> Option<Placement> {
+        Some(Placement {
+            mine: 7,
+            side: Side::Left,
+            theirs: 0,
+            offset: 0,
+        })
+    }
+    fn step(&self, _: PeerId, at: Placement, _: Side, _: bool) -> Option<Placement> {
+        Some(Placement {
+            offset: at.offset + 999,
+            ..at
+        })
+    }
+    fn place(&self, _: PeerId, at: Placement) -> Option<BlockView> {
+        let mut b = self.0.other.clone()?;
+        b.monitors[0].x = i32::from(at.mine);
+        Some(b)
+    }
+    fn words(&self, _: PeerId, at: Placement) -> String {
+        format!("left of Den's monitor {}", at.mine)
+    }
+    fn sits(&self, other: &BlockView) -> String {
+        format!("{} sits somewhere", other.name)
+    }
+}
+
 #[test]
-fn a_step_policy_the_caller_gives_is_used_instead_of_stepping_against_this_computer() {
-    let d = right();
+fn a_desk_that_places_against_any_computer_says_and_draws_what_it_decides() {
+    let d = Three(right());
     let mut m = Moves::default();
+    assert_eq!(m.line(&d), "Studio sits somewhere");
     m.press(&d, OTHER);
-    let step: crate::arranger::Step<'_> = Box::new(|peer, p, _, _| {
-        assert_eq!(peer, OTHER);
-        Placement { offset: 999, ..p }
-    });
-    m.nudge_with(&d, Side::Below, false, Some(&step));
-    assert!(m.line(&d).contains("999 pixels"), "{}", m.line(&d));
+    m.nudge(&d, Side::Below, false);
+    assert_eq!(m.line(&d), "Studio, left of Den's monitor 7, 999 pixels down");
+    assert_eq!(m.blocks(&d)[1].monitors[0].x, 7, "the ghost is where the caller put it");
+    let sent = m.press(&d, OTHER);
+    assert!(matches!(sent, Some(Command::Arrange { placement, .. }) if placement.offset == 999));
+    assert_eq!(m.line(&d), "Studio is now left of Den's monitor 7.");
+}
+
+#[test]
+fn any_other_computer_that_moved_by_itself_is_said_and_ends_the_pick_up() {
+    let before = Three(right());
+    let mut after = Three(right());
+    after.0.other.as_mut().unwrap().monitors[0].y = 40;
+    let mut m = Moves::default();
+    m.press(&before, OTHER);
+    m.settle(Some(&before), Some(&after));
+    assert_eq!(m.held(), None);
+    assert_eq!(
+        m.line(&after),
+        "Move cancelled. Studio was moved on the other computer. It is now left of Den's monitor 7."
+    );
 }

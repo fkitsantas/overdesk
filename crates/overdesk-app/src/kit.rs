@@ -14,7 +14,7 @@ use overdeskd::controller::Command;
 use crate::INTER;
 use crate::motion::Fx;
 
-pub use crate::arranger::{Arranger, Snap, Spot, Step};
+pub use crate::arranger::{Arranger, Snap, Spot};
 /// A label shortened with an ellipsis to fit a width, remembered: the Desk map's own helper, public for the Pro Desk map.
 #[doc(hidden)]
 pub use crate::desk::fit;

@@ -5,7 +5,7 @@ use crate::kit::forget_prompt;
 use iced_test::simulator;
 use overdesk_proto::PeerId as Id;
 use overdeskd::controller::{NearbyDevice, PairedDevice, PeerView};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[test]
@@ -730,6 +730,7 @@ impl ProUi for Words {
             Slot::Nearby => "ext nearby",
             Slot::Address => "ext address",
             Slot::Settings => "ext settings",
+            Slot::Desk => "ext desk",
         };
         Some(text(word).into())
     }
@@ -756,10 +757,53 @@ fn an_extension_adds_to_the_slots_of_the_idle_page_and_a_nearby_row_replaces_the
     app.ext = Some(Arc::new(Words));
     app.form.open = true;
     let mut ui = page(&app);
-    for word in ["ext banner", "ext nearby", "ext address", "ext settings"] {
+    for word in ["ext banner", "ext nearby", "ext address", "ext settings", "ext desk"] {
         assert!(has(&mut ui, word), "{word}");
     }
     assert!(!has(&mut ui, "Looking for computers on your network…"));
+}
+
+/// An extension with its own desk, which keeps what the app tells it of the keyboard.
+#[derive(Default)]
+struct Held(Mutex<Vec<String>>);
+
+impl Extension for Held {
+    fn ui(&self) -> Option<&dyn ProUi> {
+        Some(self)
+    }
+}
+
+impl ProUi for Held {
+    fn holding(&self) -> bool {
+        true
+    }
+    fn nudge(&self, side: overdeskd::Side, fine: bool) {
+        self.0.lock().unwrap().push(format!("{} {fine}", side.as_str()));
+    }
+    fn cancel_move(&self) {
+        self.0.lock().unwrap().push("cancel".into());
+    }
+}
+
+#[test]
+fn an_extension_that_holds_a_computer_gets_the_arrows_and_every_way_of_putting_it_back() {
+    let held = Arc::new(Held::default());
+    let mut app = idle(|_| {});
+    app.ext = Some(held.clone());
+    let _ = app.apply(Message::Nudge(overdeskd::Side::Left, true));
+    let _ = app.apply(Message::CancelMove);
+    let _ = app.apply(Message::Tab(false));
+    let _ = app.apply(Message::Focus(false));
+    assert_eq!(*held.0.lock().unwrap(), ["left true", "cancel", "cancel", "cancel"]);
+}
+
+#[test]
+fn the_arrow_keys_are_listened_to_only_while_the_extension_holds_a_computer() {
+    let mut app = idle(|_| {});
+    app.ext = Some(Arc::new(Words));
+    let base = app.subscription().units();
+    app.ext = Some(Arc::new(Held::default()));
+    assert_eq!(app.subscription().units(), base + 1);
 }
 
 #[test]
