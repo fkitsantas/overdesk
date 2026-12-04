@@ -65,7 +65,8 @@ impl Daemon {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the daemon never started listening");
+        let log = std::fs::read_to_string(self.home.path().join("logs/overdesk.log")).unwrap_or_default();
+        panic!("the daemon never started listening; log:\n{log}");
     }
 
     fn type_line(&mut self, text: &str) {
