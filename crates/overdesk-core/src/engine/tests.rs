@@ -113,7 +113,7 @@ fn local_motion_inside_screen_does_nothing() {
 fn pushing_past_the_edge_starts_driving_the_neighbour() {
     let mut e = engine(MAC);
     let a = e.handle(mv(5, 0, 1439, 450), 0);
-    assert_eq!(focus_of(&a), Some((PC, 4, 540)), "450 of 900 maps to 540 of 1080");
+    assert_eq!(focus_of(&a), Some((PC, 4, 450)), "the same global y");
     assert!(a.contains(&Action::Swallow(true)));
 }
 
@@ -136,7 +136,7 @@ fn driving_sends_motion_with_rising_seq_and_input_to_the_peer() {
     };
     let (s1, x1, y1) = seq(&a);
     let (s2, x2, _) = seq(&b);
-    assert_eq!((x1, y1, x2), (14, 541, 24));
+    assert_eq!((x1, y1, x2), (14, 451, 24));
     assert!(s2 > s1);
     assert_eq!(
         e.handle(
@@ -159,7 +159,7 @@ fn driving_sends_motion_with_rising_seq_and_input_to_the_peer() {
             button: Button::Left,
             pressed: true,
             x: 24,
-            y: 542
+            y: 452
         })]
     );
 }
@@ -407,16 +407,19 @@ fn mac_top_strip() -> Vec<Rect> {
 }
 
 #[test]
-fn crossing_back_announces_the_snapped_point_it_injects() {
+fn crossing_back_announces_the_point_it_injects_and_a_hole_is_a_wall() {
     let mut e = engine_on(MAC, mac_top_strip());
     e.handle(mv(5, 0, 1439, 50), 0);
     assert_eq!(e.mode(), Mode::Driving);
+    // At peer y = 450 nothing of the Mac is across: its strip is only 100 tall.
     e.handle(mv(0, 400, 0, 0), 1);
-    let out = e.handle(mv(-5, 0, 0, 0), 2);
+    assert_eq!(focus_of(&e.handle(mv(-5, 0, 0, 0), 2)), None);
+    assert_eq!(e.mode(), Mode::Driving);
+    e.handle(mv(0, -380, 0, 0), 3);
+    let out = e.handle(mv(-5, 0, 0, 0), 4);
     let (who, x, y) = focus_of(&out).expect("focus message");
-    assert_eq!(who, MAC);
+    assert_eq!((who, y), (MAC, 70), "the same global y, on the strip");
     assert!(out.contains(&Action::Inject(Inject::Move { x, y })), "{out:?}");
-    assert!(y <= 99, "snapped onto the monitor, not {y}");
 }
 
 #[test]
@@ -995,7 +998,7 @@ fn a_drag_along_the_edge_facing_us_keeps_its_other_component() {
     let out = e.handle(mv(-5, 10, 0, 0), 2);
     assert_eq!(e.mode(), Mode::Driving);
     assert!(
-        matches!(out.as_slice(), [Action::SendMotion(Motion { x: 4, y: 550, .. })]),
+        matches!(out.as_slice(), [Action::SendMotion(Motion { x: 4, y: 460, .. })]),
         "{out:?}"
     );
     // Only the crossing axis: nothing moves, nothing is sent.

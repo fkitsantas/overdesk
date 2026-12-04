@@ -815,7 +815,7 @@ async fn pushing_past_the_edge_shows_the_mode_on_both_screens() {
     wait(&mut a, "A driving", |p| mode(p, Mode::Driving)).await;
     wait(&mut b, "B driven", |p| mode(p, Mode::Driven)).await;
     assert!(
-        b_plat.log.lock().unwrap().contains(&Inject::Move { x: 4, y: 540 }),
+        b_plat.log.lock().unwrap().contains(&Inject::Move { x: 4, y: 450 }),
         "B got the entry point"
     );
 }

@@ -16,7 +16,7 @@ mod guard;
 #[doc(hidden)]
 pub use guard::{Held, LocalGuard};
 
-use crate::{LayoutError, Move, Rect, Switcher, desk_pair, exit_push, remap_key, slide, snap_to_monitors};
+use crate::{LayoutError, Move, Rect, Switcher, desk_sides, exit_push, remap_key, slide, snap_to_monitors};
 
 /// After the source of input changes, it holds for this long, so two people bumping
 /// two mice don't fight over the cursor.
@@ -231,21 +231,36 @@ impl Engine {
     /// [`exit_push`]. Empty keeps the screen as one monitor.
     ///
     /// # Errors
-    /// A [`LayoutError`] if `desk` is not exactly one screen for `me` and one for `peer`, or the
-    /// screens are unusable (no size, out of range, overlapping).
+    /// A [`LayoutError`] if `desk` holds anything but screens of `me` and of `peer`, or the
+    /// screens are unusable (no size, out of range, the two computers overlapping).
     pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk, monitors: Vec<Rect>) -> Result<Self, LayoutError> {
-        let (mine, theirs) = desk_pair(desk, me.0, peer.0)?;
+        let (mine, theirs) = desk_sides(desk, me.0, peer.0)?;
+        // The monitors are local to this computer's box, which its Desk screens place.
+        let (ox, oy) = mine
+            .iter()
+            .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)));
+        let shift = |(dx, dy): (i32, i32)| {
+            move |r: &Rect| Rect {
+                x: r.x.saturating_add(dx),
+                y: r.y.saturating_add(dy),
+                ..*r
+            }
+        };
+        let monitors = if monitors.is_empty() {
+            mine.iter()
+                .map(shift((ox.saturating_neg(), oy.saturating_neg())))
+                .collect()
+        } else {
+            monitors
+        };
+        let switcher = Switcher::new(monitors.iter().map(shift((ox, oy))).collect(), theirs)?;
         Ok(Self {
             me: me.0,
             peer: peer.0,
             my_os: me.1,
             peer_os: peer.1,
-            monitors: if monitors.is_empty() {
-                vec![Rect::whole(mine.w, mine.h)]
-            } else {
-                monitors
-            },
-            switcher: Switcher::new(mine, theirs)?,
+            monitors,
+            switcher,
             mode: Mode::Local,
             sent: Held::default(),
             guard: LocalGuard::default(),
@@ -360,8 +375,7 @@ impl Engine {
                 }
                 // The OS cursor stops at a monitor edge; only a push off an edge with no
                 // monitor beyond it can carry the cursor onto the peer.
-                let r = self.switcher.mine();
-                let (push_x, push_y) = exit_push(&self.monitors, (r.w, r.h), (x, y), (dx, dy));
+                let (push_x, push_y) = exit_push(&self.monitors, (x, y), (dx, dy));
                 if (push_x, push_y) == (0, 0) {
                     return;
                 }
@@ -443,11 +457,11 @@ impl Engine {
         if self.sent.buttons_down() {
             // No screen changes mid-drag: a crossing axis is undone, the other one still moves.
             let step = |me: &mut Self, dx, dy| {
-                let before = me.switcher;
+                let before = me.switcher.spot();
                 match me.switcher.move_by(dx, dy) {
                     Move::Within { x, y } => Some((x, y)),
                     Move::Switched { .. } => {
-                        me.switcher = before;
+                        me.switcher.back_to(before);
                         None
                     }
                 }

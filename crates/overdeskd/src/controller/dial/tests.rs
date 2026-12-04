@@ -613,7 +613,7 @@ async fn a_mode_change_after_the_user_has_left_does_not_touch_the_screen() {
                 dx: 5,
                 dy: 0,
                 x: 999,
-                y: 400,
+                y: 40,
             })
             .unwrap();
         let before = rig.withdrawn.load(Ordering::SeqCst);
@@ -750,7 +750,7 @@ async fn pushing_past_the_edge_shows_the_new_mode_and_a_session_that_ends_after_
                 dx: 5,
                 dy: 0,
                 x: 999,
-                y: 400,
+                y: 40,
             })
             .unwrap();
         until(&mut rx, "Driving", |s| {

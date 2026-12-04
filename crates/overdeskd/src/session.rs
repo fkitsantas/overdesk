@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use overdesk_core::arrange::{Block, PlaceError, Placement, Side, desk_for};
 use overdesk_core::engine::Engine;
-use overdesk_core::{LayoutError, desk_pair};
+use overdesk_core::{LayoutError, desk_sides};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::{Me, PeerHello, SessionError, hello};
 use overdesk_net::transport::{CloseReason, Link, LinkRx, LinkTx, Role, SETUP_TIMEOUT};
@@ -193,9 +193,13 @@ fn adopt_incoming(incoming: Desk, mine: PeerId, me: &Me, peer: &PeerHello) -> Re
     if incoming.author != peer.id {
         return Err(DaemonError::DeskMismatch);
     }
-    let (m, p) = desk_pair(&incoming, mine, peer.id)?;
+    let (m, p) = desk_sides(&incoming, mine, peer.id)?;
+    // One box each until the monitors are exchanged.
+    let ([m], [p]) = (m.as_slice(), p.as_slice()) else {
+        return Err(DaemonError::DeskMismatch);
+    };
     // Each screen must be the size its owner announced, or the Desk misplaces the edges.
-    let sized = |r: Rect, (w, h): (u32, u32)| {
+    let sized = |r: &Rect, (w, h): (u32, u32)| {
         (r.w, r.h) == (w, h) && (1..=MAX_SCREEN_SIDE).contains(&w) && (1..=MAX_SCREEN_SIDE).contains(&h)
     };
     if sized(m, (me.width, me.height)) && sized(p, (peer.width, peer.height)) {

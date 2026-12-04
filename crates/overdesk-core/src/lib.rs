@@ -7,7 +7,7 @@ pub mod arrange;
 pub mod engine;
 
 pub use overdesk_proto::Rect;
-use overdesk_proto::{Desk, Os, PeerId};
+use overdesk_proto::{Desk, MAX_MONITORS, Os, PeerId};
 
 /// Why a Desk is not a valid pair of screens: this computer's and its peer's.
 #[derive(Debug, PartialEq, Eq)]
@@ -18,8 +18,10 @@ pub enum LayoutError {
     OutOfRange,
     /// The two screens overlap.
     Overlap,
-    /// The Desk is not exactly one screen for this computer and one for its peer.
+    /// The Desk has a screen of a third computer, or none for this computer or its peer.
     NotThisPair,
+    /// A computer has more monitors than [`MAX_MONITORS`].
+    TooManyScreens,
 }
 
 /// A plain sentence for a person.
@@ -30,21 +32,35 @@ impl std::fmt::Display for LayoutError {
             Self::OutOfRange => "a screen is too large",
             Self::Overlap => "the two screens overlap",
             Self::NotThisPair => "the layout is not this computer and the other one",
+            Self::TooManyScreens => "a computer has too many screens",
         })
     }
 }
 
 impl std::error::Error for LayoutError {}
 
-/// The screens of `desk` as `(this computer's, the peer's)`, in Desk coordinates.
+/// The screens of `desk` as `(this computer's, the peer's)`: each side is the set of that
+/// computer's monitors, in Desk coordinates. The Desk holds this computer and its one peer
+/// and nobody else, so the free tier cannot place a third.
 ///
 /// # Errors
-/// [`LayoutError::NotThisPair`] unless `desk` has exactly one screen for `me` and one for `peer`.
-pub fn desk_pair(desk: &Desk, me: PeerId, peer: PeerId) -> Result<(Rect, Rect), LayoutError> {
-    match desk.screens.as_slice() {
-        [a, b] if a.peer == me && b.peer == peer => Ok((a.into(), b.into())),
-        [a, b] if b.peer == me && a.peer == peer => Ok((b.into(), a.into())),
-        _ => Err(LayoutError::NotThisPair),
+/// [`LayoutError::NotThisPair`] if a screen belongs to anyone else or a side has none;
+/// [`LayoutError::TooManyScreens`] if a side has more than [`MAX_MONITORS`].
+pub fn desk_sides(desk: &Desk, me: PeerId, peer: PeerId) -> Result<(Vec<Rect>, Vec<Rect>), LayoutError> {
+    let (mut mine, mut theirs) = (Vec::new(), Vec::new());
+    for s in &desk.screens {
+        match s.peer {
+            p if p == me => mine.push(s.into()),
+            p if p == peer => theirs.push(s.into()),
+            _ => return Err(LayoutError::NotThisPair),
+        }
+    }
+    if mine.is_empty() || theirs.is_empty() {
+        Err(LayoutError::NotThisPair)
+    } else if mine.len() > MAX_MONITORS || theirs.len() > MAX_MONITORS {
+        Err(LayoutError::TooManyScreens)
+    } else {
+        Ok((mine, theirs))
     }
 }
 
@@ -81,66 +97,46 @@ pub fn slide<T>(dx: i32, dy: i32, mut step: impl FnMut(i32, i32) -> Option<T>) -
     })
 }
 
-/// Where a straight exit from `cur` lands on the screen `n` across the edge: the position
-/// along the shared edge is mapped proportionally, so screens of different sizes have no
-/// dead zones. `edge` is the clamped exit point, `target` the unclamped one, (`sx`, `sy`)
-/// the exit direction (exactly one of them non-zero).
-#[doc(hidden)]
-pub fn edge_landing(cur: &Rect, n: &Rect, edge: (i64, i64), target: (i64, i64), (sx, _): (i64, i64)) -> (i64, i64) {
-    if sx != 0 {
-        let y = n.y as i64 + (edge.1 - cur.y as i64) * n.h as i64 / cur.h as i64;
-        (target.0.clamp(n.x as i64, n.right() - 1), y)
-    } else {
-        let x = n.x as i64 + (edge.0 - cur.x as i64) * n.w as i64 / cur.w as i64;
-        (x, target.1.clamp(n.y as i64, n.bottom() - 1))
-    }
-}
-
-/// A device's screen is its bounding box on the Desk, but its monitors may cover only part
-/// of it (an L-shaped layout: a laptop beside a taller display leaves a hole). `monitors`
-/// are the real rectangles, local to the box. These two functions are the whole hole rule.
-///
-/// The nearest pixel of any monitor to `(x, y)`: the point itself when it is on a monitor.
-/// Where the cursor enters from a peer is a point of the box, which may fall in a hole the
-/// OS would clamp somewhere arbitrary. `(x, y)` is returned unchanged without monitors (unlike
-/// [`exit_push`], which then takes the whole box: an engine always passes at least the box).
-pub fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
-    let p = (i64::from(x), i64::from(y));
-    if monitors.iter().any(|m| m.contains(p)) {
-        return (x, y);
-    }
-    monitors
+/// The pixel of any of `rects` nearest to `p`: `p` itself when it is on one. `None` without a
+/// rectangle that has a size.
+fn nearest(rects: &[Rect], p: (i64, i64)) -> Option<(i64, i64)> {
+    rects
         .iter()
         .filter(|m| m.w > 0 && m.h > 0)
         .map(|m| m.clamp(p))
         // u128 of abs_diff: coordinates near i32::MIN/MAX would overflow i64 squares.
         .min_by_key(|q| u128::from(q.0.abs_diff(p.0)).pow(2) + u128::from(q.1.abs_diff(p.1)).pow(2))
-        .map_or((x, y), |q| (q.0 as i32, q.1 as i32))
 }
 
-/// How far a local cursor at `pos` pushed by `delta` leaves the `size` box, as the delta
-/// to feed `Switcher::move_by`, per axis (0 = stays).
+/// A device's screen is its bounding box on the Desk, but its monitors may cover only part
+/// of it (an L-shaped layout: a laptop beside a taller display leaves a hole). `monitors`
+/// are the real rectangles, local to the box.
 ///
-/// Rule: moving off the visible edge of the monitor under the cursor, towards the box
-/// edge on that side, leaves the screen when no monitor lies ahead in that direction on
-/// the cursor's row (or column). The cursor is carried along that line to the box edge,
-/// so the position along the other axis is kept and the neighbour is picked as usual.
-/// An edge facing a hole therefore counts as the box edge extended; an edge facing
-/// another monitor does not. A single monitor equal to the box gives the plain rule:
-/// leave when at the box edge and pushing out.
+/// The nearest pixel of any monitor to `(x, y)`: the point itself when it is on a monitor.
+/// Where the cursor enters from a peer is a point of the box, which may fall in a hole the
+/// OS would clamp somewhere arbitrary. `(x, y)` is returned unchanged without monitors.
+pub fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
+    nearest(monitors, (i64::from(x), i64::from(y))).map_or((x, y), |q| (q.0 as i32, q.1 as i32))
+}
+
+/// How far a local cursor at `pos` pushed by `delta` leaves its monitors, as the delta to feed
+/// `Switcher::move_by`, per axis (0 = stays).
 ///
-/// No monitors (an empty slice) means the box itself is the one monitor.
-pub fn exit_push(monitors: &[Rect], size: (u32, u32), pos: (i32, i32), delta: (i32, i32)) -> (i32, i32) {
-    let whole = [Rect::whole(size.0, size.1)];
-    let monitors = if monitors.is_empty() { &whole[..] } else { monitors };
-    let to_i32 = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
+/// Rule: the OS cursor stops at the edge of a monitor, so only a push off an edge with no monitor
+/// of this computer ahead of it on the cursor's row (or column) can carry the cursor onto the peer.
+/// The delta is then returned as it is, from where the cursor is: the neighbour is the peer's
+/// monitor directly across that edge, if there is one, and an edge facing a hole or a wall stays a
+/// wall. A monitor ahead, even across a gap, blocks the push.
+///
+/// No monitors means nothing is ahead, so every push passes; an engine always has at least its box.
+pub fn exit_push(monitors: &[Rect], pos: (i32, i32), delta: (i32, i32)) -> (i32, i32) {
     let along = |horizontal: bool| {
-        let (d, extent, a, c) = if horizontal {
-            (delta.0, size.0, pos.0, pos.1)
+        let (d, a, c) = if horizontal {
+            (delta.0, pos.0, pos.1)
         } else {
-            (delta.1, size.1, pos.1, pos.0)
+            (delta.1, pos.1, pos.0)
         };
-        let (a, c, extent) = (i64::from(a), i64::from(c), i64::from(extent));
+        let (a, c) = (i64::from(a), i64::from(c));
         // A monitor's span (lo..hi) along the push and (clo..chi) across it.
         let blocked = monitors.iter().any(|m| {
             let ((lo, hi), (clo, chi)) = if horizontal {
@@ -150,13 +146,7 @@ pub fn exit_push(monitors: &[Rect], size: (u32, u32), pos: (i32, i32), delta: (i
             };
             (clo..chi).contains(&c) && if d > 0 { hi > a + 1 } else { lo < a }
         });
-        match d {
-            0 => 0,
-            _ if blocked => 0,
-            // Carry the cursor on to the box edge, then the push itself.
-            _ if d > 0 => d.saturating_add(to_i32((extent - 1 - a).max(0))),
-            _ => d.saturating_sub(to_i32(a.max(0))),
-        }
+        if blocked { 0 } else { d }
     };
     (along(true), along(false))
 }
@@ -180,84 +170,133 @@ pub(crate) enum Move {
     },
 }
 
-/// Tracks which of the two screens holds the cursor, driven by relative mouse deltas.
-#[derive(Debug, Clone, Copy)]
+/// Where a [`Switcher`]'s cursor is: which computer's screen and the global position.
+pub(crate) type Spot = (bool, (i32, i32));
+
+/// Tracks which of the two computers holds the cursor, driven by relative mouse deltas. Each
+/// computer is a set of monitors on the shared Desk plane, and the cursor crosses only where a
+/// monitor of the other computer lies directly across the edge, at the same global coordinate.
+#[derive(Debug, Clone)]
 pub(crate) struct Switcher {
-    /// This computer's screen.
-    mine: Rect,
-    /// The peer's screen.
-    theirs: Rect,
+    /// This computer's monitors, in Desk coordinates.
+    mine: Vec<Rect>,
+    /// The peer's monitors, in Desk coordinates.
+    theirs: Vec<Rect>,
+    /// The bounding box of `mine`: its origin makes local coordinates.
+    mine_box: Rect,
+    /// The bounding box of `theirs`.
+    theirs_box: Rect,
     /// Whether the cursor is on the peer's screen.
     on_peer: bool,
-    /// Cursor position in global logical coordinates; always inside the screen that holds it.
+    /// Cursor position in global logical coordinates; always on a monitor of the computer that holds it.
     pos: (i32, i32),
+}
+
+/// The smallest rectangle holding all of `rects`.
+fn bounds(rects: &[Rect]) -> Result<Rect, LayoutError> {
+    let min = |f: fn(&Rect) -> i32| rects.iter().map(f).min().unwrap_or(0);
+    let max = |f: fn(&Rect) -> i64| rects.iter().map(f).max().unwrap_or(0);
+    let (x, y) = (min(|r| r.x), min(|r| r.y));
+    let side = |far: i64, near: i32| u32::try_from(far - i64::from(near)).map_err(|_| LayoutError::OutOfRange);
+    Ok(Rect {
+        x,
+        y,
+        w: side(max(Rect::right), x)?,
+        h: side(max(Rect::bottom), y)?,
+    })
 }
 
 impl Switcher {
     /// Starts at the center of `mine`.
     ///
     /// # Errors
-    /// A [`LayoutError`] if a screen has no size or does not fit `i32` coordinates, or they overlap.
-    pub fn new(mine: Rect, theirs: Rect) -> Result<Self, LayoutError> {
-        check_rect(&mine)?;
-        check_rect(&theirs)?;
-        if mine.overlaps(&theirs) {
+    /// A [`LayoutError`] if a side has no screen, a screen has no size or does not fit `i32`
+    /// coordinates, or a screen of one side overlaps one of the other.
+    pub fn new(mine: Vec<Rect>, theirs: Vec<Rect>) -> Result<Self, LayoutError> {
+        if mine.is_empty() || theirs.is_empty() {
+            return Err(LayoutError::NotThisPair);
+        }
+        mine.iter().chain(&theirs).try_for_each(check_rect)?;
+        if mine.iter().any(|m| theirs.iter().any(|t| m.overlaps(t))) {
             return Err(LayoutError::Overlap);
         }
-        let pos = (mine.x + (mine.w / 2) as i32, mine.y + (mine.h / 2) as i32);
+        let (mine_box, theirs_box) = (bounds(&mine)?, bounds(&theirs)?);
+        let centre = (
+            i64::from(mine_box.x) + i64::from(mine_box.w / 2),
+            i64::from(mine_box.y) + i64::from(mine_box.h / 2),
+        );
+        let pos = nearest(&mine, centre).map_or((0, 0), |p| (p.0 as i32, p.1 as i32));
         Ok(Self {
             mine,
             theirs,
+            mine_box,
+            theirs_box,
             on_peer: false,
             pos,
         })
     }
 
-    /// This computer's screen.
+    /// The bounding box of this computer's monitors.
     pub fn mine(&self) -> Rect {
-        self.mine
+        self.mine_box
     }
 
-    /// Re-syncs to where the OS says the cursor is (`x`, `y` local to this computer's screen), clamped.
+    /// Where the cursor is, to put it back with [`Switcher::back_to`].
+    pub fn spot(&self) -> Spot {
+        (self.on_peer, self.pos)
+    }
+
+    /// Puts the cursor back where [`Switcher::spot`] found it.
+    pub fn back_to(&mut self, (on_peer, pos): Spot) {
+        (self.on_peer, self.pos) = (on_peer, pos);
+    }
+
+    /// Re-syncs to where the OS says the cursor is (`x`, `y` local to this computer's screen),
+    /// moved onto the nearest monitor.
     pub fn set_mine(&mut self, x: i32, y: i32) {
-        let r = self.mine;
-        let p = r.clamp((r.x as i64 + x as i64, r.y as i64 + y as i64));
         self.on_peer = false;
-        self.pos = (p.0 as i32, p.1 as i32);
+        self.pos = snap_to_monitors(
+            &self.mine,
+            self.mine_box.x.saturating_add(x),
+            self.mine_box.y.saturating_add(y),
+        );
     }
 
     /// The cursor position, local to the screen that holds it.
     pub fn local(&self) -> (i32, i32) {
-        let r = if self.on_peer { self.theirs } else { self.mine };
+        let r = if self.on_peer { self.theirs_box } else { self.mine_box };
         // Saturating: a position in the other screen's coordinates must not overflow.
         (self.pos.0.saturating_sub(r.x), self.pos.1.saturating_sub(r.y))
     }
 
-    /// Moves the cursor by a relative delta in logical pixels. Crossing an edge that
-    /// touches the other screen switches to it; an edge with no neighbour clamps the cursor.
+    /// Moves the cursor by a relative delta in logical pixels. Leaving a monitor for a monitor of
+    /// the other computer directly across the edge switches to it, at the same global coordinate;
+    /// an edge with nothing across it clamps the cursor.
     pub fn move_by(&mut self, dx: i32, dy: i32) -> Move {
         let (cur, other) = if self.on_peer {
-            (self.theirs, self.mine)
+            (&self.theirs, &self.mine)
         } else {
-            (self.mine, self.theirs)
+            (&self.mine, &self.theirs)
         };
-        let target = (self.pos.0 as i64 + dx as i64, self.pos.1 as i64 + dy as i64);
-        if cur.contains(target) {
+        let target = (
+            i64::from(self.pos.0) + i64::from(dx),
+            i64::from(self.pos.1) + i64::from(dy),
+        );
+        if cur.iter().any(|m| m.contains(target)) {
             return self.settle(target, false);
         }
-        let edge = cur.clamp(target);
+        let edge = nearest(cur, target).unwrap_or(target);
         // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
         let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
-        // Straight exit across a shared edge: map the position along the edge
-        // proportionally, so screens of different sizes have no dead zones.
-        if (sx == 0) != (sy == 0) && cur.adjacent(&other, sx, sy) {
-            let landing = edge_landing(&cur, &other, edge, target, (sx, sy));
-            return self.settle(landing, true);
-        }
-        // Otherwise probe the pixel just past the edge; for corner exits try each axis alone.
+        // Probe the pixel just past the edge; for corner exits try each axis alone.
         for (px, py) in [(sx, sy), (sx, 0), (0, sy)] {
-            if (px, py) != (0, 0) && other.contains((edge.0 + px, edge.1 + py)) {
-                return self.settle(other.clamp(target), true);
+            if (px, py) == (0, 0) {
+                continue;
+            }
+            let probe = (edge.0 + px, edge.1 + py);
+            if let Some(across) = other.iter().find(|m| m.contains(probe)) {
+                let landing = across.clamp(target);
+                return self.settle(landing, true);
             }
         }
         self.settle(edge, false)

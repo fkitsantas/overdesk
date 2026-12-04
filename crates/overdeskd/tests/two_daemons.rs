@@ -66,7 +66,7 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
 
     let pc_log = pc_fake.log.clone();
     wait_for("PC to inject the entry point", || {
-        pc_log.lock().unwrap().contains(&Inject::Move { x: 4, y: 540 })
+        pc_log.lock().unwrap().contains(&Inject::Move { x: 4, y: 450 })
     })
     .await;
     // From then on the Mac's moves travel as motion datagrams and land on the PC's screen.
@@ -79,7 +79,7 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
         })
         .unwrap();
     wait_for("PC to follow the Mac's pointer", || {
-        pc_log.lock().unwrap().contains(&Inject::Move { x: 14, y: 540 })
+        pc_log.lock().unwrap().contains(&Inject::Move { x: 14, y: 450 })
     })
     .await;
     wait_for("PC to inject Cmd as Ctrl", || {
