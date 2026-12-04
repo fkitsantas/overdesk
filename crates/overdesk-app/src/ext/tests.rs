@@ -64,7 +64,7 @@ fn an_extension_and_its_screens_do_nothing_until_they_override() {
     impl Extension for Bare {}
     impl ProUi for Bare {}
     let state = AppState::new("Me".into(), Os::MacOs);
-    let cx = Ctx::new(&state, None, Side::Right, 0.0);
+    let cx = Ctx::new(&state, None, 0.0);
     Bare.startup(Host::detached());
     assert!(Bare.menu().is_empty());
     Bare.on_menu("x");
@@ -73,17 +73,17 @@ fn an_extension_and_its_screens_do_nothing_until_they_override() {
     assert!(Bare.ui().is_none());
     assert!(Bare.view(Slot::Page, &cx).is_none());
     Bare.update(&1_u8, &Host::detached());
-    assert!(!Bare.connect_text("host", Side::Left), "nothing reads the text");
+    assert!(!Bare.connect_text("host"), "nothing reads the text");
 }
 
 #[test]
 fn the_gesture_choices_are_handed_out_once() {
     let state = AppState::new("Me".into(), Os::MacOs);
-    let plain = Ctx::new(&state, None, Side::Left, 0.5);
+    let plain = Ctx::new(&state, None, 0.5);
     assert!(!plain.has_gestures());
-    assert_eq!((plain.side, plain.phase), (Side::Left, 0.5));
+    assert_eq!(plain.phase, 0.5);
     let kept: Arc<dyn Any + Send + Sync> = Arc::new(3_u8);
-    let cx = Ctx::new(&state, Some(&*kept), Side::Right, 0.0).with_gestures(iced::widget::text("g").into());
+    let cx = Ctx::new(&state, Some(&*kept), 0.0).with_gestures(iced::widget::text("g").into());
     assert!(cx.has_gestures());
     assert_eq!(cx.ext.and_then(|e| e.downcast_ref::<u8>()), Some(&3));
     let first = cx.gestures();

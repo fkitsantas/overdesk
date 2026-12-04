@@ -11,6 +11,7 @@ use overdesk_proto::Rect;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::Mode;
 use overdeskd::controller::{AppState, BlockView, DeskView, NearbyDevice, PeerView, Phase};
+use overdeskd::{Block, Placement, Side};
 
 use crate::Message;
 
@@ -18,18 +19,44 @@ use crate::Message;
 /// permissions screen is wanted instead).
 pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
     let peer = PeerId([2; 16]);
-    let block = |id, name: &str, os, x, w, h, online| BlockView {
+    let r = |x, y, w, h| Rect { x, y, w, h };
+    // This computer: a laptop screen and a larger monitor beside it. The other: two monitors, above them.
+    let mine = Block::new(vec![r(0, 0, 1512, 982), r(1512, -229, 2560, 1440)]).unwrap();
+    let theirs = Block::new(vec![r(0, 0, 1920, 1080), r(1920, 0, 1920, 1080)]).unwrap();
+    let place = Placement {
+        mine: 1,
+        side: Side::Above,
+        theirs: 0,
+        offset: 320,
+    };
+    let at = place.origin(&mine, &theirs).unwrap();
+    let moved = |b: &Block, by: (i32, i32)| {
+        b.monitors()
+            .iter()
+            .map(|m| r(m.x + by.0, m.y + by.1, m.w, m.h))
+            .collect::<Vec<_>>()
+    };
+    let block = |id, name: &str, os, monitors, online, placement| BlockView {
         id,
         name: name.into(),
         os: Some(os),
-        monitors: vec![Rect { x, y: 0, w, h }],
+        monitors,
         online,
-        placement: None,
+        placement,
     };
-    let desk = DeskView {
-        me: block(PeerId([1; 16]), "MacBook Pro", Os::MacOs, 0, 3840, 2160, true),
-        other: Some(block(peer, "DESKTOP-7Q2K4LM", Os::Windows, 3840, 1920, 1080, true)),
+    let lone = block(
+        PeerId([1; 16]),
+        "MacBook Pro",
+        Os::MacOs,
+        moved(&mine, (0, 0)),
+        true,
+        None,
+    );
+    let desk_with = |id, name, os, online| DeskView {
+        me: lone.clone(),
+        other: Some(block(id, name, os, moved(&theirs, at), online, Some(place))),
     };
+    let desk = desk_with(peer, "DESKTOP-7Q2K4LM", Os::Windows, true);
     let connected = |mode| Phase::Connected {
         peer: PeerView {
             id: peer,
@@ -44,6 +71,18 @@ pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
         "connecting" => (Phase::Connecting { host: "192.168.1.50".into() }, None, None),
         "pairing" => (Phase::Pairing { peer: "192.168.1.50".into(), code: 382930 }, None, None),
         "local" => (connected(Mode::Local), Some(desk), None),
+        "idle-three" => {
+            // Three monitors beside a small laptop that is paired but away.
+            let big = Block::new(vec![r(0, 0, 1920, 1080), r(1920, 0, 2560, 1440), r(4480, 0, 1920, 1080)]).unwrap();
+            let laptop = Block::new(vec![r(0, 0, 1440, 900)]).unwrap();
+            let p = Placement { mine: 1, side: Side::Below, theirs: 0, offset: 400 };
+            let at = p.origin(&big, &laptop).unwrap();
+            let me = block(PeerId([1; 16]), "Workstation", Os::Windows, moved(&big, (0, 0)), true, None);
+            let other = block(PeerId([3; 16]), "MacBook Air", Os::MacOs, moved(&laptop, at), true, Some(p));
+            (Phase::Idle, Some(DeskView { me, other: Some(other) }), None)
+        }
+        "idle-alone" => (Phase::Idle, Some(DeskView { me: lone.clone(), other: None }), None),
+        "idle" | "idle-desk" => (Phase::Idle, Some(desk_with(PeerId([3; 16]), "Mac Studio", Os::MacOs, false)), None),
         "driving" => (connected(Mode::Driving), Some(desk), None),
         "driven" => (connected(Mode::Driven), Some(desk), None),
         "lost" => (Phase::Lost { peer: "DESKTOP-7Q2K4LM".into() }, None, None),

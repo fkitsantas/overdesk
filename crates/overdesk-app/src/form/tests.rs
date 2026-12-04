@@ -21,14 +21,9 @@ fn cancelling_stops_only_a_wait() {
 }
 
 #[test]
-fn the_form_starts_closed_on_the_right_and_keeps_a_paired_devices_saved_side_until_one_is_picked() {
-    let mut form = AddressForm::new();
-    assert!(!form.open && form.address.is_empty() && form.lan_ip.is_none());
-    assert_eq!(form.side, Side::Right);
-    assert_eq!(form.paired_side(), None, "nothing picked: the saved side stays");
-    form.side = Side::Left;
-    form.picked = true;
-    assert_eq!(form.paired_side(), Some(Side::Left));
+fn the_form_starts_closed_and_empty() {
+    let form = AddressForm::new();
+    assert!(!form.open && form.address.is_empty() && form.lan_ip.is_none() && !form.declined);
 }
 
 #[test]

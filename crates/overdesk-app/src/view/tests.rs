@@ -179,33 +179,34 @@ fn the_idle_page_says_where_the_other_computer_is_and_whether_pairing_is_open() 
     let mut ui = page(&app);
     assert!(has(&mut ui, "Pair a device"));
     assert!(has(&mut ui, "Share Studio's keyboard and mouse with another computer."));
-    assert!(has(&mut ui, "Where is the other computer's screen, next to Studio's?"));
+    assert!(
+        has(&mut ui, "Your desk"),
+        "the desk takes the place the side buttons had"
+    );
+    assert!(
+        !has(&mut ui, "Where is the other computer's screen, next to Studio's?")
+            && !has(&mut ui, "On the left")
+            && !has(&mut ui, "On the right")
+            && !has(&mut ui, "Above"),
+        "there are no side buttons"
+    );
     assert!(
         !has(&mut ui, "Ready to pair"),
         "pairing is closed until the window is focused"
-    );
-    assert!(has(&mut ui, "✓ On the right") && has(&mut ui, "On the left"));
-    assert!(
-        has(&mut ui, "Above") && has(&mut ui, "Below"),
-        "a screen may be stacked too"
     );
     assert!(has(&mut ui, "Looking for computers on your network…"));
     assert!(has(&mut ui, "Open at login: Off"));
     drop(ui);
     app = idle(|s| s.pairing_open = true);
-    app.form.side = Side::Left;
     app.login = true;
     let mut ui = page(&app);
     assert!(has(&mut ui, "Ready to pair"));
-    assert!(has(&mut ui, "✓ On the left") && has(&mut ui, "On the right"));
     assert!(has(&mut ui, "Open at login: On"));
 }
 
 #[test]
-fn the_side_and_login_buttons_send_what_they_say() {
+fn the_login_and_help_buttons_send_what_they_say() {
     let app = idle(|_| {});
-    let sent = press(app.view(), "On the left");
-    assert!(matches!(sent.as_slice(), [Message::Side(Side::Left)]));
     let sent = press(app.view(), "Open at login: Off");
     assert!(matches!(sent.as_slice(), [Message::Host(HostMsg::ToggleLogin)]));
     let sent = press(app.view(), "Save diagnostics file");
@@ -257,10 +258,9 @@ fn the_extension_status_line_has_a_button_only_when_it_can_be_pressed() {
 }
 
 #[test]
-fn an_unpaired_nearby_device_is_paired_on_the_chosen_side() {
+fn an_unpaired_nearby_device_is_paired_and_placed_later() {
     let ada = device("Ada's PC", Os::Windows, 5, false);
-    let mut app = idle(|s| s.nearby = vec![ada.clone()]);
-    app.form.side = Side::Left;
+    let app = idle(|s| s.nearby = vec![ada.clone()]);
     let mut ui = page(&app);
     assert!(has(&mut ui, "Ada's PC") && has(&mut ui, "Windows") && has(&mut ui, "W"));
     assert!(!has(&mut ui, "Paired") && !has(&mut ui, "Forget"));
@@ -268,31 +268,20 @@ fn an_unpaired_nearby_device_is_paired_on_the_chosen_side() {
     let sent = press(app.view(), "Pair");
     assert!(matches!(
         sent_command(&sent),
-        Command::Connect { address, side: Some(Side::Left), expect: None } if *address == ada.address
+        Command::Connect { address, side: None, expect: None } if *address == ada.address
     ));
 }
 
 #[test]
-fn a_paired_nearby_device_connects_pinned_to_its_id_and_keeps_its_saved_side_unless_one_was_picked() {
+fn a_paired_nearby_device_connects_pinned_to_its_id_and_keeps_its_saved_place() {
     let mac = device("Kitchen Mac", Os::MacOs, 6, true);
-    let mut app = idle(|s| s.nearby = vec![mac.clone()]);
+    let app = idle(|s| s.nearby = vec![mac.clone()]);
     let mut ui = page(&app);
     assert!(has(&mut ui, "Paired") && has(&mut ui, "macOS") && has(&mut ui, "M"));
     let sent = press(app.view(), "Connect");
     assert!(matches!(
         sent_command(&sent),
         Command::Connect { side: None, expect: Some(id), .. } if *id == mac.id
-    ));
-    drop(ui);
-    app.form.picked = true;
-    app.form.side = Side::Right;
-    let sent = press(app.view(), "Connect");
-    assert!(matches!(
-        sent_command(&sent),
-        Command::Connect {
-            side: Some(Side::Right),
-            ..
-        }
     ));
 }
 
@@ -867,11 +856,10 @@ fn scrolling_the_page_reports_how_far() {
 
 #[test]
 fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
-    use crate::a11y::{Kind, State, tests::walked};
+    use crate::a11y::{Kind, tests::walked};
     let ada = device("Ada's PC", Os::Windows, 5, false);
     let bo = device("Bo's Mac", Os::MacOs, 6, true);
-    let mut app = idle(|s| s.nearby = vec![ada, bo]);
-    app.form.side = Side::Right;
+    let app = idle(|s| s.nearby = vec![ada, bo]);
     let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
     let items = walked(&mut rig, None);
     let said = |kind, label: &str| items.iter().find(|i| i.kind == kind && i.label == label);
@@ -901,14 +889,11 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
             "{button:?} is a button"
         );
     }
-    assert_eq!(
-        said(Kind::Button, "On the left").unwrap().selected,
-        Some(State::Chosen(false))
+    assert!(
+        said(Kind::Heading, "Your desk").is_some(),
+        "the desk is a heading to jump to"
     );
-    assert_eq!(
-        said(Kind::Button, "On the right").unwrap().selected,
-        Some(State::Chosen(true))
-    );
+    assert!(said(Kind::Button, "On the left").is_none(), "there are no side buttons");
 }
 
 #[test]
@@ -1254,4 +1239,213 @@ fn the_permissions_state_and_the_reopen_line_are_live() {
                 })
         );
     }
+}
+
+/// An app idle with the desk of `desk_state` in tests.rs: Studio on the right of this computer's two monitors.
+fn with_studio(studio: Option<bool>) -> App {
+    let state = crate::tests::desk_state(studio);
+    idle(|s| s.desk = state.desk)
+}
+
+fn reading_of(app: &App) -> Vec<crate::a11y::Item> {
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    crate::a11y::tests::walked(&mut rig, None)
+}
+
+#[test]
+fn with_no_computer_to_show_the_desk_says_a_paired_one_appears_there() {
+    let app = idle(|_| {});
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Your desk") && has(&mut ui, "A paired computer appears here. Drag it to where it sits."));
+    let alone = with_studio(None);
+    let mut ui = page(&alone);
+    assert!(has(
+        &mut ui,
+        "A paired computer appears here. Drag it to where it sits."
+    ));
+    assert!(!has(&mut ui, "Move Studio"), "nothing to move");
+    let items = reading_of(&alone);
+    assert!(
+        items.iter().any(|i| i.kind == crate::a11y::Kind::Text
+            && i.label == "Desk. Your monitors: 1 is 1600 by 900, 2 is 2560 by 1440."),
+        "{:?}",
+        items.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_reader_hears_the_desk_the_move_button_by_where_the_computer_sits_and_a_live_line() {
+    use crate::a11y::{Kind, State};
+    let app = with_studio(Some(true));
+    let items = reading_of(&app);
+    let find = |kind, label: &str| items.iter().find(|i| i.kind == kind && i.label == label);
+    assert!(find(Kind::Heading, "Your desk").is_some());
+    assert!(
+        find(
+            Kind::Text,
+            "Desk. Your monitors: 1 is 1600 by 900, 2 is 2560 by 1440. Studio, right of your monitor 2."
+        )
+        .is_some(),
+        "the map in words"
+    );
+    let button = find(Kind::Button, "Move Studio, right of your monitor 2").expect("the Move button");
+    assert!(button.enabled);
+    assert_eq!(button.selected, Some(State::On(false)));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.live && i.label == "Studio, right of your monitor 2"),
+        "the line that says where it sits is a live one"
+    );
+}
+
+#[test]
+fn the_move_button_is_visible_text_and_its_name_starts_with_it() {
+    let app = with_studio(Some(true));
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Move Studio"));
+    let name = reading_of(&app)
+        .into_iter()
+        .find(|i| i.label.starts_with("Move "))
+        .unwrap()
+        .label;
+    assert!(
+        name.starts_with("Move Studio"),
+        "voice control says what it sees: {name}"
+    );
+    let offline = with_studio(Some(false));
+    let name = reading_of(&offline)
+        .into_iter()
+        .find(|i| i.label.starts_with("Move "))
+        .unwrap()
+        .label;
+    assert_eq!(name, "Move Studio, offline, right of your monitor 2");
+}
+
+#[test]
+fn pressing_move_sends_the_move_message_and_a_held_computer_reads_as_on_with_its_steps_said() {
+    use crate::a11y::{Kind, State};
+    let app = with_studio(Some(true));
+    let sent = press(app.view(), "Move Studio");
+    assert!(matches!(sent.as_slice(), [Message::Move(id)] if *id == Id([2; 16])));
+    let mut app = app;
+    let _ = app.apply(Message::Move(Id([2; 16])));
+    let items = reading_of(&app);
+    let held = items
+        .iter()
+        .find(|i| i.kind == Kind::Button && i.label.starts_with("Move Studio"))
+        .unwrap();
+    assert_eq!(held.selected, Some(State::On(true)));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.live && i.label == "Studio picked up. Arrow keys move it, Enter drops it, Escape cancels."),
+        "{:?}",
+        items.iter().filter(|i| i.live).map(|i| &i.label).collect::<Vec<_>>()
+    );
+    assert!(
+        has(&mut page(&app), "✓ Move Studio"),
+        "ticked as well, so colour is not the only cue"
+    );
+    let _ = app.apply(Message::Nudge(overdeskd::Side::Below, false));
+    let line = reading_of(&app)
+        .into_iter()
+        .find(|i| i.live && i.label.starts_with("Studio, right of your monitor 2, "))
+        .map(|i| i.label);
+    assert!(line.is_some_and(|l| l.ends_with("pixels down")));
+    let _ = app.apply(Message::CancelMove);
+    assert!(reading_of(&app).iter().any(|i| i.live && i.label == "Move cancelled."));
+}
+
+#[test]
+fn the_move_button_is_reachable_by_tab_and_keeps_one_id_whether_or_not_it_is_held() {
+    use crate::motion::tests::focus_ids;
+    let mut app = with_studio(Some(true));
+    let ids = focus_ids(app.view());
+    let id = Some(iced::advanced::widget::Id::new(MOVE_BUTTON));
+    assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "{ids:?}");
+    let _ = app.apply(Message::Move(Id([2; 16])));
+    assert_eq!(focus_ids(app.view()), ids, "picking it up keeps the focus where it is");
+    // Tab from the top reaches it: a Move button is among the controls the walk visits.
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    let mut reached = None;
+    for _ in 0..8 {
+        rig.run(iced::advanced::widget::operation::focusable::focus_next());
+        reached = crate::a11y::tests::walked(&mut rig, None)
+            .into_iter()
+            .find(|i| i.focused)
+            .map(|i| i.label);
+        if reached.as_deref().is_some_and(|l| l.starts_with("Move Studio")) {
+            break;
+        }
+    }
+    assert!(reached.is_some_and(|l| l.starts_with("Move Studio")));
+}
+
+#[test]
+fn a_paired_computer_has_a_show_on_desk_button_ticked_when_it_is_the_one_shown() {
+    use crate::a11y::{Kind, State};
+    let shown = device("Studio", Os::MacOs, 2, true);
+    let other = device("Kitchen Mac", Os::MacOs, 3, true);
+    let desk = crate::tests::desk_state(Some(true)).desk;
+    let app = idle(|s| {
+        s.desk = desk;
+        s.nearby = vec![shown.clone(), other.clone()];
+    });
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "✓ On the desk") && has(&mut ui, "Show on desk"));
+    let sent = press(app.view(), "Show on desk");
+    assert!(matches!(sent_command(&sent), Command::ShowDesk(Some(id)) if *id == other.id));
+    let items = reading_of(&app);
+    let state = |name: &str| {
+        items
+            .iter()
+            .find(|i| i.kind == Kind::Button && i.label == name)
+            .unwrap()
+            .selected
+    };
+    assert_eq!(state("Show on desk, Studio"), Some(State::Chosen(true)));
+    assert_eq!(state("Show on desk, Kitchen Mac"), Some(State::Chosen(false)));
+}
+
+#[test]
+fn a_paired_computer_that_is_away_can_be_shown_on_the_desk_too() {
+    let away = overdeskd::controller::PairedDevice {
+        id: Id([4; 16]),
+        name: "Attic PC".into(),
+        online: false,
+        os: Some(Os::Windows),
+    };
+    let mut app = idle(|s| s.paired = vec![away]);
+    app.show_paired = true;
+    let sent = press(app.view(), "Show on desk");
+    assert!(matches!(sent_command(&sent), Command::ShowDesk(Some(id)) if *id == Id([4; 16])));
+}
+
+#[test]
+fn the_connected_page_draws_the_same_desk_with_the_same_move_button() {
+    let mac = PeerView {
+        id: Id([2; 16]),
+        name: "Studio".into(),
+        os: Os::MacOs,
+        features: 0,
+    };
+    let desk = crate::tests::desk_state(Some(true)).desk;
+    let app = running(
+        Phase::Connected {
+            peer: mac,
+            mode: Mode::Local,
+        },
+        |s| s.desk = desk,
+    );
+    let mut ui = page(&app);
+    assert!(
+        has(&mut ui, "Move Studio"),
+        "the arrangement can be changed while connected, from the keyboard too"
+    );
+    assert!(
+        reading_of(&app)
+            .iter()
+            .any(|i| i.live && i.label == "Studio, right of your monitor 2")
+    );
 }

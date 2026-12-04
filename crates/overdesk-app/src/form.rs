@@ -4,19 +4,14 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use iced::Task;
-use overdeskd::Side;
 
 use super::sys::{lan_ip, parse_address};
 use super::{Edition, Message};
 
-/// The "Enter an address instead" fallback and the choice of side that goes with every connect.
+/// The "Enter an address instead" fallback.
 pub(super) struct AddressForm {
     /// What the user has typed into the address field.
     pub(super) address: String,
-    /// The Left / Right choice for the other device's screen.
-    pub(super) side: Side,
-    /// Whether the user picked `side`: until then a paired device keeps the side saved for it.
-    pub(super) picked: bool,
     /// Whether the fallback is expanded.
     pub(super) open: bool,
     /// This computer's address on the local network, read when the fallback opens.
@@ -26,21 +21,14 @@ pub(super) struct AddressForm {
 }
 
 impl AddressForm {
-    /// A closed form with nothing typed and the other screen on the right.
+    /// A closed form with nothing typed.
     pub(super) const fn new() -> Self {
         Self {
             address: String::new(),
-            side: Side::Right,
-            picked: false,
             open: false,
             lan_ip: None,
             declined: false,
         }
-    }
-
-    /// The side to send when connecting to a paired device: the user's pick, else `None` for its saved side.
-    pub(super) fn paired_side(&self) -> Option<Side> {
-        self.picked.then_some(self.side)
     }
 
     /// Expands or collapses the fallback.

@@ -435,11 +435,7 @@ fn small_messages_change_only_their_own_part_of_the_app() {
     let _ = app.apply(Message::ToggleAddress);
     assert!(app.form.open);
     let _ = app.apply(Message::Address("10.0.0.2".into()));
-    let _ = app.apply(Message::Side(Side::Left));
-    assert_eq!(
-        (app.form.address.as_str(), app.form.side, app.form.picked),
-        ("10.0.0.2", Side::Left, true)
-    );
+    assert_eq!(app.form.address, "10.0.0.2");
     let _ = app.apply(Message::Scrolled(12.5));
     assert_eq!(app.scroll, 12.5);
     app.notice = Some("hi".into());
@@ -590,25 +586,13 @@ fn a_new_state_clears_what_it_made_stale_and_follows_the_nearby_list() {
         paired: false,
     };
     app.answered = Some(5);
-    app.form.picked = true;
     let state = AppState {
         nearby: vec![dev(1), dev(2)],
         ..state_of(&app).clone()
     };
     let _ = app.on_state(state.clone());
-    assert_eq!(
-        (app.answered, app.form.picked),
-        (None, true),
-        "idle keeps a side picked by hand"
-    );
+    assert_eq!(app.answered, None);
     assert_eq!(app.shown.len(), 2);
-    // A connection ends the hand-picked side's turn.
-    let busy = AppState {
-        phase: Phase::Connecting { host: "h".into() },
-        ..state.clone()
-    };
-    let _ = app.on_state(busy);
-    assert!(!app.form.picked);
     // A device that leaves fades out and is swept once the fade is over.
     let gone = AppState {
         nearby: vec![dev(1)],
@@ -670,16 +654,15 @@ fn a_code_answered_with_a_match_waits_and_a_no_does_not() {
 }
 
 #[test]
-fn connect_sends_what_was_typed_with_the_chosen_side_and_nothing_to_hold_it_to() {
+fn connect_sends_what_was_typed_with_the_saved_place_and_nothing_to_hold_it_to() {
     let (mut app, mut rx) = running("connect");
     app.form.address = "10.0.0.7".into();
-    let _ = app.apply(Message::Side(Side::Left));
     let _ = app.apply(Message::Connect);
     assert_eq!(
         sent(&mut rx),
         [Command::Connect {
             address: "10.0.0.7:24801".parse().unwrap(),
-            side: Some(Side::Left),
+            side: None,
             expect: None
         }]
     );
@@ -1069,7 +1052,7 @@ impl Extension for ReadsTv {
 }
 
 impl crate::ext::ProUi for ReadsTv {
-    fn connect_text(&self, text: &str, _: Side) -> bool {
+    fn connect_text(&self, text: &str) -> bool {
         text == "tv"
     }
 }
@@ -1122,10 +1105,10 @@ fn a_new_controller_starts_without_the_last_sessions_choices() {
     app.forget = kit::Forget::Asking(id_of(1));
     app.answered = Some(1);
     app.picking = Some(Trigger::DoubleTap);
-    app.form.picked = true;
+    app.moves.cancel();
     let (tx, _rx2) = mpsc::unbounded_channel();
     let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
-    assert!(app.forget == kit::Forget::Idle && app.answered.is_none() && app.picking.is_none() && !app.form.picked);
+    assert!(app.forget == kit::Forget::Idle && app.answered.is_none() && app.picking.is_none());
 }
 
 #[test]
@@ -1240,4 +1223,159 @@ fn the_forgot_line_ends_when_the_screen_changes_or_the_window_loses_focus() {
     assert!(app.forget.said().is_some(), "gaining focus keeps it");
     let _ = app.apply(Message::Focus(false));
     assert_eq!(app.forget.said(), None, "losing focus clears it");
+}
+
+/// A desk of this computer (two monitors) and, if given, Studio's one monitor to the right of them.
+pub(crate) fn desk_state(studio: Option<bool>) -> AppState {
+    use overdeskd::controller::{BlockView, DeskView};
+    let r = |x, y, w, h| overdesk_proto::Rect { x, y, w, h };
+    let block = |n, name: &str, monitors, online| BlockView {
+        id: id_of(n),
+        name: name.into(),
+        os: None,
+        monitors,
+        online,
+        placement: None,
+    };
+    let me = block(1, "Me", vec![r(0, 0, 1600, 900), r(1600, 0, 2560, 1440)], true);
+    let other = studio.map(|online| {
+        let mut b = block(2, "Studio", vec![r(4160, 0, 1280, 720)], online);
+        let ((m, mo), (t, to)) = (arranger::boxed(&me).unwrap(), arranger::boxed(&b).unwrap());
+        b.placement = overdeskd::Placement::of(&m, &t, (to.0 - mo.0, to.1 - mo.1));
+        b
+    });
+    AppState {
+        desk: Some(DeskView { me, other }),
+        ..AppState::new("Me".into(), Os::MacOs)
+    }
+}
+
+#[test]
+fn the_move_button_picks_a_computer_up_the_arrows_step_it_and_the_next_press_sends_where_it_is() {
+    let (mut app, mut rx) = running("move-keys");
+    let _ = app.on_state(desk_state(Some(true)));
+    let studio = id_of(2);
+    let _ = app.apply(Message::Move(studio));
+    assert_eq!(app.moves.held(), Some(studio));
+    let _ = app.apply(Message::Nudge(Side::Below, false));
+    let _ = app.apply(Message::Nudge(Side::Below, true));
+    assert!(sent(&mut rx).is_empty(), "nothing leaves the app until the drop");
+    let _ = app.apply(Message::Move(studio));
+    let [Command::Arrange { peer, placement }] = &sent(&mut rx)[..] else {
+        panic!("one Arrange")
+    };
+    assert_eq!(*peer, studio);
+    assert_eq!((placement.side, placement.mine), (Side::Right, 1));
+    assert!(
+        placement.offset > 10,
+        "slid down the edge by a whole step and a fine one: {placement:?}"
+    );
+    assert_eq!(app.moves.held(), None);
+}
+
+#[test]
+fn escape_looking_away_and_tab_put_a_picked_up_computer_back_and_send_nothing() {
+    let (mut app, mut rx) = running("move-cancel");
+    let _ = app.on_state(desk_state(Some(true)));
+    for undo in [Message::CancelMove, Message::Focus(false), Message::Tab(false)] {
+        let _ = app.apply(Message::Move(id_of(2)));
+        let _ = app.apply(Message::Nudge(Side::Below, false));
+        let _ = app.apply(undo);
+        assert_eq!(app.moves.held(), None);
+        assert!(sent(&mut rx).is_empty());
+    }
+    let _ = app.apply(Message::Nudge(Side::Below, false));
+    assert_eq!(app.moves.held(), None, "arrows pick nothing up");
+}
+
+#[test]
+fn a_pointer_drop_sends_arrange_and_the_controller_is_left_to_refuse_a_computer_it_does_not_have() {
+    let (mut app, mut rx) = running("move-pointer");
+    let _ = app.on_state(desk_state(Some(false)));
+    let p = overdeskd::Placement {
+        mine: 0,
+        side: Side::Above,
+        theirs: 0,
+        offset: 10,
+    };
+    let _ = app.apply(Message::Arrange(id_of(2), p));
+    assert_eq!(
+        sent(&mut rx),
+        [Command::Arrange {
+            peer: id_of(2),
+            placement: p
+        }]
+    );
+    let (mut app, mut rx) = running("move-nothing");
+    let _ = app.on_state(desk_state(None));
+    let _ = app.apply(Message::Move(id_of(2)));
+    let _ = app.apply(Message::Arrange(id_of(2), p));
+    assert!(app.moves.held().is_none());
+    assert_eq!(
+        sent(&mut rx).len(),
+        1,
+        "the drop is the controller's to refuse; only it is sent"
+    );
+}
+
+#[test]
+fn while_a_computer_is_held_the_arrows_and_escape_are_ours_and_modifiers_leave_them_alone() {
+    use iced::keyboard::{Event, Key, Modifiers, key::Named};
+    let press = |key: Named, modifiers| {
+        iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let id = iced::window::Id::unique();
+    let free = iced::event::Status::Ignored;
+    let key = |named, modifiers| move_key(press(named, modifiers), free, id);
+    assert!(matches!(
+        key(Named::ArrowLeft, Modifiers::empty()),
+        Some(Message::Nudge(Side::Left, false))
+    ));
+    assert!(matches!(
+        key(Named::ArrowRight, Modifiers::empty()),
+        Some(Message::Nudge(Side::Right, false))
+    ));
+    assert!(matches!(
+        key(Named::ArrowUp, Modifiers::empty()),
+        Some(Message::Nudge(Side::Above, false))
+    ));
+    assert!(matches!(
+        key(Named::ArrowDown, Modifiers::SHIFT),
+        Some(Message::Nudge(Side::Below, true))
+    ));
+    assert!(matches!(
+        key(Named::Escape, Modifiers::empty()),
+        Some(Message::CancelMove)
+    ));
+    assert!(key(Named::Enter, Modifiers::empty()).is_none(), "Enter is the button's");
+    for held in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+        assert!(key(Named::ArrowLeft, held).is_none(), "{held:?}");
+    }
+    assert!(
+        move_key(
+            press(Named::ArrowLeft, Modifiers::empty()),
+            iced::event::Status::Captured,
+            id
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn only_a_held_computer_listens_for_arrows() {
+    let (mut app, _rx) = running("move-subscription");
+    let _ = app.on_state(desk_state(Some(true)));
+    let idle = app.subscription().units();
+    let _ = app.apply(Message::Move(id_of(2)));
+    assert_eq!(app.subscription().units(), idle + 1);
+    let _ = app.apply(Message::CancelMove);
+    assert_eq!(app.subscription().units(), idle);
 }

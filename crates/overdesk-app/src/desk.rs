@@ -1,203 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The Desk map: real screens to scale, joined by the brand ribbon. The screen with the
-//! cursor glows teal; while crossing, light flows along the ribbon toward it.
+//! What the Desk map draws with: a screen's chrome and labels, the brand ribbon and the light that flows
+//! along it, and the fit of a region of the Desk to a canvas. Public to the kit so the Pro Desk map draws
+//! the same way; the open map itself is [`Arranger`](crate::arranger::Arranger).
 
-use iced::mouse::Cursor;
-use iced::time::Instant;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke, Text, gradient::Linear};
-use iced::{Color, Event};
-use iced::{Point, Rectangle, Renderer, Size, Theme, alignment};
-use overdesk_proto::Rect;
-use overdeskd::Mode;
-use overdeskd::controller::{BlockView, DeskView};
-
-use crate::Message;
-use crate::motion::Shift;
+use iced::widget::canvas::{self, Frame, Path, Stroke, Text, gradient::Linear};
+use iced::{Color, Point, Rectangle, Size, Theme, alignment};
 
 use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, mix, muted};
-
-/// One computer as the map draws it for now: the box around its monitors, named for people.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScreenView {
-    /// The device name shown on the screen.
-    pub name: String,
-    /// The box's left edge in Desk coordinates.
-    pub x: i32,
-    /// The box's top edge in Desk coordinates.
-    pub y: i32,
-    /// The box's width in pixels.
-    pub w: u32,
-    /// The box's height in pixels.
-    pub h: u32,
-}
-
-/// The two computers of a session, this device's and the peer's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeskPair {
-    /// This device's computer.
-    pub me: ScreenView,
-    /// The peer's computer.
-    pub peer: ScreenView,
-}
-
-impl DeskPair {
-    /// The two boxes of `desk`; `None` unless the other computer is on it.
-    pub fn of(desk: &DeskView) -> Option<Self> {
-        let screen = |b: &BlockView| {
-            let (x, y) = b
-                .monitors
-                .iter()
-                .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)));
-            let far = |edge: fn(&Rect) -> i64, at: i32| {
-                u32::try_from(b.monitors.iter().map(edge).max()? - i64::from(at)).ok()
-            };
-            Some(ScreenView {
-                name: b.name.clone(),
-                x,
-                y,
-                w: far(Rect::right, x)?,
-                h: far(Rect::bottom, y)?,
-            })
-        };
-        Some(Self {
-            me: screen(&desk.me)?,
-            peer: screen(desk.other.as_ref()?)?,
-        })
-    }
-}
-
-/// The Desk map widget: draws the two screens of a session, scaled to fit, on a canvas.
-pub struct DeskMap {
-    /// The screens to draw, in Desk coordinates; nothing when `None`.
-    pub desk: Option<DeskPair>,
-    /// Where the cursor is, which decides the teal screen and the ribbon's flow.
-    pub mode: Mode,
-    /// 0.0..1.0, advanced by animation frames while the cursor is away.
-    pub phase: f32,
-}
-
-/// What the map keeps between frames: the drawn screens and ribbon with the inputs they were drawn from.
-#[derive(Default)]
-pub struct DeskState {
-    /// Which screen has the cursor, gliding from one to the other.
-    shift: Option<Shift<bool>>,
-    /// The drawn screens and ribbon; redrawn when [`DeskState::key`] changes or the size does.
-    cache: canvas::Cache,
-    /// What the cache was drawn from, with the layout worked out from it.
-    key: std::cell::RefCell<Option<Drawn>>,
-}
-
-/// What a drawing was made from (the screens, whether this device has the cursor, darkness and size)
-/// and what was worked out from it, so the layout and the ribbon are computed again only when an input changes.
-struct Drawn {
-    /// The screens drawn.
-    desk: DeskPair,
-    /// How much this device's screen glowed (the peer's is the rest).
-    glow: f32,
-    /// Whether the theme was dark.
-    dark: bool,
-    /// The canvas size.
-    size: Size,
-    /// This device's rectangle on the canvas, then the peer's.
-    rects: [Rectangle; 2],
-    /// The ribbon joining them, if they touch side by side.
-    ribbon: Option<Ribbon>,
-}
 
 /// The space between neighbouring screens, in pixels.
 const GAP: f32 = 24.0;
 /// The margin around the drawn Desk, in pixels.
 const PAD: f32 = 20.0;
-
-impl Program<Message> for DeskMap {
-    type State = DeskState;
-
-    fn update(&self, state: &mut DeskState, event: &Event, _: Rectangle, _: Cursor) -> Option<canvas::Action<Message>> {
-        let Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
-            return None;
-        };
-        let shift = state.shift.get_or_insert_with(|| Shift::new(*now));
-        shift.follow(self.on_me(), *now);
-        // Frames are asked for only while the glow is gliding.
-        shift.busy(*now).then(canvas::Action::request_redraw)
-    }
-
-    fn draw(
-        &self,
-        state: &DeskState,
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: Cursor,
-    ) -> Vec<Geometry> {
-        let Some(desk) = self.desk.as_ref() else {
-            return Vec::new();
-        };
-        let dark = is_dark(theme);
-        let on_me = self.on_me();
-        let glow = state
-            .shift
-            .map_or_else(|| f32::from(u8::from(on_me)), |s| s.weight(true, on_me, Instant::now()));
-        // The screens and ribbon change only with the Desk, the cursor, the theme or the size: neither
-        // they nor their layout are redone on every animation frame for the light that flows along them.
-        let mut memo = state.key.borrow_mut();
-        let size = bounds.size();
-        if !memo
-            .as_ref()
-            .is_some_and(|m| m.desk == *desk && m.glow == glow && m.dark == dark && m.size == size)
-        {
-            // A degenerate Desk has nothing to scale: nothing is drawn rather than dividing by zero.
-            *memo = layout(desk, bounds.width, bounds.height).map(|rects| Drawn {
-                desk: desk.clone(),
-                glow,
-                dark,
-                size,
-                rects,
-                ribbon: ribbon(rects, desk),
-            });
-            state.cache.clear();
-        }
-        let Some(Drawn { rects, ribbon, .. }) = memo.as_ref() else {
-            return Vec::new();
-        };
-        let fixed = state.cache.draw(renderer, bounds.size(), |frame| {
-            draw_screen(frame, theme, rects[0], &desk.me, glow, true);
-            draw_screen(frame, theme, rects[1], &desk.peer, 1.0 - glow, false);
-            if let Some(ribbon) = ribbon {
-                draw_ribbon(frame, ribbon);
-            }
-        });
-        let mut frame = Frame::new(renderer, bounds.size());
-        // Light flows toward whichever screen has the cursor.
-        if self.mode != Mode::Local
-            && let Some(ribbon) = ribbon
-        {
-            // The ribbon runs from the left-hand screen to the right-hand one.
-            let toward_right = (rects[1].x > rects[0].x) == !on_me;
-            let dir = if toward_right { 1.0 } else { -1.0 };
-            draw_light(&mut frame, ribbon, dir, self.phase);
-        }
-        vec![fixed, frame.into_geometry()]
-    }
-}
-
-impl DeskMap {
-    /// Whether this device's screen has the cursor.
-    fn on_me(&self) -> bool {
-        !matches!(self.mode, Mode::Driving)
-    }
-}
-
-/// One screen: its chrome, then its labels; `mine` is this device's.
-fn draw_screen(frame: &mut Frame, theme: &Theme, r: Rectangle, s: &ScreenView, glow: f32, mine: bool) {
-    screen_chrome(frame, theme, r, glow);
-    let detail = if mine {
-        "This device".to_owned()
-    } else {
-        format!("{} × {}", s.w, s.h)
-    };
-    draw_labels(frame, theme, r, (&s.name, &detail), ink(theme), |_, _, _| {});
-}
 
 /// A screen's depth, bezel, glow when it has the cursor, face and outline, without labels: public so
 /// the Pro Desk map draws its screens the same way. `glow` is how much the screen has the cursor, 0.0 to
@@ -365,79 +179,74 @@ pub fn draw_light(frame: &mut Frame, ribbon: &Ribbon, dir: f32, phase: f32) {
     );
 }
 
-/// The ribbon between the screens at `rects` (this device's first), if they sit side by side and touch.
-fn ribbon(rects: [Rectangle; 2], desk: &DeskPair) -> Option<Ribbon> {
-    if !touch(&desk.me, &desk.peer) {
-        return None;
+/// A region of the Desk fitted to a canvas: the scale and offset that map Desk pixels to canvas pixels,
+/// and back for a pointer. The region is centred and padded, and every screen is inset by half `gap`
+/// so neighbours stay `gap` apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Fit {
+    /// Canvas pixels per Desk pixel.
+    pub(crate) scale: f32,
+    /// The canvas position of the region's top-left corner.
+    origin: (f32, f32),
+    /// The region's top-left corner in Desk pixels.
+    min: (f32, f32),
+    /// The gap kept between neighbouring screens.
+    gap: f32,
+}
+
+impl Fit {
+    /// The fit of `region` (left, top, right, bottom in Desk pixels) to a `width` by `height` canvas;
+    /// `None` when the region has no area.
+    pub(crate) fn new(region: [f32; 4], width: f32, height: f32, gap: f32) -> Option<Self> {
+        let [min_x, min_y, max_x, max_y] = region;
+        let (dx, dy) = (max_x - min_x, max_y - min_y);
+        if !(dx > 0.0 && dy > 0.0) {
+            return None;
+        }
+        // The insets eat half a gap on every outer edge, so the Desk may overshoot the padding by one gap.
+        // A canvas too small for the padding clamps to zero instead of going negative.
+        let scale = ((width - 2.0 * PAD + gap) / dx)
+            .min((height - 2.0 * PAD + gap) / dy)
+            .max(0.0);
+        Some(Self {
+            scale,
+            origin: ((width - dx * scale) / 2.0, (height - dy * scale) / 2.0),
+            min: (min_x, min_y),
+            gap,
+        })
     }
-    // Ordered left to right.
-    let [a, b] = if rects[1].x < rects[0].x {
-        [rects[1], rects[0]]
-    } else {
-        rects
-    };
-    Some(ribbon_between(a, b, true))
+
+    /// The canvas rectangle of the screen at `(x, y, w, h)` in Desk pixels.
+    pub(crate) fn rect(&self, (x, y, w, h): (i32, i32, u32, u32)) -> Rectangle {
+        let half = self.gap / 2.0;
+        Rectangle::new(
+            Point::new(
+                self.origin.0 + (x as f32 - self.min.0) * self.scale + half,
+                self.origin.1 + (y as f32 - self.min.1) * self.scale + half,
+            ),
+            Size::new(
+                (w as f32 * self.scale - self.gap).max(0.0),
+                (h as f32 * self.scale - self.gap).max(0.0),
+            ),
+        )
+    }
 }
 
-/// Whether two screens sit side by side and share an edge segment in Desk coordinates.
-fn touch(a: &ScreenView, b: &ScreenView) -> bool {
-    let rect = |s: &ScreenView| Rect {
-        x: s.x,
-        y: s.y,
-        w: s.w,
-        h: s.h,
-    };
-    let (a, b) = (rect(a), rect(b));
-    a.adjacent(&b, 1, 0) || a.adjacent(&b, -1, 0)
-}
-
-/// Each screen's rectangle on a canvas of the given size, this device's first: the Desk scaled
-/// to fit inside the padding, every screen inset by half the gap so neighbours stay `GAP`
-/// apart. `None` when the Desk has no area.
-fn layout(desk: &DeskPair, width: f32, height: f32) -> Option<[Rectangle; 2]> {
-    let boxes = [&desk.me, &desk.peer].map(|s| (s.x, s.y, s.w, s.h));
-    fit_rects(&boxes, width, height)?.try_into().ok()
-}
-
-/// [`layout`] for any number of `(x, y, w, h)` screens, in the order given: public so the Pro Desk
+/// [`Fit`] for any number of `(x, y, w, h)` screens, in the order given: public so the Pro Desk
 /// map lays out its screens the same way. `None` when together they have no area.
 #[doc(hidden)]
 pub fn fit_rects(boxes: &[(i32, i32, u32, u32)], width: f32, height: f32) -> Option<Vec<Rectangle>> {
-    let min_x = boxes.iter().map(|b| b.0 as f32).fold(f32::INFINITY, f32::min);
-    let min_y = boxes.iter().map(|b| b.1 as f32).fold(f32::INFINITY, f32::min);
-    let max_x = boxes
-        .iter()
-        .map(|b| b.0 as f32 + b.2 as f32)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let max_y = boxes
-        .iter()
-        .map(|b| b.1 as f32 + b.3 as f32)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let (dx, dy) = (max_x - min_x, max_y - min_y);
-    if !(dx > 0.0 && dy > 0.0) {
-        return None;
-    }
-    // The insets eat half a gap on every outer edge, so the Desk may overshoot the padding by one gap.
-    // A canvas too small for the padding clamps to zero instead of going negative.
-    let scale = ((width - 2.0 * PAD + GAP) / dx)
-        .min((height - 2.0 * PAD + GAP) / dy)
-        .max(0.0);
-    let (ox, oy) = ((width - dx * scale) / 2.0, (height - dy * scale) / 2.0);
-    let half = GAP / 2.0;
-    Some(
-        boxes
-            .iter()
-            .map(|&(x, y, w, h)| {
-                Rectangle::new(
-                    Point::new(
-                        ox + (x as f32 - min_x) * scale + half,
-                        oy + (y as f32 - min_y) * scale + half,
-                    ),
-                    Size::new((w as f32 * scale - GAP).max(0.0), (h as f32 * scale - GAP).max(0.0)),
-                )
-            })
-            .collect(),
-    )
+    let edge = |f: fn(&(i32, i32, u32, u32)) -> f32, pick: fn(f32, f32) -> f32, from: f32| {
+        boxes.iter().map(f).fold(from, pick)
+    };
+    let region = [
+        edge(|b| b.0 as f32, f32::min, f32::INFINITY),
+        edge(|b| b.1 as f32, f32::min, f32::INFINITY),
+        edge(|b| b.0 as f32 + b.2 as f32, f32::max, f32::NEG_INFINITY),
+        edge(|b| b.1 as f32 + b.3 as f32, f32::max, f32::NEG_INFINITY),
+    ];
+    let fit = Fit::new(region, width, height, GAP)?;
+    Some(boxes.iter().map(|&b| fit.rect(b)).collect())
 }
 
 /// Width in pixels of `text` on one line in `font` at `size`, as the renderer will lay it out.

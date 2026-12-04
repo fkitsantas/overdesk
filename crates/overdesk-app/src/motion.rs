@@ -52,7 +52,7 @@ fn ease<T: iced::animation::Float + Copy + PartialEq>(at: T, d: Duration) -> Ani
 
 /// How far a change that began at `since` has come at `now`: 0.0 to 1.0, eased, and 1.0 when `reduced` (the OS's
 /// reduce-motion setting, see [`reduced`]).
-fn progress(reduced: bool, since: Instant, now: Instant) -> f32 {
+pub(crate) fn progress(reduced: bool, since: Instant, now: Instant) -> f32 {
     if reduced {
         return 1.0;
     }

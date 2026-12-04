@@ -149,7 +149,7 @@ impl crate::ProUi for Screens {
             self.seen.lock().unwrap().push(format!("ping:{n}"));
         }
     }
-    fn connect_text(&self, text: &str, _side: overdeskd::Side) -> bool {
+    fn connect_text(&self, text: &str) -> bool {
         self.seen.lock().unwrap().push(format!("text:{text}"));
         self.reads
     }
@@ -210,7 +210,6 @@ fn the_extension_state_is_kept_for_its_views() {
     assert_eq!(kept, Some(&5));
 }
 use crate::testing::{run, run_with, running, sent};
-use overdeskd::Side;
 use overdeskd::controller::NearbyDevice;
 
 /// A paired or unpaired device nearby, named for its id byte.
@@ -315,18 +314,8 @@ fn connect_from_the_tray_dials_the_address_announced_now_and_holds_it_to_the_pai
             side: None,
             expect: Some(overdesk_proto::PeerId([2; 16]))
         }],
-        "the saved side is kept unless one was picked"
+        "the saved place is kept"
     );
-    app.form.side = Side::Left;
-    app.form.picked = true;
-    let _ = host(&mut app, HostMsg::Tray(tray::Action::Connect(key(2))));
-    assert!(matches!(
-        &sent(&mut rx)[..],
-        [Command::Connect {
-            side: Some(Side::Left),
-            ..
-        }]
-    ));
     // An unpaired device, or one that has left, is never dialled from the menu.
     let _ = host(&mut app, HostMsg::Tray(tray::Action::Connect(key(1))));
     let _ = host(&mut app, HostMsg::Tray(tray::Action::Connect(key(9))));

@@ -9,18 +9,19 @@ use iced::theme::Mode as ThemeMode;
 use iced::widget::{Space, canvas, column, container, image, row, scrollable, stack, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use overdesk_proto::{Os, PeerId};
-use overdeskd::controller::{AppState, Command, PeerView, Phase};
+use overdeskd::Mode;
+use overdeskd::controller::{AppState, BlockView, Command, DeskView, PeerView, Phase};
 use overdeskd::gestures::GestureAction;
 use overdeskd::gestures::{self, Trigger};
-use overdeskd::{Mode, Side};
 
 use super::form::Activation;
-use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, desk, style};
+use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, moves::Moves, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
-    Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row, forgot_line,
-    keyed_column, live, muted, named, named_quiet, os_word, row_fx, small, subtitle, ticked, title, wide,
+    Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row,
+    forgot_line, keyed_column, live, muted, named, named_quiet, os_word, row_fx, small, subtitle, ticked, title, wide,
 };
+use crate::motion::Fx;
 use crate::rows::Listed;
 use crate::sys::mid;
 
@@ -199,7 +200,7 @@ impl App {
         gestures: Option<Element<'a, Message>>,
     ) -> Option<Element<'a, Message>> {
         let ui = self.ext_ui()?;
-        let mut cx = Ctx::new(state, self.ext_state.as_deref(), self.form.side, self.phase);
+        let mut cx = Ctx::new(state, self.ext_state.as_deref(), self.phase);
         if let Some(g) = gestures {
             cx = cx.with_gestures(g.map(Msg));
         }
@@ -253,18 +254,8 @@ impl App {
         let (status, hint) = crate::kit::status_lines(me, name, mode, overdeskd::escape_chord(state.os));
         let mac = self.gestures_mac(Some(peer));
         column![
-            container(
-                canvas(desk::DeskMap {
-                    desk: state.desk.as_ref().and_then(desk::DeskPair::of),
-                    mode,
-                    phase: self.phase,
-                })
-                .width(Fill)
-                // Leaves room for the gesture choices.
-                .height(if mac.is_some() { 150 } else { 250 })
-            )
-            .padding(6)
-            .style(style::panel),
+            // Leaves room for the gesture choices.
+            self.desk_view(state, mode, if mac.is_some() { 150 } else { 220 }, false),
             Space::new().height(16),
             live(Motion::new(text(status).size(17).font(bold())).heading()),
             text(hint).style(muted),
@@ -354,18 +345,9 @@ impl App {
         section.into()
     }
 
-    /// "Pair a device": which side the other computer is on, the computers found on the
-    /// network, and a collapsed fallback for typing an address.
+    /// "Pair a device": the desk, the computers found on the network, and a collapsed fallback for typing an address.
     fn idle_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         let me = mid(&state.name);
-        let side = |s: Side, label: &'static str| {
-            // The selected one also carries a check mark, so colour is not the only cue.
-            button(text(ticked(label, self.form.side == s)))
-                .padding([8, 20])
-                .style(style::segment(self.form.side == s))
-                .selected(self.form.side == s)
-                .on_press(Message::Side(s))
-        };
         let mut page = column![
             title("Pair a device"),
             subtitle(format!("Share {me}'s keyboard and mouse with another computer.")),
@@ -379,15 +361,7 @@ impl App {
                 Space::new().height(16).into() // the line's height, so the page does not jump
             },
             Space::new().height(10),
-            aside(format!("Where is the other computer's screen, next to {me}'s?")),
-            // Laid out as the screens are, so the choice reads at a glance; tab order is above, left, right, below.
-            column![
-                side(Side::Above, "Above"),
-                row![side(Side::Left, "On the left"), side(Side::Right, "On the right")].spacing(8),
-                side(Side::Below, "Below"),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center),
+            self.desk_view(state, Mode::Local, 180, true),
             Space::new().height(6),
             column![text("Nearby devices").font(bold()), self.nearby_view(state)]
                 .spacing(8)
@@ -463,7 +437,7 @@ impl App {
         let mut rows: Vec<(Option<PeerId>, Element<'a, Message>)> = self
             .shown
             .iter()
-            .map(|l| (Some(l.dev.id), self.nearby_row(l)))
+            .map(|l| (Some(l.dev.id), self.nearby_row(l, state)))
             .collect();
         rows.extend(self.ext_view(Slot::Nearby, state, None).map(|e| (None, e)));
         if rows.is_empty() {
@@ -480,7 +454,7 @@ impl App {
     }
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).
-    fn nearby_row<'a>(&'a self, l: &'a Listed) -> Element<'a, Message> {
+    fn nearby_row<'a>(&'a self, l: &'a Listed, state: &AppState) -> Element<'a, Message> {
         let d = &l.dev;
         // One that is fading in or out; a leaving one offers nothing to press.
         let fade = Fade {
@@ -499,11 +473,7 @@ impl App {
             .on_press_maybe((!l.leaving).then(|| {
                 Message::Send(Command::Connect {
                     address: d.address,
-                    side: if d.paired {
-                        self.form.paired_side()
-                    } else {
-                        Some(self.form.side)
-                    },
+                    side: None, // the saved place, or the default for a computer not placed yet
                     // Hold a paired device to its pinned identity; a first pairing has none.
                     expect: d.paired.then_some(d.id),
                 })
@@ -522,7 +492,10 @@ impl App {
             d.paired,
             forget,
             // Asking first: the row offers only the answer to the question.
-            (!confirming).then(|| go.into()),
+            (!confirming).then(|| match d.paired {
+                true => row![show_button(state, d.id, &d.name), go].spacing(8).into(),
+                false => go.into(),
+            }),
             Some(fade),
         )
     }
@@ -603,6 +576,9 @@ impl App {
         if self.show_paired {
             for d in away {
                 let action = forget_row(&d.name, self.forget.asking() == Some(d.id), d.id, forget_messages(d.id));
+                let action = row![show_button(state, d.id, &d.name), action]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
                 section = section.push(row_fx(
                     container(
                         row![
@@ -707,6 +683,94 @@ impl App {
         column![main, column(lines).spacing(4)].spacing(gap).into()
     }
 }
+
+/// "Show on desk" for the paired computer `id`: the idle desk shows it, ticked when it is the one shown.
+fn show_button<'a>(state: &AppState, id: PeerId, name: &str) -> Element<'a, Message> {
+    let on = state
+        .desk
+        .as_ref()
+        .and_then(|d| d.other.as_ref())
+        .is_some_and(|o| o.id == id);
+    small(ticked(if on { "On the desk" } else { "Show on desk" }, on))
+        .named(format!("Show on desk, {name}"))
+        .selected(on)
+        .style(style::segment(on))
+        .on_press(Message::Send(Command::ShowDesk(Some(id))))
+        .into()
+}
+
+/// The id of the Move button, which keeps the keyboard focus while a computer is picked up.
+pub(crate) const MOVE_BUTTON: &str = "move-computer";
+
+impl App {
+    /// The desk: this computer's monitors and the other computer's, drawn to scale and numbered, a Move
+    /// button for the other computer (the way to arrange it without a pointer) and the live line that says where it sits.
+    /// With no paired computer to show, only this computer's monitors and a hint. `height` is the map's, in pixels;
+    /// `heading` puts "Your desk" above it (the connected page has its own heading, the status line).
+    pub(super) fn desk_view<'a>(
+        &'a self,
+        state: &'a AppState,
+        mode: Mode,
+        height: u32,
+        heading: bool,
+    ) -> Element<'a, Message> {
+        let Some(desk) = state.desk.as_ref() else {
+            return column![desk_heading(heading), aside(DESK_HINT)]
+                .spacing(8)
+                .align_x(Alignment::Center)
+                .into();
+        };
+        let blocks = self.moves.blocks(desk);
+        let reading = crate::arranger::reading(&blocks);
+        let mut map = Arranger::new(blocks, Message::Arrange);
+        // The cursor is on the other computer only while it drives; light runs while the cursor is away from this one.
+        map.focus = Some(match (mode, desk.other.as_ref()) {
+            (Mode::Driving, Some(o)) => o.id,
+            _ => desk.me.id,
+        });
+        (map.flowing, map.phase, map.grabbed) = (mode != Mode::Local, self.phase, self.moves.held());
+        let (line, control) = match desk.other.as_ref() {
+            Some(o) => (self.moves.line(desk), self.move_button(desk, o)),
+            None => (DESK_HINT.to_owned(), Space::new().into()),
+        };
+        column![
+            desk_heading(heading),
+            container(Fx::new(canvas(map).width(Fill).height(height)).says(reading))
+                .padding(6)
+                .style(style::panel),
+            live(aside(line)),
+            control,
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center)
+        .into()
+    }
+
+    /// "Move {name}": picks the other computer up for the arrow keys, and drops it. Named by where it sits.
+    fn move_button<'a>(&self, desk: &DeskView, o: &BlockView) -> Element<'a, Message> {
+        let held = self.moves.held() == Some(o.id);
+        let movable = Moves::placement_of(desk, o).is_some();
+        small(ticked(&format!("Move {}", o.name), held))
+            .id(MOVE_BUTTON)
+            .named(format!("Move {}", crate::arranger::sits(o, desk.me.monitors.len())))
+            .switch(held)
+            .style(style::segment(held))
+            .on_press_maybe(movable.then_some(Message::Move(o.id)))
+            .into()
+    }
+}
+
+/// "Your desk", a heading a screen reader can jump to; nothing (but the same slot) when `shown` is not.
+fn desk_heading<'a>(shown: bool) -> Element<'a, Message> {
+    if shown {
+        Motion::new(text("Your desk").size(17).font(bold())).heading().into()
+    } else {
+        Space::new().into()
+    }
+}
+
+/// What the desk says when no paired computer is on it.
+const DESK_HINT: &str = "A paired computer appears here. Drag it to where it sits.";
 
 /// A page that says what happened (a live title and line) and offers one `action` below it.
 fn status_page<'a>(

@@ -29,6 +29,7 @@ pub use controller::Side;
 #[doc(hidden)]
 pub use controller::{forward_notices, sparse_due};
 pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
+pub use overdesk_core::arrange::{Block, Placement};
 pub use overdesk_core::engine::Mode;
 pub use overdesk_net::discovery::vpn_active;
 pub use overdesk_net::session::Me;

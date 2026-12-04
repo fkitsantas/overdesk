@@ -1,50 +1,32 @@
 use super::*;
 
-fn screen(x: i32, y: i32, w: u32, h: u32) -> ScreenView {
-    ScreenView {
-        name: String::new(),
-        x,
-        y,
-        w,
-        h,
-    }
-}
-
-/// Two screens, this device's first.
-fn pair(me: ScreenView, peer: ScreenView) -> DeskPair {
-    DeskPair { me, peer }
-}
-
-#[test]
-fn touching_needs_side_by_side_screens_with_a_shared_edge_segment() {
-    let a = screen(0, 0, 100, 100);
-    assert!(touch(&a, &screen(100, 20, 50, 50)), "right-hand neighbour");
-    assert!(touch(&a, &screen(-50, 90, 50, 50)), "left, overlapping by 10");
-    assert!(!touch(&a, &screen(10, 100, 50, 50)), "below is not side by side");
-    assert!(!touch(&a, &screen(100, 100, 50, 50)), "corner only");
-    assert!(!touch(&a, &screen(150, 0, 50, 50)), "a gap apart");
-}
-
 #[test]
 fn inset_keeps_neighbours_a_gap_apart_inside_the_padding() {
-    let desk = pair(screen(0, 0, 200, 100), screen(200, 0, 200, 100));
-    let r = layout(&desk, 400.0, 300.0).unwrap();
+    let r = fit_rects(&[(0, 0, 200, 100), (200, 0, 200, 100)], 400.0, 300.0).unwrap();
     assert!((r[1].x - (r[0].x + r[0].width) - GAP).abs() < 0.01);
     assert!(r[0].x >= PAD - 0.01 && r[1].x + r[1].width <= 400.0 - PAD + 0.01);
-    assert!(layout(&pair(screen(0, 0, 0, 10), screen(0, 0, 0, 10)), 400.0, 300.0).is_none());
+    assert!(fit_rects(&[(0, 0, 0, 10), (0, 0, 0, 10)], 400.0, 300.0).is_none());
 }
 
 #[test]
-fn the_ribbon_joins_neighbours_whichever_side_the_peer_is_on() {
-    let right = pair(screen(0, 0, 200, 100), screen(200, 0, 200, 100));
-    let left = pair(screen(200, 0, 200, 100), screen(0, 0, 200, 100));
-    for desk in [&right, &left] {
-        let rects = layout(desk, 400.0, 300.0).unwrap();
-        let r = ribbon(rects, desk).expect("neighbours are joined");
-        assert!(r.start.x < r.end.x, "from the left-hand screen to the right-hand one");
-    }
-    let apart = pair(screen(0, 0, 100, 100), screen(300, 0, 100, 100));
-    assert!(ribbon(layout(&apart, 400.0, 300.0).unwrap(), &apart).is_none());
+fn a_fit_maps_desk_pixels_to_the_canvas_by_one_scale_and_keeps_its_gap() {
+    let fit = Fit::new([0.0, 0.0, 400.0, 200.0], 400.0, 200.0, 8.0).unwrap();
+    let (a, b) = (fit.rect((0, 0, 200, 200)), fit.rect((200, 0, 200, 200)));
+    assert!((b.x - (a.x + a.width) - 8.0).abs() < 1e-3, "{a:?} {b:?}");
+    assert!(
+        (a.width + 8.0 - 200.0 * fit.scale).abs() < 1e-3,
+        "one scale for both axes"
+    );
+    assert!(
+        (b.x - a.x - 200.0 * fit.scale).abs() < 1e-3,
+        "positions scale the same way"
+    );
+    assert!(Fit::new([0.0, 0.0, 0.0, 5.0], 100.0, 100.0, 8.0).is_none(), "no area");
+    assert_eq!(
+        Fit::new([0.0, 0.0, 10.0, 10.0], 10.0, 10.0, 8.0).unwrap().scale,
+        0.0,
+        "too small for its padding"
+    );
 }
 
 #[test]
@@ -74,200 +56,12 @@ fn a_label_just_too_wide_keeps_all_but_its_end() {
 }
 
 use crate::motion::tests::{Rig, brand_dark, brand_light};
+use iced::Renderer;
+use iced::mouse::Cursor;
+use iced::widget::canvas::{Geometry, Program};
 use iced::{Length, Theme};
-use overdeskd::Mode;
-use std::time::Duration;
 
-const SIZE: Size = Size::new(400.0, 200.0);
 const BLACK: [u8; 3] = [0, 0, 0];
-
-/// Two 1000 by 500 screens side by side: this device's on the left.
-fn neighbours() -> DeskPair {
-    pair(screen(0, 0, 1000, 500), screen(1000, 0, 1000, 500))
-}
-
-fn map(desk: Option<&DeskPair>, mode: Mode, phase: f32) -> Rig<'static, Message> {
-    Rig::new(
-        iced::widget::canvas(DeskMap {
-            desk: desk.cloned(),
-            mode,
-            phase,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill),
-        SIZE,
-    )
-}
-
-fn centre(r: Rectangle) -> (u32, u32) {
-    (r.center_x() as u32, r.center_y() as u32)
-}
-
-/// How many pixels of the window within `x` columns are brighter than `floor` in every channel.
-fn bright(p: &crate::motion::tests::Pixels2, x: std::ops::Range<u32>, floor: u8) -> usize {
-    (0..SIZE.height as u32)
-        .flat_map(|y| x.clone().map(move |x| (x, y)))
-        .filter(|&(x, y)| p.at(x, y).iter().all(|&c| c > floor))
-        .count()
-}
-
-#[test]
-fn the_glow_glides_and_frames_are_asked_for_only_while_it_does() {
-    let desk = neighbours();
-    let t0 = Instant::now();
-    let redraw = |m: Mode, state: &mut DeskState, at: Instant| {
-        let map = DeskMap {
-            desk: Some(desk.clone()),
-            mode: m,
-            phase: 0.0,
-        };
-        map.update(
-            state,
-            &Event::Window(iced::window::Event::RedrawRequested(at)),
-            Rectangle::with_size(SIZE),
-            Cursor::Unavailable,
-        )
-        .map(|a| a.into_inner().1)
-    };
-    let mut state = DeskState::default();
-    assert_eq!(
-        redraw(Mode::Local, &mut state, t0),
-        None,
-        "the first screen is taken as it is"
-    );
-    assert_eq!(
-        redraw(Mode::Driving, &mut state, t0),
-        Some(iced::window::RedrawRequest::NextFrame),
-        "the cursor left: glide"
-    );
-    assert_eq!(
-        redraw(Mode::Driving, &mut state, t0 + Duration::from_secs(1)),
-        None,
-        "settled: no more frames"
-    );
-    assert_eq!(
-        redraw(Mode::Driven, &mut state, t0 + Duration::from_secs(2)),
-        Some(iced::window::RedrawRequest::NextFrame),
-        "and back"
-    );
-    let other = DeskMap {
-        desk: None,
-        mode: Mode::Local,
-        phase: 0.0,
-    };
-    let key = Event::Mouse(iced::mouse::Event::CursorLeft);
-    assert!(
-        other
-            .update(&mut state, &key, Rectangle::with_size(SIZE), Cursor::Unavailable)
-            .is_none(),
-        "other events are not ours"
-    );
-}
-
-#[test]
-fn the_screen_with_the_cursor_glows_teal_and_the_other_stays_grey() {
-    let desk = neighbours();
-    let rects = layout(&desk, SIZE.width, SIZE.height).unwrap();
-    let (me, peer) = (centre(rects[0]), centre(rects[1]));
-    let local = map(Some(&desk), Mode::Local, 0.0).pixels(&brand_dark());
-    let (a, b) = (local.at(me.0, me.1), local.at(peer.0, peer.1));
-    assert!(
-        a[1] > a[0] + 15 && a[2] > a[0] + 15,
-        "this device's screen is teal: {a:?}"
-    );
-    assert!(
-        a[1].abs_diff(b[1]) > 10 && b[0].abs_diff(b[1]) < 4 && b[1].abs_diff(b[2]) < 4,
-        "the peer's is grey: {b:?}"
-    );
-    let driving = map(Some(&desk), Mode::Driving, 0.0).pixels(&brand_dark());
-    let (a, b) = (driving.at(me.0, me.1), driving.at(peer.0, peer.1));
-    assert!(b[1] > b[0] + 15, "the cursor is on the peer's screen: {b:?}");
-    assert!(a[0].abs_diff(a[1]) < 4, "and not on ours: {a:?}");
-    assert_eq!(local.at(2, 2), BLACK, "nothing outside the screens");
-}
-
-#[test]
-fn the_ribbon_runs_between_touching_screens_only() {
-    let desk = neighbours();
-    let rects = layout(&desk, SIZE.width, SIZE.height).unwrap();
-    let ribbon = ribbon(rects, &desk).unwrap();
-    let gap = (rects[0].x + rects[0].width + rects[1].x) / 2.0;
-    // The curve's middle point: a cubic with both controls at the gap's middle.
-    let (x, y) = (
-        0.125 * ribbon.start.x + 0.75 * gap + 0.125 * ribbon.end.x,
-        (ribbon.start.y + ribbon.end.y) / 2.0,
-    );
-    let joined = map(Some(&desk), Mode::Local, 0.0)
-        .pixels(&brand_dark())
-        .at(x as u32, y as u32);
-    assert_ne!(joined, BLACK, "the ribbon is drawn across the gap");
-    let apart = pair(screen(0, 0, 1000, 500), screen(1500, 0, 1000, 500));
-    let rects = layout(&apart, SIZE.width, SIZE.height).unwrap();
-    let gap = (rects[0].x + rects[0].width + rects[1].x) / 2.0;
-    let none = map(Some(&apart), Mode::Local, 0.0)
-        .pixels(&brand_dark())
-        .at(gap as u32, y as u32);
-    assert_eq!(none, BLACK, "screens that do not touch are not joined");
-}
-
-#[test]
-fn light_flows_toward_the_cursor_and_only_while_it_is_away() {
-    let desk = neighbours();
-    let rects = layout(&desk, SIZE.width, SIZE.height).unwrap();
-    let gap = (rects[0].x + rects[0].width) as u32 + 2..rects[1].x as u32 - 1;
-    let lit = |mode, phase| map(Some(&desk), mode, phase).pixels(&brand_dark());
-    let (local, driving) = (lit(Mode::Local, 0.0), lit(Mode::Driving, 0.0));
-    assert_eq!(bright(&local, gap.clone(), 200), 0, "no light while the cursor is here");
-    assert!(
-        bright(&driving, gap.clone(), 200) > 5,
-        "light on the ribbon while it is away"
-    );
-    let later = lit(Mode::Driving, 0.25);
-    let lit_at = |p: &crate::motion::tests::Pixels2| p.rgba.clone();
-    assert_ne!(lit_at(&driving), lit_at(&later), "the light moves with the phase");
-    // Toward the peer is toward the cursor when driving; toward us when driven: mirror images in time.
-    let driven = lit(Mode::Driven, 0.75);
-    assert_eq!(bright(&driven, gap.clone(), 200), bright(&later, gap.clone(), 200));
-    assert_ne!(
-        lit_at(&lit(Mode::Driven, 0.25)),
-        lit_at(&later),
-        "the other way round it runs the other way"
-    );
-    // Peer on the left: the same ribbon, the light runs the other way.
-    let flipped = pair(screen(1000, 0, 1000, 500), screen(0, 0, 1000, 500));
-    let on_left = map(Some(&flipped), Mode::Driving, 0.25).pixels(&brand_dark());
-    assert_ne!(lit_at(&on_left), lit_at(&later));
-}
-
-#[test]
-fn drawing_again_is_the_same_picture_and_a_desk_with_no_area_draws_nothing() {
-    let desk = neighbours();
-    let mut named = desk.clone();
-    named.me.name = "Studio".into();
-    let mut rig = map(Some(&named), Mode::Local, 0.0);
-    let first = rig.pixels(&brand_dark()).rgba;
-    assert_eq!(rig.pixels(&brand_dark()).rgba, first, "from the memo");
-    let lt = rig.pixels(&brand_light()).rgba;
-    assert!(lt != first, "a new theme is a new picture");
-    let flat = pair(screen(0, 0, 0, 0), screen(0, 0, 0, 0));
-    let mut rig = map(Some(&flat), Mode::Local, 0.0);
-    assert!(
-        rig.pixels(&brand_dark()).rgba.chunks(4).all(|p| p[..3] == BLACK),
-        "a degenerate Desk is blank"
-    );
-    assert!(
-        rig.pixels(&brand_dark()).rgba.chunks(4).all(|p| p[..3] == BLACK),
-        "and stays so"
-    );
-    assert!(
-        map(None, Mode::Local, 0.0)
-            .pixels(&brand_dark())
-            .rgba
-            .chunks(4)
-            .all(|p| p[..3] == BLACK),
-        "no Desk"
-    );
-}
 
 /// A canvas that draws one screen's labels.
 struct Labels {
@@ -453,28 +247,4 @@ fn a_stacked_pair_is_joined_down_the_left_and_across_to_the_right() {
         "the ribbon crosses the gap at ({x}, {y})"
     );
     assert_eq!(drawn.at(150, 120), BLACK, "and not on the other side of the page");
-}
-
-#[test]
-fn the_map_draws_each_computer_as_the_box_around_its_monitors() {
-    use overdeskd::controller::{BlockView, DeskView};
-    let block = |name: &str, monitors: Vec<Rect>| BlockView {
-        id: overdesk_proto::PeerId([1; 16]),
-        name: name.into(),
-        os: None,
-        monitors,
-        online: true,
-        placement: None,
-    };
-    let r = |x, y, w, h| Rect { x, y, w, h };
-    let me = block("me", vec![r(0, 0, 100, 50)]);
-    let mut desk = DeskView {
-        me: me.clone(),
-        other: None,
-    };
-    assert_eq!(DeskPair::of(&desk), None, "alone on the desk: nothing to join");
-    desk.other = Some(block("peer", vec![r(100, -20, 60, 40), r(160, 0, 40, 90)]));
-    let got = DeskPair::of(&desk).unwrap();
-    assert_eq!((got.peer.x, got.peer.y, got.peer.w, got.peer.h), (100, -20, 100, 110));
-    assert_eq!((got.me.x, got.me.y, got.me.w, got.me.h), (0, 0, 100, 50));
 }

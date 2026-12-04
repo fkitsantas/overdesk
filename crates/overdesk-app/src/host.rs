@@ -119,7 +119,7 @@ impl App {
                 {
                     self.send(Command::Connect {
                         address: d.address,
-                        side: self.form.paired_side(),
+                        side: None,
                         expect: Some(d.id),
                     });
                 }

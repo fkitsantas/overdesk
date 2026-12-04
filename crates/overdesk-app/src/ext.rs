@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use iced::Element;
 use iced::widget::Space;
-use overdeskd::Side;
 use overdeskd::controller::{AppState, Command};
 use tokio::sync::mpsc;
 
@@ -191,8 +190,6 @@ pub struct Ctx<'a> {
     pub open: &'a AppState,
     /// The state the extension gave [`Host::set_state`], if any.
     pub ext: Option<&'a (dyn Any + Send + Sync)>,
-    /// The side the user picked for a device they connect to.
-    pub side: Side,
     /// The ribbon animation's position, 0.0..1.0.
     pub phase: f32,
     /// Whether the gesture choices show on the page, which the Desk map leaves room for.
@@ -203,11 +200,10 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     /// A context with no gesture choices.
-    pub fn new(open: &'a AppState, ext: Option<&'a (dyn Any + Send + Sync)>, side: Side, phase: f32) -> Self {
+    pub fn new(open: &'a AppState, ext: Option<&'a (dyn Any + Send + Sync)>, phase: f32) -> Self {
         Self {
             open,
             ext,
-            side,
             phase,
             has_gestures: false,
             gestures: Cell::new(None),
@@ -243,7 +239,7 @@ pub trait ProUi: Send + Sync {
     fn update(&self, _msg: &dyn Any, _host: &Host) {}
     /// The user asked to connect to `text`, which the app could not read as an address. `true` if the
     /// extension reads it and dials it; otherwise nothing happens.
-    fn connect_text(&self, _text: &str, _side: Side) -> bool {
+    fn connect_text(&self, _text: &str) -> bool {
         false
     }
 }

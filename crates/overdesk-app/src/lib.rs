@@ -5,6 +5,7 @@
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 mod a11y;
+mod arranger;
 mod backdrop;
 mod desk;
 mod diag;
@@ -18,6 +19,7 @@ pub mod kit;
 mod launch;
 mod login;
 mod motion;
+mod moves;
 #[cfg(feature = "preview")]
 mod preview;
 mod rows;
@@ -46,7 +48,7 @@ use overdesk_proto::PeerId;
 use overdeskd::controller::{self, AppState, Command, Phase, StartError};
 use overdeskd::gestures::Trigger;
 use overdeskd::native::NativePlatform;
-use overdeskd::{Mode, Side};
+use overdeskd::{Mode, Placement, Side};
 use tokio::sync::{mpsc, watch};
 
 /// The port the controller listens on, and the one assumed when an address has none.
@@ -300,8 +302,10 @@ struct App {
     screen: Screen,
     /// Light or dark, following the system.
     theme: ThemeMode,
-    /// The address fallback and the choice of side.
+    /// The address fallback.
     form: AddressForm,
+    /// The computer picked up from the keyboard, and what the desk's live line says.
+    moves: moves::Moves,
     /// The ribbon animation's position, 0.0..1.0, a function of time (see [`Message::Frame`]).
     phase: f32,
     /// When the app started: the animation's clock runs from here.
@@ -425,8 +429,14 @@ enum Message {
     Minimized(bool),
     /// The address field changed.
     Address(String),
-    /// The user picked which side the other device is on.
-    Side(Side),
+    /// The Move button of a computer on the desk: picks it up, or drops it where it is.
+    Move(PeerId),
+    /// An arrow key while a computer is picked up: the way, and whether Shift made it a fine step.
+    Nudge(Side, bool),
+    /// Escape, or the window lost the focus, while a computer is picked up.
+    CancelMove,
+    /// The pointer dropped a computer at a place on the desk.
+    Arrange(PeerId, Placement),
     /// The user asked to connect to the typed address.
     Connect,
     /// Forward a command to the controller as is.
@@ -466,6 +476,7 @@ impl App {
             screen,
             theme,
             form: AddressForm::new(),
+            moves: moves::Moves::default(),
             phase: 0.0,
             epoch: Instant::now(),
             visible: !background(),
@@ -671,7 +682,7 @@ impl App {
                 self.forget = kit::Forget::Idle;
                 self.answered = None;
                 self.picking = None;
-                self.form.picked = false;
+                self.moves = moves::Moves::default();
                 let _ = self.sync_nearby(false);
             }
             Message::Started(Err(e)) if self.late_start => {
@@ -722,6 +733,9 @@ impl App {
             }
             Message::Focus(f) => {
                 self.focused = f;
+                if !f {
+                    self.moves.cancel(); // looking away puts a picked-up computer back, as Escape does
+                }
                 // A focused window is on screen, whatever hid it (the tray cannot always say).
                 self.visible |= f;
                 // Minimising sends no event of its own but takes the focus: ask whether that is why.
@@ -749,7 +763,10 @@ impl App {
                 self.picking = t;
                 return toggle.map_or_else(Task::none, |t| focus::to(view::gesture_id(t)));
             }
-            Message::Tab(back) => return focus::step(back),
+            Message::Tab(back) => {
+                self.moves.cancel(); // leaving the Move button ends the pick-up
+                return focus::step(back);
+            }
             Message::Page(by) => return focus::page(by),
             Message::Scrolled(y) => self.scroll = y,
             Message::Gesture(trigger, action) => {
@@ -770,20 +787,32 @@ impl App {
                 }
             }
             Message::Address(a) => (self.form.address, self.form.declined) = (a, false),
-            Message::Side(s) => (self.form.side, self.form.picked) = (s, true),
+            Message::Move(peer) => {
+                let command = self.desk().and_then(|d| self.moves.press(&d, peer));
+                self.send_some(command);
+            }
+            Message::Nudge(dir, fine) => {
+                if let Some(d) = self.desk() {
+                    self.moves.nudge(&d, dir, fine);
+                }
+            }
+            Message::CancelMove => self.moves.cancel(),
+            Message::Arrange(peer, placement) => {
+                let command = self.desk().map(|d| self.moves.arranged(&d, peer, placement));
+                self.send_some(command);
+            }
             Message::Connect => {
-                let side = self.form.side;
                 if let Some(address) = self.form.target() {
                     self.send(Command::Connect {
                         address,
-                        side: Some(side),
+                        side: None,   // the saved place, or the default for a computer not placed yet
                         expect: None, // a typed address has no earlier identity to hold it to
                     });
                 } else if !self.form.address.trim().is_empty() {
                     // Not an address this app reads: only an extension may.
                     let text = self.form.address.trim().to_owned();
                     if let Some(ui) = self.ext_ui() {
-                        self.form.declined = !ui.connect_text(&text, side);
+                        self.form.declined = !ui.connect_text(&text);
                     }
                 }
             }
@@ -893,10 +922,11 @@ impl App {
         if let Some(ext) = &self.ext {
             ext.on_state(&new);
         }
-        // A side picked by hand is for the attempt it was picked for, not every later device.
-        if !matches!(new.phase, Phase::Idle) {
-            self.form.picked = false;
-        }
+        let old_desk = match &self.screen {
+            Screen::Running { state, .. } => state.desk.as_ref(),
+            _ => None,
+        };
+        self.moves.settle(old_desk, new.desk.as_ref());
         let saving = self.remember_gesture_mac(&new.phase);
         if let Screen::Running { state, .. } = &mut self.screen {
             *state = new;
@@ -998,6 +1028,21 @@ impl App {
         Task::none()
     }
 
+    /// The desk as the controller last published it.
+    fn desk(&self) -> Option<controller::DeskView> {
+        match &self.screen {
+            Screen::Running { state, .. } => state.desk.clone(),
+            _ => None,
+        }
+    }
+
+    /// Sends `c`, if there is one.
+    fn send_some(&self, c: Option<Command>) {
+        if let Some(c) = c {
+            self.send(c);
+        }
+    }
+
     /// Sends a command to the controller, if it is running.
     fn send(&self, c: Command) {
         if let Screen::Running { commands, .. } = &self.screen {
@@ -1033,6 +1078,11 @@ impl App {
             iced::event::listen_with(tab_key),
             iced::window::events().filter_map(|(_, e)| focus_change(&e)),
         ];
+        // Arrows move the computer picked up, Escape puts it back: only while one is held, so they
+        // are free for everything else the rest of the time.
+        if self.moves.held().is_some() {
+            subs.push(iced::event::listen_with(move_key));
+        }
         #[cfg(target_os = "macos")]
         subs.push(Subscription::run(a11y::events).map(Message::A11y));
         if self.ext.is_some() {
@@ -1129,6 +1179,32 @@ fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id)
         Named::Space => Some(Message::Page(back * focus::STEP)),
         Named::Home => Some(Message::Page(-focus::EDGE)),
         Named::End => Some(Message::Page(focus::EDGE)),
+        _ => None,
+    }
+}
+
+/// A key pressed while a computer is picked up (see [`moves`]): an arrow moves it a step, with Shift a small one,
+/// and Escape puts it back. Keys with Ctrl, Alt or Logo held, and keys a control took, are left alone.
+fn move_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
+    use iced::keyboard::key::Named;
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(key),
+        modifiers,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    if status != iced::event::Status::Ignored || modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    let step = |side| Some(Message::Nudge(side, modifiers.shift()));
+    match key {
+        Named::ArrowLeft => step(Side::Left),
+        Named::ArrowRight => step(Side::Right),
+        Named::ArrowUp => step(Side::Above),
+        Named::ArrowDown => step(Side::Below),
+        Named::Escape => Some(Message::CancelMove),
         _ => None,
     }
 }

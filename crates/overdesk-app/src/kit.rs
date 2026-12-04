@@ -3,7 +3,8 @@
 //! [`ProUi`](crate::ProUi)) look like the app's own. Generic over the message type where a widget
 //! sends a [`Command`]: `M: From<Command>` (the app's own [`Msg`](crate::Msg) is one).
 //!
-//! The open Desk map is exactly two screens and is not exported: a build that draws more brings its own.
+//! The [`Arranger`] is the Desk map: it draws the blocks it is given and has no limit of its own, so a build that
+//! shows more computers than this one's two passes more blocks.
 
 use iced::widget::{self, Space, canvas, column, container, row, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Padding, Theme, font};
@@ -13,6 +14,7 @@ use overdeskd::controller::Command;
 use crate::INTER;
 use crate::motion::Fx;
 
+pub use crate::arranger::Arranger;
 /// A label shortened with an ellipsis to fit a width, remembered: the Desk map's own helper, public for the Pro Desk map.
 #[doc(hidden)]
 pub use crate::desk::fit;
