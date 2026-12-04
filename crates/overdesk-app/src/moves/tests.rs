@@ -240,3 +240,16 @@ fn another_computer_or_none_on_the_desk_clears_what_was_held_and_said() {
         "alone: only this computer"
     );
 }
+
+#[test]
+fn a_step_policy_the_caller_gives_is_used_instead_of_stepping_against_this_computer() {
+    let d = right();
+    let mut m = Moves::default();
+    m.press(&d, OTHER);
+    let step: crate::arranger::Step<'_> = Box::new(|peer, p, _, _| {
+        assert_eq!(peer, OTHER);
+        Placement { offset: 999, ..p }
+    });
+    m.nudge_with(&d, Side::Below, false, Some(&step));
+    assert!(m.line(&d).contains("999 pixels"), "{}", m.line(&d));
+}

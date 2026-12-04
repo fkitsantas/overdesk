@@ -101,15 +101,30 @@ impl Moves {
 
     /// An arrow key while a computer is picked up: one step towards `dir` (a small one when `fine`).
     pub(super) fn nudge(&mut self, desk: &DeskView, dir: Side, fine: bool) {
+        self.nudge_with(desk, dir, fine, None);
+    }
+
+    /// [`Moves::nudge`] stepping by the caller's policy when given, else against this computer by [`Placement::step`].
+    pub(super) fn nudge_with(
+        &mut self,
+        desk: &DeskView,
+        dir: Side,
+        fine: bool,
+        step: Option<&crate::arranger::Step<'_>>,
+    ) {
         let Some(h) = self.held.as_mut() else { return };
         let Some(other) = Self::other(desk, h.peer) else {
             self.held = None;
             return;
         };
-        let (Some((mine, _)), Some((theirs, _))) = (boxed(&desk.me), boxed(other)) else {
-            return;
+        let next = if let Some(step) = step {
+            step(h.peer, h.at, dir, fine)
+        } else {
+            let (Some((mine, _)), Some((theirs, _))) = (boxed(&desk.me), boxed(other)) else {
+                return;
+            };
+            h.at.step(&mine, &theirs, dir, fine)
         };
-        let next = h.at.step(&mine, &theirs, dir, fine);
         self.said = if next == h.at {
             let way = match dir {
                 Side::Left => "left",

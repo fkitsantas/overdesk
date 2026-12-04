@@ -29,7 +29,7 @@ pub use controller::Side;
 #[doc(hidden)]
 pub use controller::{forward_notices, sparse_due};
 pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
-pub use overdesk_core::arrange::{Block, Placement};
+pub use overdesk_core::arrange::{Block, PlaceError, Placement};
 pub use overdesk_core::engine::Mode;
 pub use overdesk_net::discovery::vpn_active;
 pub use overdesk_net::session::Me;
@@ -45,6 +45,8 @@ pub use run::next_local;
 #[cfg(feature = "testing")]
 pub use run::run_with;
 pub use run::{DISPLAY_EVERY, Ended, Layout, changed_twice, to_local};
+#[doc(hidden)]
+pub use session::introduce_with;
 pub use session::{Admit, AdmitFuture, Arrangement, DaemonError, Session, establish, introduce};
 #[doc(hidden)]
 pub use task::AbortOnDrop;

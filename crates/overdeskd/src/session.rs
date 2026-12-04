@@ -195,7 +195,8 @@ pub async fn introduce(
 }
 
 /// [`introduce`] announcing `monitors` (empty: the whole screen).
-async fn introduce_with(
+#[doc(hidden)]
+pub async fn introduce_with(
     link: &mut Link,
     pinned: impl Fn(&Fingerprint) -> bool,
     me: &Me,

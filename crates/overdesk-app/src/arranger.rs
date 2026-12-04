@@ -5,7 +5,7 @@
 //! be dragged by pointer to any outer edge of any monitor, snapping live to a valid [`Placement`], and
 //! the drop is published. The keyboard and screen reader path is real buttons beside the canvas (see
 //! `App::moves`), because a canvas has no accessibility tree. The widget holds no tier logic: it draws
-//! the blocks it is given and snaps a dragged one against the first.
+//! the blocks it is given and snaps a dragged one the way the caller's [`Snap`] says (by default against the first).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -27,6 +27,20 @@ const GAP: f32 = 12.0;
 /// How far the pointer must move after pressing before a drag starts, in pixels.
 const DRAG_SLOP: f32 = 4.0;
 
+/// Where a dragged computer lands: its monitors there, and the message that drops it there.
+pub struct Spot<M> {
+    /// Every monitor of the dragged computer at the place, in Desk pixels.
+    pub monitors: Vec<Rect>,
+    /// What a drop there sends.
+    pub message: M,
+}
+
+/// A caller's snap policy: the computer dragged and how far the pointer has moved in Desk pixels, to where it lands; `None` when nowhere fits.
+pub type Snap<'a, M> = Box<dyn Fn(PeerId, (i32, i32)) -> Option<Spot<M>> + 'a>;
+
+/// A caller's step policy for the keyboard: the computer, where it sits, the arrow and whether it is a fine step, to where it sits next.
+pub type Step<'a> = Box<dyn Fn(PeerId, Placement, Side, bool) -> Placement + 'a>;
+
 /// The Desk widget: draws the blocks it is given and lets the pointer move any but the first.
 pub struct Arranger<'a, M> {
     /// The computers, this one first. It is never moved; any other can be.
@@ -41,6 +55,8 @@ pub struct Arranger<'a, M> {
     pub grabbed: Option<PeerId>,
     /// What a drop by pointer sends: the computer and where it now sits.
     pub on_arrange: Box<dyn Fn(PeerId, Placement) -> M + 'a>,
+    /// Where a dragged computer lands, when the caller has its own policy; `None` snaps against the first block and sends `on_arrange`.
+    pub snap: Option<Snap<'a, M>>,
 }
 
 impl<'a, M> Arranger<'a, M> {
@@ -54,6 +70,7 @@ impl<'a, M> Arranger<'a, M> {
             phase: 0.0,
             grabbed: None,
             on_arrange: Box::new(on_arrange),
+            snap: None,
         }
     }
 }
@@ -68,8 +85,10 @@ struct Drag {
     scale: f32,
     /// Whether the pointer has moved past the slop.
     active: bool,
-    /// Where it would land if dropped now.
-    ghost: Option<Placement>,
+    /// How far the pointer has moved from the press, in Desk pixels.
+    delta: (i32, i32),
+    /// The computer's monitors where it would land if dropped now.
+    ghost: Option<Vec<Rect>>,
 }
 
 /// What the Arranger keeps between frames.
@@ -101,7 +120,7 @@ struct Drawn {
     /// The computer picked up from the keyboard.
     grabbed: Option<PeerId>,
     /// The computer being dragged and where it would land.
-    ghost: Option<(PeerId, Placement)>,
+    ghost: Option<(PeerId, Vec<Rect>)>,
     /// How far a move had come: 1.0 at rest.
     p: f32,
     /// Canvas pixels per Desk pixel.
@@ -310,7 +329,23 @@ fn ribbons(blocks: &[BlockView], rects: &[Rectangle]) -> Vec<(Ribbon, [PeerId; 2
                 })
             });
             if let Some((first, second, horizontal, ends)) = found {
-                out.push((ribbon_between(first, second, horizontal), ends));
+                let ribbon = ribbon_between(first, second, horizontal);
+                // Never through a third computer: it is drawn only if no other block lies on its line.
+                let crosses = by_block(blocks, rects)
+                    .filter(|(c, _)| ![a.id, b.id].contains(&c.id))
+                    .any(|(_, rc)| {
+                        (0..=8).any(|k| {
+                            let t = k as f32 / 8.0;
+                            let at = Point::new(
+                                ribbon.start.x + (ribbon.end.x - ribbon.start.x) * t,
+                                ribbon.start.y + (ribbon.end.y - ribbon.start.y) * t,
+                            );
+                            rc.iter().any(|r| r.contains(at))
+                        })
+                    });
+                if !crosses {
+                    out.push((ribbon, ends));
+                }
             }
         }
     }
@@ -324,6 +359,19 @@ impl<M> Arranger<'_, M> {
             .skip(1)
             .find(|(b, rs)| rs.iter().any(|r| r.contains(at)) && boxed(b).is_some())
             .map(|(b, _)| b.id)
+    }
+
+    /// Where `peer` lands when dragged by `delta` Desk pixels: the caller's [`Snap`], else against the first block, sending `on_arrange`.
+    fn spot(&self, peer: PeerId, delta: (i32, i32)) -> Option<Spot<M>> {
+        if let Some(snap) = &self.snap {
+            return snap(peer, delta);
+        }
+        let (me, other) = (self.blocks.first()?, self.blocks.iter().find(|b| b.id == peer)?);
+        let p = snap_drag(me, other, (delta.0 as f32, delta.1 as f32))?;
+        Some(Spot {
+            monitors: placed_at(me, other, p)?.monitors,
+            message: (self.on_arrange)(peer, p),
+        })
     }
 
     /// A redraw frame: follows the cursor's computer, starts a glide when a monitor moved, and asks for
@@ -353,6 +401,7 @@ impl<M> Arranger<'_, M> {
             press: at,
             scale: drawn.scale,
             active: false,
+            delta: (0, 0),
             ghost: None,
         });
         Some(canvas::Action::request_redraw().and_capture())
@@ -367,13 +416,11 @@ impl<M> Arranger<'_, M> {
             return None;
         }
         drag.active = true;
-        let delta = ((at.x - drag.press.x) / drag.scale, (at.y - drag.press.y) / drag.scale);
-        let ghost = self
-            .blocks
-            .iter()
-            .find(|b| b.id == drag.peer)
-            .zip(self.blocks.first())
-            .and_then(|(other, me)| snap_drag(me, other, delta));
+        drag.delta = (
+            ((at.x - drag.press.x) / drag.scale).round() as i32,
+            ((at.y - drag.press.y) / drag.scale).round() as i32,
+        );
+        let ghost = self.spot(drag.peer, drag.delta).map(|s| s.monitors);
         if ghost == drag.ghost {
             return None;
         }
@@ -384,13 +431,15 @@ impl<M> Arranger<'_, M> {
     /// The pointer came up: over the canvas a drag that went somewhere is published; anywhere else it is undone.
     fn drop_at(&self, state: &mut ArrangerState, bounds: Rectangle, cursor: Cursor) -> Option<canvas::Action<M>> {
         let drag = state.drag.take().filter(|d| d.active)?;
-        let moved = |p: Placement| {
-            let (me, other) = (self.blocks.first()?, self.blocks.iter().find(|b| b.id == drag.peer)?);
-            placed_at(me, other, p).map(|b| b.monitors != other.monitors)
+        let moved = |s: &Spot<M>| {
+            self.blocks
+                .iter()
+                .find(|b| b.id == drag.peer)
+                .is_some_and(|o| o.monitors != s.monitors)
         };
-        Some(match drag.ghost {
-            Some(p) if cursor.is_over(bounds) && moved(p) == Some(true) => {
-                canvas::Action::publish((self.on_arrange)(drag.peer, p)).and_capture()
+        Some(match self.spot(drag.peer, drag.delta) {
+            Some(s) if drag.ghost.is_some() && cursor.is_over(bounds) && moved(&s) => {
+                canvas::Action::publish(s.message).and_capture()
             }
             _ => canvas::Action::request_redraw().and_capture(),
         })
@@ -443,7 +492,7 @@ impl<M> Program<M> for Arranger<'_, M> {
                 )
             })
             .collect();
-        let ghost = state.drag.as_ref().and_then(|d| Some((d.peer, d.ghost?)));
+        let ghost = state.drag.as_ref().and_then(|d| Some((d.peer, d.ghost.clone()?)));
         let p = state
             .glide
             .as_ref()
@@ -469,8 +518,8 @@ impl<M> Program<M> for Arranger<'_, M> {
                     None => target,
                 };
                 let ghost_rects = ghost
-                    .and_then(|(peer, p)| placed_at(&self.blocks[0], self.blocks.iter().find(|b| b.id == peer)?, p))
-                    .map(|b| b.monitors.iter().map(|r| fit.rect((r.x, r.y, r.w, r.h))).collect())
+                    .as_ref()
+                    .map(|(_, ms)| ms.iter().map(|r| fit.rect((r.x, r.y, r.w, r.h))).collect())
                     .unwrap_or_default();
                 Drawn {
                     blocks: self.blocks.to_vec(),
@@ -478,7 +527,7 @@ impl<M> Program<M> for Arranger<'_, M> {
                     dark,
                     size,
                     grabbed: self.grabbed,
-                    ghost,
+                    ghost: ghost.clone(),
                     p,
                     scale: fit.scale,
                     ribbons: ribbons(&self.blocks, &rects),
@@ -493,7 +542,7 @@ impl<M> Program<M> for Arranger<'_, M> {
         };
         let fixed = state.cache.draw(renderer, size, |frame| {
             for ((b, rs), glow) in by_block(&self.blocks, &d.rects).zip(&d.glows) {
-                let away = !b.online || d.ghost.is_some_and(|g| g.0 == b.id);
+                let away = !b.online || d.ghost.as_ref().is_some_and(|g| g.0 == b.id);
                 // The name goes inside the largest monitor, so it can never lie on another block.
                 let largest = (0..rs.len())
                     .max_by(|&a, &b| (rs[a].width * rs[a].height).total_cmp(&(rs[b].width * rs[b].height)));

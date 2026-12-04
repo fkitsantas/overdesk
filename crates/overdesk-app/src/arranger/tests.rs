@@ -607,3 +607,76 @@ fn a_drag_is_void_when_the_other_computer_moves_the_computer_being_dragged() {
         "nothing is sent for a drag that no longer means anything"
     );
 }
+
+// ---- the caller's policy ----
+
+#[test]
+fn a_snap_policy_the_caller_gives_decides_where_the_drag_lands_and_what_the_drop_sends() {
+    let blocks = vec![me(), right_of_both()];
+    let (scale, rects) = laid(&blocks);
+    let sentinel = Placement {
+        side: Side::Below,
+        mine: 1,
+        theirs: 0,
+        offset: 777,
+    };
+    let mut a = arranger(blocks);
+    a.snap = Some(Box::new(move |peer, _| {
+        Some(Spot {
+            monitors: vec![r(0, -720, 1280, 720)],
+            message: (peer, sentinel),
+        })
+    }));
+    let mut rig = rig(a);
+    let start = centre(rects[2]);
+    rig.move_to(start.x, start.y);
+    press(&mut rig);
+    rig.move_to(start.x - 100.0 * scale, start.y);
+    release(&mut rig);
+    assert_eq!(
+        rig.msgs,
+        vec![(PeerId([2; 16]), sentinel)],
+        "the caller's message, not on_arrange's"
+    );
+}
+
+#[test]
+fn a_snap_policy_that_finds_nothing_sends_nothing() {
+    let blocks = vec![me(), right_of_both()];
+    let (scale, rects) = laid(&blocks);
+    let mut a = arranger(blocks);
+    a.snap = Some(Box::new(|_, _| None));
+    let mut rig = rig(a);
+    let start = centre(rects[2]);
+    rig.move_to(start.x, start.y);
+    press(&mut rig);
+    rig.move_to(start.x - 100.0 * scale, start.y);
+    release(&mut rig);
+    assert!(rig.msgs.is_empty());
+}
+
+#[test]
+fn ribbons_join_only_blocks_that_touch_never_the_ends_of_three_in_a_row() {
+    let row = vec![
+        block(1, "Left", vec![r(0, 0, 100, 100)], true),
+        block(2, "Centre", vec![r(100, 0, 100, 100)], true),
+        block(3, "Right", vec![r(200, 0, 100, 100)], true),
+    ];
+    let ends: Vec<_> = ribbons(&row, &laid(&row).1).into_iter().map(|r| r.1).collect();
+    assert_eq!(
+        ends,
+        vec![[PeerId([1; 16]), PeerId([2; 16])], [PeerId([2; 16]), PeerId([3; 16])]]
+    );
+}
+
+#[test]
+fn a_ribbon_is_not_drawn_through_a_third_block() {
+    // Left and centre touch, but the third block lies over the line between them.
+    let row = vec![
+        block(1, "Left", vec![r(0, 0, 100, 100)], true),
+        block(2, "Centre", vec![r(100, 0, 100, 100)], true),
+        block(3, "Over", vec![r(80, 0, 40, 100)], true),
+    ];
+    let pairs: Vec<_> = ribbons(&row, &laid(&row).1).into_iter().map(|r| r.1).collect();
+    assert!(!pairs.contains(&[PeerId([1; 16]), PeerId([2; 16])]), "{pairs:?}");
+}
