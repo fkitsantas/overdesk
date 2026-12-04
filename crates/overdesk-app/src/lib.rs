@@ -37,8 +37,9 @@ use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 
 use std::any::Any;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
@@ -66,39 +67,17 @@ const FRAME_EVERY: Duration = Duration::from_millis(66);
 /// Full turns of the ribbon animation's phase per second.
 const PHASE_PER_SEC: f64 = 2.4;
 
-/// The controller's live state, handed to the subscription (which takes no captures): set by each
-/// start, taken once by the stream that follows it.
-static STATE: Mutex<Option<watch::Receiver<AppState>>> = Mutex::new(None);
-
 /// The newest gesture save that has been written; older ones that arrive late are skipped.
 static LAST_SAVED: Mutex<u64> = Mutex::new(0);
 
-/// What starts the controller: the contract of [`controller::spawn`], with the future boxed so
-/// that any async function (or a non-capturing closure around one) fits a plain `fn` pointer.
-pub type Spawn = fn(controller::Config, NativePlatform) -> SpawnFuture;
+/// What starts the controller: the contract of [`controller::spawn`], with the future boxed so that any async
+/// function or closure fits. It is called again after a failure, so it keeps what it needs rather than giving it up.
+pub type Spawn = Arc<dyn Fn(controller::Config, NativePlatform) -> SpawnFuture + Send + Sync>;
 
 /// The future a [`Spawn`] returns: the controller's command sender and live state.
 pub type SpawnFuture = Pin<
     Box<dyn Future<Output = Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), StartError>> + Send>,
 >;
-
-/// The controller starter chosen by the caller of [`run`], read when the app boots.
-static SPAWN: OnceLock<Spawn> = OnceLock::new();
-
-/// What the build knows about the user's licence. The open app has no licence UI; the
-/// private build supplies the checking, so no key logic lives here.
-#[derive(Debug, Clone)]
-pub struct Edition {
-    /// "Overdesk Pro" when a valid key is active, else `None` (Free): the licence email.
-    pub licensed_to: Option<String>,
-    /// Starts "Activate Pro": the page to open in the browser, the code it shows, and the wait
-    /// for the licence (`Ok(email)` once it is stored, `Err` with a sentence for the user).
-    pub activate: fn() -> ActivationStart,
-    /// Whether Pro features are on right now: cheap, asked on every state the controller publishes.
-    pub pro: fn() -> bool,
-    /// Describes the edition for diagnostics, given how many computers are linked now.
-    pub report: fn(usize) -> EditionReport,
-}
 
 /// An "Activate Pro" that has started: the browser page where the user signs in and approves
 /// this computer, the short code both screens show, and the wait for the licence to arrive.
@@ -107,7 +86,7 @@ pub struct ActivationStart {
     pub url: String,
     /// The code the page also shows ("AB12-CD34"), so the user can tell it is this request.
     pub code: String,
-    /// Resolves with the licensed email once the licence is stored, or why it was not.
+    /// Resolves with the licensed email once the licence is stored, or why it was not (a sentence for the user).
     pub done: Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
 }
 
@@ -131,7 +110,7 @@ pub struct EditionReport {
     pub lines: Vec<String>,
 }
 
-/// The open app's [`Edition::report`]: Free, at this crate's version, with no extra lines.
+/// The open app's [`Extension::report`]: Free, at this crate's version, with no extra lines.
 pub fn free_report(_links: usize) -> EditionReport {
     EditionReport {
         pro: false,
@@ -140,17 +119,45 @@ pub fn free_report(_links: usize) -> EditionReport {
     }
 }
 
-/// The edition chosen by the caller of [`run_with`]; absent for Free.
-static EDITION: OnceLock<Edition> = OnceLock::new();
+/// What the caller of [`run_with`] gave the app, kept by the boot closure (iced boots once, but asks a closure).
+#[derive(Clone)]
+struct Launch {
+    /// Starts the controller.
+    spawn: Spawn,
+    /// The build's extension, if any.
+    ext: Option<Arc<dyn Extension>>,
+    /// The extension's way back to the app, when there is an extension.
+    host: Option<Host>,
+    /// What the extension asks for, when there is one.
+    inbox: Option<Inbox>,
+}
 
-/// The extension chosen by the caller of [`run_with`]; absent in the open app.
-static EXTENSION: OnceLock<Arc<dyn Extension>> = OnceLock::new();
+/// What the extension asks for. The subscription holds the lock while it streams, so a second stream waits
+/// instead of finding nothing; the pointer is the subscription's identity.
+#[derive(Clone)]
+struct Inbox(Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Request>>>);
 
-/// What the extension asked for, drained by the app's subscription once.
-static REQUESTS: Mutex<Option<mpsc::UnboundedReceiver<Request>>> = Mutex::new(None);
+impl Hash for Inbox {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
 
-/// The extension's way back to the app, kept for the messages of its own screens.
-static HOST: OnceLock<Host> = OnceLock::new();
+/// The controller's live state, as a subscription: `id` is which start it belongs to, so a new start is a
+/// new subscription and an old one ends with its controller.
+#[derive(Clone)]
+struct Feed {
+    /// Counts the starts.
+    id: u64,
+    /// The controller's state.
+    rx: watch::Receiver<AppState>,
+}
+
+impl Hash for Feed {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
 
 /// Makes a panic on any thread leave its place and message in the log (and so in the diagnostics
 /// file), then lets the previous hook print as before. Once only.
@@ -253,11 +260,6 @@ fn background_in(args: impl Iterator<Item = String>) -> bool {
     args.skip(1).any(|a| a == BACKGROUND_ARG)
 }
 
-/// Whether the build's edition has Pro on now.
-fn is_pro(edition: Option<&Edition>) -> bool {
-    edition.is_some_and(|e| (e.pro)())
-}
-
 /// A macOS privacy permission that Overdesk needs before it can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Permission {
@@ -339,8 +341,14 @@ struct App {
     /// When the last tray probe began: a focus retry waits [`host::TRAY_RETRY_GAP`] after it, so a few quick focus
     /// changes at login cannot use the retries up before the panel exists.
     last_probe: Option<std::time::Instant>,
+    /// Starts the controller; absent only in a test that never starts one.
+    spawn: Option<Spawn>,
     /// The build's extension, if any.
     ext: Option<Arc<dyn Extension>>,
+    /// What the extension asks for, streamed by the subscription.
+    inbox: Option<Inbox>,
+    /// The running controller's state, streamed by the subscription.
+    feed: Option<Feed>,
     /// The status line the extension published.
     status: Option<StatusLine>,
     /// The extension's way back to the app, for the messages of its own screens.
@@ -351,8 +359,6 @@ struct App {
     login: bool,
     /// Whether Pro features are on, read when a state or an activation arrives, not on every frame.
     pro: bool,
-    /// What the build says about its edition, taken when the app was made; absent for Free.
-    edition: Option<Edition>,
     /// Why the last change to "Open at login" failed, until the next attempt.
     login_error: Option<String>,
     /// The licence key row.
@@ -379,6 +385,7 @@ struct App {
 
 /// Everything that can change the app: controller events, system events and user input.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // a state is moved once per publish: boxing it would only add an allocation
 enum Message {
     /// The user chose what a gesture does.
     Gesture(Trigger, overdeskd::gestures::GestureAction),
@@ -391,7 +398,7 @@ enum Message {
     /// A key asked the page to scroll by this many pixels (negative is up).
     Page(f32),
     /// The controller started, or failed to.
-    Started(Result<(mpsc::UnboundedSender<Command>, AppState), String>),
+    Started(Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), String>),
     /// The controller published a new state.
     State(AppState),
     /// The system switched between light and dark.
@@ -472,7 +479,6 @@ impl App {
     /// An app showing `screen` in `theme`, with nothing typed, expanded or pending.
     fn new(screen: Screen, theme: ThemeMode) -> Self {
         let store = store_dir();
-        let edition = EDITION.get().cloned();
         Self {
             screen,
             theme,
@@ -491,13 +497,15 @@ impl App {
             tray_refused: false,
             probing: false,
             last_probe: None,
-            ext: EXTENSION.get().cloned(),
+            spawn: None,
+            ext: None,
+            inbox: None,
+            feed: None,
             status: None,
-            host: HOST.get().cloned(),
+            host: None,
             ext_state: None,
             login: false,
-            pro: is_pro(edition.as_ref()),
-            edition,
+            pro: false,
             login_error: None,
             licence: Activation::default(),
             notice: None,
@@ -511,6 +519,16 @@ impl App {
             store,
         }
         .settled()
+    }
+
+    /// This app as `launch` gives it: the controller starter and the extension with its way back.
+    fn launched(mut self, launch: &Launch) -> Self {
+        self.spawn = Some(launch.spawn.clone());
+        self.ext.clone_from(&launch.ext);
+        self.host.clone_from(&launch.host);
+        self.inbox.clone_from(&launch.inbox);
+        self.refresh_pro();
+        self
     }
 
     /// Takes the screen as it is, with nothing fading: the start, and a preview.
@@ -551,20 +569,20 @@ impl App {
 
     /// Builds the first screen: the permissions check on macOS, otherwise starting the
     /// controller. With `OVERDESK_PREVIEW` set, renders a fixed preview state instead.
-    fn boot() -> (Self, Task<Message>) {
-        Self::boot_with(background())
+    fn boot(launch: &Launch) -> (Self, Task<Message>) {
+        Self::boot_with(background(), launch)
     }
 
     /// [`boot`](Self::boot) for a start `at_login` (`--background`) or not.
-    fn boot_with(at_login: bool) -> (Self, Task<Message>) {
-        let (mut app, task) = Self::boot_state();
+    fn boot_with(at_login: bool, launch: &Launch) -> (Self, Task<Message>) {
+        let (mut app, task) = Self::boot_state(launch);
         // Opened at login: no window until the user asks for one.
         let open = if at_login { Task::none() } else { app.open_window() };
         (app, Task::batch([open, task]))
     }
 
     /// [`boot`](Self::boot) without the window: the first state and the tasks that read the system.
-    fn boot_state() -> (Self, Task<Message>) {
+    fn boot_state(launch: &Launch) -> (Self, Task<Message>) {
         #[cfg(feature = "preview")]
         let film = preview::film();
         #[cfg(feature = "preview")]
@@ -573,10 +591,7 @@ impl App {
             .and_then(|f| f.first().map(|(w, _)| w.clone()))
             .or_else(|| std::env::var("OVERDESK_PREVIEW").ok())
         {
-            let (state, perms, ext_state) = preview_state(&which);
-            if let Some(edition) = preview::edition(&which) {
-                let _ = EDITION.set(edition);
-            }
+            let (state, perms, ext_state) = preview_state(launch.ext.as_deref(), &which);
             let screen = match perms {
                 Some((input_monitoring, accessibility)) => Screen::Permissions {
                     input_monitoring,
@@ -589,7 +604,7 @@ impl App {
             };
             // A screenshot is of the settled screen; a film is of the motion.
             motion::set_reduced(film.is_none());
-            let app = Self {
+            let mut app = Self {
                 phase: 0.3,
                 ext_state,
                 licence: if which == "licence-error" {
@@ -598,19 +613,25 @@ impl App {
                     Activation::default()
                 },
                 ..Self::new(screen, preview::theme())
-            };
+            }
+            .launched(launch);
+            // A licence preview shows the licence row of an edition that is not there.
+            if app.ext.is_none() {
+                app.ext = preview::edition(&which);
+                app.refresh_pro();
+            }
             return match film {
                 Some(film) => (app, preview::next(&film, 0)),
                 None => (app, preview::shoot()),
             };
         }
-        Self::begin(first_screen(permissions()))
+        Self::begin(first_screen(permissions()), launch)
     }
 
     /// The first screen, and the tasks that read the system's theme, tray, reduce-motion and login settings.
-    fn begin(screen: Screen) -> (Self, Task<Message>) {
+    fn begin(screen: Screen, launch: &Launch) -> (Self, Task<Message>) {
         let starting = matches!(screen, Screen::Starting);
-        let mut app = Self::new(screen, ThemeMode::Light);
+        let mut app = Self::new(screen, ThemeMode::Light).launched(launch);
         app.probing = true; // the probe below is the first
         app.last_probe = Some(std::time::Instant::now());
         let theme = Task::batch([
@@ -619,14 +640,12 @@ impl App {
             Task::perform(read_reduce_motion(), Message::ReduceMotion),
             host::login_at_start(),
         ]);
-        (
-            app,
-            if starting {
-                Task::batch([theme, Task::perform(start(), Message::Started)])
-            } else {
-                theme
-            },
-        )
+        let task = if starting {
+            Task::batch([theme, Task::perform(start(app.spawn.clone()), Message::Started)])
+        } else {
+            theme
+        };
+        (app, task)
     }
 
     /// Whether pairing should be open: only while the window is focused and the
@@ -672,11 +691,16 @@ impl App {
     /// Applies a message to the app's state.
     fn apply(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Started(Ok((commands, state))) => {
+            Message::Started(Ok((commands, rx))) => {
+                let state = rx.borrow().clone();
                 if let Some(ext) = &self.ext {
                     ext.on_state(&state);
                 }
                 self.screen = Screen::Running { commands, state };
+                self.feed = Some(Feed {
+                    id: self.feed.as_ref().map_or(1, |f| f.id + 1),
+                    rx,
+                });
                 // A later failure is a plain failure, not a permissions one.
                 self.late_start = false;
                 // What belonged to the last controller's session must not carry into this one.
@@ -697,7 +721,7 @@ impl App {
             Message::Started(Err(e)) => self.screen = Screen::Failed(e),
             Message::Retry => {
                 self.screen = Screen::Starting;
-                return Task::perform(start(), Message::Started);
+                return Task::perform(start(self.spawn.clone()), Message::Started);
             }
             Message::Quit => return iced::exit(),
             Message::A11y(ask) => return a11y::answer(ask),
@@ -732,27 +756,7 @@ impl App {
                     return self.apply(Message::Send(Command::Forget(id)));
                 }
             }
-            Message::Focus(f) => {
-                self.focused = f;
-                if !f {
-                    self.cancel_moves(); // looking away puts a picked-up computer back, as Escape does
-                }
-                // A focused window is on screen, whatever hid it (the tray cannot always say).
-                self.visible |= f;
-                // Minimising sends no event of its own but takes the focus: ask whether that is why.
-                if !f {
-                    // The user looked away: it was seen.
-                    self.forget.dismiss();
-                    return self.window.map_or_else(Task::none, |id| {
-                        iced::window::is_minimized(id).map(|m| Message::Minimized(m.unwrap_or(false)))
-                    });
-                }
-                // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, read once at start.
-                if cfg!(not(free_unix)) {
-                    return Task::perform(read_reduce_motion(), Message::ReduceMotion);
-                }
-                return self.retry_tray(std::time::Instant::now());
-            }
+            Message::Focus(f) => return self.on_focus(f),
             Message::Minimized(m) => {
                 self.visible &= !m; // a hidden window stays hidden
                 self.focused &= !m;
@@ -789,12 +793,16 @@ impl App {
             }
             Message::Address(a) => (self.form.address, self.form.declined) = (a, false),
             Message::Move(peer) => {
-                let command = self.desk().and_then(|d| self.moves.press(&d, peer));
+                let command = desk_of(&self.screen).and_then(|d| self.moves.press(d, peer));
                 self.send_some(command);
+                // A pointer or a voice picked it up: the button takes the focus, so Enter drops it as the line says.
+                if self.moves.held() == Some(peer) {
+                    return focus::to(view::MOVE_BUTTON);
+                }
             }
             Message::Nudge(dir, fine) => {
-                if let Some(d) = self.desk() {
-                    self.moves.nudge(&d, dir, fine);
+                if let Some(d) = desk_of(&self.screen) {
+                    self.moves.nudge(d, dir, fine);
                 }
                 if let Some(ui) = self.ext_ui() {
                     ui.nudge(dir, fine);
@@ -802,52 +810,20 @@ impl App {
             }
             Message::CancelMove => self.cancel_moves(),
             Message::Arrange(peer, placement) => {
-                let command = self.desk().map(|d| self.moves.arranged(&d, peer, placement));
+                let command = desk_of(&self.screen).map(|d| self.moves.arranged(d, peer, placement));
                 self.send_some(command);
             }
-            Message::Connect => {
-                if let Some(address) = self.form.target() {
-                    self.send(Command::Connect {
-                        address,
-                        side: None,   // the saved place, or the default for a computer not placed yet
-                        expect: None, // a typed address has no earlier identity to hold it to
-                    });
-                } else if !self.form.address.trim().is_empty() {
-                    // Not an address this app reads: only an extension may.
-                    let text = self.form.address.trim().to_owned();
-                    if let Some(ui) = self.ext_ui() {
-                        self.form.declined = !ui.connect_text(&text);
-                    }
-                }
-            }
+            Message::Connect => self.on_connect(),
             Message::Ext(m) => {
                 if let (Some(ui), Some(host)) = (self.ext_ui(), &self.host) {
                     let any: &dyn Any = &*m;
                     ui.update(any, host);
                 }
             }
-            Message::Send(c) => {
-                // A "no" ends the prompt: only a match waits for the other side.
-                let waits = matches!(&c, Command::Answer { matches: true, .. });
-                if let Command::Answer { code, matches: true } = &c {
-                    self.answered = Some(*code);
-                }
-                let forgotten = if let Command::Forget(id) = &c { Some(*id) } else { None };
-                self.send(c);
-                // The confirming Forget button is gone, in this app's nearby and paired lists (Pro's
-                // TV rows hand on their own focus).
-                if let Some(id) = forgotten {
-                    return focus::to(self.focus_after_forget(&id));
-                }
-                // "Codes match" is replaced by the waiting line's Cancel: it takes the focus (only a window the
-                // user is in: the tray can answer too).
-                if waits && self.focused {
-                    return focus::to(view::PAIRING_CANCEL);
-                }
-            }
+            Message::Send(c) => return self.on_send(c),
             Message::Activate => {
-                if let Some(edition) = &self.edition {
-                    return Task::batch([self.licence.start(edition), focus::to(view::LICENCE_BUTTON)]);
+                if let Some(started) = self.ext.as_ref().and_then(|e| e.activate()) {
+                    return Task::batch([self.licence.start(started), focus::to(view::LICENCE_BUTTON)]);
                 }
             }
             Message::CopyCode(text) => {
@@ -879,18 +855,84 @@ impl App {
             #[cfg(feature = "preview")]
             Message::Shot(shot) => preview::save(shot),
             #[cfg(feature = "preview")]
-            Message::Film(i) => {
-                let film = preview::film().unwrap_or_default();
-                let Some((which, _)) = film.get(i) else {
-                    return iced::exit();
-                };
-                let (state, _, ext_state) = preview_state(which);
-                self.ext_state = ext_state;
-                return Task::batch([self.on_state(state), preview::next(&film, i)]);
-            }
+            Message::Film(i) => return self.on_film(i),
             Message::Host(m) => return self.apply_host(m),
         }
         Task::none()
+    }
+
+    /// The window gained or lost the focus (`f`).
+    fn on_focus(&mut self, f: bool) -> Task<Message> {
+        self.focused = f;
+        if !f {
+            self.cancel_moves(); // looking away puts a picked-up computer back, as Escape does
+        }
+        // A focused window is on screen, whatever hid it (the tray cannot always say).
+        self.visible |= f;
+        // Minimising sends no event of its own but takes the focus: ask whether that is why.
+        if !f {
+            // The user looked away: it was seen.
+            self.forget.dismiss();
+            return self.window.map_or_else(Task::none, |id| {
+                iced::window::is_minimized(id).map(|m| Message::Minimized(m.unwrap_or(false)))
+            });
+        }
+        // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, read once at start.
+        if cfg!(not(free_unix)) {
+            return Task::perform(read_reduce_motion(), Message::ReduceMotion);
+        }
+        self.retry_tray(std::time::Instant::now())
+    }
+
+    /// The user asked to connect to the typed address.
+    fn on_connect(&mut self) {
+        if let Some(address) = self.form.target() {
+            self.send(Command::Connect {
+                address,
+                side: None,   // the saved place, or the default for a computer not placed yet
+                expect: None, // a typed address has no earlier identity to hold it to
+            });
+        } else if !self.form.address.trim().is_empty() {
+            // Not an address this app reads: only an extension may.
+            let text = self.form.address.trim().to_owned();
+            if let Some(ui) = self.ext_ui() {
+                self.form.declined = !ui.connect_text(&text);
+            }
+        }
+    }
+
+    /// Forwards `c` to the controller, and puts the focus where a control that has just gone leaves it.
+    fn on_send(&mut self, c: Command) -> Task<Message> {
+        // A "no" ends the prompt: only a match waits for the other side.
+        let waits = matches!(&c, Command::Answer { matches: true, .. });
+        if let Command::Answer { code, matches: true } = &c {
+            self.answered = Some(*code);
+        }
+        let forgotten = if let Command::Forget(id) = &c { Some(*id) } else { None };
+        self.send(c);
+        // The confirming Forget button is gone, in this app's nearby and paired lists (Pro's
+        // TV rows hand on their own focus).
+        if let Some(id) = forgotten {
+            return focus::to(self.focus_after_forget(&id));
+        }
+        // "Codes match" is replaced by the waiting line's Cancel: it takes the focus (only a window the
+        // user is in: the tray can answer too).
+        if waits && self.focused {
+            return focus::to(view::PAIRING_CANCEL);
+        }
+        Task::none()
+    }
+
+    /// Step `i` of a preview film: its state, then the wait for the next step (past the end: exit).
+    #[cfg(feature = "preview")]
+    fn on_film(&mut self, i: usize) -> Task<Message> {
+        let film = preview::film().unwrap_or_default();
+        let Some((which, _)) = film.get(i) else {
+            return iced::exit();
+        };
+        let (state, _, ext_state) = preview_state(self.ext.as_deref(), which);
+        self.ext_state = ext_state;
+        Task::batch([self.on_state(state), preview::next(&film, i)])
     }
 
     /// Tells the user the new copy did not start: this one stays.
@@ -906,9 +948,9 @@ impl App {
         self.ext.as_ref()?.ui()
     }
 
-    /// Asks the edition whether Pro is on now (the licence can change while running).
+    /// Asks the extension whether Pro is on now (the licence can change while running).
     fn refresh_pro(&mut self) {
-        self.pro = is_pro(self.edition.as_ref());
+        self.pro = self.ext.as_ref().is_some_and(|e| e.pro());
     }
 
     /// Takes a state the controller published.
@@ -1026,7 +1068,7 @@ impl App {
                 // screen asks for a relaunch (see `late_start`).
                 self.late_start = true;
                 self.screen = Screen::Starting;
-                return Task::perform(start(), Message::Started);
+                return Task::perform(start(self.spawn.clone()), Message::Started);
             }
         }
         Task::none()
@@ -1037,14 +1079,6 @@ impl App {
         self.moves.cancel();
         if let Some(ui) = self.ext_ui() {
             ui.cancel_move();
-        }
-    }
-
-    /// The desk as the controller last published it.
-    fn desk(&self) -> Option<controller::DeskView> {
-        match &self.screen {
-            Screen::Running { state, .. } => state.desk.clone(),
-            _ => None,
         }
     }
 
@@ -1095,11 +1129,10 @@ impl App {
         if self.moves.held().is_some() || self.ext_ui().is_some_and(|ui| ui.holding()) {
             subs.push(iced::event::listen_with(move_key));
         }
-        #[cfg(target_os = "macos")]
         subs.push(Subscription::run(a11y::events).map(Message::A11y));
-        if self.ext.is_some() {
+        if let Some(inbox) = &self.inbox {
             subs.push(
-                Subscription::run(host_requests)
+                Subscription::run_with(inbox.clone(), host_requests)
                     .map(HostMsg::Request)
                     .map(Message::Host),
             );
@@ -1110,7 +1143,9 @@ impl App {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PollPermissions));
         }
         if let Screen::Running { state, .. } = &self.screen {
-            subs.push(Subscription::run(watch_state));
+            if let Some(feed) = &self.feed {
+                subs.push(Subscription::run_with(feed.clone(), watch_state));
+            }
             // The pairing window lasts 120 s; renew it before it closes, while still wanted.
             if self.pairing_wanted() {
                 subs.push(iced::time::every(Duration::from_secs(90)).map(|_| Message::KeepPairingOpen));
@@ -1144,11 +1179,19 @@ type ExtState = Arc<dyn Any + Send + Sync>;
 /// The preview named `which`: the window state, the permission flags if it is the permissions
 /// screen, and the extension's state. An extension may bring its own preview states.
 #[cfg(feature = "preview")]
-fn preview_state(which: &str) -> (AppState, Option<(bool, bool)>, Option<ExtState>) {
+fn preview_state(ext: Option<&dyn Extension>, which: &str) -> (AppState, Option<(bool, bool)>, Option<ExtState>) {
     let (state, perms) = preview::state(which);
-    match EXTENSION.get().and_then(|e| e.preview(which)) {
+    match ext.and_then(|e| e.preview(which)) {
         Some((state, ext)) => (state, perms, Some(ext)),
         None => (state, perms, None),
+    }
+}
+
+/// The desk of the running screen, as the controller last published it.
+fn desk_of(screen: &Screen) -> Option<&controller::DeskView> {
+    match screen {
+        Screen::Running { state, .. } => state.desk.as_ref(),
+        _ => None,
     }
 }
 
@@ -1252,37 +1295,41 @@ async fn read_reduce_motion() -> bool {
 }
 
 /// Streams what the extension asks for as [`HostMsg::Request`].
-fn host_requests() -> impl iced::futures::Stream<Item = Request> {
-    iced::stream::channel(16, async |mut out: iced::futures::channel::mpsc::Sender<Request>| {
-        let taken = REQUESTS.relock().take();
-        let Some(mut rx) = taken else { return };
-        while let Some(request) = rx.recv().await {
-            if out.send(request).await.is_err() {
-                return;
+fn host_requests(inbox: &Inbox) -> impl iced::futures::Stream<Item = Request> + use<> {
+    let inbox = inbox.0.clone();
+    iced::stream::channel(
+        16,
+        async move |mut out: iced::futures::channel::mpsc::Sender<Request>| {
+            let mut rx = inbox.lock().await;
+            while let Some(request) = rx.recv().await {
+                if out.send(request).await.is_err() {
+                    return;
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 /// Streams each new controller state to the app as [`Message::State`]; when the controller ends
 /// (or panics), a [`Message::Started`] error, so the window shows Retry instead of a frozen state.
-fn watch_state() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(16, async |mut out: iced::futures::channel::mpsc::Sender<Message>| {
-        let rx = STATE.relock().take();
-        relay(rx, &mut out).await;
-    })
+fn watch_state(feed: &Feed) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let rx = feed.rx.clone();
+    iced::stream::channel(
+        16,
+        async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+            relay(rx, &mut out).await;
+        },
+    )
 }
 
-/// Sends `out` each state `rx` changes to; once `rx` is gone or its sender dropped, the error that
-/// moves the app to its failed screen. A closed `out` means the app stopped listening: nothing more.
-async fn relay(rx: Option<watch::Receiver<AppState>>, out: &mut iced::futures::channel::mpsc::Sender<Message>) {
-    if let Some(mut rx) = rx {
-        // `changed` fails once the controller drops its sender.
-        while rx.changed().await.is_ok() {
-            let now = rx.borrow_and_update().clone();
-            if out.send(Message::State(now)).await.is_err() {
-                return;
-            }
+/// Sends `out` each state `rx` changes to; once its sender is dropped, the error that moves the app to its
+/// failed screen. A closed `out` means the app stopped listening: nothing more.
+async fn relay(mut rx: watch::Receiver<AppState>, out: &mut iced::futures::channel::mpsc::Sender<Message>) {
+    // `changed` fails once the controller drops its sender.
+    while rx.changed().await.is_ok() {
+        let now = rx.borrow_and_update().clone();
+        if out.send(Message::State(now)).await.is_err() {
+            return;
         }
     }
     let _ = out

@@ -470,6 +470,27 @@ async fn a_copy_is_read_when_the_os_says_the_clipboard_changed() {
     assert_eq!(pump.next_reading().await, Some(Reading::Text(some("new"))));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_watcher_that_has_ended_is_replaced_by_polling() {
+    let live = Arc::new(Live {
+        watched: true,
+        count: Mutex::new(Some(1)),
+        ..Live::default()
+    });
+    live.copy("old");
+    let mut pump = ClipboardPump::start(live.clone());
+    assert_eq!(pump.next_reading().await, Some(Reading::Text(some("old"))));
+    // The watcher's thread ending drops the callback the pump gave it.
+    drop(live.hook.lock().unwrap().take());
+    live.copy("new");
+    let next = tokio::time::timeout(Duration::from_secs(120), pump.next_reading()).await;
+    assert_eq!(
+        next,
+        Ok(Some(Reading::Text(some("new")))),
+        "no notification will ever come"
+    );
+}
+
 #[tokio::test]
 async fn an_unmoved_change_counter_costs_no_read() {
     let live = Arc::new(Live {

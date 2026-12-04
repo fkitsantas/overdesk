@@ -4,7 +4,7 @@ use super::*;
 /// pairing keeps working (certificates of every build use that scheme).
 #[test]
 fn only_the_scheme_our_certificates_use_is_offered() {
-    let schemes = PinLater(Arc::new(rustls::crypto::ring::default_provider())).schemes();
+    let schemes = PinLater(Arc::new(crate::transport::provider())).schemes();
     assert_eq!(schemes, [SignatureScheme::ECDSA_NISTP256_SHA256]);
     let id = Identity::generate().unwrap();
     let signer = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -58,7 +58,7 @@ fn wire_signature() -> DigitallySignedStruct {
 fn tls_12_is_never_accepted_and_a_forged_tls_13_signature_fails_on_both_sides() {
     use rustls::client::danger::ServerCertVerifier as Server;
     use rustls::server::danger::ClientCertVerifier as Client;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::transport::provider());
     let (cert, dss) = (
         CertificateDer::from(Identity::generate().unwrap().cert_der().to_vec()),
         wire_signature(),

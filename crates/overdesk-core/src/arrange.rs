@@ -34,17 +34,6 @@ impl Side {
         }
     }
 
-    /// The side `theirs` is on, given the top-left corners of two screens that touch: across the
-    /// x axis when they differ there (side by side), else across the y axis (stacked).
-    pub fn between(mine: (i32, i32), theirs: (i32, i32)) -> Self {
-        match (theirs.0.cmp(&mine.0), theirs.1 < mine.1) {
-            (std::cmp::Ordering::Greater, _) => Self::Right,
-            (std::cmp::Ordering::Less, _) => Self::Left,
-            (_, true) => Self::Above,
-            (_, false) => Self::Below,
-        }
-    }
-
     /// The side facing this one.
     const fn opposite(self) -> Self {
         match self {

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The QUIC endpoint: dialing, accepting, and the caps on handshakes in flight.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
@@ -12,6 +12,7 @@ use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::SingleCertAndKey;
+use tokio::sync::Notify;
 
 use overdesk_proto::{LEN_PREFIX, MAX_FRAME_LEN};
 
@@ -57,10 +58,15 @@ const INCOMING_BUFFER: u64 = 64 * 1024;
 /// Bytes buffered for all not-yet-accepted connections together.
 const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
 /// Upper bound on handshakes in flight on one endpoint, from accepting the connection
-/// until its [`Link`] exists; further ones are refused, so a burst of connections cannot
+/// until its [`Link`] exists; when full, the oldest one older than [`HANDSHAKE_GRACE`] is evicted
+/// for a newcomer and otherwise the newcomer is refused, so a burst of connections cannot
 /// exhaust memory before any of them is authenticated.
 #[doc(hidden)]
 pub const MAX_HANDSHAKES: usize = 16;
+/// How long a handshake is safe from eviction by a newer one. An honest handshake needs a round
+/// trip or two, so only stalled ones outlive it; see [`Admission::enter_evicting`].
+#[doc(hidden)]
+pub const HANDSHAKE_GRACE: Duration = Duration::from_secs(1);
 /// Handshakes in flight allowed from one source IP, so one host cannot fill
 /// [`MAX_HANDSHAKES`] and lock out the device the user is pairing.
 #[doc(hidden)]
@@ -149,14 +155,29 @@ pub struct Node {
 /// Not part of the stable API.
 #[doc(hidden)]
 pub struct Admission<K> {
-    /// Slots held by source key (the total is their sum).
-    in_flight: Mutex<HashMap<K, usize>>,
+    /// Slots held, by key and by age.
+    in_flight: Mutex<InFlight<K>>,
+}
+
+/// What an [`Admission`] holds: counts by source key (the total is their sum) and the live slots in
+/// the order they were taken, so the oldest is the first.
+struct InFlight<K> {
+    /// Slots held by source key.
+    counts: HashMap<K, usize>,
+    /// Live slots by id (ids only grow): source key, when taken, and how to tell it to stop.
+    live: BTreeMap<u64, (K, Instant, Arc<Notify>)>,
+    /// The id of the next slot.
+    next: u64,
 }
 
 impl<K> Default for Admission<K> {
     fn default() -> Self {
         Self {
-            in_flight: Mutex::default(),
+            in_flight: Mutex::new(InFlight {
+                counts: HashMap::new(),
+                live: BTreeMap::new(),
+                next: 0,
+            }),
         }
     }
 }
@@ -168,6 +189,18 @@ pub struct Slot<K: Copy + Eq + std::hash::Hash> {
     admission: Arc<Admission<K>>,
     /// Source key this slot is charged to.
     key: K,
+    /// This slot's id in [`InFlight::live`]; gone from there once evicted.
+    id: u64,
+    /// Told when a newer arrival takes this slot's place (see [`Admission::enter_evicting`]).
+    evicted: Arc<Notify>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> Slot<K> {
+    /// Resolves when this slot was evicted to make room, and stays pending forever for a slot
+    /// that is not. The holder must then abandon its work: the slot no longer counts. Cancel-safe.
+    pub async fn evicted(&self) {
+        self.evicted.notified().await;
+    }
 }
 
 impl<K: Copy + Eq + std::hash::Hash> Admission<K> {
@@ -185,29 +218,79 @@ impl<K: Copy + Eq + std::hash::Hash> Admission<K> {
         per_key_max: usize,
         refuse: impl FnOnce(&HashMap<K, usize>) -> bool,
     ) -> Option<Slot<K>> {
-        let mut by_source = self.in_flight.relock();
-        if by_source.values().sum::<usize>() >= total_max
-            || by_source.get(&key).copied().unwrap_or(0) >= per_key_max
-            || refuse(&by_source)
-        {
+        self.admit(key, (total_max, per_key_max), None, refuse)
+    }
+
+    /// Like [`Admission::enter_unless`], but when only the total is full the oldest slot held for
+    /// at least `grace` is evicted (its [`Slot::evicted`] fires) and the newcomer takes its place.
+    ///
+    /// Why: a stalled handshake holds a slot for its whole timeout, so a hostile host with several
+    /// source addresses could keep the pool full and refuse every honest dialer. An honest
+    /// handshake ends in a round trip or two, far inside `grace`, so what has outlived `grace` is
+    /// stalled. A slot younger than `grace` is never evicted, so no flood of arrivals can push an
+    /// honest handshake out before it has had `grace` to finish; when every slot is that young the
+    /// newcomer is refused (the dialer retries). The per-key and `refuse` limits still refuse.
+    pub fn enter_evicting(
+        self: &Arc<Self>,
+        key: K,
+        limits: (usize, usize),
+        grace: Duration,
+        refuse: impl FnOnce(&HashMap<K, usize>) -> bool,
+    ) -> Option<Slot<K>> {
+        self.admit(key, limits, Some(grace), refuse)
+    }
+
+    /// The shared body of the `enter` family; `limits` is (total, per key).
+    fn admit(
+        self: &Arc<Self>,
+        key: K,
+        (total_max, per_key_max): (usize, usize),
+        grace: Option<Duration>,
+        refuse: impl FnOnce(&HashMap<K, usize>) -> bool,
+    ) -> Option<Slot<K>> {
+        let mut held = self.in_flight.relock();
+        if held.counts.get(&key).copied().unwrap_or(0) >= per_key_max || refuse(&held.counts) {
             return None;
         }
-        *by_source.entry(key).or_insert(0) += 1;
+        if held.counts.values().sum::<usize>() >= total_max {
+            let grace = grace?;
+            let (&oldest, (_, born, _)) = held.live.iter().next()?;
+            if born.elapsed() < grace {
+                return None;
+            }
+            // The evicted slot's drop finds itself gone from `live` and does not count twice.
+            let (old_key, _, notify) = held.live.remove(&oldest)?;
+            Self::uncount(&mut held.counts, &old_key);
+            notify.notify_one();
+        }
+        *held.counts.entry(key).or_insert(0) += 1;
+        let (id, evicted) = (held.next, Arc::new(Notify::new()));
+        held.next += 1;
+        held.live.insert(id, (key, Instant::now(), evicted.clone()));
         Some(Slot {
             admission: self.clone(),
             key,
+            id,
+            evicted,
         })
+    }
+
+    /// Takes one off `key`'s count.
+    fn uncount(counts: &mut HashMap<K, usize>, key: &K) {
+        if let Some(n) = counts.get_mut(key) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(key);
+            }
+        }
     }
 }
 
 impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
     fn drop(&mut self) {
-        let mut by_source = self.admission.in_flight.relock();
-        if let Some(n) = by_source.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                by_source.remove(&self.key);
-            }
+        let mut held = self.admission.in_flight.relock();
+        if held.live.remove(&self.id).is_some() {
+            Admission::uncount(&mut held.counts, &self.key);
         }
     }
 }
@@ -251,7 +334,7 @@ pub fn endpoint_configs_gated(
     transfers: bool,
     gate: Arc<Gate>,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig, Acceptor), NetError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(super::provider());
     let resolver = identity.resolver()?; // one signing key for both sides
     configs(&provider, &resolver, transfers, gate)
 }
@@ -444,7 +527,7 @@ pub async fn connect_paired_on(
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(super::provider());
     let resolver = identity.resolver()?;
     let to = Paired {
         addr,
@@ -554,10 +637,12 @@ pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'sta
     charge: impl FnOnce() -> Option<Slot<K>>,
 ) -> Result<Link, NetError> {
     tokio::time::timeout(setup_timeout, async {
-        let conn = tokio::time::timeout(handshake_timeout, connecting)
-            .await
-            .map_err(|_| closed("handshake timed out"))?
-            .map_err(closed)?;
+        let conn = tokio::select! {
+            done = tokio::time::timeout(handshake_timeout, connecting) => {
+                done.map_err(|_| closed("handshake timed out"))?.map_err(closed)?
+            }
+            () = slot.evicted() => return Err(closed("handshake evicted for a newer one")),
+        };
         let peer = peer_fingerprint(&conn)?;
         drop(slot); // only unpinned peers stay charged, to the unpaired caps
         let (held, wait) = if pinned(&peer) {
@@ -604,7 +689,7 @@ impl Node {
     /// Same as [`Node::bind`].
     pub fn bind_with_transfers(identity: &Identity, addr: SocketAddrV4, transfers: bool) -> Result<Self, NetError> {
         let socket = UdpSocket::bind(addr).map_err(io)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(super::provider());
         let resolver = identity.resolver()?;
         let gate = Arc::<Gate>::default();
         let (server, client, acceptor) = configs(&provider, &resolver, transfers, gate.clone())?;
@@ -724,8 +809,9 @@ impl Node {
     /// Waits for the next incoming connection and returns its setup as a separate
     /// future, so a stalled peer cannot hold up others: spawn one per connection.
     /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 4 s.
-    /// At most 16 handshakes are in flight per node and 4 per source IP (no per-subnet limit: the user's own devices share the attacker's LAN subnet); the excess is refused
-    /// outright, and the slot is released as soon as the handshake ends. A peer `pinned` does not
+    /// At most 16 handshakes are in flight per node and 4 per source IP (no per-subnet limit: the user's own devices share the attacker's LAN subnet); when the node is full the oldest handshake
+    /// older than 1 s (a stalled one) makes room for the newcomer, and if none is that old the newcomer is
+    /// refused; the slot is released as soon as the handshake ends. A peer `pinned` does not
     /// accept is then charged to one of 8 unpaired slots (2 per source IP), has one second to open its
     /// control stream, and holds the slot until [`Link::trust`] succeeds or it drops; the future is
     /// `Err` if none is free. A pinned peer is never charged, so strangers cannot refuse it. Spawn
@@ -738,9 +824,12 @@ impl Node {
             let SocketAddr::V4(from) = incoming.remote_address() else {
                 return None;
             };
-            let slot = self
-                .admission
-                .enter(*from.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)?;
+            let slot = self.admission.enter_evicting(
+                *from.ip(),
+                (MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP),
+                HANDSHAKE_GRACE,
+                |_| false,
+            )?;
             Some((slot, *from.ip()))
         })
         .await?;

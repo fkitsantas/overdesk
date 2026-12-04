@@ -203,8 +203,8 @@ pub struct Engine {
     /// `now_ms` when this device last became `Driven`; the takeover hold
     /// ([`TAKEOVER_HOLD_MS`]) counts from here.
     mode_since_ms: u64,
-    /// A newer Desk's screens `(mine, theirs)`, held while the cursor is not on this computer.
-    pending: Option<(Vec<Rect>, Vec<Rect>)>,
+    /// A newer Desk, already built, held while the cursor is not on this computer.
+    pending: Option<Switcher>,
     /// How many times a Desk has been put in place since the engine was made (not counting the first).
     laid: u32,
 }
@@ -237,19 +237,17 @@ impl Engine {
     /// screens are unusable (no size, out of range, the two computers overlapping).
     pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk) -> Result<Self, LayoutError> {
         let (mine, theirs) = desk_sides(desk, me.0, peer.0)?;
-        // The monitors are local to this computer's box, whose top-left is the least of its screens.
-        let (ox, oy) = mine
-            .iter()
-            .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)));
-        let monitors = mine
+        let switcher = Switcher::new(mine, theirs)?;
+        // The monitors are local to this computer's box, whose top-left is the origin of its screen.
+        let monitors = switcher
+            .mine
             .iter()
             .map(|r| Rect {
-                x: r.x.saturating_sub(ox),
-                y: r.y.saturating_sub(oy),
+                x: r.x.saturating_sub(switcher.mine_box.x),
+                y: r.y.saturating_sub(switcher.mine_box.y),
                 ..*r
             })
             .collect();
-        let switcher = Switcher::new(mine, theirs)?;
         Ok(Self {
             me: me.0,
             peer: peer.0,
@@ -278,9 +276,8 @@ impl Engine {
     /// # Errors
     /// A [`LayoutError`] as for [`Engine::new`]; the Desk in force is kept.
     pub fn set_desk(&mut self, desk: &Desk) -> Result<(), LayoutError> {
-        let sides = desk_sides(desk, self.me, self.peer)?;
-        Switcher::new(sides.0.clone(), sides.1.clone())?;
-        self.pending = Some(sides);
+        let (mine, theirs) = desk_sides(desk, self.me, self.peer)?;
+        self.pending = Some(Switcher::new(mine, theirs)?);
         self.lay_pending();
         Ok(())
     }
@@ -290,13 +287,10 @@ impl Engine {
         if self.mode != Mode::Local {
             return;
         }
-        let Some((mine, theirs)) = self.pending.take() else {
+        let Some(mut switcher) = self.pending.take() else {
             return;
         };
         let here = (!self.switcher.spot().0).then(|| self.switcher.local());
-        let Ok(mut switcher) = Switcher::new(mine, theirs) else {
-            return;
-        };
         if let Some((x, y)) = here {
             switcher.set_mine(x, y);
         }

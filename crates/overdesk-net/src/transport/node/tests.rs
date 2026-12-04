@@ -30,12 +30,42 @@ fn admission_caps_total_and_per_source() {
     assert!(adm.enter(a, 3, 2).is_some(), "slots free on drop");
 }
 
+/// Whether `slot` was told it was evicted.
+async fn fired(slot: &Slot<u8>) -> bool {
+    tokio::time::timeout(Duration::from_millis(20), slot.evicted())
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn a_full_pool_evicts_only_what_has_outlived_the_grace() {
+    let adm = Arc::new(Admission::<u8>::default());
+    let enter = |k, grace| adm.enter_evicting(k, (2, 2), grace, |_| false);
+    let (a, b) = (enter(1, Duration::ZERO).unwrap(), enter(2, Duration::ZERO).unwrap());
+    // Both are younger than the grace: a flood of arrivals evicts nobody.
+    for k in 3..10 {
+        assert!(enter(k, Duration::from_secs(60)).is_none(), "young slots are safe");
+    }
+    assert!(!fired(&a).await && !fired(&b).await);
+    // Once the oldest has outlived the grace it, and only it, makes room.
+    let c = enter(3, Duration::ZERO).unwrap();
+    assert!(fired(&a).await, "the oldest was evicted");
+    assert!(!fired(&b).await, "the newer one was not");
+    drop(a); // an evicted slot must not be counted twice
+    assert!(
+        enter(4, Duration::from_secs(60)).is_none(),
+        "b and c still fill the pool"
+    );
+    drop((b, c));
+    assert!(enter(5, Duration::from_secs(60)).is_some());
+}
+
 #[tokio::test]
 async fn untrusted_links_keep_their_slot_until_trusted() {
     let (_, server) = node();
     let addr = server.local_addr().unwrap();
     let (_, client) = node();
-    let held = |s: &Node| s.unpaired.in_flight.relock().values().sum::<usize>();
+    let held = |s: &Node| s.unpaired.in_flight.relock().counts.values().sum::<usize>();
     let (dialed, link) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
     let (_dialed, mut link) = (dialed.unwrap(), link.unwrap());
     assert_eq!(held(&server), 1, "untrusted link still counts");
@@ -53,7 +83,7 @@ async fn dropping_an_untrusted_link_frees_its_slot() {
     let (dialed, link) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
     let _dialed = dialed.unwrap();
     drop(link.unwrap());
-    assert!(server.unpaired.in_flight.relock().is_empty());
+    assert!(server.unpaired.in_flight.relock().counts.is_empty());
 }
 
 #[tokio::test]
@@ -116,13 +146,13 @@ async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinne
     }
     // Their handshakes end on our side too: wait for the slots to be released, up to a loaded machine's pace.
     for _ in 0..500 {
-        if server.admission.in_flight.relock().is_empty() {
+        if server.admission.in_flight.relock().counts.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        server.admission.in_flight.relock().is_empty(),
+        server.admission.in_flight.relock().counts.is_empty(),
         "no handshake slot is held"
     );
     let (d, l) = tokio::time::timeout(Duration::from_millis(900), async {
@@ -139,7 +169,7 @@ async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinne
         let ended = tokio::time::timeout(Duration::from_secs(3), setup).await;
         assert!(matches!(ended.unwrap().unwrap(), Err(NetError::Closed(_))));
     }
-    assert!(server.unpaired.in_flight.relock().is_empty());
+    assert!(server.unpaired.in_flight.relock().counts.is_empty());
 }
 
 #[tokio::test]
@@ -332,7 +362,7 @@ impl rustls::client::danger::ServerCertVerifier for Hang {
         Err(rustls::Error::General("unused".into()))
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::transport::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -346,7 +376,7 @@ async fn the_handshake_has_its_own_shorter_limit() {
     server.setup_timeout = Duration::from_secs(30);
     let addr = server.local_addr().unwrap();
     let (release, hang) = std::sync::mpsc::channel();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(crate::transport::provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -365,7 +395,10 @@ async fn the_handshake_has_its_own_shorter_limit() {
         started.elapsed() < Duration::from_secs(5),
         "the setup limit was not the one that fired"
     );
-    assert!(server.admission.in_flight.relock().is_empty(), "the slot is released");
+    assert!(
+        server.admission.in_flight.relock().counts.is_empty(),
+        "the slot is released"
+    );
     drop(release);
 }
 
@@ -390,7 +423,7 @@ async fn a_stranger_who_becomes_paired_leaves_the_unpaired_pool() {
         let (d, l) = tokio::join!(c.connect(addr), async { server.accept().await.unwrap().await });
         held.push((c, d.unwrap(), l.unwrap()));
     }
-    let count = |s: &Node| s.unpaired.in_flight.relock().values().sum::<usize>();
+    let count = |s: &Node| s.unpaired.in_flight.relock().counts.values().sum::<usize>();
     assert_eq!(count(&server), MAX_UNPAIRED_PER_IP);
     held[0].2.trust(|_| true).unwrap();
     assert_eq!(count(&server), MAX_UNPAIRED_PER_IP - 1, "trust releases the slot");

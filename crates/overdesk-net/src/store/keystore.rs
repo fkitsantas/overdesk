@@ -841,13 +841,14 @@ enum Plan {
 /// Chooses the backend from what was found. `ss` is `None` when the Secret Service is
 /// unreachable or locked, `Some(key)` otherwise; `file` is the `key.der` key, if any. A `key.der`
 /// that differs from the Secret Service key was saved while the keyring was locked, so it is the
-/// newer (a reset then leaves the old key behind there): it is moved in over the stale one, but only
-/// when `file_trusted` (see [`file_may_replace`]); otherwise the Secret Service key stays.
+/// newer (a reset then leaves the old key behind there): it is moved in, over the stale one or into an
+/// empty keyring, but only when `file_trusted` (see [`file_may_replace`]); otherwise the Secret Service
+/// key stays, or with an empty keyring the file stays the store, untouched.
 #[cfg(any(free_unix, test))]
 fn plan(ss: Option<Option<&[u8]>>, file: Option<&[u8]>, file_trusted: bool) -> Plan {
     match ss {
         Some(Some(key)) if file.is_none_or(|f| f == key) || !file_trusted => Plan::UseSecretService,
-        Some(_) if file.is_some() => Plan::Migrate,
+        Some(_) if file.is_some() && file_trusted => Plan::Migrate,
         _ => Plan::UseFile,
     }
 }
@@ -876,12 +877,20 @@ fn file_may_replace(dir: &Path, key: &[u8]) -> bool {
         && std::fs::read(dir.join("cert.der")).is_ok_and(|c| matches!(super::key_matches_cert(&c, key), Ok(true)))
 }
 
+/// Whether the named secret's file in `dir` may be believed: its folder and itself belong to this user and
+/// nobody else can write them, as for [`file_may_replace`].
+#[cfg(all(unix, any(free_unix, test)))]
+fn secret_file_is_ours(dir: &Path, name: &str) -> bool {
+    let path = dir.join(format!("secret-{name}.bin"));
+    super::shared_with_others(&[dir.to_path_buf(), path], super::effective_uid()).is_none()
+}
+
 /// Linux: Secret Service, with the 0600 `key.der` file as the fallback.
 #[cfg(free_unix)]
 mod imp {
     use super::{
         NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, file, file_may_replace, finish_import, plan,
-        remove_stale_key_file, settle_key_file,
+        remove_stale_key_file, secret_file_is_ours, settle_key_file,
     };
     use crate::transport::io;
     use secret_service::EncryptionType;
@@ -976,7 +985,10 @@ mod imp {
         if name.is_some() {
             // A file means the secret was saved while the keyring was out of reach, so it is newer
             // than any Secret Service copy: use it, and move it in (then drop it) once that works.
-            if let Some(secret) = file::load(dir, name, w)? {
+            // ... unless someone else could have written it: then the keyring's copy stands.
+            if let Some(secret) =
+                file::load(dir, name, w)?.filter(|_| name.is_some_and(|n| secret_file_is_ours(dir, n)))
+            {
                 if ss_set(dir, name, &secret) {
                     let _ = file::delete(dir, name); // a file left behind is retried on the next load
                 }

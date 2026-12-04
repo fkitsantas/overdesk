@@ -127,11 +127,12 @@ impl TrayMenu for Tray {
     }
 
     fn sync(&self, state: &AppState) {
-        let now = shown_of(state);
+        let mut now = shown_of(state);
         let mut shown = self.shown.borrow_mut();
         if shown.as_ref() == Some(&now) {
             return; // every menu call is an OS call: only make them when something changed
         }
+        let mut failed = false;
         if shown.as_ref().is_none_or(|s| s.3 != now.3) {
             let mut items = self.connects.borrow_mut();
             for old in items.drain(..) {
@@ -141,6 +142,9 @@ impl TrayMenu for Tray {
                 let item = MenuItem::with_id(format!("{CONNECT}{key}"), escape(label), true, None);
                 if self.menu.insert(&item, CONNECT_AT + at).is_ok() {
                     items.push(item);
+                } else {
+                    // Remembered as not shown, so the next sync tries the list again instead of trusting it.
+                    failed = true;
                 }
             }
         }
@@ -150,6 +154,9 @@ impl TrayMenu for Tray {
             item.set_enabled(now.2.is_some());
         }
         let _ = self.icon.set_tooltip(Some(format!("Overdesk: {}", now.0)));
+        if failed {
+            now.3.clear();
+        }
         *shown = Some(now);
     }
 }

@@ -19,15 +19,12 @@ mod task;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use clipboard::{
-    CLIPBOARD_POLL, CLIPBOARD_POLL_BLIND, ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, blind_period,
-    clipboard_moved, poll_interval, read_checked,
-};
 #[doc(hidden)]
 pub use clipboard::{CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, baseline, retrying};
+pub use clipboard::{ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, clipboard_moved, poll_interval, read_checked};
 pub use controller::Side;
 #[doc(hidden)]
-pub use controller::{forward_notices, sparse_due};
+pub use controller::forward_notices;
 pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
 pub use overdesk_core::arrange::{Block, PlaceError, Placement};
 pub use overdesk_core::engine::Mode;

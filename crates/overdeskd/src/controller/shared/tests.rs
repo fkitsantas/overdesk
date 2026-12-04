@@ -179,7 +179,7 @@ fn a_peer_being_forgotten_is_untrusted_at_once_and_an_unpinned_peer_is_not_learn
     let (keep, going) = ([1; 32], [2; 32]);
     store.pin(keep).unwrap();
     store.pin(going).unwrap();
-    shared.forgetting.relock().insert(peer_id(&going));
+    shared.book.revoke(peer_id(&going));
     assert_eq!(*shared.pins(), BTreeSet::from([keep]));
     assert_eq!(shared.pin_of(peer_id(&going)), None);
     assert_eq!(shared.pin_of(peer_id(&keep)).map(|p| p.0), Some(keep));
@@ -250,9 +250,38 @@ fn the_idle_desk_shows_the_most_recent_computer_that_has_monitors_unless_one_is_
     shared.show(None);
     assert_eq!(other(&rx), Some(b));
     // A forgotten computer is gone from it at once, before its files are.
-    shared.forgetting.relock().insert(b);
+    shared.book.revoke(b);
     shared.refresh_nearby();
     assert_eq!(other(&rx), Some(a));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn placements_changed_in_a_burst_wait_and_share_one_write() {
+    let (shared, _rx, dir, store) = fresh("burst");
+    let shared = Arc::new(shared);
+    let fp = [6; 32];
+    store.pin(fp).unwrap();
+    let id = peer_id(&fp);
+    shared.learn_peer(&fp, id, ("Studio", Os::MacOs), vec![rect(0, 0, 100, 50)]);
+    let at = |offset| Placement {
+        mine: 0,
+        side: Side::Right,
+        theirs: 0,
+        offset,
+    };
+    for offset in 1..=5 {
+        shared.place(id, at(offset));
+    }
+    let saved = || load_peers(&dir).unwrap()[&id].placement;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        saved(),
+        None,
+        "nothing is written per change, only when the wait is over"
+    );
+    tokio::time::sleep(PLACE_WRITE_EVERY + Duration::from_millis(600)).await;
+    assert_eq!(saved(), Some(at(5)), "the newest is written once the wait is over");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -378,13 +407,13 @@ fn saves_that_finish_out_of_order_cannot_bring_an_older_placement_back() {
         Some(at(2)),
         "the write takes the newest, not the one it was started with"
     );
-    shared.flush_placement(id);
+    shared.flush_placements();
     assert_eq!(shared.peers.relock()[&id].placement, Some(at(2)));
     assert_eq!(load_peers(&dir).unwrap()[&id].placement, Some(at(2)));
     // A flush for a computer that has no line (forgotten) writes nothing and brings nothing back.
     shared.forget_files(id);
     shared.want(id, at(3));
-    shared.flush_placement(id);
+    shared.flush_placements();
     assert!(
         !std::fs::read_to_string(dir.join(super::super::persist::PEERS_FILE))
             .unwrap_or_default()

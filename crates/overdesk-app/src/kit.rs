@@ -267,7 +267,7 @@ pub fn status_lines(me: &str, peer: &str, mode: overdeskd::Mode, escape: &str) -
 /// A screen title: large and semibold, and a heading for a screen reader.
 pub fn title<'a, M: 'a>(s: impl text::IntoFragment<'a>) -> Element<'a, M> {
     Fx::new(text(s).size(29).font(bold()).align_x(Alignment::Center))
-        .heading()
+        .heading(1)
         .into()
 }
 

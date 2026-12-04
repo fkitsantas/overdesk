@@ -35,7 +35,10 @@ fn a_start_that_worked_clears_the_late_start_mark() {
     let mut app = App::new(Screen::Starting, ThemeMode::Light);
     app.late_start = true;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    let _ = app.apply(Message::Started(Ok((
+        tx,
+        watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
+    ))));
     let _ = app.apply(Message::Started(Err("crashed".into())));
     assert!(matches!(app.screen, Screen::Failed(_)));
 }
@@ -122,10 +125,7 @@ fn the_app_moves_to_failed_when_the_controller_ends() {
     let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
     let (mut out, mut got) = iced::futures::channel::mpsc::channel(16);
     drop(tx); // the controller ended
-    rt.block_on(relay(Some(rx), &mut out));
-    assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
-    // A start that left no receiver ends the same way.
-    rt.block_on(relay(None, &mut out));
+    rt.block_on(relay(rx, &mut out));
     assert!(matches!(got.try_recv(), Ok(Message::Started(Err(_)))));
 }
 
@@ -318,7 +318,7 @@ fn booting_starts_the_controller_only_once_both_permissions_are_granted() {
             "{grant:?}"
         );
     }
-    let (app, task) = App::boot();
+    let (app, task) = App::boot(&crate::testing::launch());
     let granted = permissions() == (true, true);
     assert_eq!(matches!(app.screen, Screen::Starting), granted);
     // The window (opened, then focused), then the system theme, the tray, the reduce-motion setting and the login item; then the start.
@@ -332,8 +332,8 @@ fn booting_starts_the_controller_only_once_both_permissions_are_granted() {
 
 #[test]
 fn a_background_start_opens_no_window_and_any_other_opens_exactly_one() {
-    let (shown, with) = App::boot_with(false);
-    let (hidden, without) = App::boot_with(true);
+    let (shown, with) = App::boot_with(false, &crate::testing::launch());
+    let (hidden, without) = App::boot_with(true, &crate::testing::launch());
     assert!(shown.window.is_some() && hidden.window.is_none());
     assert_eq!(with.units(), without.units() + 2, "the window opened, then focused");
 }
@@ -374,7 +374,10 @@ fn a_screen_change_is_noticed_for_the_fade() {
     let mut app = app("fade");
     assert!(app.changed.is_none());
     let (tx, _rx) = mpsc::unbounded_channel();
-    let _ = app.update(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    let _ = app.update(Message::Started(Ok((
+        tx,
+        watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
+    ))));
     assert_eq!(app.key, 3);
     assert!(app.changed.is_some());
     let before = app.changed;
@@ -756,6 +759,11 @@ fn what_the_app_follows_depends_on_the_screen() {
     app.late_start = true;
     assert_eq!(app.subscription().units(), base, "not after a failed start");
     let (mut app, _rx) = running("subs-running");
+    assert_eq!(app.subscription().units(), base, "no state to follow before a start");
+    app.feed = Some(Feed {
+        id: 1,
+        rx: watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
+    });
     assert_eq!(app.subscription().units(), base + 1, "the controller's state");
     app.focused = true;
     assert_eq!(
@@ -875,9 +883,9 @@ fn the_controller_state_streams_to_the_app_and_its_end_shows_the_failed_screen()
         .build()
         .unwrap();
     let (tx, rx) = watch::channel(AppState::new("Me".into(), Os::MacOs));
-    *STATE.lock().unwrap() = Some(rx);
+    let feed = Feed { id: 1, rx };
     rt.block_on(async {
-        let mut stream = Box::pin(watch_state());
+        let mut stream = Box::pin(watch_state(&feed));
         let next = async {
             tokio::time::timeout(Duration::from_secs(5), stream.next())
                 .await
@@ -892,7 +900,6 @@ fn the_controller_state_streams_to_the_app_and_its_end_shows_the_failed_screen()
         assert!(matches!(end, Some(Message::Started(Err(_)))));
         assert!(stream.next().await.is_none());
     });
-    assert!(STATE.lock().unwrap().is_none(), "taken once per start");
 }
 
 #[test]
@@ -903,9 +910,9 @@ fn what_the_extension_asks_streams_to_the_app_once() {
         .build()
         .unwrap();
     let (host, rx) = Host::channel();
-    *REQUESTS.lock().unwrap() = Some(rx);
+    let inbox = Inbox(Arc::new(tokio::sync::Mutex::new(rx)));
     rt.block_on(async {
-        let mut stream = Box::pin(host_requests());
+        let mut stream = Box::pin(host_requests(&inbox));
         host.notice("one");
         host.show_window();
         let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
@@ -918,8 +925,9 @@ fn what_the_extension_asks_streams_to_the_app_once() {
         assert!(matches!(second, Some(Request::ShowWindow)));
         drop(host);
         assert!(stream.next().await.is_none(), "the extension is gone");
-        // A second subscription finds the receiver already taken and ends at once.
-        assert!(Box::pin(host_requests()).next().await.is_none());
+        // A second subscription (the first one dropped) streams from the same receiver, and ends with it.
+        drop(stream);
+        assert!(Box::pin(host_requests(&inbox)).next().await.is_none());
     });
 }
 /// An extension that counts the states it was given.
@@ -939,7 +947,10 @@ fn the_extension_sees_the_first_state_and_adds_its_requests_to_what_the_app_foll
     app.ext = Some(counting.clone());
     let base = app.subscription().units();
     let (tx, _rx) = mpsc::unbounded_channel();
-    let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    let _ = app.apply(Message::Started(Ok((
+        tx,
+        watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
+    ))));
     assert_eq!(
         counting.0.load(std::sync::atomic::Ordering::Relaxed),
         1,
@@ -947,13 +958,10 @@ fn the_extension_sees_the_first_state_and_adds_its_requests_to_what_the_app_foll
     );
     let _ = app.apply(Message::State(AppState::new("Me".into(), Os::MacOs)));
     assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 2);
-    let plain = running("ext-none").0;
-    assert_eq!(
-        app.subscription().units(),
-        plain.subscription().units() + 1,
-        "the extension's requests"
-    );
-    assert_eq!(base, 7 + usize::from(cfg!(target_os = "macos")));
+    assert_eq!(app.subscription().units(), base + 1, "the controller's state");
+    app.inbox = Some(Inbox(Arc::new(tokio::sync::Mutex::new(Host::channel().1))));
+    assert_eq!(app.subscription().units(), base + 2, "and the extension's requests");
+    assert_eq!(base, 6 + usize::from(cfg!(target_os = "macos")));
 }
 
 #[test]
@@ -980,7 +988,7 @@ fn a_controller_state_goes_nowhere_once_the_app_stopped_listening() {
     drop(got);
     tx.send_modify(|s| s.name = "x".into());
     // The controller is still alive: only a relay that gave up waits no longer than this.
-    let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), relay(Some(rx), &mut out)).await });
+    let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), relay(rx, &mut out)).await });
     assert!(ended.is_ok(), "the relay kept waiting for states nobody reads");
 }
 
@@ -1019,7 +1027,7 @@ fn a_window_that_loses_focus_says_whether_it_was_minimised_and_a_minimised_one_s
 #[test]
 fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition() {
     let mut app = app("activate");
-    app.edition = Some(edition());
+    app.ext = Some(Arc::new(edition()));
     assert_eq!(
         app.apply(Message::Activate).units(),
         3,
@@ -1038,8 +1046,6 @@ fn the_command_line_says_whether_to_stay_in_the_tray() {
     assert!(background_in(args(&["overdesk", "--background"])));
     assert!(!background_in(args(&["--background"])), "the first item is the program");
     assert!(!background_in(args(&["overdesk", "--other"])));
-    assert!(!is_pro(None));
-    assert!(is_pro(Some(&edition())));
 }
 
 /// An extension that reads only "tv" as an address.
@@ -1107,7 +1113,10 @@ fn a_new_controller_starts_without_the_last_sessions_choices() {
     app.picking = Some(Trigger::DoubleTap);
     app.moves.cancel();
     let (tx, _rx2) = mpsc::unbounded_channel();
-    let _ = app.apply(Message::Started(Ok((tx, AppState::new("Me".into(), Os::MacOs)))));
+    let _ = app.apply(Message::Started(Ok((
+        tx,
+        watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
+    ))));
     assert!(app.forget == kit::Forget::Idle && app.answered.is_none() && app.picking.is_none());
 }
 
@@ -1255,12 +1264,20 @@ fn the_move_button_picks_a_computer_up_the_arrows_step_it_and_the_next_press_sen
     let (mut app, mut rx) = running("move-keys");
     let _ = app.on_state(desk_state(Some(true)));
     let studio = id_of(2);
-    let _ = app.apply(Message::Move(studio));
+    let picked = app.apply(Message::Move(studio));
     assert_eq!(app.moves.held(), Some(studio));
+    assert_eq!(
+        run(picked).focused,
+        [view::MOVE_BUTTON],
+        "a pointer pick-up leaves Enter on the button to drop it"
+    );
     let _ = app.apply(Message::Nudge(Side::Below, false));
     let _ = app.apply(Message::Nudge(Side::Below, true));
     assert!(sent(&mut rx).is_empty(), "nothing leaves the app until the drop");
-    let _ = app.apply(Message::Move(studio));
+    assert!(
+        run(app.apply(Message::Move(studio))).focused.is_empty(),
+        "the drop has nothing to refocus"
+    );
     let [Command::Arrange { peer, placement }] = &sent(&mut rx)[..] else {
         panic!("one Arrange")
     };

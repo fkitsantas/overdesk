@@ -11,6 +11,8 @@ use overdesk_net::session::{Me, PeerHello, SessionError, hello};
 use overdesk_net::transport::{CloseReason, Link, LinkRx, LinkTx, Role, SETUP_TIMEOUT};
 use overdesk_proto::{Control, Desk, FEATURE_ARRANGE, Os, PeerId, Rect, log};
 
+use crate::rearrange::MAX_VERSION_JUMP;
+
 /// Why a connection could not become a running session.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -186,6 +188,7 @@ fn box_size(block: &Block) -> (u32, u32) {
 ///
 /// [`DaemonError::NeedsUpdate`] for a peer without the bit, [`DaemonError::BadMonitors`] when its monitors
 /// are not a valid set or do not make the box its `Hello` announced, and the session and layout errors.
+#[doc(hidden)]
 pub async fn introduce(
     link: &mut Link,
     pinned: impl Fn(&Fingerprint) -> bool,
@@ -302,6 +305,10 @@ async fn establish_inner(
             let Control::Desk(incoming) = link.recv_control().await.map_err(SessionError::from)? else {
                 return Err(DaemonError::UnexpectedMessage);
             };
+            // An honest dialer authors version 1; a counter near the top would make every later Desk of ours lose.
+            if incoming.version > MAX_VERSION_JUMP {
+                return Err(DaemonError::DeskJump);
+            }
             adopt_desk(incoming, (mine, &ours), (peer.id, &theirs))?
         }
     };

@@ -321,4 +321,15 @@ fn the_x11_scale_is_the_last_xft_dpi_line_and_never_below_100_percent() {
     assert_eq!(text("Xft.dpi: -3"), None);
     assert_eq!(text(""), None);
     assert_eq!(xft_dpi(&[0xff, 0xfe]), None, "not UTF-8");
+    assert_eq!(
+        xft_dpi(b"! caf\xe9\nXft.dpi: 192\n"),
+        Some(192),
+        "a Latin-1 line elsewhere is skipped"
+    );
+}
+
+#[test]
+fn an_empty_monitor_never_makes_a_point_panic() {
+    let map = Map::tiled(&[(r(0, 0, 0, 0), 96)]);
+    assert_eq!(map.physical_point((5, 5)), (0, 0));
 }

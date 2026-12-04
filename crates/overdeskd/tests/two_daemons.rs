@@ -330,6 +330,24 @@ async fn a_desk_whose_sizes_differ_from_hello_is_refused() {
 }
 
 #[tokio::test]
+async fn a_first_desk_with_a_version_near_the_top_is_refused() {
+    let with = |version| {
+        listener_gets(move |a, b| {
+            Some(overdesk_proto::Desk {
+                version,
+                ..desk_of(a, b, [(1440, 900); 2])
+            })
+        })
+    };
+    assert!(with(1 << 20).await.is_ok());
+    assert!(matches!(
+        with((1 << 20) + 1).await,
+        Err(overdeskd::DaemonError::DeskJump)
+    ));
+    assert!(matches!(with(u64::MAX).await, Err(overdeskd::DaemonError::DeskJump)));
+}
+
+#[tokio::test]
 async fn establish_gives_up_on_a_peer_that_never_sends_the_desk() {
     let started = std::time::Instant::now();
     let r = listener_gets(|_, _| None).await;

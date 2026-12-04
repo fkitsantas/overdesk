@@ -4,28 +4,28 @@
 //! and ending the process. Each is a thin wrapper around something that is tested on its own
 //! (`controller_config`, `settings_url`, `single_instance_in`, `serve`, `relaunch_command`).
 
-use overdesk_net::sync::Relock;
-
 use overdeskd::controller::{AppState, Command, StartError};
 use overdeskd::native::{self, NativePlatform};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{
     Permission, controller_config, device_name, relaunch_command, relaunch_exe, serve, single_instance_in,
     start_error_text,
 };
-use crate::{SPAWN, STATE};
+use crate::Spawn;
 use overdeskd::store_dir;
 
-/// Starts the native platform and the controller, and hands back its command sender
-/// and first state.
-pub(crate) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState), String> {
-    let spawn = SPAWN.get().ok_or("the app was started without a controller")?;
+/// Starts the native platform and the controller with `spawn`, and hands back its command sender
+/// and live state.
+pub(crate) async fn start(
+    spawn: Option<Spawn>,
+) -> Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), String> {
+    let spawn = spawn.ok_or("the app was started without a controller")?;
     native::set_name_reader(device_name);
     // Both can block (the OS grants capture and injection, `scutil` answers), and neither needs
     // the other: start them together, off the async threads.
     let (platform, quick) = iced::futures::future::join(
-        tokio::task::spawn_blocking(NativePlatform::start),
+        tokio::task::spawn_blocking(|| NativePlatform::start(&store_dir())),
         tokio::task::spawn_blocking(|| (Some(device_name()), native::main_display_size(), native::monitors())),
     )
     .await;
@@ -39,10 +39,7 @@ pub(crate) async fn start() -> Result<(mpsc::UnboundedSender<Command>, AppState)
     overdesk_proto::log::info(format_args!("displays: {}", super::displays_text(&monitors)));
     let config = controller_config(name, size);
     let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;
-    let now = state.borrow().clone();
-    // The subscription takes the state from here, once per start.
-    *STATE.relock() = Some(state);
-    Ok((commands, now))
+    Ok((commands, state))
 }
 
 /// Opens System Settings at the pane that grants `which`, on macOS.
@@ -95,4 +92,46 @@ pub(crate) fn relaunch() -> std::io::Result<()> {
     relaunch_command(&exe, crate::background(), cfg!(target_os = "macos"))
         .spawn()
         .map(drop)
+}
+
+/// This user's SID as text (`S-1-5-21-...`), from the process token; `None` if the system will not say.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(super) fn user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle of this process is always valid; `token` is a plain out-parameter.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut need = 0u32;
+    // SAFETY: `token` is open; a null buffer of length 0 asks only for the size, and `need` is an out-parameter.
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut need) };
+    // u64 elements, so the buffer is aligned for TOKEN_USER (whose SID pointer is 8-aligned).
+    let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
+    // SAFETY: `buf` holds at least `need` bytes and outlives the call; the token is closed after, once.
+    let got = unsafe {
+        let got = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), need, &mut need);
+        CloseHandle(token);
+        got
+    };
+    if got == 0 {
+        return None;
+    }
+    let mut wide: *mut u16 = std::ptr::null_mut();
+    // SAFETY: on success the buffer starts with a TOKEN_USER whose Sid points inside the buffer, which is alive
+    // here; the converted string is allocated by the system, read up to its NUL, and freed once with LocalFree.
+    unsafe {
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        if ConvertSidToStringSidW(user.User.Sid, &mut wide) == 0 {
+            return None;
+        }
+        let len = (0..).take_while(|&i| *wide.add(i) != 0).count();
+        let sid = String::from_utf16(std::slice::from_raw_parts(wide, len)).ok();
+        LocalFree(wide.cast());
+        sid
+    }
 }

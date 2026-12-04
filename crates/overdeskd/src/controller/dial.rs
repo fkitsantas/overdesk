@@ -353,11 +353,19 @@ impl Dial {
             let platform = shared.platform.clone();
             let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
                 .await
-                .unwrap_or_else(|_| shared.me.clone());
+                .unwrap_or_else(|e| {
+                    log::warn(format_args!(
+                        "reading the device name failed ({e}); using the start-up one"
+                    ));
+                    shared.me.clone()
+                });
             (layout, me)
         })
         .await
-        .unwrap_or_else(|_| (Layout::default(), shared.me.clone()));
+        .unwrap_or_else(|_| {
+            log::warn("the display did not answer in time; connecting with the start-up values");
+            (Layout::default(), shared.me.clone())
+        });
         // Also what the idle desk draws: the monitors as they are now.
         shared.set_mine(layout.monitors.clone());
         let s = match establish(
@@ -513,6 +521,8 @@ impl Dial {
             &mut on_notice,
         )
         .await;
+        // Where the peer sat when the link went is on disk before anything else is decided.
+        tokio::spawn(shared.clone().flush_now());
         // The link is gone: a later Disconnect must not "leave" a dead connection, or a newer one.
         if shared.generation.load(Ordering::SeqCst) == generation {
             *shared.closer.relock() = None;

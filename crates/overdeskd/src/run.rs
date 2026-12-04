@@ -108,9 +108,13 @@ impl Layout {
     /// [`Layout::read_now`] of a platform held as the controller holds it, on the blocking pool.
     #[doc(hidden)]
     pub async fn read_dyn(platform: Arc<dyn Platform + Sync>) -> Self {
+        static PANICKED: log::Latch = log::Latch::new();
         tokio::task::spawn_blocking(move || Self::read_now(&*platform))
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| {
+                PANICKED.warn_once(format_args!("reading the display failed ({e}); using an empty layout"));
+                Self::default()
+            })
     }
 
     /// Whether the platform had nothing to say yet (no size or a zero one, no monitors): Wayland
@@ -220,11 +224,16 @@ fn step(
 
 /// Sorts what the engine made while a send is pending: sends join the `queue` in order, and
 /// everything else (Swallow, Inject) runs now, so a stalled send never delays handing input
-/// back to this device or taking it.
+/// back to this device or taking it. Only the newest motion stays queued: a position is absolute, so
+/// an older one is worth nothing once a send that stalled recovers (it would be a burst of stale places).
 fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &(dyn Platform + Sync)) {
     for action in made {
         match action {
-            Action::Send(_) | Action::SendMotion(_) => queue.push_back(action),
+            Action::Send(_) => queue.push_back(action),
+            Action::SendMotion(_) => {
+                queue.retain(|a| !matches!(a, Action::SendMotion(_)));
+                queue.push_back(action);
+            }
             Action::Swallow(on) => platform.swallow(on),
             Action::Inject(input) => platform.inject(input),
         }
@@ -334,8 +343,15 @@ async fn watch_display(platform: DynPlatform, mut layout: Layout, changed: onesh
     loop {
         tick.tick().await;
         let p = platform.clone();
-        let Ok(now) = tokio::task::spawn_blocking(move || Layout::read_now(&*p)).await else {
-            continue;
+        let now = match tokio::task::spawn_blocking(move || Layout::read_now(&*p)).await {
+            Ok(now) => now,
+            Err(e) => {
+                static PANICKED: log::Latch = log::Latch::new();
+                PANICKED.warn_once(format_args!(
+                    "reading the display failed ({e}); display changes go unnoticed until it reads again"
+                ));
+                continue;
+            }
         };
         if changed_twice(&mut seen, &mut layout, now) {
             log::info("the display layout changed; reconnecting to announce it");
@@ -475,17 +491,20 @@ pub(crate) struct Live<'a> {
     pub(crate) on_desk: &'a mut (dyn FnMut(&Desk) + Send),
 }
 
-/// Puts `desk` in place on the engine and platform, and tells `on_desk`.
-fn lay(engine: &mut Engine, platform: &(dyn Platform + Sync), desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) {
+/// Puts `desk` in place on the engine and platform, and tells `on_desk`. `false` when the engine
+/// cannot lay it out: the two computers would then disagree, so the session ends (and the reconnect
+/// agrees afresh) instead of carrying on.
+fn lay(engine: &mut Engine, platform: &(dyn Platform + Sync), desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) -> bool {
     let laid = engine.laid();
     if let Err(e) = engine.set_desk(desk) {
-        log::warn(format_args!("a Desk could not be laid out: {e}"));
-        return;
+        log::warn(format_args!("a Desk could not be laid out, so the session ends: {e}"));
+        return false;
     }
     if engine.laid() != laid {
         platform.set_neighbours(Some(engine.neighbours()));
     }
     on_desk(desk);
+    true
 }
 
 /// [`run_with`] on the one platform type and the one pair of listeners the controller uses, so the loop
@@ -501,6 +520,9 @@ pub(crate) async fn run_session(
 ) -> Ended {
     let Live { edits, on_desk } = live;
     let mut sync = DeskSync::new(&session.desk, session.me, session.peer);
+    if sync.is_none() {
+        log::warn("the agreed Desk cannot be read back, so arranging while connected is off for this session");
+    }
     let Session {
         mut engine, mut tx, rx, ..
     } = session;
@@ -583,7 +605,10 @@ pub(crate) async fn run_session(
             Step::Arrange(placement) => {
                 match sync.as_mut().map(|s| s.local(placement)) {
                     Some(Ok(Some(desk))) => {
-                        lay(&mut engine, &*platform, &desk, on_desk);
+                        if !lay(&mut engine, &*platform, &desk, on_desk) {
+                            from_send = Some(Ended::Display);
+                            break;
+                        }
                         actions.push_back(Action::Send(Control::Desk(desk)));
                         if let Some(e) = flush!() {
                             from_send = Some(e);
@@ -596,8 +621,13 @@ pub(crate) async fn run_session(
                 continue;
             }
             Step::DeskDue => {
-                if let Some(desk) = sync.as_mut().and_then(|s| s.take_due(ms())) {
-                    lay(&mut engine, &*platform, &desk, on_desk);
+                match sync.as_mut().map(|s| s.take_due(ms())) {
+                    Some(Ok(Some(desk))) if !lay(&mut engine, &*platform, &desk, on_desk) => {
+                        from_send = Some(Ended::Display);
+                        break;
+                    }
+                    Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
+                    _ => {}
                 }
                 continue;
             }
@@ -622,7 +652,10 @@ pub(crate) async fn run_session(
         // What the peer sends is judged by the rules in `rearrange`, and never sent back.
         if let Event::Peer(Control::Desk(desk)) = event {
             match sync.as_mut().map(|s| s.incoming(desk, ms())) {
-                Some(Ok(Heard::Adopted(desk))) => lay(&mut engine, &*platform, &desk, on_desk),
+                Some(Ok(Heard::Adopted(desk))) if !lay(&mut engine, &*platform, &desk, on_desk) => {
+                    from_send = Some(Ended::Display);
+                    break;
+                }
                 Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
                 _ => {}
             }

@@ -267,11 +267,13 @@ fn private_folder(dir: &std::path::Path, uid: u32) -> std::io::Result<()> {
     }
 }
 
-/// Where the running copy listens: a pipe named for this user. Windows' default pipe security gives
-/// write access to the creator, administrators and the system only, and the server refuses remote clients.
+/// Where the running copy listens: a pipe named for this user's SID (a name is not unique: two accounts can
+/// share it across domains, and `USERNAME` is only the fallback if the system will not tell). Windows' default
+/// pipe security gives write access to the creator, administrators and the system only, and the server refuses remote clients.
 #[cfg(windows)]
 fn endpoint(_dir: &std::path::Path) -> String {
-    format!(r"\\.\pipe\overdesk-{}", std::env::var("USERNAME").unwrap_or_default())
+    let who = os::user_sid().or_else(|| std::env::var("USERNAME").ok());
+    format!(r"\\.\pipe\overdesk-{}", who.unwrap_or_default())
 }
 
 /// Tells the copy that holds the lock to show its window: one byte down its endpoint, best effort.

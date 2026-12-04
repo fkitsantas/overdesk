@@ -5,13 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use overdesk_net::sync::Relock;
-
-use super::{
-    App, EDITION, EXTENSION, Executor, Extension, HOST, Host, INTER, Message, REQUESTS, SPAWN, Spawn, free_report,
-    log_panics, sys,
-};
-use crate::Edition;
+use super::{App, Executor, Extension, Host, INTER, Inbox, Launch, Message, Spawn, free_report, log_panics, sys};
 
 /// Takes this user's single-instance lock, `false` when another copy of Overdesk holds it. Taken
 /// once per process, so calling it again (as [`run_with`] does) returns the first answer. An
@@ -21,22 +15,18 @@ pub fn claim_single_instance() -> bool {
     *CLAIM.get_or_init(sys::single_instance)
 }
 
-/// Opens the window as [`run`] does, with a licence row for `edition` and, when given, the
-/// `extension`, if any. The controller is chosen at start-up, so a newly activated key
-/// applies after a restart.
-pub fn run_with(spawn: Spawn, edition: Edition, extension: Option<Arc<dyn Extension>>) -> iced::Result {
-    let _ = EDITION.set(edition);
-    if let Some(extension) = extension {
-        let _ = EXTENSION.set(extension);
-    }
-    run(spawn)
+/// Runs the app: Inter as the default font, the brand theme, and the controller's state as a subscription.
+/// `spawn` starts the controller, so another build can bring its own. The controller is chosen at
+/// start-up, so a newly activated key applies after a restart.
+pub fn run(spawn: Spawn) -> iced::Result {
+    run_with(spawn, None)
 }
 
-/// Runs the app: Inter as the default font, the brand theme, and the controller's
-/// state as a subscription. `spawn` starts the controller, so another build can bring its own.
-pub fn run(spawn: Spawn) -> iced::Result {
+/// Opens the window as [`run`] does, with the `extension` when given: its screens, its licence row and what it
+/// says about the edition. Its [`startup`](Extension::startup) runs first, before the window exists.
+pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Result {
     log_panics();
-    let report = EDITION.get().map_or_else(|| free_report(0), |e| (e.report)(0));
+    let report = extension.as_ref().map_or_else(|| free_report(0), |e| e.report(0));
     overdesk_proto::log::info(format_args!(
         "Overdesk {} ({}) on {}, {}",
         report.version,
@@ -50,19 +40,26 @@ pub fn run(spawn: Spawn) -> iced::Result {
         overdesk_proto::log::warn("another copy of Overdesk is already running; exiting");
         return Ok(());
     }
-    let _ = SPAWN.set(spawn);
-    if let Some(extension) = EXTENSION.get() {
-        let (host, requests) = Host::channel();
-        *REQUESTS.relock() = Some(requests);
-        let _ = HOST.set(host.clone());
-        extension.startup(host); // may end the process
-    }
+    let (host, inbox) = match &extension {
+        Some(extension) => {
+            let (host, requests) = Host::channel();
+            extension.startup(host.clone()); // may end the process
+            (Some(host), Some(Inbox(Arc::new(tokio::sync::Mutex::new(requests)))))
+        }
+        None => (None, None),
+    };
+    let launch = Launch {
+        spawn,
+        ext: extension,
+        host,
+        inbox,
+    };
     /// The one window's view: whichever window asks, it is the app's screen.
     fn view(app: &App, _: iced::window::Id) -> iced::Element<'_, Message> {
         app.view()
     }
     // A daemon, not an application: it lives on with no window (the tray), and the app opens and closes the window itself.
-    iced::daemon(App::boot, App::update, view)
+    iced::daemon(move || App::boot(&launch), App::update, view)
         .executor::<Executor>()
         .title(|_: &App, _| "Overdesk".to_owned())
         .subscription(App::subscription)

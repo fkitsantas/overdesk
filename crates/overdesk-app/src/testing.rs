@@ -17,10 +17,10 @@ pub(crate) struct Ran {
     pub(crate) focused: Vec<String>,
 }
 
-/// The ids a focus task is offered: the fixed ones, the Forget Cancel of the test devices `[n; 16]`, and one decoy.
+/// The ids a focus task is offered: the fixed ones (the Move button too), the Forget Cancel of the test devices `[n; 16]`, and one decoy.
 fn probed() -> Vec<String> {
     let cancels = (0..10).map(|n| kit::forget_cancel_id(&PeerId([n; 16])));
-    [view::PAIRING_CANCEL, view::LICENCE_BUTTON, "decoy"]
+    [view::PAIRING_CANCEL, view::LICENCE_BUTTON, view::MOVE_BUTTON, "decoy"]
         .map(String::from)
         .into_iter()
         .chain(cancels)
@@ -140,17 +140,44 @@ impl tray::TrayMenu for FakeTray {
     }
 }
 
-/// An edition whose browser page is not https, so starting it opens nothing.
-pub(crate) fn edition() -> Edition {
-    Edition {
-        licensed_to: None,
-        activate: || ActivationStart {
+/// A licensing extension whose browser page is not https, so starting it opens nothing.
+#[derive(Clone)]
+pub(crate) struct Edition {
+    /// The licence email, if licensed.
+    pub(crate) licensed_to: Option<String>,
+}
+
+impl Extension for Edition {
+    fn licensing(&self) -> bool {
+        true
+    }
+    fn licensed_to(&self) -> Option<&str> {
+        self.licensed_to.as_deref()
+    }
+    fn activate(&self) -> Option<ActivationStart> {
+        Some(ActivationStart {
             url: "http://activate.invalid/x".into(),
             code: "AB12-CD34".into(),
             done: Box::pin(std::future::pending()),
-        },
-        pro: || true,
-        report: free_report,
+        })
+    }
+    fn pro(&self) -> bool {
+        true
+    }
+}
+
+/// An unlicensed [`Edition`].
+pub(crate) fn edition() -> Edition {
+    Edition { licensed_to: None }
+}
+
+/// What the app's boot is given, with a controller that never starts.
+pub(crate) fn launch() -> Launch {
+    Launch {
+        spawn: Arc::new(|_, _| Box::pin(std::future::pending())),
+        ext: None,
+        host: None,
+        inbox: None,
     }
 }
 

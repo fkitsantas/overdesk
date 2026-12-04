@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+criterion = { version = "0.8.2", default-features = false }
 
 [lints]
 workspace = true
@@ -16,3 +17,7 @@ workspace = true
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+
+[[bench]]
+name = "wire"
+harness = false

@@ -24,8 +24,8 @@ pub enum SessionError {
     /// pinned.
     #[error("pairing declined")]
     Declined,
-    /// The peer hung up while its code was on this screen, so nobody answered. Its address, not the
-    /// user, is to blame.
+    /// The peer hung up on purpose, with no verdict, while its code was on this screen, so nobody
+    /// answered. Its address, not the user, is to blame.
     #[error("the peer hung up while the code was shown")]
     PeerGone,
     /// The peer's `Hello` names a protocol version other than ours.
@@ -116,7 +116,7 @@ pub struct Paired {
 ///
 /// Returns [`SessionError::Declined`] if either user rejects the code,
 /// [`SessionError::Pairing`] if the peer breaks the protocol (`Dangling` when a dialer saw the
-/// code and never revealed),
+/// code and then went silent: a timeout or a connection that ended without a close reason),
 /// `SessionError::TimedOut` after `PAIRING_TIMEOUT` overall or `EXCHANGE_TIMEOUT` for the
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
@@ -166,8 +166,10 @@ async fn pair_inner(
         .await
         .unwrap_or(Err(SessionError::TimedOut))
     {
-        // The dialer has seen the code: ending here without a valid reveal is a probe, not a fault.
-        Err(e) if sent_nonce.load(Relaxed) && !matches!(e, SessionError::Pairing(_)) => {
+        // The dialer has seen the code: going silent without a valid reveal is a probe, not a fault.
+        // Only a timeout or a connection that ended without a word counts; a deliberate leave or a
+        // refusal is the peer saying why, and it keeps its own error.
+        Err(SessionError::TimedOut | SessionError::Net(NetError::Closed(_))) if sent_nonce.load(Relaxed) => {
             return Err(PairError::Dangling.into());
         }
         r => r?,
@@ -175,7 +177,7 @@ async fn pair_inner(
     // A peer that declines hangs up soon after: the prompt here ends then instead of waiting for this user.
     let ok = tokio::select! {
         ok = confirm(code) => ok,
-        () = link.gone() => return Err(SessionError::PeerGone),
+        () = link.gone() => return Err(hung_up(link).await),
     };
     link.send_pairing(&if ok { Pairing::Confirm } else { Pairing::Reject })
         .await?;
@@ -192,6 +194,18 @@ async fn pair_inner(
         })
     } else {
         Err(SessionError::Declined)
+    }
+}
+
+/// Why the peer is gone while its user was being asked. Its `Reject` may have been sent just before
+/// it hung up and is still readable then, and that is a [`SessionError::Declined`]. A connection that
+/// ended without a close reason (a network blip) stays a [`SessionError::Net`]; only a deliberate
+/// hang-up with no verdict is [`SessionError::PeerGone`].
+async fn hung_up(link: &mut Link) -> SessionError {
+    match link.recv_pairing().await {
+        Ok(Pairing::Reject) => SessionError::Declined,
+        Err(e @ NetError::Closed(_)) => e.into(),
+        _ => SessionError::PeerGone,
     }
 }
 

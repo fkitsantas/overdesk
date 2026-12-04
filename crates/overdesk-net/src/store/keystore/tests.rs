@@ -22,8 +22,8 @@ fn plan_covers_all_states() {
     assert_eq!(plan(Some(Some(a)), Some(b), false), Plan::UseSecretService);
     assert_eq!(
         plan(Some(None), Some(b), false),
-        Plan::Migrate,
-        "nothing in the keyring is replaced"
+        Plan::UseFile,
+        "a file others could have written is not copied into the keyring either"
     );
 }
 
@@ -379,4 +379,26 @@ fn a_helper_that_answers_nonsense_or_never_is_a_failure_and_not_a_fallback() {
     // cat echoes the request and then waits for more, so it never closes its end.
     let silent = via_child(Path::new("/bin/cat"), &req, Duration::from_millis(300));
     assert!(matches!(silent, Err(ChildError::Failed(m)) if m.contains("timed out")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_secret_file_others_can_write_is_not_believed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (scratch, _) = store_with_key();
+    let file = scratch.path().join("secret-seed.bin");
+    std::fs::write(&file, b"x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(super::secret_file_is_ours(scratch.path(), "seed"));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(
+        !super::secret_file_is_ours(scratch.path(), "seed"),
+        "group-writable file"
+    );
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        !super::secret_file_is_ours(scratch.path(), "seed"),
+        "group-writable folder"
+    );
 }

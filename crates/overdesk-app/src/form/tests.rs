@@ -1,4 +1,5 @@
 use super::*;
+use crate::Extension;
 use crate::testing::edition;
 
 #[test]
@@ -50,7 +51,7 @@ fn the_typed_address_is_a_target_only_when_it_can_be_dialed() {
 #[test]
 fn starting_activation_waits_with_the_code_and_says_when_the_browser_would_not_open() {
     let mut form = Activation::default();
-    let _task = form.start(&edition());
+    let _task = form.start(edition().activate().unwrap());
     match &form {
         Activation::Waiting {
             code, unopened, copied, ..

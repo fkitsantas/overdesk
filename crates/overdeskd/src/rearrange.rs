@@ -42,7 +42,7 @@ pub(crate) struct DeskSync {
     desk: Desk,
     /// When a Desk from the peer was last taken.
     taken_ms: Option<u64>,
-    /// The newest valid Desk that came too soon.
+    /// The newest Desk that came too soon (not yet checked: [`DeskSync::take_due`] does that).
     held: Option<Desk>,
 }
 
@@ -59,14 +59,14 @@ impl DeskSync {
         })
     }
 
-    /// Judges a Desk from the peer at `now_ms`, in this order: it must pass everything the first
-    /// Desk had to ([`adopt_desk`]), then outrank ours (else [`Heard::Stale`], silently), then not
-    /// jump [`MAX_VERSION_JUMP`] ahead.
+    /// Judges a Desk from the peer at `now_ms`, cheapest rule first, so a flood of old ones costs
+    /// almost nothing: it must outrank ours (else [`Heard::Stale`], silently), not jump
+    /// [`MAX_VERSION_JUMP`] ahead, and, unless it comes too soon (then it is only held), pass
+    /// everything the first Desk had to ([`adopt_desk`]).
     ///
     /// # Errors
     /// The [`DaemonError`] of the first rule it breaks.
     pub(crate) fn incoming(&mut self, desk: Desk, now_ms: u64) -> Result<Heard, DaemonError> {
-        let desk = adopt_desk(desk, (self.me.0, &self.me.1), (self.peer.0, &self.peer.1))?;
         if !desk.outranks(&self.desk) {
             return Ok(Heard::Stale);
         }
@@ -79,7 +79,7 @@ impl DeskSync {
             }
             return Ok(Heard::Held);
         }
-        Ok(Heard::Adopted(self.take(desk, now_ms)))
+        Ok(Heard::Adopted(self.adopt(desk, now_ms)?))
     }
 
     /// When a held Desk may be taken, in the clock of `now_ms`; `None` while nothing is held.
@@ -88,20 +88,27 @@ impl DeskSync {
         Some(self.taken_ms.map_or(0, |t| t.saturating_add(DESK_GAP_MS)))
     }
 
-    /// The held Desk, once its time has come and it still outranks ours (a local edit since may have passed it).
-    pub(crate) fn take_due(&mut self, now_ms: u64) -> Option<Desk> {
-        if self.due()? > now_ms {
-            return None;
+    /// The held Desk, once its time has come and it still outranks ours (a local edit since may
+    /// have passed it), checked now as [`incoming`](Self::incoming) would have.
+    ///
+    /// # Errors
+    /// The [`DaemonError`] of the first rule the held Desk breaks.
+    pub(crate) fn take_due(&mut self, now_ms: u64) -> Result<Option<Desk>, DaemonError> {
+        if self.due().is_none_or(|due| due > now_ms) {
+            return Ok(None);
         }
-        let desk = self.held.take()?;
-        desk.outranks(&self.desk).then(|| self.take(desk, now_ms))
+        let Some(desk) = self.held.take().filter(|d| d.outranks(&self.desk)) else {
+            return Ok(None);
+        };
+        self.adopt(desk, now_ms).map(Some)
     }
 
-    /// Makes `desk` the one in force, taken from the peer at `now_ms`.
-    fn take(&mut self, desk: Desk, now_ms: u64) -> Desk {
+    /// Checks `desk` ([`adopt_desk`]) and makes it the one in force, taken from the peer at `now_ms`.
+    fn adopt(&mut self, desk: Desk, now_ms: u64) -> Result<Desk, DaemonError> {
+        let desk = adopt_desk(desk, (self.me.0, &self.me.1), (self.peer.0, &self.peer.1))?;
         self.taken_ms = Some(now_ms);
         self.desk = desk.clone();
-        desk
+        Ok(desk)
     }
 
     /// The Desk for the user's arrangement `placement`, one version past ours and authored by this
@@ -122,6 +129,11 @@ impl DeskSync {
             placement,
             Some(&self.desk),
         )?;
+        // At the top of the counter an edit cannot win, so it is not made (a peer cannot get us there:
+        // see MAX_VERSION_JUMP).
+        if !desk.outranks(&self.desk) {
+            return Ok(None);
+        }
         self.desk = desk.clone();
         Ok(Some(desk))
     }

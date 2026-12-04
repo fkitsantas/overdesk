@@ -177,8 +177,11 @@ unsafe extern "C-unwind" fn tap_callback(
     // A panic must never unwind into WindowServer code. The event then passes locally, so give
     // input back to this Mac and tell the engine, or swallowed keys would also land here.
     catch_unwind(AssertUnwindSafe(|| handle(ctx, ty, raw))).unwrap_or_else(|_| {
-        ctx.tx.hand_back(&ctx.swallow);
-        overdesk_proto::log::warn("macOS capture: the event tap callback panicked; input handed back");
+        // Guarded too: a second panic (sink, logger) must not unwind out of this frame either.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            ctx.tx.hand_back(&ctx.swallow);
+            overdesk_proto::log::warn("macOS capture: the event tap callback panicked; input handed back");
+        }));
         raw
     })
 }

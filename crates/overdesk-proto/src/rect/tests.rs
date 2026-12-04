@@ -65,3 +65,9 @@ fn adjacent_needs_a_shared_edge_segment_in_one_straight_direction() {
     assert!(!a.adjacent(&at(100, 0), -1, 0), "wrong side");
     assert!(!a.adjacent(&at(100, 0), 1, 1) && !a.adjacent(&at(100, 0), 0, 0));
 }
+
+#[test]
+fn clamp_of_a_zero_size_rectangle_goes_to_its_corner() {
+    let r = Rect { x: 3, y: 4, w: 0, h: 0 };
+    assert_eq!(r.clamp((100, -100)), (3, 4));
+}

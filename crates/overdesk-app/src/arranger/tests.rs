@@ -279,6 +279,14 @@ fn this_computer_cannot_be_dragged_and_letting_go_off_the_map_or_pressing_escape
     rig.send(Event::Window(window::Event::Unfocused));
     release(&mut rig);
     assert!(rig.msgs.is_empty(), "losing the window");
+    // The pointer leaves the window: the release may never come, so a later move back must not carry the drag on.
+    rig.move_to(start.x, start.y);
+    press(&mut rig);
+    rig.move_to(start.x, start.y + 150.0 * scale);
+    rig.send(Event::Mouse(mouse::Event::CursorLeft));
+    rig.move_to(start.x, start.y + 150.0 * scale);
+    release(&mut rig);
+    assert!(rig.msgs.is_empty(), "the pointer left: the drag is over");
 }
 
 #[test]

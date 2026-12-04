@@ -33,8 +33,8 @@ pub fn rid(key: &PairKey, announcer: &Fingerprint, day: u32) -> PeerId {
 /// Maps the ids heard on the network back to the paired devices that announced them.
 ///
 /// A device's clock may be a day off, so the ids of the day before and after count too. The map is
-/// rebuilt (three hashes per key) only when the day or the pins change, so a flood of announcements
-/// costs one lookup each.
+/// rebuilt (three hashes per key) only when the day or the pins change; each announcement still
+/// compares the pins with the ones the map was built from, which is cheap for a desk's handful of pins.
 #[derive(Default)]
 pub struct Rids {
     /// The day and pins the map was built for.

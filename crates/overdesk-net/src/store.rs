@@ -6,6 +6,11 @@
 //! macOS Keychain, or a Windows DPAPI blob (`key.dpapi`). Other platforms keep `key.der`
 //! with mode 0600. On Linux a `key.der` kept while no Secret Service was reachable is moved into
 //! it later, and kept if that fails.
+//!
+//! `pins.txt` also holds each paired device's pairing key (the secret behind its rotating discovery
+//! id and dial name) in plain hex, 0600 like the rest of the folder, not in the OS key store and not
+//! wiped from memory. Whoever reads it can follow that device on the LAN; it cannot authenticate as
+//! it, because the pin needs the private key. A privacy trade-off taken to keep one small file.
 
 mod keystore;
 

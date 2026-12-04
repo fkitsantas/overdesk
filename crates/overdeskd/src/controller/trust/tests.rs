@@ -43,6 +43,8 @@ fn pins_follow_the_file_and_forget_revokes() {
     book.store.pin(fp(1)).unwrap();
     book.store.pin(fp(2)).unwrap();
     assert_eq!(*book.load(), BTreeSet::from([fp(1), fp(2)]));
+    let (a, b) = (book.load(), book.load());
+    assert!(Arc::ptr_eq(&a, &b), "a hit hands out the cached set, not a copy");
     assert!(book.still_trusted(before, &fp(1)));
     assert!(!book.still_trusted(before, &fp(3)));
     let mut errors = Vec::new();
@@ -60,9 +62,10 @@ fn pins_follow_the_file_and_forget_revokes() {
         !book.still_trusted(before, &fp(2)),
         "a Forget made the old session stale"
     );
-    assert!(book.still_trusted(book.generation(), &fp(2)));
-    let (a, b) = (book.load(), book.load());
-    assert!(Arc::ptr_eq(&a, &b), "a hit hands out the cached set, not a copy");
+    assert!(
+        !book.still_trusted(book.generation(), &fp(2)),
+        "nor may one that starts now, while its pin is still being removed"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -578,6 +581,25 @@ async fn unpinning_off_the_async_threads_reports_found_missing_and_unwritable() 
     std::fs::create_dir(dir.join("pins.txt")).unwrap();
     let (found, error) = book.unpin_blocking(peer_id(&fp(2))).await;
     assert!(!found && error.is_some_and(|e| e.contains("pins.txt")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_forgotten_peer_is_out_of_every_reading_until_its_unpin_ends() {
+    let (book, dir) = book("forgetting");
+    book.store.pin(fp(1)).unwrap();
+    book.store.pin(fp(2)).unwrap();
+    book.revoke(peer_id(&fp(1)));
+    assert_eq!(*book.load(), BTreeSet::from([fp(2)]), "hidden before the pin is gone");
+    assert!(!book.contains(&fp(1)) && book.load_keyed().len() == 1);
+    assert!(
+        !book.still_trusted(book.generation(), &fp(1)),
+        "so a session started now cannot connect"
+    );
+    book.unpin_blocking(peer_id(&fp(1))).await;
+    book.store.pin(fp(1)).unwrap();
+    book.changed();
+    assert!(book.contains(&fp(1)), "paired again afterwards");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

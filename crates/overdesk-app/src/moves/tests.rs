@@ -77,6 +77,14 @@ fn arrows_step_through_places_that_fit_and_each_step_is_said() {
     assert!(m.blocks(&d)[1].monitors[0].y > 0, "and drawn there");
     arrow(&mut m, &d, Side::Right);
     assert_eq!(m.line(&d), "Nothing further right.", "nothing lies that way");
+    arrow(&mut m, &d, Side::Right);
+    assert_eq!(
+        m.line(&d),
+        "Still nothing further right.",
+        "a repeat reads differently, so a reader says it again"
+    );
+    arrow(&mut m, &d, Side::Right);
+    assert_eq!(m.line(&d), "Nothing further right.");
     // Whatever keys are pressed, the place always fits: no step can leave the rules.
     let (mine, _) = boxed(&d.me).unwrap();
     for (i, dir) in Side::ALL.into_iter().cycle().take(80).enumerate() {

@@ -32,6 +32,10 @@ use crate::session::Seen;
 use crate::task::AbortOnDrop;
 use crate::{Admit, Arrangement};
 
+/// How long a changed placement may wait to be written, so the changes of one drag, or of a peer
+/// rearranging in a loop, share one synced rewrite of the peers file.
+const PLACE_WRITE_EVERY: Duration = Duration::from_secs(1);
+
 /// The longest the notice may grow by joining before a newer one replaces it.
 const NOTICE_LIMIT: usize = 400;
 
@@ -131,8 +135,6 @@ pub(super) struct Shared {
     /// Whether the peers file existed but could not be read at start: it is then never written, so
     /// what is in it is not replaced by what this run learned.
     peers_unreadable: bool,
-    /// Peers whose Forget is still writing files: untrusted from the moment the command is read.
-    forgetting: Mutex<BTreeSet<PeerId>>,
     /// Held while the peers file is written, so a Forget cannot slip between a learner's trust
     /// check and its write. The only writers of `peers`.
     files: Mutex<()>,
@@ -165,6 +167,8 @@ pub(super) struct Shared {
     /// disk yet: a write takes the value from here when it runs, so saves that finish out of order
     /// cannot bring an older one back.
     placed: Mutex<BTreeMap<PeerId, Placement>>,
+    /// Whether a timer is waiting to write `placed` (see [`Shared::place`]).
+    flush_armed: AtomicBool,
     /// Peers moved while offline whose place no session has agreed yet: offered as an edit once the
     /// next session starts, so the dialer's first Desk cannot undo it. Not kept across a restart.
     pub(super) moved: Mutex<BTreeMap<PeerId, Placement>>,
@@ -204,7 +208,6 @@ impl Shared {
             book,
             peers: Mutex::new(peers.unwrap_or_default()),
             peers_unreadable,
-            forgetting: Mutex::default(),
             files: Mutex::new(()),
             window: PairingWindow::default(),
             generation: AtomicU64::new(0),
@@ -219,6 +222,7 @@ impl Shared {
             id,
             mine: Mutex::default(),
             placed: Mutex::default(),
+            flush_armed: AtomicBool::new(false),
             moved: Mutex::default(),
             shown: Mutex::default(),
             edits: Mutex::default(),
@@ -253,18 +257,9 @@ impl Shared {
 
     /// [`pins`](Self::pins) and the same pins with their pairing keys, from one read of the file.
     pub(super) fn pins_and_keys(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
-        let (pins, keyed) = self.book.read();
+        let read = self.book.read();
         warn_if_unreadable(&self.book, |text| self.notify(text));
-        let forgetting = self.forgetting.relock();
-        if forgetting.is_empty() {
-            return (pins, keyed);
-        }
-        let keyed: PinMap = keyed
-            .iter()
-            .filter(|(fp, _)| !forgetting.contains(&peer_id(fp)))
-            .map(|(fp, key)| (*fp, *key))
-            .collect();
-        (Arc::new(keyed.keys().copied().collect()), Arc::new(keyed))
+        read
     }
 
     /// The pinned peer with permanent id `id` and its pairing key (none for a pin from before keys).
@@ -305,21 +300,19 @@ impl Shared {
         let old = peers.entry(id).or_default().clone();
         let name = sanitize_name(name);
         let top = peers.values().map(|k| k.last).max().unwrap_or(0);
-        let known = Known {
-            name: if name.is_empty() { old.name.clone() } else { name },
-            os: Some(os),
-            placement: self.placed.relock().get(&id).copied().or(old.placement),
-            monitors: if monitors.is_empty() {
-                old.monitors.clone()
-            } else {
-                monitors
-            },
-            last: if old.last == top && top > 0 {
-                top
-            } else {
-                top.saturating_add(1)
-            },
-            ..old.clone()
+        let mut known = old.clone();
+        if !name.is_empty() {
+            known.name = name;
+        }
+        known.os = Some(os);
+        known.placement = self.placed.relock().get(&id).copied().or(old.placement);
+        if !monitors.is_empty() {
+            known.monitors = monitors;
+        }
+        known.last = if old.last == top && top > 0 {
+            top
+        } else {
+            top.saturating_add(1)
         };
         if known == old {
             return;
@@ -337,30 +330,48 @@ impl Shared {
         self.placed.relock().insert(peer, placement);
     }
 
-    /// Writes the newest placement of `peer` to the file, if a line for it exists (a computer that
-    /// was forgotten has none, and is not brought back). Blocks on the file.
-    pub(super) fn flush_placement(&self, peer: PeerId) {
+    /// Writes every placement that is not in the file yet, to the lines that exist (a computer that
+    /// was forgotten has none, and is not brought back), in one write. Blocks on the file.
+    pub(super) fn flush_placements(&self) {
         let _files = self.files.relock();
         let mut peers = self.peers.relock().clone();
-        let placed = self.placed.relock().get(&peer).copied();
-        let Some((known, placed)) = peers.get_mut(&peer).zip(placed) else {
-            return;
-        };
-        if known.placement == Some(placed) {
+        let mut dirty = false;
+        for (id, placed) in self.placed.relock().iter() {
+            if let Some(known) = peers.get_mut(id).filter(|k| k.placement != Some(*placed)) {
+                known.placement = Some(*placed);
+                dirty = true;
+            }
+        }
+        if !dirty {
             return;
         }
-        known.placement = Some(placed);
         let saved = self.save_peers(&peers);
         *self.peers.relock() = peers;
         self.saved(saved);
         self.refresh_nearby();
     }
 
-    /// [`want`](Self::want) and then [`flush_placement`](Self::flush_placement) on the blocking pool.
+    /// [`want`](Self::want), and the write follows within [`PLACE_WRITE_EVERY`]: the first change arms
+    /// one timer and the rest join its write, so a peer that rearranges ten times a second costs one
+    /// synced rewrite of the file a second, not ten.
     pub(super) fn place(self: &Arc<Self>, peer: PeerId, placement: Placement) {
         self.want(peer, placement);
-        let this = self.clone();
-        drop(tokio::task::spawn_blocking(move || this.flush_placement(peer)));
+        if !self.flush_armed.swap(true, Ordering::SeqCst) {
+            let this = self.clone();
+            drop(tokio::spawn(async move {
+                tokio::time::sleep(PLACE_WRITE_EVERY).await;
+                this.flush_armed.store(false, Ordering::SeqCst);
+                this.flush_now().await;
+            }));
+        }
+    }
+
+    /// [`flush_placements`](Self::flush_placements) on the blocking pool, and says if that panicked
+    /// (a placement would then stay unsaved without a word).
+    pub(super) async fn flush_now(self: Arc<Self>) {
+        if let Err(e) = tokio::task::spawn_blocking(move || self.flush_placements()).await {
+            log::warn(format_args!("could not save where computers sit: {e}"));
+        }
     }
 
     /// The user's arrangement of `peer`: sent to the running session with it, else (the computer is
@@ -375,7 +386,7 @@ impl Shared {
         let Some(mine) = self.my_block() else { return };
         let theirs = {
             let known = self.peers.relock();
-            let gone = self.forgetting.relock().contains(&peer);
+            let gone = self.book.is_forgetting(&peer);
             known
                 .get(&peer)
                 .filter(|_| !gone)
@@ -441,8 +452,8 @@ impl Shared {
             true,
             None,
         );
-        let forgetting = self.forgetting.relock().clone();
-        let usable = |id: &PeerId| !forgetting.contains(id) && peers.get(id).is_some_and(|k| !k.monitors.is_empty());
+        let usable =
+            |id: &PeerId| !self.book.is_forgetting(id) && peers.get(id).is_some_and(|k| !k.monitors.is_empty());
         let shown = (*self.shown.relock()).filter(usable);
         let id = shown.or_else(|| {
             peers
@@ -689,7 +700,6 @@ impl Shared {
     /// Unpairs `peer` for the user without making the caller wait: it is untrusted at once (in
     /// memory), and its pin and saved details follow on the blocking pool. The caller revokes first.
     pub(super) fn unpair_later(self: &Arc<Self>, peer: PeerId) {
-        self.forgetting.relock().insert(peer);
         drop(self.forget_blocking(peer));
     }
 
@@ -721,7 +731,6 @@ impl Shared {
             *shown = None;
         }
         drop(shown);
-        self.forgetting.relock().remove(&peer);
         self.refresh_nearby();
     }
 }

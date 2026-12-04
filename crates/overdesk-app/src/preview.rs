@@ -133,18 +133,33 @@ pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
     (state, perms)
 }
 
+/// An edition that is only a licence row, to preview.
+struct Licence(Option<String>);
+
+impl crate::Extension for Licence {
+    fn licensing(&self) -> bool {
+        true
+    }
+    fn licensed_to(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+    fn activate(&self) -> Option<crate::ActivationStart> {
+        Some(crate::ActivationStart {
+            url: "https://overdesk.org/activate".into(),
+            code: "AB12-CD34".into(),
+            done: Box::pin(std::future::pending()),
+        })
+    }
+    fn pro(&self) -> bool {
+        std::env::var_os("OVERDESK_PREVIEW_PRO").is_some()
+    }
+}
+
 /// The licence row to preview for `which`, if it is a licence state.
-pub fn edition(which: &str) -> Option<crate::Edition> {
+pub fn edition(which: &str) -> Option<std::sync::Arc<dyn crate::Extension>> {
     (matches!(which, "licence" | "licence-error" | "licensed") || std::env::var_os("OVERDESK_PREVIEW_PRO").is_some())
-        .then(|| crate::Edition {
-            licensed_to: (which == "licensed").then(|| "ada@example.org".into()),
-            activate: || crate::ActivationStart {
-                url: "https://overdesk.org/activate".into(),
-                code: "AB12-CD34".into(),
-                done: Box::pin(std::future::pending()),
-            },
-            pro: || std::env::var_os("OVERDESK_PREVIEW_PRO").is_some(),
-            report: crate::free_report,
+        .then(|| {
+            std::sync::Arc::new(Licence((which == "licensed").then(|| "ada@example.org".into()))) as std::sync::Arc<_>
         })
 }
 

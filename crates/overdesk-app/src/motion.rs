@@ -227,9 +227,9 @@ impl<'a, M> Fx<'a, M> {
         self
     }
 
-    /// Tells a screen reader the content is a heading: a title it can jump to.
-    pub fn heading(mut self) -> Self {
-        self.flag = Some(Flag::Heading);
+    /// Tells a screen reader the content is a heading of this level (1 a screen's title, 2 a section's): a title it can jump to.
+    pub fn heading(mut self, level: u8) -> Self {
+        self.flag = Some(Flag::Heading(level));
         self
     }
 
@@ -407,8 +407,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
                 repeat,
+                modifiers,
                 ..
-            }) if st.focused => {
+            }) if st.focused && !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
                 if let Some(message) = &self.activate {
                     // A held key repeats: it is taken too (or Space would scroll the page), but presses once.
                     if !repeat {
@@ -417,8 +418,8 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
                     shell.capture_event();
                 }
             }
-            // The mouse takes over: the ring goes, so it never marks a control the user is not using.
-            Event::Mouse(mouse::Event::ButtonPressed(_)) if st.focused => {
+            // The primary button takes over (a scroll-wheel or side-button press does not): the ring goes, so it never marks a control the user is not using.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if st.focused => {
                 st.focused = false;
                 shell.request_redraw();
             }

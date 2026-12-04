@@ -391,6 +391,45 @@ fn enter_and_space_press_a_focused_control_and_only_then() {
 }
 
 #[test]
+fn a_shortcut_and_a_side_button_do_not_press_or_unfocus() {
+    let mut rig = control(|fx| fx.activate(|| 7));
+    rig.run(focusable::focus_next());
+    for modifiers in [
+        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::ALT,
+        keyboard::Modifiers::LOGO,
+    ] {
+        let Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            ..
+        }) = key(keyboard::key::Named::Enter, false)
+        else {
+            unreachable!()
+        };
+        let chord = Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        let (_, captured) = rig.send(chord);
+        assert!(
+            rig.msgs.is_empty() && !captured,
+            "{modifiers:?} + Enter is someone else's shortcut"
+        );
+    }
+    rig.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)));
+    rig.send(key(keyboard::key::Named::Enter, false));
+    assert_eq!(rig.msgs, [7], "a middle press keeps the ring and the key");
+}
+
+#[test]
 fn a_control_without_an_action_cannot_be_reached_by_tab() {
     let mut rig = control(|fx| fx.hover(4.0, true));
     rig.run(focusable::focus_next());

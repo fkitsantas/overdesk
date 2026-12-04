@@ -287,7 +287,10 @@ pub enum Control {
         /// What the offer holds.
         kind: ClipKind,
         /// The items on offer: one image, or the copied files.
-        #[serde(deserialize_with = "capped::<_, _, MAX_CLIP_ITEMS>")]
+        #[serde(
+            deserialize_with = "capped::<_, _, MAX_CLIP_ITEMS>",
+            serialize_with = "cap_list::<_, _, MAX_CLIP_ITEMS>"
+        )]
         items: Vec<ClipItem>,
     },
     /// The receiver wants the content of offer `id`; the sender then opens a transfer stream.
@@ -323,7 +326,10 @@ pub enum Control {
     /// Only sent to a peer that announced [`FEATURE_ARRANGE`].
     Monitors {
         /// One rectangle per monitor, at most [`MAX_MONITORS`].
-        #[serde(deserialize_with = "capped::<_, _, MAX_MONITORS>")]
+        #[serde(
+            deserialize_with = "capped::<_, _, MAX_MONITORS>",
+            serialize_with = "cap_list::<_, _, MAX_MONITORS>"
+        )]
         list: Vec<Rect>,
     },
 }
@@ -371,6 +377,23 @@ fn screen_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
         return Err(serde::de::Error::custom("screen name too long"));
     }
     Ok(s)
+}
+
+/// Serde hook: refuses to write a screen name over [`MAX_SCREEN_NAME_LEN`], as decoding refuses it.
+fn check_screen_name<S: serde::Serializer>(n: &String, s: S) -> Result<S::Ok, S::Error> {
+    if n.len() > MAX_SCREEN_NAME_LEN {
+        return Err(serde::ser::Error::custom("screen name too long"));
+    }
+    n.serialize(s)
+}
+
+/// Serde hook: refuses to write a list over `MAX` items, as decoding refuses it, so a sender
+/// that breaks the cap gets an error here and not a dropped link.
+fn cap_list<T: Serialize, S: serde::Serializer, const MAX: usize>(v: &Vec<T>, s: S) -> Result<S::Ok, S::Error> {
+    if v.len() > MAX {
+        return Err(serde::ser::Error::custom("list too long"));
+    }
+    v.serialize(s)
 }
 
 /// Serde hook: reads a list, stopping with an error at item `MAX + 1`, so a small frame cannot
@@ -544,7 +567,7 @@ pub struct DeskScreen {
     /// Device that owns and displays this screen.
     pub peer: PeerId,
     /// Screen name, unique within the Desk; at most [`MAX_SCREEN_NAME_LEN`] bytes.
-    #[serde(deserialize_with = "screen_name")]
+    #[serde(deserialize_with = "screen_name", serialize_with = "check_screen_name")]
     pub name: String,
     /// Left edge in global logical coordinates.
     pub x: i32,
@@ -575,7 +598,10 @@ pub struct Desk {
     /// Peer that made this edit; breaks ties between equal versions.
     pub author: PeerId,
     /// Every screen on the Desk; rectangles must not overlap.
-    #[serde(deserialize_with = "capped::<_, _, MAX_DESK_SCREENS>")]
+    #[serde(
+        deserialize_with = "capped::<_, _, MAX_DESK_SCREENS>",
+        serialize_with = "cap_list::<_, _, MAX_DESK_SCREENS>"
+    )]
     pub screens: Vec<DeskScreen>,
 }
 

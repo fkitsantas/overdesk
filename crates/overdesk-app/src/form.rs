@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use iced::Task;
 
 use super::sys::{lan_ip, parse_address};
-use super::{Edition, Message};
+use super::{ActivationStart, Message};
 
 /// The "Enter an address instead" fallback.
 pub(super) struct AddressForm {
@@ -69,9 +69,8 @@ pub(super) enum Activation {
 }
 
 impl Activation {
-    /// Starts Activate Pro with `edition`: opens the browser page and waits for the licence.
-    pub(super) fn start(&mut self, edition: &Edition) -> Task<Message> {
-        let started = (edition.activate)();
+    /// Waits for the licence of an Activate Pro that `started`: opens the browser page first.
+    pub(super) fn start(&mut self, started: ActivationStart) -> Task<Message> {
         let unopened = super::sys::open(&started.url).is_err().then_some(started.url);
         let (task, handle) = Task::perform(started.done, Message::Activated).abortable();
         // Replacing a wait drops it, which aborts it.

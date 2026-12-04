@@ -272,7 +272,7 @@ async fn start_native(args: Args, dir: PathBuf) -> Result<(), String> {
         log::warn(w);
     }
     let me = me_of(&args, this_os(), overdeskd::native::main_display_size());
-    let platform = overdeskd::native::NativePlatform::start()
+    let platform = overdeskd::native::NativePlatform::start(&dir)
         .map_err(|e| format!("Couldn't start keyboard and mouse sharing: {e}"))?;
     serve(args, platform, me, dir).await
 }

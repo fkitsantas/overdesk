@@ -694,7 +694,7 @@ fn the_first_refused_tray_schedules_one_timed_retry_and_the_start_up_probe_block
     let _ = app.create_tray(true, open_fake);
     assert_eq!(app.retry_tray(t0 + TRAY_RETRY_GAP * 3).units(), 0, "a tray is there");
     // `begin` stamps the start-up probe, so a focus within the gap after it asks nothing.
-    let (mut app, _) = App::begin(Screen::Failed("x".into()));
+    let (mut app, _) = App::begin(Screen::Failed("x".into()), &crate::testing::launch());
     app.probing = false;
     assert_eq!(
         app.retry_tray(Instant::now()).units(),

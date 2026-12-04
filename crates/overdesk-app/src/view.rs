@@ -15,7 +15,7 @@ use overdeskd::gestures::GestureAction;
 use overdeskd::gestures::{self, Trigger};
 
 use super::form::Activation;
-use super::{App, EDITION, Edition, Message, Permission, Screen, backdrop, moves::Moves, style};
+use super::{App, Extension, Message, Permission, Screen, backdrop, moves::Moves, style};
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
     Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row,
@@ -45,7 +45,7 @@ impl App {
                 input_monitoring,
                 accessibility,
             } => permissions_view(*input_monitoring, *accessibility, self.late_start),
-            Screen::Starting => Motion::new(text("Starting…").style(muted)).heading().into(),
+            Screen::Starting => Motion::new(text("Starting…").style(muted)).heading(1).into(),
             Screen::Failed(e) => column![
                 live(
                     column![
@@ -257,8 +257,8 @@ impl App {
             // Leaves room for the gesture choices.
             self.desk_view(state, mode, if mac.is_some() { 150 } else { 220 }, false),
             Space::new().height(16),
-            live(Motion::new(text(status).size(17).font(bold())).heading()),
-            text(hint).style(muted),
+            live(Motion::new(text(status).size(17).font(bold())).heading(2)),
+            live(text(hint).style(muted)),
             Space::new().height(12),
             self.gestures_section(mac),
             Space::new().height(6),
@@ -398,7 +398,6 @@ impl App {
             } else {
                 "Open at login: Off"
             })
-            .named("Open at login")
             .switch(self.login)
             .style(style::segment(self.login))
             .on_press(Message::Host(HostMsg::ToggleLogin))
@@ -423,9 +422,9 @@ impl App {
         );
         page = page.push(self.gestures_section(self.gestures_mac(None)));
         // Previews of the Pro app are for showing Pro in use, so they leave out the licence row.
-        let pro_preview = cfg!(feature = "preview") && self.ext.is_some();
-        if let Some(edition) = EDITION.get().filter(|_| !pro_preview) {
-            page = page.push(self.licence_view(edition));
+        let pro_preview = cfg!(feature = "preview") && self.ext.as_ref().is_some_and(|e| e.ui().is_some());
+        if let Some(ext) = self.ext.as_deref().filter(|e| e.licensing() && !pro_preview) {
+            page = page.push(self.licence_view(ext));
         }
         page.into()
     }
@@ -602,7 +601,7 @@ impl App {
 
     /// The "Overdesk Pro" row: the licensee, a restart prompt after activating, the wait for the
     /// browser, or the Activate Pro button.
-    fn licence_view<'a>(&'a self, edition: &'a Edition) -> Element<'a, Message> {
+    fn licence_view<'a>(&'a self, ext: &'a dyn Extension) -> Element<'a, Message> {
         let pair = |a: Element<'a, Message>, b: Element<'a, Message>| -> Element<'a, Message> {
             row![a, b].spacing(10).align_y(Alignment::Center).into()
         };
@@ -623,7 +622,7 @@ impl App {
             Activation::Failed(e) => (None, Some(e.as_str()), None, false),
             Activation::Idle => (None, None, None, false),
         };
-        let main: Element<'a, Message> = match (waiting, &edition.licensed_to) {
+        let main: Element<'a, Message> = match (waiting, ext.licensed_to()) {
             (Some(code), _) => row![
                 // The code is said digit by digit, like the pairing code, inside the one live sentence.
                 live(row![
@@ -692,7 +691,7 @@ fn show_button<'a>(state: &AppState, id: PeerId, name: &str) -> Element<'a, Mess
         .and_then(|d| d.other.as_ref())
         .is_some_and(|o| o.id == id);
     small(ticked(if on { "On the desk" } else { "Show on desk" }, on))
-        .named(format!("Show on desk, {name}"))
+        .named(format!("{}, {name}", if on { "On the desk" } else { "Show on desk" }))
         .selected(on)
         .style(style::segment(on))
         .on_press(Message::Send(Command::ShowDesk(Some(id))))
@@ -766,7 +765,7 @@ impl App {
 /// "Your desk", a heading a screen reader can jump to; nothing (but the same slot) when `shown` is not.
 fn desk_heading<'a>(shown: bool) -> Element<'a, Message> {
     if shown {
-        Motion::new(text("Your desk").size(17).font(bold())).heading().into()
+        Motion::new(text("Your desk").size(17).font(bold())).heading(2).into()
     } else {
         Space::new().into()
     }

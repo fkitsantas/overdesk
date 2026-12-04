@@ -192,17 +192,17 @@ pub(super) async fn open_eis(
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
 ) -> Result<(ei::Context, reis::tokio::EiConvertEventStream), String> {
-    let fd = ic
-        .connect_to_eis(session, Default::default())
-        .await
+    // Timed like every portal call after the consent dialog: a compositor that accepts the socket
+    // but never answers must not park the starting thread for good.
+    let fd = within(ic.connect_to_eis(session, Default::default()))
+        .await?
         .map_err(|e| e.to_string())?;
     let stream = UnixStream::from(fd);
     stream.set_nonblocking(true).map_err(|e| e.to_string())?;
     let context = ei::Context::new(stream).map_err(|e| e.to_string())?;
     let _ = context.flush();
-    let (_connection, events) = context
-        .handshake_tokio("overdesk", ei::handshake::ContextType::Receiver)
-        .await
+    let (_connection, events) = within(context.handshake_tokio("overdesk", ei::handshake::ContextType::Receiver))
+        .await?
         .map_err(|e| e.to_string())?;
     Ok((context, events))
 }

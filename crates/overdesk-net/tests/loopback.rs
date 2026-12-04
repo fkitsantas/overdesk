@@ -733,14 +733,12 @@ async fn monitors_cross_both_ways_and_a_list_over_the_cap_is_refused() {
         let (d, l) = tokio::join!(monitors(&mut p.dialer, &a), monitors(&mut p.listener, &b));
         assert_eq!((d.unwrap(), l.unwrap()), (b, a));
 
-        // A peer listing more than MAX_MONITORS is cut off at the decode, not allocated.
+        // A list over MAX_MONITORS is refused before it leaves (the decode-side cap is tested in proto).
         let mut p = trusted().await;
         let many = Control::Monitors {
             list: vec![Rect::whole(1, 1); overdesk_proto::MAX_MONITORS + 1],
         };
-        p.dialer.send_control(&many).await.unwrap();
-        let r = monitors(&mut p.listener, &[Rect::whole(1, 1)]).await;
-        assert!(matches!(r, Err(SessionError::Net(_))), "{r:?}");
+        assert!(p.dialer.send_control(&many).await.is_err());
     })
     .await;
 }

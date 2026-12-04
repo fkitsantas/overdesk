@@ -476,7 +476,10 @@ fn a_saved_report_has_the_header_and_a_scrubbed_log_and_lands_where_asked() {
     .unwrap();
     let facts = Facts {
         edition: report(&["note: kept"]),
-        lines: vec!["connection: idle".into()],
+        lines: vec![
+            "connection: idle".into(),
+            format!("route: 10.1.2.3 via {}", store.display()),
+        ],
         peers: vec![],
         names: vec!["Ada's Mac".into()],
     };
@@ -485,7 +488,9 @@ fn a_saved_report_has_the_header_and_a_scrubbed_log_and_lands_where_asked() {
     assert_eq!(saved.name, FILE_NAME);
     assert!(saved.in_downloads && !saved.opened && saved.url.is_none());
     let text = std::fs::read_to_string(&saved.path).unwrap();
-    assert!(text.contains("# os: TestOS 1\n") && text.contains("# connection: idle\n# note: kept\n"));
+    assert!(
+        text.contains("# os: TestOS 1\n") && text.contains("# connection: idle\n# route: <ip> via ~\n# note: kept\n")
+    );
     assert!(text.contains("t INFO dialled <ip> for <device>\n"), "{text}");
     assert!(text.contains("t WARN open ~/id failed\n"), "{text}");
     // With no Downloads folder the file goes to the store, and says so.

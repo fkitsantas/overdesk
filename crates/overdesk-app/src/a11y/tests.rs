@@ -49,7 +49,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
         act,
         skip: false,
         live: false,
-        heading: false,
+        heading: 0,
         blank: false,
     };
     rig.el
@@ -202,6 +202,7 @@ fn item(kind: Kind, label: &str) -> Item {
         value: None,
         placeholder: None,
         live: false,
+        level: 1,
     }
 }
 
@@ -551,4 +552,12 @@ fn a_heading_is_level_one_and_a_title_in_a_status_line_is_also_said() {
         "a plain title is not live"
     );
     assert_eq!(node(1).live(), Some(accesskit::Live::Polite));
+}
+
+#[test]
+fn a_headings_level_reaches_the_reader() {
+    let mut sub = item(Kind::Heading, "Your desk");
+    sub.level = 2;
+    let update = tree(&[sub], 1.0);
+    assert_eq!(update.nodes[0].1.level(), Some(2));
 }

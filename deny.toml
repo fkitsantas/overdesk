@@ -7,7 +7,6 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0", # Boost: permissive, used by iced's text stack
-    "CC0-1.0",
     "ISC",
     "MIT",
     "MPL-2.0",
@@ -15,6 +14,10 @@ allow = [
     "Unicode-3.0",
     "Unlicense", # ksni (Linux tray): public-domain dedication, FSF-approved, AGPL-compatible
 ]
+
+# A yanked release fails the check instead of scrolling past as a warning.
+[advisories]
+yanked = "deny"
 
 [bans]
 multiple-versions = "allow"

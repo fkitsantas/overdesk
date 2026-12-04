@@ -17,10 +17,10 @@ use crate::task::AbortOnDrop;
 
 /// How often the clipboard is checked where the OS gives no change notification but a change
 /// counter (macOS `changeCount`): a tick reads only the counter, contents when it moves.
-pub const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
+const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
 
-/// How often `p`'s clipboard is polled where it gives no change notification: [`CLIPBOARD_POLL`]
-/// with a change counter, [`CLIPBOARD_POLL_BLIND`] without.
+/// How often `p`'s clipboard is polled where it gives no change notification: `CLIPBOARD_POLL`
+/// with a change counter, `CLIPBOARD_POLL_BLIND` without.
 pub fn poll_interval<P: Clipboard + ?Sized>(p: &P) -> Duration {
     if p.clipboard_change_count().is_some() {
         CLIPBOARD_POLL
@@ -31,7 +31,7 @@ pub fn poll_interval<P: Clipboard + ?Sized>(p: &P) -> Duration {
 
 /// The same where there is no counter either (Wayland): every tick reads the clipboard
 /// through the portal or data-control, so it is slower.
-pub const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
+const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
 
 /// How often a blind poll (no change counter, no notifications) reads once a read found the
 /// clipboard unchanged: reading and hashing the whole text every second for nothing is wasteful. The
@@ -39,15 +39,16 @@ pub const CLIPBOARD_POLL_BLIND: Duration = Duration::from_secs(1);
 const CLIPBOARD_POLL_IDLE: Duration = Duration::from_secs(5);
 
 /// The period of the next blind poll: `every` after a read that found a change, the slow idle one after
-/// an unchanged read. Shared with the embedder's own poller so both slow down alike.
-#[doc(hidden)]
-pub const fn blind_period(every: Duration, changed: bool) -> Duration {
+/// an unchanged read.
+const fn blind_period(every: Duration, changed: bool) -> Duration {
     if changed { every } else { CLIPBOARD_POLL_IDLE }
 }
 
 /// Longest the session start waits for the baseline clipboard read; a clipboard owner that
 /// never answers then counts as an unknown clipboard instead of hanging the session.
 const BASELINE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a pump that trusts its watcher checks the watcher is still there.
+const WATCHER_RECHECK: Duration = Duration::from_secs(30);
 
 /// One clipboard read, or `None` to skip it. The read is trusted only if the copy was not
 /// private before or after it, and nothing was copied during it: the change tokens match, or
@@ -423,9 +424,20 @@ async fn watch_clipboard(
     let mut published = Some(key(&baseline));
     readings.put(baseline);
     let mut pacer = Pacer::new(every, watch.is_none() && last.is_none());
+    let mut watching = watch.is_some();
     loop {
-        if watch.is_some() {
-            wake.notified().await; // one read covers a burst of notifications
+        // The watcher's thread owns the other clone of `wake` (inside its callback), so when only
+        // this task holds it the thread has ended (a lost X connection) and nothing will notify
+        // again: poll from then on. The timeout lets a death that happens while waiting be seen.
+        if watching && Arc::strong_count(&wake) < 2 {
+            watching = false;
+            pacer = Pacer::new(every, last.is_none());
+        }
+        if watching {
+            // One read covers a burst of notifications; a timeout just goes round to check again.
+            if tokio::time::timeout(WATCHER_RECHECK, wake.notified()).await.is_err() {
+                continue;
+            }
         } else {
             pacer.tick().await;
             if !clipboard_moved(&mut last, change_count(&platform).await) {
@@ -460,7 +472,7 @@ async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Opti
 }
 
 /// The clipboard poll clock: ticks every `every` (a late tick delays the next, never bursts), and
-/// when `blind` (no change counter, no watcher) slows or speeds up by [`blind_period`].
+/// when `blind` (no change counter, no watcher) slows or speeds up by `blind_period`.
 pub struct Pacer {
     /// The base period, which the blind period backs off from.
     every: Duration,

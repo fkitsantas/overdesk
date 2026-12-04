@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The real OS adapter. macOS, Windows and Linux expose the same `Capture` / `Injector` API.
 
+use std::path::Path;
 #[cfg(feature = "pro-clipboard")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -373,10 +374,16 @@ fn rebuild_on_thread<T, E: std::fmt::Display>(
 }
 
 /// The injector thread: builds the injector, reports it ready on `ready_tx`, then performs `actions`
-/// until every sender is gone.
-fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sender<Result<(), StartError>>) {
+/// until every sender is gone. `dir` is the store folder, where a Linux injector keeps its state.
+#[cfg_attr(not(free_unix), allow(unused_variables))]
+fn injector_loop(
+    actions: &Receiver<Inject>,
+    moves: &AtomicUsize,
+    ready_tx: &Sender<Result<(), StartError>>,
+    dir: &Path,
+) {
     #[cfg(free_unix)]
-    let made = Injector::new(&crate::store_dir(), warnings());
+    let made = Injector::new(dir, warnings());
     #[cfg(not(free_unix))]
     let made = Injector::new();
     let mut injector = match made {
@@ -422,10 +429,11 @@ fn injector_loop(actions: &Receiver<Inject>, moves: &AtomicUsize, ready_tx: &Sen
             }
         } else if !injector.is_alive() && revival.due() {
             let (done, rx) = channel();
+            let dir = dir.to_owned();
             let spawned = rebuild_on_thread(
                 "overdesk-inject-build",
                 "input injector",
-                || Injector::new(&crate::store_dir(), warnings()),
+                move || Injector::new(&dir, warnings()),
                 move |fresh| {
                     if let Some(f) = fresh {
                         let _ = done.send(f);
@@ -504,11 +512,11 @@ impl NativePlatform {
         }
     }
 
-    /// Starts capture and the injector thread. Fails if the OS refuses either, for
-    /// example when a permission is missing.
-    pub fn start() -> Result<Self, StartError> {
+    /// Starts capture and the injector thread, keeping what it saves in the store folder `dir`.
+    /// Fails if the OS refuses either, for example when a permission is missing.
+    pub fn start(dir: &Path) -> Result<Self, StartError> {
         // The gesture choices saved by the app window; read once, then kept live by it.
-        crate::gestures::set_live(crate::gestures::Settings::load(&crate::store_dir()).map);
+        crate::gestures::set_live(crate::gestures::Settings::load(dir).map);
         let slot: Slot = Arc::default();
         let current = slot.clone();
         // The capture thread hands each event straight to the current session's queue (a
@@ -538,10 +546,11 @@ impl NativePlatform {
         let (inject, actions) = InjectQueue::new();
         let pending = inject.moves.clone();
         let (ready_tx, ready) = channel::<Result<(), StartError>>();
+        let dir = dir.to_owned();
         // The injector (a Quartz event source on macOS) stays on one thread.
         std::thread::Builder::new()
             .name("overdesk-inject".into())
-            .spawn(move || injector_loop(&actions, &pending, &ready_tx))
+            .spawn(move || injector_loop(&actions, &pending, &ready_tx, &dir))
             .map_err(|e| StartError::Thread(e.to_string()))?;
         // Wait for the injector: start() fails rather than inject into nothing.
         ready.recv().map_err(|e| StartError::Thread(e.to_string()))??;

@@ -18,22 +18,47 @@ async fn a_dialer_that_sees_the_nonce_and_never_reveals_is_dangling() {
     let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
         d.send_pairing(&Pairing::Commit { digest: [7; 32] }).await.unwrap();
         assert!(matches!(d.recv_pairing().await, Ok(Pairing::Nonce { .. })));
-        d.close(CloseReason::PairingFailed);
+        drop(d); // ends the connection without a close reason
     });
     assert!(matches!(r, Err(SessionError::Pairing(PairError::Dangling))), "{r:?}");
 }
 
 #[tokio::test]
-async fn a_dialer_that_drops_before_the_nonce_is_not_dangling() {
-    let (_, server) = node();
-    let addr = server.local_addr().unwrap();
-    let (_, client) = node();
-    let (d, l) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
-    let (d, mut l) = (d.unwrap(), l.unwrap());
+async fn a_dialer_that_says_why_it_left_after_the_nonce_is_not_dangling() {
+    let (mut d, mut l) = links().await;
     let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
-        d.close(CloseReason::PairingFailed);
+        d.send_pairing(&Pairing::Commit { digest: [7; 32] }).await.unwrap();
+        assert!(matches!(d.recv_pairing().await, Ok(Pairing::Nonce { .. })));
+        d.close(CloseReason::Leave);
     });
-    assert!(!matches!(r, Err(SessionError::Pairing(PairError::Dangling))), "{r:?}");
+    assert!(matches!(r, Err(SessionError::Net(NetError::PeerLeft))), "{r:?}");
+}
+
+/// The listener's user is never asked in time; the dialer's user answers `verdict` (or never does,
+/// for `None`) and the dialer's connection then ends without a close reason.
+async fn listener_prompt_ended_by(verdict: Option<bool>) -> Result<Paired, SessionError> {
+    let (mut d, mut l) = links().await;
+    let (r, ()) = tokio::join!(pair(&mut l, async |_| std::future::pending().await), async {
+        let ask = async |_| match verdict {
+            Some(v) => v,
+            None => std::future::pending().await,
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(800), pair(&mut d, ask)).await;
+        drop(d);
+    });
+    r
+}
+
+#[tokio::test]
+async fn a_reject_that_arrives_with_the_hang_up_is_a_decline() {
+    let r = listener_prompt_ended_by(Some(false)).await;
+    assert!(matches!(r, Err(SessionError::Declined)), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_connection_that_ends_with_no_verdict_and_no_reason_is_a_network_error_not_an_attack() {
+    let r = listener_prompt_ended_by(None).await;
+    assert!(matches!(r, Err(SessionError::Net(NetError::Closed(_)))), "{r:?}");
 }
 
 /// A dialer and a listener link over loopback.

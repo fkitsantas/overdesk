@@ -49,8 +49,10 @@ pub(crate) struct Piece {
 
 impl Piece {
     /// A piece of `phys` at `dpi`, its logical rectangle at `(lx, ly)`.
-    fn new(phys: Rect, dpi: u32, (lx, ly): (i32, i32)) -> Self {
+    fn new(mut phys: Rect, dpi: u32, (lx, ly): (i32, i32)) -> Self {
         let dpi = sane(dpi);
+        // An empty monitor would make `physical_point`'s clamp panic (min > max).
+        (phys.w, phys.h) = (phys.w.max(1), phys.h.max(1));
         let size = |v: u32| mul_div(i64::from(v), BASE_DPI, i64::from(dpi)).clamp(1, i64::from(u32::MAX)) as u32;
         Self {
             phys,
@@ -102,11 +104,10 @@ pub(crate) struct Map {
 /// source; RandR has no per-output scale to read.
 #[cfg(any(free_unix, test))]
 pub(crate) fn xft_dpi(resources: &[u8]) -> Option<u32> {
-    let text = std::str::from_utf8(resources).ok()?;
-    let value = text
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix("Xft.dpi:"))?;
+    // Per line: the property is Latin-1 text, so one odd byte in a comment must not hide the dpi.
+    let value = resources
+        .rsplit(|&b| b == b'\n')
+        .find_map(|line| std::str::from_utf8(line).ok()?.trim().strip_prefix("Xft.dpi:"))?;
     let dpi: f64 = value.trim().parse().ok()?;
     (dpi.is_finite() && dpi > 0.0).then(|| dpi.round().clamp(96.0, 2048.0) as u32)
 }

@@ -28,28 +28,10 @@ use iced::{Rectangle, Task, Vector};
 
 use crate::{Message, focus};
 
-#[cfg(target_os = "macos")]
 mod os;
-/// The screen-reader adapters of the other systems come later: until then nothing is attached or published.
-#[cfg(not(target_os = "macos"))]
-mod os {
-    use super::Item;
-
-    /// No adapter on this system yet.
-    pub(super) fn attach(_: &dyn iced::window::Window) -> bool {
-        false
-    }
-
-    /// No adapter on this system yet.
-    pub(super) fn detach(_: &dyn iced::window::Window) {}
-
-    /// No adapter on this system yet.
-    pub(super) fn publish(_: &dyn iced::window::Window, _: Vec<Item>, _: f32) {}
-}
-#[cfg(target_os = "macos")]
 pub use os::events;
 
-/// Whether a screen reader has asked for the tree: set by the adapter, never cleared.
+/// Whether a screen reader has asked for the tree: set by the adapter, cleared when the reader goes (Orca can leave).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the window has the keyboard focus, for the adapter.
 static FOCUSED: AtomicBool = AtomicBool::new(false);
@@ -65,7 +47,6 @@ pub fn set_focused(on: bool) {
 }
 
 /// The window's own node; items count from 1 (their ids are odd).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
 const ROOT: NodeId = NodeId(0);
 
 /// What a node is.
@@ -73,7 +54,7 @@ const ROOT: NodeId = NodeId(0);
 pub enum Kind {
     /// Text to read.
     Text,
-    /// A title that heads a screen or a section.
+    /// A title that heads a screen or a section (its [`Item::level`] says which); inside a status line it is also said when it changes.
     Heading,
     /// Something to press.
     Button,
@@ -106,6 +87,8 @@ pub struct Item {
     pub placeholder: Option<String>,
     /// Whether it is inside a status line, so a reader says it when it changes: what makes a title there a live heading.
     pub live: bool,
+    /// A heading's level: 1 for a screen's title, 2 for a section's.
+    pub level: u8,
 }
 
 impl Item {
@@ -122,13 +105,13 @@ impl Item {
             value: None,
             placeholder: None,
             live: false,
+            level: 1,
         }
     }
 }
 
 /// What a reader asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
 pub enum Ask {
     /// Press the button with this node id, as a click would.
     Press(u64),
@@ -139,7 +122,6 @@ pub enum Ask {
 }
 
 /// The app's answer to a reader's action, if it is one the app has.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
 pub fn ask_of(request: &ActionRequest) -> Option<Ask> {
     if request.target_node == ROOT {
         return None;
@@ -186,8 +168,8 @@ pub(crate) enum Flag {
     Skip,
     /// A status line: its text is [`Kind::Status`], or a live [`Kind::Heading`].
     Live,
-    /// A title: its text is [`Kind::Heading`].
-    Heading,
+    /// A title of this level: its text is [`Kind::Heading`].
+    Heading(u8),
     /// A text field with nothing typed: what iced reports as its text is the placeholder.
     Blank,
 }
@@ -221,8 +203,8 @@ struct Walk {
     skip: bool,
     /// Inside a status line: its text is [`Kind::Status`].
     live: bool,
-    /// Inside a title: its text is [`Kind::Heading`].
-    heading: bool,
+    /// Inside a title: its text is [`Kind::Heading`], of this level (0 outside one).
+    heading: u8,
     /// Inside a field with nothing typed: its reported text is its placeholder.
     blank: bool,
 }
@@ -246,12 +228,13 @@ impl Operation<Vec<Item>> for Walk {
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
         if !self.skip && !text.trim().is_empty() {
             let kind = match (self.heading, self.live) {
-                (true, _) => Kind::Heading,
+                (1.., _) => Kind::Heading,
                 (_, true) => Kind::Status,
                 _ => Kind::Text,
             };
             let mut item = Item::new(kind, text.trim().to_string(), self.placed(bounds));
             item.live = self.live;
+            item.level = self.heading.max(1);
             self.items.push(item);
         }
     }
@@ -313,7 +296,7 @@ impl Operation<Vec<Item>> for Walk {
             match flag {
                 Flag::Skip => self.skip = on,
                 Flag::Live => self.live = on,
-                Flag::Heading => self.heading = on,
+                Flag::Heading(level) => self.heading = if on { level } else { 0 },
                 Flag::Blank => self.blank = on,
             }
             return;
@@ -408,7 +391,6 @@ fn acting(items: &[Item], act: Do) -> Option<Do> {
 }
 
 /// The tree a reader gets for `items`, at `scale` physical pixels to the point (the adapter wants pixels).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the other systems' adapters (phase 2) will use it
 pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
     let scale = f64::from(scale);
     let mut ids = Vec::with_capacity(items.len());
@@ -420,7 +402,7 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
             Kind::Text => Node::new(Role::Label),
             Kind::Heading => {
                 let mut n = Node::new(Role::Heading);
-                n.set_level(1);
+                n.set_level(usize::from(item.level));
                 if item.live {
                     n.set_live(accesskit::Live::Polite);
                 }
@@ -518,7 +500,7 @@ pub fn reading<'a, M>(page: impl Into<iced::Element<'a, M>>, size: iced::Size) -
         act: None,
         skip: false,
         live: false,
-        heading: false,
+        heading: 0,
         blank: false,
     };
     page.as_widget_mut()
@@ -534,7 +516,7 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
         act,
         skip: false,
         live: false,
-        heading: false,
+        heading: 0,
         blank: false,
     })
 }
@@ -581,9 +563,6 @@ static RETRIED: AtomicBool = AtomicBool::new(false);
 /// Attaches the screen-reader adapter to the window, each time it is opened. (AccessKit asks for this before the
 /// view is first shown or observed; if the system got there first the attach is refused and logged, and the app runs without it.)
 pub fn attach() -> Task<Message> {
-    if cfg!(not(target_os = "macos")) {
-        return Task::none();
-    }
     iced::window::oldest()
         .then(|id| match id {
             Some(id) => iced::window::run(id, |w| {
@@ -599,11 +578,9 @@ pub fn attach() -> Task<Message> {
         .discard()
 }
 
-/// Detaches the adapter from window `id`, which is about to close: a macOS adapter keeps its view, and the view its frame buffers, alive.
+/// Detaches the adapter from window `id`, which is about to close: an adapter keeps its window (macOS: the view, and its frame buffers) alive. The next window may attach again.
 pub fn detach(id: iced::window::Id) -> Task<Message> {
-    if cfg!(not(target_os = "macos")) {
-        return Task::none();
-    }
+    ATTACHED.store(false, Ordering::Relaxed);
     iced::window::run(id, os::detach).discard()
 }
 

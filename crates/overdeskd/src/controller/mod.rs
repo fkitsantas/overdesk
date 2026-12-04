@@ -150,7 +150,23 @@ async fn spawn_dyn(
     })));
     tokio::spawn(async move {
         let _notices = notices;
-        control(Arc::new(node), shared, rx, peer_id(&identity.fingerprint())).await;
+        let last = shared.clone();
+        // Supervised like a session: a panic in the loop shows an error instead of a window that never answers.
+        let mut inner = AbortOnDrop(tokio::spawn(control(
+            Arc::new(node),
+            shared,
+            rx,
+            peer_id(&identity.fingerprint()),
+        )));
+        if let Err(e) = (&mut inner.0).await
+            && e.is_panic()
+        {
+            log::warn(format_args!("the controller task panicked: {e}"));
+            last.begin(Phase::Error(
+                "Something went wrong inside Overdesk. Please restart it.".into(),
+            ));
+        }
+        last.flush_now().await; // a change still waiting for its timer
         drop(discovery); // announced and browsing for exactly as long as the controller runs
     });
     Ok((commands, state_rx))
@@ -506,8 +522,7 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
 const SPARSE: Duration = Duration::from_secs(30);
 
 /// Whether a line of that kind may be written at `now`, given when one last was; if so, notes it.
-#[doc(hidden)]
-pub fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
+fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
     let due = last.is_none_or(|t| now >= t + SPARSE);
     if due {
         *last = Some(now);

@@ -367,8 +367,10 @@ async fn a_forget_during_setup_stops_the_connection_before_it_starts() {
         dial.run(Ok(link), Side::Right, Direction::Outbound, None),
         far_end(far, Peer::Establishes(Os::Windows))
     );
+    // The Forget hides the peer from every reading at once, so setup meets a stranger (the real
+    // Forget also aborts the attempt, which is why the user sees no failure): never a session.
     let state = rx.borrow().clone();
-    assert_eq!((state.phase, state.notice), (Phase::Idle, None));
+    assert!(!matches!(state.phase, Phase::Connected { .. }), "{:?}", state.phase);
     assert!(
         state.desk.is_some_and(|d| d.other.is_none()),
         "only this computer on the idle desk"

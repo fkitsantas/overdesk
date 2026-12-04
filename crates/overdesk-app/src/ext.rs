@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The one extension point of the app: a build may hand [`run_with`](crate::run_with) an
-//! [`Extension`] that adds tray menu items and one status line to the window. The app renders
-//! them and forwards the clicks; it knows nothing about what they do.
+//! The one extension point of the app: a build hands [`run_with`](crate::run_with) an [`Extension`],
+//! and through it adds tray menu items, a status line, its own screens in the window ([`ProUi`], placed
+//! at the [`Slot`]s), and what the licence row and a bug report say about the edition. It asks the app
+//! for things through a [`Host`] (a notice, focus, a redraw, a restart, its state for its screens). The
+//! app renders and forwards the clicks; it knows nothing about what any of it does, and with no
+//! extension it is the Free app.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -13,7 +16,7 @@ use iced::widget::Space;
 use overdeskd::controller::{AppState, Command};
 use tokio::sync::mpsc;
 
-use crate::Message;
+use crate::{ActivationStart, EditionReport, Message, free_report};
 
 /// An extra item of the tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +137,27 @@ pub trait Extension: Send + Sync {
     /// The screens this build adds to the window, if any (see [`ProUi`]).
     fn ui(&self) -> Option<&dyn ProUi> {
         None
+    }
+    /// Whether the main page has the licence row (the licensee, or "Activate Pro"). The open app has none.
+    fn licensing(&self) -> bool {
+        false
+    }
+    /// The licence email while a valid key is active, else `None` (Free).
+    fn licensed_to(&self) -> Option<&str> {
+        None
+    }
+    /// Starts "Activate Pro": the page to open in the browser, the code it shows, and the wait for the
+    /// licence. `None` when this build cannot activate.
+    fn activate(&self) -> Option<ActivationStart> {
+        None
+    }
+    /// Whether Pro features are on right now: cheap, asked on every state the controller publishes.
+    fn pro(&self) -> bool {
+        false
+    }
+    /// Describes the edition for diagnostics, given how many computers are linked now.
+    fn report(&self, links: usize) -> EditionReport {
+        free_report(links)
     }
 
     /// Design review only: the fixed window state and extension state to render for the preview

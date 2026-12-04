@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! VoiceOver: attaches AccessKit's macOS adapter to the NSView iced's window already has, and carries
-//! the reader's actions back to the app. The tree itself is built, and the actions are decoded, in the
-//! parent module, which is tested; this file only talks to the system (the adapter lives on the main
-//! thread, where iced runs a window callback), so no test can run it.
+//! Screen readers: attaches AccessKit's adapter (VoiceOver, NVDA and Narrator, Orca) to the window iced
+//! already has, and carries the reader's actions back to the app. The tree itself is built, and the actions
+//! are decoded, in the parent module, which is tested; this file and its three system files only talk to
+//! the system (the adapter lives on the main thread, where iced runs a window callback), so no test can run them.
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
-use accesskit_macos::{QueuedEvents, SubclassingAdapter};
 use iced::futures::SinkExt;
-use iced::window::raw_window_handle::RawWindowHandle;
 use overdesk_net::sync::Relock;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
-use super::{ACTIVE, Ask, FOCUSED, Item, ask_of, tree};
+use super::{ACTIVE, Ask, FOCUSED, Item, ask_of};
+
+#[cfg(target_os = "macos")]
+#[path = "os/mac.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "os/win.rs"]
+mod native;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+#[path = "os/unix.rs"]
+mod native;
 
 /// The pump from the reader to the app: the adapter sends, the app's subscription takes the receiver once.
 type Pump = (Sender<Ask>, Mutex<Option<Receiver<Ask>>>);
@@ -47,12 +55,16 @@ pub fn events() -> impl iced::futures::Stream<Item = Ask> {
     })
 }
 
+/// Set when a reader asks for the tree (again), so the next [`publish`] sends the whole screen even if it has not changed.
+static FRESH: AtomicBool = AtomicBool::new(false);
+
 /// Wakes the reader's side: the first time a reader asks for the tree, the app sends it.
 struct Activation;
 
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         ACTIVE.store(true, Ordering::Relaxed);
+        FRESH.store(true, Ordering::Relaxed);
         let _ = asks().0.try_send(Ask::Refresh); // full: the reader is already being served
         None // sent a moment later, once the screen has been walked
     }
@@ -74,35 +86,28 @@ type Sent = (Vec<Item>, f32, bool);
 
 thread_local! {
     /// The adapter, on the main thread it must stay on.
-    static ADAPTER: RefCell<Option<SubclassingAdapter>> = const { RefCell::new(None) };
+    static ADAPTER: RefCell<Option<native::Native>> = const { RefCell::new(None) };
     /// What it was last given.
     static SENT: RefCell<Option<Sent>> = const { RefCell::new(None) };
 }
 
-/// Attaches the adapter to the window's view. A failure to attach leaves the app without a screen reader, not without a window.
+/// Attaches the adapter to the window. A failure to attach leaves the app without a screen reader, not without a window.
 pub(super) fn attach(window: &dyn iced::window::Window) -> bool {
     let Ok(handle) = window.window_handle() else {
         overdesk_proto::log::warn("the screen reader could not be attached: the window has no handle yet");
         return false;
     };
-    let RawWindowHandle::AppKit(view) = handle.as_raw() else {
-        overdesk_proto::log::warn("the screen reader could not be attached: the window is not an AppKit view");
-        return false;
-    };
-    // The adapter panics if the view is already observed or already has one; the app must outlive that.
-    let adapter = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `view` is the live NSView of the window iced owns: this runs inside iced's window
-        // callback, on the main thread, while the window exists; the adapter retains the view itself.
-        #[allow(unsafe_code)]
-        unsafe {
-            SubclassingAdapter::new(view.ns_view.as_ptr(), Activation, Actions)
-        }
-    }));
+    // The adapters panic if the window is already visible or observed; the app must outlive that.
+    let adapter = catch_unwind(AssertUnwindSafe(|| native::Native::new(handle.as_raw())));
     match adapter {
-        Ok(adapter) => {
+        Ok(Ok(adapter)) => {
             ADAPTER.with_borrow_mut(|a| *a = Some(adapter));
             SENT.with_borrow_mut(|s| *s = None); // the new adapter has been given nothing yet
             true
+        }
+        Ok(Err(why)) => {
+            overdesk_proto::log::warn(why);
+            false
         }
         Err(_) => {
             overdesk_proto::log::warn("the screen reader could not be attached to the window");
@@ -117,10 +122,13 @@ pub(super) fn detach(_: &dyn iced::window::Window) {
     SENT.with_borrow_mut(|s| *s = None);
 }
 
-/// Gives the adapter the screen as it is now, if it changed (see [`Sent`]), and tells VoiceOver.
+/// Gives the adapter the screen as it is now, if it changed (see [`Sent`]), and tells the reader.
 /// Only called once a reader has asked for the tree, so the adapter takes the first one in full.
 pub(super) fn publish(_: &dyn iced::window::Window, items: Vec<Item>, scale: f32) {
     let focused = FOCUSED.load(Ordering::Relaxed);
+    if FRESH.swap(false, Ordering::Relaxed) {
+        SENT.with_borrow_mut(|s| *s = None);
+    }
     let same = SENT.with_borrow(|s| {
         s.as_ref()
             .is_some_and(|s| s.0 == items && s.1 == scale && s.2 == focused)
@@ -128,15 +136,10 @@ pub(super) fn publish(_: &dyn iced::window::Window, items: Vec<Item>, scale: f32
     if same {
         return;
     }
-    // The events are raised after the borrow ends: VoiceOver may ask the adapter back while they are.
-    let events = ADAPTER.with_borrow_mut(|a| {
-        let adapter = a.as_mut()?;
-        let moved = adapter.update_view_focus_state(focused);
-        let updated = adapter.update_if_active(|| tree(&items, scale));
-        Some((moved, updated))
-    });
-    if let Some((moved, updated)) = events {
+    // The events are raised after the borrow ends: the reader may ask the adapter back while they are.
+    let raise = ADAPTER.with_borrow_mut(|a| a.as_mut().map(|a| a.update(focused, &items, scale)));
+    if let Some(raise) = raise {
         SENT.with_borrow_mut(|s| *s = Some((items, scale, focused)));
-        moved.into_iter().chain(updated).for_each(QueuedEvents::raise);
+        raise();
     }
 }

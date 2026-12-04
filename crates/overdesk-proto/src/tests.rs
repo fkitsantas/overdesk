@@ -194,6 +194,51 @@ fn lease_size_is_capped_on_both_sides() {
     ));
 }
 
+/// The payload of `empty` (a message whose last field is an empty list) with that list replaced by
+/// `list`: how a peer that ignores the caps would write it, since our own encoder refuses to.
+fn forged<T: Serialize>(empty: &impl Serialize, list: &[T]) -> Vec<u8> {
+    let mut p = postcard::to_allocvec(empty).unwrap();
+    p.pop();
+    p.extend(postcard::to_allocvec(list).unwrap());
+    p
+}
+
+#[test]
+fn list_and_name_caps_hold_on_encode_as_on_decode() {
+    let item = ClipItem {
+        name: "a".into(),
+        size: 1,
+    };
+    let rect = Rect::whole(1, 1);
+    let screen = |name: String| DeskScreen {
+        peer: PeerId([0; 16]),
+        name,
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    let desk = |screens| Desk {
+        version: 1,
+        author: PeerId([0; 16]),
+        screens,
+    };
+    let offer = |n| Control::ClipOffer {
+        id: [0; 16],
+        kind: ClipKind::Files,
+        items: vec![item.clone(); n],
+    };
+    let mons = |n| Control::Monitors { list: vec![rect; n] };
+    assert!(encode_frame(&offer(MAX_CLIP_ITEMS)).is_ok());
+    assert!(encode_frame(&offer(MAX_CLIP_ITEMS + 1)).is_err());
+    assert!(encode_frame(&mons(MAX_MONITORS)).is_ok());
+    assert!(encode_frame(&mons(MAX_MONITORS + 1)).is_err());
+    assert!(encode_frame(&desk(vec![screen("a".into()); MAX_DESK_SCREENS])).is_ok());
+    assert!(encode_frame(&desk(vec![screen("a".into()); MAX_DESK_SCREENS + 1])).is_err());
+    assert!(encode_frame(&desk(vec![screen("n".repeat(MAX_SCREEN_NAME_LEN))])).is_ok());
+    assert!(encode_frame(&desk(vec![screen("n".repeat(MAX_SCREEN_NAME_LEN + 1))])).is_err());
+}
+
 #[test]
 fn a_list_field_of_the_wrong_shape_says_what_it_expects() {
     use serde::de::value::{Error, U8Deserializer};
@@ -231,33 +276,43 @@ fn list_lengths_are_capped_on_decode() {
     };
     let back = |c: &Control| decode_frame::<Control>(&encode_frame(c).unwrap());
     assert!(matches!(back(&offer(MAX_CLIP_ITEMS)), Ok(Some(_))));
-    assert!(matches!(
-        back(&offer(MAX_CLIP_ITEMS + 1)),
-        Err(FrameError::Malformed(_))
-    ));
     assert!(matches!(back(&desk(MAX_DESK_SCREENS)), Ok(Some(_))));
-    assert!(matches!(
-        back(&desk(MAX_DESK_SCREENS + 1)),
-        Err(FrameError::Malformed(_))
-    ));
+    let items = |n| match offer(n) {
+        Control::ClipOffer { items, .. } => items,
+        _ => unreachable!(),
+    };
+    let screens = |n| match desk(n) {
+        Control::Desk(d) => d.screens,
+        _ => unreachable!(),
+    };
+    let bad = |p: Vec<u8>| matches!(decode_payload::<Control>(&p), Err(FrameError::Malformed(_)));
+    assert!(bad(forged(&offer(0), &items(MAX_CLIP_ITEMS + 1))));
+    assert!(bad(forged(&desk(0), &screens(MAX_DESK_SCREENS + 1))));
 }
 
 #[test]
 fn a_long_screen_name_is_refused_on_decode() {
-    let mut screen = DeskScreen {
+    let screen = |n: usize| DeskScreen {
         peer: PeerId([1; 16]),
-        name: "a".repeat(MAX_SCREEN_NAME_LEN),
+        name: "a".repeat(n),
         x: 0,
         y: 0,
         w: 1,
         h: 1,
     };
-    let ok = encode_frame(&screen).unwrap();
-    assert_eq!(decode_payload::<DeskScreen>(&ok[LEN_PREFIX..]), Ok(screen.clone()));
-    screen.name.push('a');
-    let long = encode_frame(&screen).unwrap();
+    let ok = encode_frame(&screen(MAX_SCREEN_NAME_LEN)).unwrap();
+    assert_eq!(
+        decode_payload::<DeskScreen>(&ok[LEN_PREFIX..]),
+        Ok(screen(MAX_SCREEN_NAME_LEN))
+    );
+    // Forged: our encoder refuses the long name, so write it as a peer that did not check would.
+    let mut long = postcard::to_allocvec(&screen(0)).unwrap();
+    long.splice(
+        16..17,
+        postcard::to_allocvec(&screen(MAX_SCREEN_NAME_LEN + 1).name).unwrap(),
+    );
     assert!(matches!(
-        decode_payload::<DeskScreen>(&long[LEN_PREFIX..]),
+        decode_payload::<DeskScreen>(&long),
         Err(FrameError::Malformed(_))
     ));
 }
@@ -771,14 +826,17 @@ fn monitors_are_pinned_on_the_wire_and_the_version_and_bit_are_new() {
 
 #[test]
 fn the_monitor_list_is_capped_on_decode() {
-    let back = |n: usize| {
-        let c = Control::Monitors {
-            list: vec![Rect::whole(1, 1); n],
-        };
-        decode_frame::<Control>(&encode_frame(&c).unwrap())
+    let list = |n: usize| vec![Rect::whole(1, 1); n];
+    let c = Control::Monitors {
+        list: list(MAX_MONITORS),
     };
-    assert!(matches!(back(MAX_MONITORS), Ok(Some(_))));
-    assert!(matches!(back(MAX_MONITORS + 1), Err(FrameError::Malformed(_))));
+    assert!(matches!(
+        decode_frame::<Control>(&encode_frame(&c).unwrap()),
+        Ok(Some(_))
+    ));
+    let empty = Control::Monitors { list: vec![] };
+    let p = forged(&empty, &list(MAX_MONITORS + 1));
+    assert!(matches!(decode_payload::<Control>(&p), Err(FrameError::Malformed(_))));
 }
 
 #[test]

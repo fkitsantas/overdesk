@@ -13,7 +13,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFString, CFType, kCFBooleanTrue, kCFRunLoopDefaultMode,
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, CFType, kCFBooleanTrue,
+    kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
@@ -114,32 +115,75 @@ struct TapGuard {
     source: CFRetained<CFRunLoopSource>,
     /// The run loop the source was added to.
     run_loop: CFRetained<CFRunLoop>,
-    /// The mode the source was added in.
+    /// The mode the sources were added in.
     mode: Option<&'static CFString>,
+    /// The wake source added next to the port's (see [`RunLoop`]).
+    wake: CFRetained<CFRunLoopSource>,
 }
 
 impl Drop for TapGuard {
     fn drop(&mut self) {
         CGEvent::tap_enable(&self.port, false);
         self.run_loop.remove_source(Some(&self.source), self.mode);
+        self.run_loop.remove_source(Some(&self.wake), self.mode);
+        self.wake.invalidate();
         self.port.invalidate();
     }
 }
 
-/// The tap thread's run loop, handed to [`Capture`] so dropping it can stop the loop.
-struct RunLoop(CFRetained<CFRunLoop>);
+/// The tap thread's run loop and its wake source, handed to [`Capture`] so dropping it (or a swallow
+/// change) can end the loop's current slice.
+///
+/// `CFRunLoopStop` alone is lost when the loop is not yet inside `run_in_mode`. A signalled source
+/// stays pending until the loop runs, and its `perform` then stops the loop from inside, so a wake
+/// sent early is never lost.
+#[derive(Clone)]
+struct RunLoop {
+    /// The tap thread's run loop.
+    run_loop: CFRetained<CFRunLoop>,
+    /// Version-0 source on that loop whose `perform` is [`stop_current`].
+    wake: CFRetained<CFRunLoopSource>,
+}
 
 impl RunLoop {
-    /// Wakes the loop out of its current slice.
+    /// Wakes the loop out of its current slice, or out of the next one if it has not started.
     fn stop(&self) {
-        self.0.stop();
+        self.wake.signal();
+        self.run_loop.wake_up();
     }
 }
 
-// SAFETY: `CFRunLoopStop` may be called from any thread (CFRunLoop is thread-safe for it), and it is the only
-// thing done with this handle off the tap thread.
+/// The wake source's `perform`: runs on the tap thread inside the loop, and ends that run slice.
+extern "C-unwind" fn stop_current(_info: *mut c_void) {
+    if let Some(run_loop) = CFRunLoop::current() {
+        run_loop.stop();
+    }
+}
+
+/// A source that [`RunLoop::stop`] signals.
+fn wake_source() -> Option<CFRetained<CFRunLoopSource>> {
+    let mut context = CFRunLoopSourceContext {
+        version: 0,
+        info: std::ptr::null_mut(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(stop_current),
+    };
+    // SAFETY: `context` is a valid, initialised version-0 context for the call (CoreFoundation
+    // copies it); a null allocator is the default one and `info` is never read.
+    unsafe { CFRunLoopSource::new(None, 0, &mut context) }
+}
+
+// SAFETY: `CFRunLoopSourceSignal`, `CFRunLoopWakeUp`, CFRetain and CFRelease are thread-safe (Apple
+// documents the run loop and a source's signal as callable from any thread); they are all that is
+// done with this handle off the tap thread (`stop`, `clone`, drop).
 unsafe impl Send for RunLoop {}
-// SAFETY: as above; `stop` takes `&self` and CoreFoundation synchronises it.
+// SAFETY: as above; every method takes `&self` and CoreFoundation synchronises it.
 unsafe impl Sync for RunLoop {}
 
 /// A running event tap. Dropping it stops the tap thread.
@@ -180,9 +224,9 @@ impl Capture {
         let run_loop = ready_rx.recv().map_err(|_| MacError::TapCreateFailed)??;
         // The tap runs only while a session exists (or input is swallowed): an idle change wakes
         // the thread. A newer capture replaces this watch; it is never cleared, so a successor keeps its own.
-        let waker = RunLoop(run_loop.0.clone());
+        let waker = run_loop.clone();
         tx.filter().watch_idle(Some(Box::new(move || waker.stop())));
-        run_loop.0.stop(); // a change between the thread's start and the watch
+        run_loop.stop(); // a change between the thread's start and the watch
         Ok(Self {
             stop,
             run_loop,
@@ -202,7 +246,7 @@ impl Capture {
         }
         // Wakes the tap thread, which hides or shows the cursor (keeping the counts balanced) and
         // picks the poll rate for the new state.
-        self.run_loop.0.stop();
+        self.run_loop.stop();
     }
 }
 
@@ -217,10 +261,10 @@ impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            // Stopping a run loop that has not started yet does nothing, so repeat it until
-            // the thread has left; once it runs, one call is enough and it never polls.
+            // The wake source stays signalled until the loop runs, so one call would do; repeating
+            // it also covers a thread that is busy and costs nothing once the loop is on its way.
             while !t.is_finished() {
-                self.run_loop.0.stop();
+                self.run_loop.stop();
                 std::thread::sleep(Duration::from_millis(1));
             }
             let _ = t.join();
@@ -283,7 +327,13 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
     };
     // SAFETY: reading an immutable CoreFoundation constant.
     let mode = unsafe { kCFRunLoopDefaultMode };
+    let Some(wake) = wake_source() else {
+        port.invalidate();
+        let _ = ready.send(Err(MacError::TapCreateFailed));
+        return;
+    };
     run_loop.add_source(Some(&source), mode);
+    run_loop.add_source(Some(&wake), mode);
     // Off until the loop finds a session or a swallow, which also seeds what is held then.
     ctx.choose(false);
     let tap = TapGuard {
@@ -291,9 +341,10 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         source,
         run_loop: run_loop.clone(),
         mode,
+        wake: wake.clone(),
     };
     allow_background_cursor_hiding();
-    let _ = ready.send(Ok(RunLoop(run_loop.clone())));
+    let _ = ready.send(Ok(RunLoop { run_loop, wake }));
 
     // Runs the loop in slices (`IDLE_TICK`, 250 ms while swallowing) until `Capture::drop` stops it
     // or the port goes invalid.
@@ -319,8 +370,8 @@ fn run_tap(tx: Sink, swallow: Arc<AtomicBool>, stop: Arc<AtomicBool>, ready: Sen
         // While swallowing it wakes on a timer: Secure Event Input hides keys from the tap, so a
         // swallow it makes unsafe has to be noticed without an event arriving. Otherwise it sleeps
         // long, and `set_swallow` stops the loop to change that.
-        // A `set_swallow` that stops the loop in the instant before it runs wakes nothing; the next
-        // tick (at most `IDLE_TICK`) then applies it. A re-read cannot close that gap, only a signalled source could.
+        // A `set_swallow` that lands just before the loop runs leaves the wake source signalled, so
+        // the slice ends at once; the flag read above cannot be stale for a full `IDLE_TICK`.
         let wait = if ctx.swallow.load(Ordering::Relaxed) {
             SECURE_CHECK_EVERY
         } else {

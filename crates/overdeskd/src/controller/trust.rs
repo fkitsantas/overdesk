@@ -118,6 +118,19 @@ pub struct PinBook {
     trust: AtomicU64,
     /// Each forgotten peer and the generation its Forget made.
     revoked: Mutex<BTreeMap<PeerId, u64>>,
+    /// Peers whose Forget is still on its way to the file: [`revoke`](Self::revoke) adds them and
+    /// the unpin removes them. Every reading leaves them out, since their pin may not be gone yet.
+    forgetting: Mutex<BTreeSet<PeerId>>,
+}
+
+/// Lets a peer back into the readings of its [`PinBook`] when dropped, so a panic or a dropped
+/// future in the unpin cannot hide a peer until the next start.
+struct Unhide<'a>(&'a PinBook, PeerId);
+
+impl Drop for Unhide<'_> {
+    fn drop(&mut self) {
+        self.0.forgetting.relock().remove(&self.1);
+    }
 }
 
 impl PinBook {
@@ -132,12 +145,13 @@ impl PinBook {
             announcer: OnceLock::new(),
             trust: AtomicU64::new(0),
             revoked: Mutex::default(),
+            forgetting: Mutex::default(),
         }
     }
 
     /// The pinned peers, re-read only when `pins.txt` changed. An unreadable file counts as no
     /// pins (nobody is trusted until it reads again) and leaves its error for
-    /// [`take_warning`](Self::take_warning), once per outage.
+    /// `take_warning`, once per outage.
     pub fn load(&self) -> Arc<BTreeSet<Fingerprint>> {
         self.read().0
     }
@@ -149,14 +163,36 @@ impl PinBook {
 
     /// Hands the pairing keys to `announcer` now and whenever the pins are re-read, so this device
     /// announces itself to exactly the peers it is paired with. Only the first call counts.
-    pub fn announce_to(&self, announcer: Pairable) {
+    pub(super) fn announce_to(&self, announcer: Pairable) {
         if self.announcer.set(announcer).is_ok() {
             self.changed();
         }
     }
 
-    /// The cached reading, taken again if `pins.txt` changed.
+    /// The pins and their keys, without the peers being forgotten (see [`revoke`](Self::revoke)):
+    /// a Forget cuts trust the moment it is made, not when the file has been rewritten. Both
+    /// controllers read through here, so both have it.
     pub(super) fn read(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
+        let (pins, keyed) = self.cached();
+        let forgetting = self.forgetting.relock();
+        if forgetting.is_empty() {
+            return (pins, keyed);
+        }
+        let keyed: PinMap = keyed
+            .iter()
+            .filter(|(fp, _)| !forgetting.contains(&peer_id(fp)))
+            .map(|(fp, key)| (*fp, *key))
+            .collect();
+        (Arc::new(keyed.keys().copied().collect()), Arc::new(keyed))
+    }
+
+    /// Whether `peer`'s Forget has not finished yet.
+    pub(super) fn is_forgetting(&self, peer: &PeerId) -> bool {
+        self.forgetting.relock().contains(peer)
+    }
+
+    /// The cached reading, taken again if `pins.txt` changed.
+    fn cached(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
         let stamp = self.stamp();
         let mut cache = self.cache.relock();
         if cache.valid && cache.stamp == stamp {
@@ -200,7 +236,7 @@ impl PinBook {
     }
 
     /// The error text of an unreadable `pins.txt`, if the user has not been given it yet.
-    pub fn take_warning(&self) -> Option<String> {
+    pub(super) fn take_warning(&self) -> Option<String> {
         self.warning.relock().take()
     }
 
@@ -232,7 +268,7 @@ impl PinBook {
     /// # Errors
     ///
     /// [`NetError`] if the pins cannot be read or saved, or the blocking thread failed.
-    pub async fn pin_blocking(&self, fp: Fingerprint, key: Option<PairKey>) -> Result<(), NetError> {
+    pub(super) async fn pin_blocking(&self, fp: Fingerprint, key: Option<PairKey>) -> Result<(), NetError> {
         let store = self.store.clone();
         let pinned = tokio::task::spawn_blocking(move || key.map_or_else(|| store.pin(fp), |k| store.pin_keyed(fp, k)))
             .await
@@ -245,7 +281,8 @@ impl PinBook {
     /// pinned at all. Reads the file itself, not the cache, so a Forget never acts on a stale view.
     /// Takes the store lock, which a Keychain prompt can hold for minutes: from async code use
     /// [`unpin_blocking`](Self::unpin_blocking).
-    pub fn unpin_peer(&self, peer: PeerId, on_error: impl FnOnce(String)) -> bool {
+    pub(super) fn unpin_peer(&self, peer: PeerId, on_error: impl FnOnce(String)) -> bool {
+        let _unhide = Unhide(self, peer);
         let (found, error) = unpin_in(&self.store, peer);
         self.changed();
         if let Some(e) = error {
@@ -254,9 +291,10 @@ impl PinBook {
         found
     }
 
-    /// [`unpin_peer`](Self::unpin_peer) on a blocking thread: whether the peer was pinned, and the
+    /// `unpin_peer` on a blocking thread: whether the peer was pinned, and the
     /// error text if the file could not be read or rewritten.
     pub async fn unpin_blocking(&self, peer: PeerId) -> (bool, Option<String>) {
+        let _unhide = Unhide(self, peer);
         let store = self.store.clone();
         let done = tokio::task::spawn_blocking(move || unpin_in(&store, peer))
             .await
@@ -266,8 +304,11 @@ impl PinBook {
     }
 
     /// Makes every session with `peer` that started before now stale: it may not finish connecting
-    /// with the trust it began with. Sessions with other peers are not affected. Called by every Forget.
+    /// with the trust it began with, and hides the peer from every reading until its unpin ends
+    /// (so one that starts later cannot connect either). Sessions with other peers are not
+    /// affected. Called by every Forget, which then unpins.
     pub fn revoke(&self, peer: PeerId) {
+        self.forgetting.relock().insert(peer);
         let generation = self.trust.fetch_add(1, Ordering::SeqCst) + 1;
         self.revoked.relock().insert(peer, generation);
     }
@@ -326,7 +367,7 @@ pub fn check_expected(
 }
 
 /// What the window tells the user when a stranger is turned away because declined codes delay pairing.
-pub fn delay_notice(left: Duration) -> String {
+fn delay_notice(left: Duration) -> String {
     let n = left.as_secs_f64().ceil() as u64;
     let unit = if n == 1 { "second" } else { "seconds" };
     format!("Someone on your network keeps trying to pair with this computer. Pairing will open again in {n} {unit}.")
@@ -435,7 +476,7 @@ impl PairingWindow {
     }
 
     /// [`PairingWindow::allowed`], and the address `ip` has not used up its dangling exchanges.
-    pub fn allowed_from(&self, ip: std::net::IpAddr) -> bool {
+    fn allowed_from(&self, ip: std::net::IpAddr) -> bool {
         self.dangle_left(ip).is_none() && self.allowed()
     }
 
@@ -466,7 +507,7 @@ impl PairingWindow {
 
     /// How long until pairing opens again for `ip`, while the window is open but delayed by declined
     /// codes or by that address's abandoned exchanges.
-    pub fn delay_left(&self, ip: std::net::IpAddr) -> Option<Duration> {
+    fn delay_left(&self, ip: std::net::IpAddr) -> Option<Duration> {
         let now = Instant::now();
         let open = self.until.relock().is_some_and(|t| now < t);
         let backoff = self.backoff.relock().left(now);
@@ -539,7 +580,8 @@ impl PairingWindow {
     /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
     /// source's charges. A stranger's own doing is charged to its source (a relay could otherwise
     /// lock the user out from anywhere): a code seen and never revealed or revealed wrongly, or a
-    /// hang-up while the code was on screen, at once; a stall or drop before any code was shown (it
+    /// deliberate hang-up with no verdict while the code was on screen (a `Reject` that came with it is a
+    /// decline, and a link lost without a word is a network error), at once; a stall or drop before any code was shown (it
     /// holds the one pairing slot meanwhile) from the second one within ten minutes, so a flaky
     /// network never locks a real device out. The backoff for every address counts what costs the
     /// user a prompt, however the stranger ended it: the user's own "doesn't match", a hang-up, or a
@@ -684,10 +726,10 @@ pub async fn pair_with_user(
 /// How often a paired device announced at a new address may skip its dial backoff. Announcements
 /// are unauthenticated, so without this limit anyone on the network could keep the backoff from
 /// ever running by announcing the device at changing addresses.
-pub const MOVE_FORGIVE_EVERY: Duration = Duration::from_secs(60);
+const MOVE_FORGIVE_EVERY: Duration = Duration::from_secs(60);
 
 /// Drops `id`'s dial backoff in `retry` because it was announced at a new address, at most once per
-/// [`MOVE_FORGIVE_EVERY`] (tracked in `forgiven`). Returns whether the backoff was dropped.
+/// `MOVE_FORGIVE_EVERY` (tracked in `forgiven`). Returns whether the backoff was dropped.
 pub fn forgive_move(
     retry: &mut BTreeMap<PeerId, Instant>,
     forgiven: &mut BTreeMap<PeerId, Instant>,

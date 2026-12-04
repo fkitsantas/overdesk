@@ -61,14 +61,6 @@ fn a_side_round_trips_through_its_word() {
 }
 
 #[test]
-fn the_side_between_two_screens_is_read_across_the_axis_they_differ_on() {
-    assert_eq!(Side::between((0, 0), (1440, 0)), Side::Right);
-    assert_eq!(Side::between((0, 0), (-1920, 0)), Side::Left);
-    assert_eq!(Side::between((0, 0), (0, -1080)), Side::Above);
-    assert_eq!(Side::between((0, 0), (0, 900)), Side::Below);
-}
-
-#[test]
 fn a_block_is_valid_and_starts_at_the_origin() {
     let new = |v| Block::new(v).err();
     assert_eq!(new(vec![]), Some(PlaceError::Monitors));

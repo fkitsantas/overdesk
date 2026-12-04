@@ -40,6 +40,45 @@ fn swallow_and_inject_run_at_once_and_only_sends_queue_in_order() {
 }
 
 #[test]
+fn a_desk_the_engine_cannot_lay_out_is_not_applied_and_not_announced() {
+    use overdesk_core::arrange::{Block, Placement, Side, desk_for};
+    let (me, peer) = (PeerId([1; 16]), PeerId([2; 16]));
+    let rect = |x| overdesk_proto::Rect {
+        x,
+        y: 0,
+        w: 100,
+        h: 100,
+    };
+    let (ours, theirs) = (Block::new(vec![rect(0)]).unwrap(), Block::new(vec![rect(0)]).unwrap());
+    let good = desk_for(
+        me,
+        peer,
+        &ours,
+        &theirs,
+        Placement::from_side(Side::Right, &ours, &theirs),
+        None,
+    )
+    .unwrap();
+    let mut engine = Engine::new((me, Os::MacOs), (peer, Os::Windows), &good).unwrap();
+    let mut told = 0;
+    assert!(lay(&mut engine, &Spy::default(), &good, &mut |_| told += 1));
+    let mut empty = good.clone();
+    empty.screens.clear();
+    assert!(!lay(&mut engine, &Spy::default(), &empty, &mut |_| told += 1));
+    assert_eq!(told, 1, "only the Desk that was laid out is announced");
+}
+
+#[test]
+fn only_the_newest_motion_waits_behind_a_stalled_send() {
+    let spy = Spy::default();
+    let mut queue = VecDeque::new();
+    let at = |seq| Action::SendMotion(overdesk_proto::Motion { seq, x: 1, y: 1 });
+    let send = Action::Send(Control::Clipboard { text: "a".into() });
+    route(&mut [at(1), send.clone(), at(2), at(3)].into_iter(), &mut queue, &spy);
+    assert_eq!(queue, [send, at(3)]);
+}
+
+#[test]
 fn a_send_that_hit_a_leave_or_forget_keeps_its_reason() {
     assert!(matches!(ended_by(&NetError::PeerLeft), Ended::PeerLeft));
     assert!(matches!(ended_by(&NetError::Forgotten), Ended::Forgotten));

@@ -432,12 +432,14 @@ fn save(facts: &Facts, osv: &str, store: &Path, downloads: Option<PathBuf>) -> R
         .join(", ");
     log::flush(); // a pending "repeated N times" belongs in what is read
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    let logs = scrub(
-        &read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf)),
+    // One scrub over the header (the system, the network and the edition's lines can carry addresses and
+    // paths too) and the log tail, which `read_logs` has already cut to a bounded size.
+    let logs = read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf));
+    let text = scrub(
+        &compose(facts, osv, &displays, overdeskd::vpn_active(), log::now(), &logs),
         &[store, home.as_deref().unwrap_or(Path::new(""))],
         &facts.names,
     );
-    let text = compose(facts, osv, &displays, overdeskd::vpn_active(), log::now(), &logs);
     let mut dirs: Vec<(PathBuf, bool)> = downloads.into_iter().map(|d| (d, true)).collect();
     dirs.push((store.to_path_buf(), false));
     let (path, in_downloads) = write_first(&dirs, FILE_NAME, &text)?;

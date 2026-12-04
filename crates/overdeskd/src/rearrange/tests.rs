@@ -135,7 +135,7 @@ fn a_desk_the_peer_adopted_is_never_ours_to_send() {
     let sent = theirs.local(below(10)).unwrap().unwrap();
     assert!(matches!(ours.incoming(sent, 0), Ok(Heard::Adopted(_))));
     assert_eq!(ours.local(current(&ours)), Ok(None));
-    assert_eq!(ours.take_due(10_000), None);
+    assert_eq!(ours.take_due(10_000).unwrap(), None);
     assert_eq!(ours.due(), None);
 }
 
@@ -193,6 +193,15 @@ fn every_rejection_has_its_error() {
 }
 
 #[test]
+fn an_edit_that_could_not_outrank_is_not_made() {
+    let (mut ours, _) = pair(LO, HI);
+    ours.desk.version = u64::MAX;
+    ours.desk.author = HI;
+    assert_eq!(ours.local(below(30)), Ok(None));
+    assert_eq!(ours.desk.version, u64::MAX);
+}
+
+#[test]
 fn a_version_may_jump_so_far_and_no_further() {
     let (mut ours, mut theirs) = pair(LO, HI);
     let mut far = theirs.local(below(10)).unwrap().unwrap();
@@ -218,8 +227,12 @@ fn a_flood_is_held_to_one_adoption_per_gap_and_the_newest_wins() {
         assert_eq!(ours.incoming(e.clone(), 1_010).unwrap(), Heard::Held);
     }
     assert_eq!(ours.due(), Some(1_000 + DESK_GAP_MS));
-    assert_eq!(ours.take_due(1_000 + DESK_GAP_MS - 1), None, "not before the gap ends");
-    assert_eq!(ours.take_due(1_000 + DESK_GAP_MS), Some(edits[4].clone()));
+    assert_eq!(
+        ours.take_due(1_000 + DESK_GAP_MS - 1).unwrap(),
+        None,
+        "not before the gap ends"
+    );
+    assert_eq!(ours.take_due(1_000 + DESK_GAP_MS).unwrap(), Some(edits[4].clone()));
     assert_eq!((ours.due(), ours.desk.clone()), (None, edits[4].clone()));
     // One that arrives after the gap is taken at once.
     let next = theirs.local(below(60)).unwrap().unwrap();
@@ -227,6 +240,24 @@ fn a_flood_is_held_to_one_adoption_per_gap_and_the_newest_wins() {
         ours.incoming(next.clone(), 1_000 + 2 * DESK_GAP_MS).unwrap(),
         Heard::Adopted(next)
     );
+}
+
+#[test]
+fn a_stale_desk_is_dropped_before_it_is_checked_and_a_held_one_is_checked_when_taken() {
+    let (mut ours, mut theirs) = pair(LO, HI);
+    let first = theirs.local(below(10)).unwrap().unwrap();
+    let second = theirs.local(below(20)).unwrap().unwrap();
+    ours.incoming(first.clone(), 0).unwrap();
+    // Old, and not even a valid Desk: dropped without a word, since it could not be adopted anyway.
+    let mut junk = first;
+    junk.screens.clear();
+    assert_eq!(ours.incoming(junk, 1_000).unwrap(), Heard::Stale);
+    // Newer and invalid, inside the gap: held unchecked, and refused when its time comes.
+    let mut bad = second;
+    bad.screens[1].w += 1;
+    assert_eq!(ours.incoming(bad, 1).unwrap(), Heard::Held);
+    assert!(matches!(ours.take_due(DESK_GAP_MS), Err(DaemonError::DeskMismatch)));
+    assert_eq!(ours.due(), None, "and it is not held again");
 }
 
 #[test]
@@ -240,7 +271,7 @@ fn a_held_desk_that_a_local_edit_passed_is_dropped() {
     let mine = ours.local(below(30)).unwrap().unwrap();
     assert_eq!(mine.version, 3);
     // HI's held Desk is version 3 by HI: it outranks ours (LO), so it is taken ...
-    assert_eq!(ours.take_due(DESK_GAP_MS).map(|d| d.author), Some(HI));
+    assert_eq!(ours.take_due(DESK_GAP_MS).unwrap().map(|d| d.author), Some(HI));
     // ... while had ours been the higher author, it would have been dropped.
     let (mut high, mut low) = pair(HI, LO);
     let f = low.local(below(10)).unwrap().unwrap();
@@ -248,7 +279,7 @@ fn a_held_desk_that_a_local_edit_passed_is_dropped() {
     high.incoming(f, 0).unwrap();
     assert_eq!(high.incoming(s, 1).unwrap(), Heard::Held);
     high.local(below(30)).unwrap();
-    assert_eq!(high.take_due(DESK_GAP_MS), None);
+    assert_eq!(high.take_due(DESK_GAP_MS).unwrap(), None);
     assert_eq!(high.due(), None);
 }
 

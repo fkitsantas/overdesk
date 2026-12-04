@@ -25,7 +25,7 @@ use crate::Arrangement;
 /// ([`Arrangement::Side`]) without being rewritten. The placement is `mine:side:theirs:offset` (see
 /// [`Placement`]) and the monitors are `x,y,w,h` each, `;` between, box-relative; `last` counts up
 /// from 1 with each computer that connects, so the highest is the most recent.
-pub const PEERS_FILE: &str = "peers.txt";
+pub(super) const PEERS_FILE: &str = "peers.txt";
 
 /// What is remembered of one paired computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,7 +163,7 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
 /// [`NetError::Io`] if the file exists but cannot be read (a virus scanner holding it, no
 /// permission, too large). Never read that as empty and save: the next write would erase what is
 /// there.
-pub fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError> {
+pub(super) fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError> {
     let bytes = read_capped(&dir.join(PEERS_FILE), MAX_BYTES)?.unwrap_or_default();
     Ok(parse_peers(&String::from_utf8_lossy(&bytes)))
 }
@@ -182,7 +182,7 @@ fn load_or_empty(dir: &Path) -> BTreeMap<PeerId, Known> {
 /// # Errors
 ///
 /// [`NetError::Io`] if it cannot be written.
-pub fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result<(), NetError> {
+pub(super) fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result<(), NetError> {
     write_private(&dir.join(PEERS_FILE), render_peers(peers).as_bytes())
 }
 

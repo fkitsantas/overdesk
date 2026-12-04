@@ -19,6 +19,7 @@ use std::sync::{Once, RwLock};
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNotificationCenter, CFNotificationSuspensionBehavior, CFRetained, CFString, CFType,
 };
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 
 use super::events::{DEV_RALT, FLAG_CAPS, FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
 use super::ffi::LMGetKbdType;
@@ -61,8 +62,6 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
-/// `kCGEventSourceStateCombinedSessionState`.
-const COMBINED_SESSION_STATE: i32 = 0;
 /// `UCKeyTranslate` modifier bits (Carbon modifiers shifted right by 8).
 const MOD_SHIFT: u32 = 1 << 1;
 /// Caps Lock (`alphaLock`).
@@ -282,11 +281,6 @@ impl MacLayout {
     }
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventSourceFlagsState(state_id: i32) -> u64;
-}
-
 /// [`OsMods`] from `CGEventFlags`.
 pub(crate) fn mods_from_flags(flags: u64) -> OsMods {
     let option = flags & FLAG_OPTION != 0;
@@ -303,8 +297,7 @@ pub(crate) fn mods_from_flags(flags: u64) -> OsMods {
 /// The modifier keys and Caps Lock as the OS sees them right now (physical keys that were
 /// not swallowed). Safe from any thread.
 pub(crate) fn os_mods() -> OsMods {
-    // SAFETY: a plain query of the session's event-source state; no pointers involved.
-    mods_from_flags(unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) })
+    mods_from_flags(CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0)
 }
 
 /// The element of `list` (input sources) whose ID is `id`.

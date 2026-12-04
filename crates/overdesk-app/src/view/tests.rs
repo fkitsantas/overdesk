@@ -1,7 +1,7 @@
 use super::*;
-use crate::ActivationStart;
 use crate::ext::{Extension, ProUi, StatusLine};
 use crate::kit::forget_prompt;
+use crate::testing::Edition;
 use iced_test::simulator;
 use overdesk_proto::PeerId as Id;
 use overdeskd::controller::{NearbyDevice, PairedDevice, PeerView};
@@ -647,13 +647,6 @@ fn the_notice_of_the_controller_and_of_the_app_each_have_a_dismiss() {
 fn edition(licensed_to: Option<&str>) -> Edition {
     Edition {
         licensed_to: licensed_to.map(str::to_owned),
-        activate: || ActivationStart {
-            url: "http://x.invalid".into(),
-            code: "AB12-CD34".into(),
-            done: Box::pin(std::future::pending()),
-        },
-        pro: || true,
-        report: crate::free_report,
     }
 }
 
@@ -679,16 +672,16 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     ));
 
     drop(ui);
-    let _ = app.licence.start(&free);
+    let _ = app.licence.start(free.activate().unwrap());
     let mut waiting = simulator(app.licence_view(&free));
     assert!(has(&mut waiting, "Finish in your browser: sign in and type the code "));
     assert!(has(
         &mut waiting,
-        "Couldn't open the browser. Open http://x.invalid to activate."
+        "Couldn't open the browser. Open http://activate.invalid/x to activate."
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Copy link").as_slice(),
-        [Message::CopyCode(u)] if u == "http://x.invalid"
+        [Message::CopyCode(u)] if u == "http://activate.invalid/x"
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Cancel").as_slice(),
@@ -924,7 +917,7 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
         "Connect, Bo's Mac",
         "Forget Bo's Mac",
         "Enter an address instead",
-        "Open at login",
+        "Open at login: Off",
         "Report a bug…",
         "Save diagnostics file",
     ] {
@@ -1213,7 +1206,6 @@ fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
     assert_eq!(seen(&app), 1, "idle");
     let licensed = Edition {
         licensed_to: Some("a@b.c".into()),
-        ..edition.clone()
     };
     assert_eq!(
         focus_ids(app.licence_view(&licensed))
@@ -1223,7 +1215,7 @@ fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
         1,
         "licensed"
     );
-    app.edition = Some(edition.clone());
+    app.ext = Some(Arc::new(edition.clone()));
     let _ = app.apply(Message::Activate);
     assert_eq!(seen(&app), 1, "waiting");
     {
@@ -1248,7 +1240,7 @@ fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
 fn a_copy_is_confirmed_in_a_live_line_and_the_code_is_said_digit_by_digit() {
     let mut app = idle(|_| {});
     let free = edition(None);
-    let _ = app.licence.start(&free);
+    let _ = app.licence.start(free.activate().unwrap());
     let walk = |app: &App| {
         let mut rig = crate::motion::tests::Rig::new(app.licence_view(&free), iced::Size::new(900.0, 400.0));
         crate::a11y::tests::walked(&mut rig, None)
@@ -1448,7 +1440,7 @@ fn a_paired_computer_has_a_show_on_desk_button_ticked_when_it_is_the_one_shown()
             .unwrap()
             .selected
     };
-    assert_eq!(state("Show on desk, Studio"), Some(State::Chosen(true)));
+    assert_eq!(state("On the desk, Studio"), Some(State::Chosen(true)));
     assert_eq!(state("Show on desk, Kitchen Mac"), Some(State::Chosen(false)));
 }
 

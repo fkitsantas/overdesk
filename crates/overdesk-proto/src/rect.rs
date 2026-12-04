@@ -42,11 +42,13 @@ impl Rect {
         (self.x as i64..self.right()).contains(&x) && (self.y as i64..self.bottom()).contains(&y)
     }
 
-    /// Nearest pixel inside the rectangle to the global point. Requires a non-zero size.
+    /// Nearest pixel inside the rectangle to the global point; a zero-size rectangle (a wire value
+    /// can be one) has no pixel, so the point goes to its top-left corner.
     pub fn clamp(&self, (x, y): (i64, i64)) -> (i64, i64) {
+        let (lx, ly) = (self.x as i64, self.y as i64);
         (
-            x.clamp(self.x as i64, self.right() - 1),
-            y.clamp(self.y as i64, self.bottom() - 1),
+            x.clamp(lx, (self.right() - 1).max(lx)),
+            y.clamp(ly, (self.bottom() - 1).max(ly)),
         )
     }
 

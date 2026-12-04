@@ -10,7 +10,7 @@ pub use overdesk_platform::input::{Desktop, GestureAction};
 use overdesk_proto::{FEATURE_MAGIC_MOUSE, FEATURE_TRACKPAD, Gesture, Os};
 
 /// The settings file in the store folder: `trigger=action` lines, and `seen=<Mac name>`.
-pub const GESTURES_FILE: &str = "gestures.txt";
+const GESTURES_FILE: &str = "gestures.txt";
 
 /// What the fingers did, as the settings list them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

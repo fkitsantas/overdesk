@@ -1,0 +1,42 @@
+[package]
+name = "overdesk-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the fuzz build never touches the app's.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde = "1"
+overdesk-proto = { path = "../crates/overdesk-proto" }
+overdesk-net = { path = "../crates/overdesk-net" }
+overdeskd = { path = "../crates/overdeskd" }
+
+[[bin]]
+name = "frame_payload"
+path = "fuzz_targets/frame_payload.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "motion_seq"
+path = "fuzz_targets/motion_seq.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "discovery_txt"
+path = "fuzz_targets/discovery_txt.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "gestures_parse"
+path = "fuzz_targets/gestures_parse.rs"
+test = false
+doc = false

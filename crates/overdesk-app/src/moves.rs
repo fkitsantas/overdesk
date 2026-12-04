@@ -166,7 +166,7 @@ impl Moves {
                 Side::Above => "up",
                 Side::Below => "down",
             };
-            format!("Nothing further {way}.")
+            blocked(&self.said, way)
         } else {
             h.at = next;
             let mut said = format!("{}, {}", other.name, desk.words(h.peer, next));
@@ -232,6 +232,17 @@ impl Moves {
             );
             return;
         }
+    }
+}
+
+/// "Nothing further {way}." for an arrow that goes nowhere: worded differently from the line before when that
+/// was the same, because a reader says a live line again only when its text changes.
+fn blocked(before: &str, way: &str) -> String {
+    let plain = format!("Nothing further {way}.");
+    if before == plain {
+        format!("Still nothing further {way}.")
+    } else {
+        plain
     }
 }
 

@@ -456,8 +456,10 @@ impl<M> Program<M> for Arranger<'_, M> {
         use iced::keyboard::{self, key::Named};
         match event {
             Event::Window(iced::window::Event::RedrawRequested(now)) => self.on_frame(state, *now, motion::reduced()),
-            // The window lost the focus or Escape was pressed: whatever was being dragged goes back.
+            // The window lost the focus, Escape was pressed, or the pointer left the window (where a release may
+            // never arrive: iced's events carry no button state to check): whatever was being dragged goes back.
             Event::Window(iced::window::Event::Unfocused)
+            | Event::Mouse(mouse::Event::CursorLeft)
             | Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(Named::Escape),
                 ..
