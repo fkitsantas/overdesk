@@ -185,12 +185,17 @@ where
     Ok(done)
 }
 
-/// Desktop size in pixels (bounding box of all monitors); `(0, 0)` until capture has read the zones.
+/// Desktop size in logical units (bounding box of all zones); `(0, 0)` until capture has read the zones.
+///
+/// Wayland needs no conversion here: InputCapture zones are the compositor's logical screen areas
+/// ("a logical representation of the physical screens", `GetZones` in the portal spec), libei
+/// motion is "in logical pixels" and RemoteDesktop absolute positions are in the stream's logical
+/// coordinate space. Read from the specs, not yet seen on a scaled screen.
 pub fn main_display_size() -> (u32, u32) {
     PRIMARY.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or((0, 0))
 }
 
-/// The portal zones, relative to the desk box; empty until capture has read them.
+/// The portal zones in logical units, relative to the desk box; empty until capture has read them.
 pub fn monitors() -> Vec<Rect> {
     MONITORS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }

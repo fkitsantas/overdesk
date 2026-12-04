@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The virtual screen and the process's DPI awareness: every capture and injection coordinate
-//! is relative to the screen's corner.
+//! The virtual screen and the process's DPI awareness. Everything this adapter reports or accepts
+//! (sizes, monitors, cursor positions, motion) is in logical units, as the protocol documents.
+//!
+//! Design. The process is per-monitor DPI aware (v2), so the OS speaks physical pixels on one
+//! virtual screen, but each monitor has its own scale (`GetDpiForMonitor`, effective dpi / 96),
+//! so physical pixels cannot be divided by one number. [`Screens`] keeps a piecewise map instead
+//! (see `crate::scale`): each monitor gets a logical rectangle (its size divided by its scale)
+//! and the primary stays at the origin; a monitor that adjoins a placed one is put flush against
+//! it, slid along the edge by the physical offset in the placed monitor's scale, as Windows'
+//! arrangement view draws monitors at their scaled size. A point is converted by the monitor
+//! that holds it (the nearest one in a hole); motion is scaled by the monitor the cursor is on.
+//! The logical desktop box starts at 0,0, so coordinates are box-relative as before. The
+//! conversion happens here, at the boundary: capture reports logical, injection takes logical.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
@@ -8,14 +19,17 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows_sys::core::BOOL;
 
-use crate::input::{Rect, Stamped, Warning, box_relative, to_local};
+use crate::input::{Rect, Stamped, Warning};
+use crate::scale::Map;
 
 /// Makes this process report coordinates in real pixels, not DPI-virtualised ones.
 /// Process-wide, set once; a refusal is returned by every call.
@@ -35,33 +49,90 @@ pub fn ensure_dpi_aware() -> Option<Warning> {
     REFUSED.load(Ordering::Acquire).then_some(Warning::DpiAwarenessRefused)
 }
 
-/// How long a [`virtual_screen`] reading is trusted. Message-only windows get no
-/// `WM_DISPLAYCHANGE` broadcast, so this bounds how long a hot-plug can go unnoticed.
-const VIRTUAL_TTL: Duration = Duration::from_secs(1);
+/// How long a [`screens`] reading is trusted. Message-only windows get no
+/// `WM_DISPLAYCHANGE` broadcast, so this bounds how long a hot-plug or a scale change can go unnoticed.
+const SCREENS_TTL: Duration = Duration::from_secs(1);
 
-/// The last [`virtual_screen`] reading.
-static VIRTUAL: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
-
-/// The virtual screen (bounding box of all monitors) in global pixels; its origin is
-/// negative when a monitor sits left of or above the primary one. Cached for
-/// [`VIRTUAL_TTL`], so the motion path does not ask the
-/// OS four questions per event while monitor hot-plug is still picked up.
-pub(super) fn virtual_screen() -> Rect {
-    let _ = ensure_dpi_aware(); // a refusal is reported to every caller; startup surfaces it
-    Stamped::cached(&VIRTUAL, VIRTUAL_TTL, read_virtual_screen)
+/// The desktop as the OS and as the engine see it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Screens {
+    /// The virtual screen (bounding box of all monitors) in global pixels; its origin is
+    /// negative when a monitor sits left of or above the primary one.
+    pub(super) virt: Rect,
+    /// Pixels to logical units and back.
+    pub(super) map: Map,
 }
 
-/// An uncached [`virtual_screen`] reading, for the layout read.
-fn read_virtual_screen() -> Rect {
+/// The last [`screens`] reading.
+static SCREENS: Mutex<Stamped<Screens>> = Mutex::new(Stamped::new());
+
+/// The desktop, cached for [`SCREENS_TTL`] so the motion path does not ask the OS a dozen
+/// questions per event (and never allocates) while hot-plug is still picked up.
+pub(super) fn screens() -> Screens {
+    let _ = ensure_dpi_aware(); // a refusal is reported to every caller; startup surfaces it
+    Stamped::cached(&SCREENS, SCREENS_TTL, read_screens)
+}
+
+/// The virtual screen in global pixels (see [`Screens::virt`]).
+pub(super) fn virtual_screen() -> Rect {
+    screens().virt
+}
+
+/// An uncached [`screens`] reading.
+fn read_screens() -> Screens {
     // SAFETY: plain Win32 calls.
-    unsafe {
+    let virt = unsafe {
         Rect {
             x: GetSystemMetrics(SM_XVIRTUALSCREEN),
             y: GetSystemMetrics(SM_YVIRTUALSCREEN),
             w: GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32,
             h: GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
         }
+    };
+    /// What `EnumDisplayMonitors` finds: up to [`MAX`] monitors with their dpi, no allocation.
+    struct Found {
+        /// How many are filled in.
+        n: usize,
+        /// Each monitor's rectangle in pixels and effective dpi.
+        list: [(Rect, u32); MAX],
     }
+    /// Most monitors that count (the protocol's limit).
+    const MAX: usize = 16;
+    /// `EnumDisplayMonitors` callback: appends the monitor to the `Found` in `data`.
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the `&mut Found` passed below, alive for the whole call; `r` is valid.
+        let (found, r) = unsafe { (&mut *(data as *mut Found), &*r) };
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        // SAFETY: two valid out-pointers; on failure they stay 0, which `Map` takes as 100%.
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        if found.n < MAX {
+            let rect = Rect {
+                x: r.left,
+                y: r.top,
+                w: (r.right - r.left) as u32,
+                h: (r.bottom - r.top) as u32,
+            };
+            found.list[found.n] = (rect, dpi_x);
+            found.n += 1;
+        }
+        1
+    }
+    let mut found = Found {
+        n: 0,
+        list: [(virt, 96); MAX],
+    };
+    // SAFETY: the callback only runs during this call and `found` outlives it.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(each),
+            &mut found as *mut _ as LPARAM,
+        )
+    };
+    // Nothing listed: the virtual screen as one monitor at 100%.
+    let map = Map::tiled(&found.list[..found.n.max(1)]);
+    Screens { virt, map }
 }
 
 /// The primary monitor in global pixels (origin 0,0): the span of an absolute pointer report
@@ -78,47 +149,23 @@ pub(super) fn primary_screen() -> Rect {
     }
 }
 
-/// Desktop size in pixels: the virtual screen spanning all monitors, this PC's screen on
-/// the Desk.
+/// Desktop size in logical units: the box around all monitors, this PC's screen on the Desk.
 pub fn main_display_size() -> (u32, u32) {
-    let _ = ensure_dpi_aware(); // see `virtual_screen`
+    let _ = ensure_dpi_aware(); // see `screens`
     // Fresh, like `monitors`, so the two always describe the same layout.
-    let Rect { w, h, .. } = read_virtual_screen();
-    (w, h)
+    read_screens().map.size()
 }
 
-/// Each monitor's rectangle in pixels, relative to the virtual screen (see [`main_display_size`]).
+/// Each monitor's rectangle in logical units, relative to the desktop box (see [`main_display_size`]).
 pub fn monitors() -> Vec<Rect> {
-    let _ = ensure_dpi_aware(); // see `virtual_screen`
-    /// `EnumDisplayMonitors` callback: appends the monitor's bounds to the `Vec<Rect>` in `data`.
-    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
-        // SAFETY: `data` is the `&mut Vec<Rect>` passed below, alive for the whole call; `r` is valid.
-        let (all, r) = unsafe { (&mut *(data as *mut Vec<Rect>), &*r) };
-        all.push(Rect {
-            x: r.left,
-            y: r.top,
-            w: (r.right - r.left) as u32,
-            h: (r.bottom - r.top) as u32,
-        });
-        1
-    }
-    let mut all: Vec<Rect> = Vec::new();
-    // SAFETY: the callback only runs during this call and `all` outlives it.
-    unsafe {
-        EnumDisplayMonitors(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            Some(each),
-            &mut all as *mut _ as LPARAM,
-        )
-    };
-    box_relative(&all)
+    let _ = ensure_dpi_aware(); // see `screens`
+    read_screens().map.rects().collect()
 }
 
-/// The system cursor in virtual-screen-relative pixels.
-pub(super) fn cursor_local() -> (i32, i32) {
+/// The system cursor in global pixels.
+fn cursor_pixels() -> (i32, i32) {
     // The last position GetCursorPos reported; it fails on the secure desktop, and (0, 0) there
-    // would read as the virtual-screen corner and could trigger a handoff.
+    // would read as a corner of the screen and could trigger a handoff.
     static LAST: Mutex<POINT> = Mutex::new(POINT { x: 0, y: 0 });
     let mut at = POINT { x: 0, y: 0 };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,9 +175,12 @@ pub(super) fn cursor_local() -> (i32, i32) {
     } else {
         at = *last;
     }
-    drop(last);
-    let Rect { x: ox, y: oy, .. } = virtual_screen();
-    (to_local(at.x, ox), to_local(at.y, oy))
+    (at.x, at.y)
+}
+
+/// The system cursor in logical, desktop-box-relative units.
+pub(super) fn cursor_local() -> (i32, i32) {
+    screens().map.logical_point(cursor_pixels())
 }
 
 #[cfg(test)]

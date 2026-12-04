@@ -10,6 +10,8 @@ pub mod input;
 pub mod linux;
 pub mod mac;
 mod motion;
+#[cfg(any(windows, free_unix, test))]
+mod scale;
 pub mod text;
 mod version;
 pub mod win;

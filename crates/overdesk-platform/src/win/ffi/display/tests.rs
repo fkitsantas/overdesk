@@ -13,7 +13,7 @@ fn the_virtual_screen_encloses_every_monitor_and_the_primary_one_is_at_the_origi
     let primary = primary_screen();
     assert_eq!((primary.x, primary.y), (0, 0));
     assert!(primary.w > 0 && primary.w <= all.w && primary.h <= all.h);
-    assert_eq!(main_display_size(), (read_virtual_screen().w, read_virtual_screen().h));
+    assert_eq!(main_display_size(), read_screens().map.size());
 }
 
 #[test]
@@ -31,8 +31,8 @@ fn monitors_are_relative_to_the_corner_of_the_virtual_screen() {
 }
 
 #[test]
-fn the_cursor_is_inside_the_virtual_screen() {
+fn the_cursor_is_inside_the_logical_desktop_box() {
     let (x, y) = cursor_local();
-    let Rect { w, h, .. } = virtual_screen();
+    let (w, h) = main_display_size();
     assert!((0..=w as i32).contains(&x) && (0..=h as i32).contains(&y), "{x},{y}");
 }

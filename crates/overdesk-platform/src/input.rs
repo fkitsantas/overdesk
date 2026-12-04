@@ -145,6 +145,7 @@ pub(crate) fn bounding_box(rects: impl IntoIterator<Item = Rect>) -> Option<Rect
 }
 
 /// `rects` relative to their own [`bounding_box`] origin, the form the engine takes.
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
     let (ox, oy) = bounding_box(rects.iter().copied()).map_or((0, 0), |b| (b.x, b.y));
     rects
@@ -158,6 +159,7 @@ pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
 }
 
 /// Global OS coordinates to box-relative ones (`origin` is the box's top-left).
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn to_local(global: i32, origin: i32) -> i32 {
     global.saturating_sub(origin)
 }
@@ -341,13 +343,14 @@ impl MoveFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Captured {
     /// Relative motion plus where the system cursor is now (relative to the capture origin, see `to_local`), so the
-    /// engine never dead-reckons the local cursor.
+    /// engine never dead-reckons the local cursor. All in logical units (see `Rect`): the adapter has
+    /// already divided OS pixels by the screen's scale.
     Moved {
-        /// Horizontal motion since the previous event, in device units (pixels or
-        /// points), positive to the right. Taken from the hardware delta, not from the
+        /// Horizontal motion since the previous event, in logical units, positive to
+        /// the right. Taken from the hardware delta, not from the
         /// difference between cursor positions, so it keeps flowing at screen edges.
         dx: i32,
-        /// Vertical motion since the previous event, in device units, positive downwards.
+        /// Vertical motion since the previous event, in logical units, positive downwards.
         dy: i32,
         /// Current horizontal cursor position relative to the desktop's top-left corner.
         x: i32,

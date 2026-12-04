@@ -191,8 +191,8 @@ fn a_blocked_pinch_keeps_ctrl_tracked_so_it_is_released() {
 }
 
 #[test]
-fn the_cursor_is_read_inside_the_virtual_screen_box() {
-    let Rect { w, h, .. } = virtual_screen();
+fn the_cursor_is_read_inside_the_logical_desktop_box() {
+    let (w, h) = crate::win::ffi::main_display_size();
     let (x, y) = Injector::cursor();
     assert!(
         (0.0..=f64::from(w)).contains(&x) && (0.0..=f64::from(h)).contains(&y),

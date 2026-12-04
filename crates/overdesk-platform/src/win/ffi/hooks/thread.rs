@@ -367,8 +367,7 @@ pub(super) fn read_curve(name: &str) -> Option<[u32; 5]> {
     (rc == 0).then(|| curve_points(&buf[..len as usize])).flatten()
 }
 
-/// The user's pointer speed, "Enhance pointer precision" and curves, plus the system DPI
-/// factor. Falls back to speed 10 (no scaling) when a setting cannot be read.
+/// The user's pointer speed, "Enhance pointer precision" and curves. Falls back to speed 10 (no scaling) when a setting cannot be read.
 pub(super) fn read_ballistics() -> Ballistics {
     let mut speed: i32 = 0;
     let mut accel = [0i32; 3]; // threshold1, threshold2, acceleration
@@ -379,13 +378,10 @@ pub(super) fn read_ballistics() -> Ballistics {
             SystemParametersInfoW(SPI_GETMOUSE, 0, accel.as_mut_ptr().cast(), 0),
         )
     };
-    // SAFETY: plain Win32 call; the process is DPI aware, so this is the real system DPI.
-    let dpi = unsafe { GetDpiForSystem() };
     let curve = read_curve("SmoothMouseXCurve").zip(read_curve("SmoothMouseYCurve"));
     ballistics_from(
         (ok_speed != 0).then_some(speed),
         (ok_accel != 0).then_some(accel),
-        dpi,
         curve,
     )
 }

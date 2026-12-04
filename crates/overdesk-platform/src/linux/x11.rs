@@ -37,6 +37,7 @@ use crate::input::EscapeChord;
 use crate::input::{
     CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, cap_scroll, pinch_notches, tracked_injector, with_ctrl,
 };
+use crate::scale::{Map, xft_dpi};
 
 /// Command telling the capture thread to start grabbing local input.
 const CMD_GRAB: u32 = 1;
@@ -94,8 +95,18 @@ fn keycodes_are_xfree86(conn: &RustConnection) -> Option<bool> {
 /// reading costs a connection to the server.
 const LAYOUT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The desktop size and the RandR monitors.
-type Layout = ((u32, u32), Vec<Rect>);
+/// The desktop as the engine sees it, in logical units (see [`xft_dpi`] for the scale).
+#[derive(Default)]
+struct Layout {
+    /// The root window, which spans every monitor: the desktop box, starting at 0,0.
+    size: (u32, u32),
+    /// The active RandR monitors; empty without RandR, which leaves the root as one monitor.
+    monitors: Vec<Rect>,
+    /// Root-window pixels to logical units and back.
+    map: Option<Map>,
+    /// The dpi behind `map`, for scaling motion.
+    dpi: u32,
+}
 
 /// Runs `f` on the one long-lived query connection (a polling caller does not reconnect each
 /// time), connecting first if needed. The connection is dropped when `f` returns `None`, so the
@@ -116,47 +127,68 @@ fn with_query<R>(f: impl FnOnce(&RustConnection, xproto::Window) -> Option<R>) -
     r
 }
 
-/// The desktop size and the RandR monitors, read on one connection and reused for [`LAYOUT_TTL`].
-fn layout() -> Layout {
+/// The desktop, read on one connection and reused for [`LAYOUT_TTL`]. Shared, so the pointer path
+/// takes a reference count, not a copy of the monitor list.
+fn layout() -> Arc<Layout> {
     /// The last reading.
-    static LAST: Mutex<crate::input::Stamped<Layout>> = Mutex::new(crate::input::Stamped::new());
+    static LAST: Mutex<crate::input::Stamped<Arc<Layout>>> = Mutex::new(crate::input::Stamped::new());
     crate::input::Stamped::cached(&LAST, LAYOUT_TTL, || {
-        with_query(|conn, root| {
-            let g = conn.get_geometry(root).ok()?.reply().ok()?;
-            let size = (g.width.into(), g.height.into());
-            let monitors = conn
-                .randr_get_monitors(root, true)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| {
-                    r.monitors
-                        .iter()
-                        .map(|m| Rect {
-                            x: i32::from(m.x),
-                            y: i32::from(m.y),
-                            w: u32::from(m.width),
-                            h: u32::from(m.height),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some((size, monitors))
-        })
-        .unwrap_or_default()
+        Arc::new(with_query(read_layout).unwrap_or_default())
     })
 }
 
-/// Desktop size in pixels: the root window, which spans every monitor (RandR places them
+/// One reading of the desktop on the query connection `conn` (root window `root`).
+fn read_layout(conn: &RustConnection, root: xproto::Window) -> Option<Layout> {
+    let g = conn.get_geometry(root).ok()?.reply().ok()?;
+    let dpi = conn
+        .get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| xft_dpi(&r.value))
+        .unwrap_or(96);
+    let map = Map::single(Rect::whole(g.width.into(), g.height.into()), dpi);
+    let monitors = conn
+        .randr_get_monitors(root, true)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| {
+            r.monitors
+                .iter()
+                .map(|m| {
+                    map.rect(Rect {
+                        x: i32::from(m.x),
+                        y: i32::from(m.y),
+                        w: u32::from(m.width),
+                        h: u32::from(m.height),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Layout {
+        size: map.size(),
+        monitors,
+        map: Some(map),
+        dpi,
+    })
+}
+
+/// Desktop size in logical units: the root window, which spans every monitor (RandR places them
 /// inside it), so this is the bounding box and root coordinates are already box-relative
 /// with the origin at 0,0. `(0, 0)` when no X server is reachable. Read at most once a second.
 pub fn main_display_size() -> (u32, u32) {
-    layout().0
+    layout().size
 }
 
-/// The active RandR monitors in root (box) coordinates; empty without RandR or a server,
+/// The active RandR monitors in logical box coordinates; empty without RandR or a server,
 /// which leaves the root as one monitor. Read at most once a second.
 pub fn monitors() -> Vec<Rect> {
-    layout().1
+    layout().monitors.clone()
+}
+
+/// The conversion between root pixels and logical units now (the identity without a server).
+fn map() -> Map {
+    layout().map.unwrap_or_else(Map::empty)
 }
 
 /// A running capture. Dropping it stops the capture thread and releases any grab.
@@ -347,7 +379,7 @@ struct Thread {
     keep_xtest: bool,
     /// Source device ids whose events are ours (XTest) and must not be captured again.
     ignore: HashSet<u16>,
-    /// Decodes raw motion into whole pixels (see [`RawMotion`]).
+    /// Decodes raw motion into whole logical units (see [`RawMotion`]).
     raw: RawMotion,
     /// Failsafe detector for the escape chord.
     chord: EscapeChord,
@@ -562,12 +594,13 @@ impl Thread {
             .map_or((0, 0), |p| (p.root_x, p.root_y))
     }
 
-    /// The whole pixels due after raw motion `e`, keeping the fractional rest.
+    /// The whole logical units due after raw motion `e`, keeping the fractional rest.
     fn feed(&mut self, e: &xinput::RawMotionEvent) -> (i32, i32) {
+        self.raw.set_dpi(layout().dpi);
         self.raw.feed(e.sourceid, &e.valuator_mask, &e.axisvalues)
     }
 
-    /// Reports raw motion of `dx`, `dy` whole pixels. While swallowing the cursor is warped back to its held spot
+    /// Reports raw motion of `dx`, `dy` whole logical units. While swallowing the cursor is warped back to its held spot
     /// (a core warp makes no raw event), so it never reaches a screen edge and stalls; the
     /// raw deltas keep flowing regardless.
     fn moved(&mut self, dx: i32, dy: i32) -> bool {
@@ -576,6 +609,7 @@ impl Thread {
             &self.tx,
             self.frozen,
             (dx, dy),
+            &map(),
             |x, y| {
                 let _ = conn.warp_pointer(NONE, root, 0, 0, 0, 0, x, y);
                 let _ = conn.flush();
@@ -665,10 +699,12 @@ impl Injector {
         }
     }
 
-    /// Where the system cursor is now (pixels); `(0, 0)` if no X server is reachable.
+    /// Where the system cursor is now (logical units); `(0, 0)` if no X server is reachable.
     pub fn cursor() -> (f64, f64) {
-        with_query(|conn, root| conn.query_pointer(root).ok()?.reply().ok())
-            .map_or((0.0, 0.0), |p| (p.root_x.into(), p.root_y.into()))
+        let at = with_query(|conn, root| conn.query_pointer(root).ok()?.reply().ok())
+            .map_or((0, 0), |p| (p.root_x.into(), p.root_y.into()));
+        let (x, y) = map().logical_point(at);
+        (f64::from(x), f64::from(y))
     }
 
     /// Queues one `FakeInput` event without flushing, so several can share one flush.
@@ -682,9 +718,10 @@ impl Injector {
         self.check(self.conn.flush());
     }
 
-    /// Moves the pointer to root-window pixel coordinates.
+    /// Moves the pointer to a logical position (converted to root-window pixels).
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let clamp = |v: f64| v.round().clamp(0.0, f64::from(i16::MAX)) as i16;
+        let (x, y) = map().physical_point((x.round() as i32, y.round() as i32));
+        let clamp = |v: i32| v.clamp(0, i32::from(i16::MAX)) as i16;
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, clamp(x), clamp(y));
     }
 

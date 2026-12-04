@@ -14,10 +14,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 
-use super::display::{cursor_local, virtual_screen};
+use super::display::{Screens, cursor_local, screens};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
 use crate::input::{
-    CTRL_KEY, Notches, Pressed, Rect, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
+    CTRL_KEY, Notches, Pressed, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
 };
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
@@ -144,17 +144,18 @@ impl Injector {
         })
     }
 
-    /// Where the system cursor is now (virtual-screen pixels).
+    /// Where the system cursor is now (logical, desktop-box-relative).
     pub fn cursor() -> (f64, f64) {
         let (x, y) = cursor_local();
         (f64::from(x), f64::from(y))
     }
 
-    /// Moves the pointer to virtual-screen pixel coordinates. `MOUSEEVENTF_VIRTUALDESK`
-    /// maps 0..=65535 across the whole virtual screen, so box-relative input needs no origin.
+    /// Moves the pointer to a logical, desktop-box-relative position. The monitor that holds it
+    /// gives its pixel; `MOUSEEVENTF_VIRTUALDESK` maps 0..=65535 across the whole virtual screen.
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let Rect { w, h, .. } = virtual_screen(); // cached for about a second, so a hot-plugged monitor is picked up within that
-        let (ax, ay) = absolute(x as i32, y as i32, w, h);
+        let Screens { virt, map } = screens(); // cached for about a second, so a hot-plugged monitor is picked up within that
+        let (px, py) = map.physical_point((x as i32, y as i32));
+        let (ax, ay) = absolute(px.saturating_sub(virt.x), py.saturating_sub(virt.y), virt.w, virt.h);
         LAST_WARP.store((u64::from(ax as u16) << 16) | u64::from(ay as u16), Ordering::Relaxed);
         let _ = send_inputs(&[mouse_input(
             ax,

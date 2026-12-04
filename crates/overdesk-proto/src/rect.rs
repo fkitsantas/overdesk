@@ -3,8 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A screen or monitor rectangle in a global desktop plane: the Desk's logical (DPI-independent)
-/// coordinates in the engine, OS pixels or points in the platform adapters.
+/// A screen or monitor rectangle in a global desktop plane, always in logical (DPI-independent)
+/// units: 1 unit is a macOS point, a Windows pixel at 100% (96 dpi), an X11 pixel at `Xft.dpi` 96, a
+/// Wayland compositor's logical pixel. Every platform adapter converts at its boundary, so a
+/// rectangle, a cursor position or a motion means the same on every computer; only the
+/// platform-internal helpers (such as the Windows pixel layout) hold OS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     /// Left edge in global logical coordinates.

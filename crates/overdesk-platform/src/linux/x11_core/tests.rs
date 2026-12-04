@@ -172,6 +172,7 @@ fn a_move_while_swallowing_warps_the_cursor_back_and_is_always_wanted() {
         &tx,
         Some((10, 20)),
         (3, -1),
+        &Map::empty(),
         |x, y| warped.set(Some((x, y))),
         || unreachable!(),
     );
@@ -190,7 +191,7 @@ fn a_move_while_swallowing_warps_the_cursor_back_and_is_always_wanted() {
 #[test]
 fn a_local_move_asks_where_the_cursor_is_and_no_move_says_nothing() {
     let (tx, _rx) = Sink::channel();
-    let got = move_report(&tx, None, (2, 2), |_, _| unreachable!(), || (30, 40));
+    let got = move_report(&tx, None, (2, 2), &Map::empty(), |_, _| unreachable!(), || (30, 40));
     assert_eq!(
         got,
         Some(Captured::Moved {
@@ -201,7 +202,14 @@ fn a_local_move_asks_where_the_cursor_is_and_no_move_says_nothing() {
         })
     );
     assert_eq!(
-        move_report(&tx, None, (0, 0), |_, _| unreachable!(), || unreachable!()),
+        move_report(
+            &tx,
+            None,
+            (0, 0),
+            &Map::empty(),
+            |_, _| unreachable!(),
+            || unreachable!()
+        ),
         None
     );
 }
@@ -211,7 +219,14 @@ fn nobody_listening_drops_local_moves_before_the_cursor_is_read() {
     let (tx, _rx) = Sink::channel();
     tx.filter().set_idle(true);
     assert_eq!(
-        move_report(&tx, None, (5, 5), |_, _| unreachable!(), || unreachable!()),
+        move_report(
+            &tx,
+            None,
+            (5, 5),
+            &Map::empty(),
+            |_, _| unreachable!(),
+            || unreachable!()
+        ),
         None
     );
 }
@@ -246,4 +261,50 @@ fn ctrl_alt_super_escape_completes_the_chord_even_when_not_forwarding() {
         assert!(matches!(key_report(&mut chord, k, true, false), KeyReport::Nothing));
     }
     assert_eq!(key_report(&mut chord, 9, true, false), KeyReport::Escape);
+}
+
+#[test]
+fn a_scaled_desktop_reports_the_cursor_in_logical_units() {
+    let (tx, _rx) = Sink::channel();
+    let map = Map::single(overdesk_proto::Rect::whole(3840, 2160), 144);
+    let got = move_report(&tx, None, (2, 2), &map, |_, _| unreachable!(), || (3000, 1500));
+    assert_eq!(
+        got,
+        Some(Captured::Moved {
+            dx: 2,
+            dy: 2,
+            x: 2000,
+            y: 1000
+        })
+    );
+    // Held while swallowing: warped back in pixels, reported in logical units.
+    let warped = std::cell::Cell::new(None);
+    let got = move_report(
+        &tx,
+        Some((300, 150)),
+        (3, 3),
+        &map,
+        |x, y| warped.set(Some((x, y))),
+        || unreachable!(),
+    );
+    assert_eq!(warped.get(), Some((300, 150)));
+    assert!(matches!(got, Some(Captured::Moved { x: 200, y: 100, .. })));
+}
+
+#[test]
+fn raw_motion_is_scaled_to_logical_units_and_the_rest_carries_over() {
+    let mut m = RawMotion::new(HashMap::new(), (1.0, 1.0));
+    m.set_dpi(144);
+    let v = [fixed(1, 0), fixed(-1, 0)];
+    let total = (0..300).fold((0, 0), |t, _| {
+        let (x, y) = m.feed(9, &[0b11], &v);
+        (t.0 + x, t.1 + y)
+    });
+    assert_eq!(total, (200, -200), "300 pixels at 150% are 200 logical units");
+    m.set_dpi(0);
+    assert_eq!(
+        m.feed(9, &[0b11], &v),
+        (1, -1),
+        "a broken dpi is not a division by zero"
+    );
 }
