@@ -358,6 +358,10 @@ pub(super) async fn notify(
             rd.notify_keyboard_keycode(session, k, state(p), Default::default())
                 .await
         }
+        Msg::Keysym(k, p) => {
+            rd.notify_keyboard_keysym(session, k, state(p), Default::default())
+                .await
+        }
         Msg::Smooth(dx, dy) => {
             rd.notify_pointer_axis(
                 session,

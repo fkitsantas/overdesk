@@ -126,5 +126,32 @@ pub fn classify(sym: u32) -> Sym {
     Keysym::new(sym).key_char().map_or(Sym::None, Sym::Char)
 }
 
+/// Where `c` is typed under `map` in `group`: the keycode and whether Shift and AltGr must be held.
+/// The lowest level wins, then the lowest keycode. `None` when no key gives it, or in a group the
+/// core mapping does not list (see [`pick`]). Keypad keys are skipped: Num Lock changes them.
+pub fn locate(map: &KeyMap, group: usize, c: char) -> Option<(u8, bool, bool)> {
+    if group > 1 {
+        return None;
+    }
+    let keys = u8::try_from(map.syms.len() / map.per.max(1)).ok()?;
+    [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .find_map(|(shift, alt_gr)| {
+            (map.min..=map.min.saturating_add(keys.saturating_sub(1))).find_map(|keycode| {
+                let sym = pick(map.of(keycode)?, group, shift, alt_gr, false, false);
+                (!(0xFF80..=0xFFBF).contains(&sym) && classify(sym) == Sym::Char(c)).then_some((keycode, shift, alt_gr))
+            })
+        })
+}
+
+/// A keycode that gives no keysym at all, free to borrow for a character the layout lacks (the
+/// highest, where real keys are least likely).
+pub fn spare(map: &KeyMap) -> Option<u8> {
+    let keys = u8::try_from(map.syms.len() / map.per.max(1)).ok()?;
+    (map.min..=map.min.saturating_add(keys.saturating_sub(1)))
+        .rev()
+        .find(|&k| map.of(k).is_some_and(|s| s.iter().all(|&x| x == 0)))
+}
+
 #[cfg(test)]
 mod tests;

@@ -9,9 +9,9 @@ use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 
 use super::display::{Screens, cursor_local, screens};
@@ -19,6 +19,7 @@ use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
 use crate::input::{
     CTRL_KEY, Notches, Pressed, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
 };
+use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces};
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -74,6 +75,23 @@ fn key_input(code: u32, pressed: bool) -> Option<INPUT> {
             },
         },
     })
+}
+
+/// The record that presses or releases the character of one UTF-16 `unit`; a surrogate pair is two.
+fn unicode_input(unit: u16, pressed: bool) -> INPUT {
+    let up = if pressed { 0 } else { KEYEVENTF_KEYUP };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | up,
+                time: 0,
+                dwExtraInfo: INJECTED_TAG,
+            },
+        },
+    }
 }
 
 /// The vertical then horizontal wheel records for a scroll, and how many of the two are used.
@@ -195,6 +213,28 @@ impl Injector {
             self.keys.set(code, pressed);
         }
         true
+    }
+
+    /// Types `text` (see `typing::pieces`): characters as Unicode key events, so the layout does not
+    /// matter, Enter and Tab as their keys. The text is never logged.
+    pub fn text(&mut self, text: &str) {
+        for piece in pieces(text) {
+            match piece {
+                Piece::Return | Piece::Tab => {
+                    let code = if piece == Piece::Return { RETURN_KEY } else { TAB_KEY };
+                    for pressed in [true, false] {
+                        self.key(code, pressed);
+                    }
+                }
+                Piece::Text(t) => {
+                    let inputs: Vec<INPUT> = t
+                        .encode_utf16()
+                        .flat_map(|u| [unicode_input(u, true), unicode_input(u, false)])
+                        .collect();
+                    let _ = send_inputs(&inputs);
+                }
+            }
+        }
     }
 
     /// Windows has no scroll phases; the Mac's momentum events already carry the inertia.

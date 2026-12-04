@@ -47,6 +47,7 @@ use crate::input::{
     CTRL_KEY, Captured, Neighbours, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, cap_scroll,
     pinch_notches, tracked_injector, with_ctrl,
 };
+use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces};
 
 /// The id Overdesk registers with the portal as an unsandboxed app (basename of its
 /// `.desktop` file); see `docs/WAYLAND.md`.
@@ -332,6 +333,8 @@ enum Msg {
     Button(i32, bool),
     /// Key edge, evdev code.
     Key(i32, bool),
+    /// Keysym edge: the compositor types the character itself, whatever the layout.
+    Keysym(i32, bool),
     /// Smooth scroll, positive down and right.
     Smooth(f64, f64),
     /// Discrete wheel steps.
@@ -370,7 +373,7 @@ const RESERVE: usize = 64;
 /// shortcut: a release is still lost if the reserve itself fills (more than `RESERVE` releases
 /// in one stall); the key then stays down until the next release of it.
 fn admit(msg: &Msg, free: usize) -> bool {
-    matches!(msg, Msg::Key(_, false) | Msg::Button(_, false)) || free > RESERVE
+    matches!(msg, Msg::Key(_, false) | Msg::Keysym(_, false) | Msg::Button(_, false)) || free > RESERVE
 }
 
 /// Injects input through the RemoteDesktop portal.
@@ -493,6 +496,31 @@ impl Injector {
             }
         }
         true
+    }
+
+    /// Types `text` (see `typing::pieces`): each character as a keysym the compositor maps itself, so
+    /// any character works, Enter and Tab as their keys. The text is never logged.
+    pub fn text(&mut self, text: &str) {
+        for piece in pieces(text) {
+            match piece {
+                Piece::Return | Piece::Tab => {
+                    let code = if piece == Piece::Return { RETURN_KEY } else { TAB_KEY };
+                    self.key(code, true);
+                    self.key(code, false);
+                }
+                Piece::Text(t) => {
+                    for c in t.chars() {
+                        let sym = i32::try_from(xkeysym::Keysym::from_char(c).raw()).unwrap_or(0);
+                        // A press the full queue refused has no release to send.
+                        if Self::post(&self.tx, Msg::Keysym(sym, true)) {
+                            Self::post(&self.tx, Msg::Keysym(sym, false));
+                        } else {
+                            self.dropped();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Scrolls: trackpad pixels smoothly, wheel notches as whole discrete steps. The portal

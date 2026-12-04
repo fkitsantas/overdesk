@@ -469,8 +469,7 @@ fn injector_loop(
                     injector.gesture(gesture, phase);
                 }
                 Inject::ReleaseAll => injector.release_all(),
-                // Desktop adapters ignore typed text.
-                Inject::Text { .. } => {}
+                Inject::Text { text } => injector.text(&text),
             }
         }
     }

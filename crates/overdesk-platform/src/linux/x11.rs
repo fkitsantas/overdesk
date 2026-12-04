@@ -29,6 +29,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::events::x_button;
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
+use super::keysym::{KeyMap, locate, spare};
 use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
     xtest_devices,
@@ -38,6 +39,9 @@ use crate::input::{
     CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, cap_scroll, pinch_notches, tracked_injector, with_ctrl,
 };
 use crate::scale::{Map, xft_dpi};
+use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
+use xkeysym::Keysym;
 
 /// Command telling the capture thread to start grabbing local input.
 const CMD_GRAB: u32 = 1;
@@ -763,6 +767,104 @@ impl Injector {
             xproto::KEY_RELEASE_EVENT
         };
         self.fake(kind, keycode, 0, 0);
+        true
+    }
+
+    /// Types `text` (see `typing::pieces`). A character the keymap has is typed with its key and
+    /// Shift or AltGr; any other borrows a spare keycode for an instant. Characters that cannot be typed
+    /// are skipped, and counted in the log. The text is never logged.
+    pub fn text(&mut self, text: &str) {
+        let pieces = pieces(text);
+        if pieces.is_empty() {
+            return;
+        }
+        let Some((map, group, caps)) = self.typing_state() else {
+            overdesk_proto::log::warn("X11: the keyboard layout could not be read; text was not typed");
+            return;
+        };
+        let mut skipped = 0;
+        for piece in pieces {
+            match piece {
+                Piece::Return | Piece::Tab => {
+                    let code = if piece == Piece::Return { RETURN_KEY } else { TAB_KEY };
+                    self.key(code, true);
+                    self.key(code, false);
+                }
+                Piece::Text(t) => {
+                    for c in t.chars() {
+                        // Caps Lock would change the case of a found key: the spare key is exact.
+                        let found = if caps { None } else { locate(&map, group, c) };
+                        if !match found {
+                            Some((keycode, shift, alt_gr)) => self.tap(keycode, shift, alt_gr),
+                            None => self.tap_borrowed(&map, c),
+                        } {
+                            skipped += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if skipped > 0 {
+            overdesk_proto::log::warn(format!("X11: {skipped} characters could not be typed"));
+        }
+    }
+
+    /// The keyboard mapping, active group and whether Caps Lock is on; `None` if the server does not answer.
+    fn typing_state(&self) -> Option<(KeyMap, usize, bool)> {
+        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
+        let r = self.conn.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
+        let map = KeyMap {
+            min,
+            per: usize::from(r.keysyms_per_keycode),
+            syms: r.keysyms,
+        };
+        let xkb_on = xkb::use_extension(&self.conn, 1, 0)
+            .ok()?
+            .reply()
+            .is_ok_and(|r| r.supported);
+        let state = xkb_on
+            .then(|| self.conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok())
+            .flatten();
+        let (group, caps) = state.map_or((0, false), |s| {
+            (usize::from(u8::from(s.group)), u16::from(s.locked_mods) & 0x02 != 0)
+        });
+        Some((map, group, caps))
+    }
+
+    /// Presses and releases `keycode`, holding Shift and AltGr around it as asked.
+    fn tap(&mut self, keycode: u8, shift: bool, alt_gr: bool) -> bool {
+        // shortcut: a Shift or AltGr the remote user already holds is let go by this release.
+        let held: Vec<u32> = [(shift, 0xE1), (alt_gr, 0xE6)]
+            .into_iter()
+            .filter_map(|(on, code)| on.then_some(code))
+            .collect();
+        for &code in &held {
+            self.key(code, true);
+        }
+        self.fake(xproto::KEY_PRESS_EVENT, keycode, 0, 0);
+        self.fake(xproto::KEY_RELEASE_EVENT, keycode, 0, 0);
+        for &code in held.iter().rev() {
+            self.key(code, false);
+        }
+        true
+    }
+
+    /// Types `c` through a spare keycode that is mapped to it only while the key goes down and up (the
+    /// xdotool way); `false` when there is no spare keycode. The mapping is always put back.
+    fn tap_borrowed(&mut self, map: &KeyMap, c: char) -> bool {
+        let Some(spare) = spare(map) else { return false };
+        let per = map.per;
+        let sym = Keysym::from_char(c).raw();
+        let set = |this: &Self, syms: u32| {
+            this.check(this.conn.change_keyboard_mapping(1, spare, per as u8, &vec![syms; per]));
+            // The round trip makes the server apply it before the key events that follow.
+            this.check(this.conn.get_input_focus().map(|c| c.reply()));
+        };
+        set(self, sym);
+        self.tap(spare, false, false);
+        // Apps read the new mapping when they get the change; give them a moment before it reverts.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        set(self, 0);
         true
     }
 

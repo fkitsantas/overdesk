@@ -111,3 +111,44 @@ fn only_a_map_with_iso_level3_shift_in_the_first_group_has_an_alt_gr_level() {
     assert!(!has_alt_gr_level(&de, 1));
     assert!(!has_alt_gr_level(&map(0, &[]), 0));
 }
+
+/// Keycodes 10..=13 with six columns: `q`, the German-style `q` (AltGr gives `@`), a `1` key
+/// padded to six columns, KP_7, and two empty keys at 13 and 14.
+fn typing_map() -> KeyMap {
+    let mut syms = Vec::new();
+    syms.extend([0x71, 0x51, 0, 0, 0x40, 0x51]); // 10: q Q . . @ Q
+    syms.extend([0x31, 0x21, 0, 0, 0x20AC, 0]); // 11: 1 ! . . EuroSign
+    syms.extend([0xFF95, 0xFFB7, 0, 0, 0, 0]); // 12: KP_Home KP_7
+    syms.extend([0, 0, 0, 0, 0, 0]); // 13: unused
+    syms.extend([0, 0, 0, 0, 0, 0]); // 14: unused
+    KeyMap { min: 10, per: 6, syms }
+}
+
+#[test]
+fn a_character_is_found_at_its_lowest_level() {
+    let m = typing_map();
+    assert_eq!(locate(&m, 0, 'q'), Some((10, false, false)));
+    assert_eq!(locate(&m, 0, 'Q'), Some((10, true, false)));
+    assert_eq!(locate(&m, 0, '!'), Some((11, true, false)));
+    assert_eq!(locate(&m, 0, '@'), Some((10, false, true)));
+    assert_eq!(locate(&m, 0, '€'), Some((11, false, true)));
+}
+
+#[test]
+fn a_missing_character_or_a_keypad_key_or_an_unlisted_group_is_not_found() {
+    let m = typing_map();
+    assert_eq!(locate(&m, 0, 'é'), None);
+    assert_eq!(locate(&m, 0, '7'), None, "KP_7 changes with Num Lock");
+    assert_eq!(locate(&m, 2, 'q'), None);
+    assert_eq!(locate(&m, 0, '\n'), None);
+}
+
+#[test]
+fn the_spare_keycode_is_the_highest_empty_one() {
+    let mut m = typing_map();
+    assert_eq!(spare(&m), Some(14));
+    m.syms[24] = 1;
+    assert_eq!(spare(&m), Some(13));
+    m.syms[18] = 1;
+    assert_eq!(spare(&m), None);
+}

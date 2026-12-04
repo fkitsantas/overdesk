@@ -222,6 +222,11 @@ impl Injector {
         dispatch!(self, key(code, pressed))
     }
 
+    /// Types `text`: see the adapters' `text`.
+    pub fn text(&mut self, text: &str) {
+        dispatch!(self, text(text))
+    }
+
     /// Scrolls by `dx`, `dy` in `unit`s.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, phase: Phase) {
         dispatch!(self, scroll(dx, dy, unit, phase))
