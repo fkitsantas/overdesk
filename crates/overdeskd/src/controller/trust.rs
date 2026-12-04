@@ -580,10 +580,11 @@ impl PairingWindow {
     /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
     /// source's charges. A stranger's own doing is charged to its source (a relay could otherwise
     /// lock the user out from anywhere): a code seen and never revealed or revealed wrongly, or a
-    /// deliberate hang-up with no verdict while the code was on screen (a `Reject` that came with it is a
-    /// decline, and a link lost without a word is a network error), at once; a stall or drop before any code was shown (it
-    /// holds the one pairing slot meanwhile) from the second one within ten minutes, so a flaky
-    /// network never locks a real device out. The backoff for every address counts what costs the
+    /// deliberate hang-up with no verdict while the code was on screen, at once; a stall or drop
+    /// before any code was shown (it holds the one pairing slot meanwhile), and a decline or a link
+    /// lost without a word while the code was on screen (the stranger chooses how it ends, so it
+    /// must not buy endless prompts), from the second one within ten minutes with no success
+    /// between, so a flaky network or an honest "no" never locks a real device out. The backoff for every address counts what costs the
     /// user a prompt, however the stranger ended it: the user's own "doesn't match", a hang-up, or a
     /// link that failed after the code was `prompted`.
     pub fn record<T>(&self, from: std::net::IpAddr, result: &Result<T, SessionError>, prompted: bool) {
@@ -592,7 +593,11 @@ impl PairingWindow {
             Err(SessionError::Pairing(PairError::Dangling | PairError::BadReveal) | SessionError::PeerGone) => {
                 (true, false)
             }
-            Err(SessionError::TimedOut | SessionError::Net(_)) => (false, !prompted),
+            Err(SessionError::TimedOut) => (false, !prompted),
+            // The stranger picks how it hangs up, so a decline or a wordless drop while the code is
+            // on screen is doubtful: free once, charged when it repeats without a success between.
+            Err(SessionError::Net(_)) => (false, true),
+            Err(SessionError::Declined) => (false, prompted),
             _ => (false, false),
         };
         let mut seen = self.dangling.relock();

@@ -147,7 +147,25 @@ fn an_honest_pairing_and_a_decline_never_dangle() {
         w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
         w.record(LAN, &Err::<(), _>(SessionError::TimedOut), true); // after the code: the user's prompt, not a stall
     }
-    assert!(w.dangling.relock().is_empty());
+    assert!(w.allowed_from(LAN), "a success between declines keeps them free");
+}
+
+#[test]
+fn declines_and_silent_drops_on_screen_add_up_when_nothing_succeeds_between() {
+    let net = || Err::<(), _>(SessionError::Net(NetError::Closed("gone".into())));
+    for end in [Err::<(), _>(SessionError::Declined), net()] {
+        let w = PairingWindow::default();
+        w.set(Some(Instant::now() + Duration::from_secs(60)));
+        w.record(LAN, &end, true);
+        assert!(w.allowed_from(LAN), "one {end:?} is free");
+        for _ in 0..FREE_DANGLES {
+            w.record(LAN, &end, true);
+        }
+        assert!(
+            !w.allowed_from(LAN),
+            "a stranger cannot buy endless prompts with {end:?}"
+        );
+    }
 }
 
 #[test]
@@ -366,8 +384,10 @@ fn a_stranger_turned_away_by_the_delay_is_told_apart_from_a_closed_window() {
         (CloseReason::NotPaired, None),
         "open and free"
     );
-    for _ in 0..=FREE_DECLINES {
-        w.record(LAN, &Err::<(), _>(SessionError::Declined), true);
+    // From a different network each time, so only the user's own backoff is counted, not a source's.
+    for i in 0..=FREE_DECLINES {
+        let from = std::net::IpAddr::from([10, u8::try_from(i).unwrap(), 0, 1]);
+        w.record(from, &Err::<(), _>(SessionError::Declined), true);
     }
     let left = w.delay_left(LAN).expect("the sixth decline earns a delay");
     assert!(
