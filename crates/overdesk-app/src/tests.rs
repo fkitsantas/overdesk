@@ -202,12 +202,15 @@ fn the_open_edition_reports_itself_as_free_at_this_version() {
 }
 
 #[test]
-fn the_window_opens_at_the_designed_size_and_hidden_only_when_started_at_login() {
+fn the_window_opens_at_the_designed_size_and_asks_before_it_closes() {
     let w = window_settings();
     assert_eq!((w.size.width, w.size.height), (760.0, 720.0));
     let min = w.min_size.unwrap();
     assert_eq!((min.width, min.height), (640.0, 480.0));
-    assert_eq!(w.visible, !background());
+    assert!(
+        !w.exit_on_close_request,
+        "a close request hides the window or quits, as the app decides"
+    );
     assert!(!background(), "the test binary is not started with --background");
 }
 
@@ -318,13 +321,21 @@ fn booting_starts_the_controller_only_once_both_permissions_are_granted() {
     let (app, task) = App::boot();
     let granted = permissions() == (true, true);
     assert_eq!(matches!(app.screen, Screen::Starting), granted);
-    // The system theme, the tray, the reduce-motion setting, the login item and (on a Mac) the screen reader; then the start.
-    let wayland_hide = usize::from(background() && wayland());
-    assert_eq!(
-        task.units(),
-        4 + usize::from(cfg!(target_os = "macos")) + wayland_hide + usize::from(granted)
+    // The window (opened, then focused), then the system theme, the tray, the reduce-motion setting and the login item; then the start.
+    assert_eq!(task.units(), 2 + 4 + usize::from(granted));
+    assert!(
+        app.window.is_some(),
+        "a start that is not --background opens the window"
     );
     assert!(!app.late_start);
+}
+
+#[test]
+fn a_background_start_opens_no_window_and_any_other_opens_exactly_one() {
+    let (shown, with) = App::boot_with(false);
+    let (hidden, without) = App::boot_with(true);
+    assert!(shown.window.is_some() && hidden.window.is_none());
+    assert_eq!(with.units(), without.units() + 2, "the window opened, then focused");
 }
 
 #[test]
@@ -458,6 +469,7 @@ fn a_gesture_list_opens_closes_and_keeps_the_focus_on_its_toggle() {
 #[test]
 fn a_window_that_loses_the_focus_asks_whether_it_was_minimised() {
     let mut app = app("focus");
+    app.window = Some(iced::window::Id::unique());
     app.visible = false;
     assert_eq!(
         app.apply(Message::Focus(true)).units(),
@@ -1005,6 +1017,7 @@ fn the_tray_menu_follows_the_controller_and_reads_idle_before_it_runs() {
 #[test]
 fn a_window_that_loses_focus_says_whether_it_was_minimised_and_a_minimised_one_stays_hidden() {
     let mut app = app("minimised");
+    app.window = Some(iced::window::Id::unique());
     app.visible = true;
     app.focused = true;
     for (answer, want) in [(Some(true), true), (Some(false), false), (None, false)] {
@@ -1037,22 +1050,7 @@ fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition(
 }
 
 #[test]
-fn a_background_start_on_wayland_also_minimises_the_window() {
-    let plain = |background, wayland| App::begin(Screen::Failed("x".into()), background, wayland).1.units();
-    let base = plain(false, false);
-    assert_eq!(plain(true, false), base);
-    assert_eq!(plain(false, true), base);
-    assert_eq!(plain(true, true), base + 1, "only both together");
-    // A start that can run adds the controller's start, a failed one does not.
-    assert_eq!(App::begin(Screen::Starting, false, false).1.units(), base + 1);
-}
-
-#[test]
-fn the_session_and_the_command_line_say_whether_to_hide_in_the_tray_or_minimise() {
-    let os = |s: &str| Some(std::ffi::OsString::from(s));
-    assert!(wayland_in(os("wayland-0")));
-    assert!(!wayland_in(os("")), "an empty variable is not a session");
-    assert!(!wayland_in(None));
+fn the_command_line_says_whether_to_stay_in_the_tray() {
     let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>().into_iter();
     assert!(background_in(args(&["overdesk", "--background"])));
     assert!(!background_in(args(&["--background"])), "the first item is the program");

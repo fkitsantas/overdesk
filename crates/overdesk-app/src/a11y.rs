@@ -41,6 +41,9 @@ mod os {
     }
 
     /// No adapter on this system yet.
+    pub(super) fn detach(_: &dyn iced::window::Window) {}
+
+    /// No adapter on this system yet.
     pub(super) fn publish(_: &dyn iced::window::Window, _: Vec<Item>, _: f32) {}
 }
 #[cfg(target_os = "macos")]
@@ -575,7 +578,7 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 /// Whether the one retry (at the first focus) has been used.
 static RETRIED: AtomicBool = AtomicBool::new(false);
 
-/// Attaches the screen-reader adapter to the window, at start. (AccessKit asks for this before the
+/// Attaches the screen-reader adapter to the window, each time it is opened. (AccessKit asks for this before the
 /// view is first shown or observed; if the system got there first the attach is refused and logged, and the app runs without it.)
 pub fn attach() -> Task<Message> {
     if cfg!(not(target_os = "macos")) {
@@ -594,6 +597,14 @@ pub fn attach() -> Task<Message> {
             }
         })
         .discard()
+}
+
+/// Detaches the adapter from window `id`, which is about to close: a macOS adapter keeps its view, and the view its frame buffers, alive.
+pub fn detach(id: iced::window::Id) -> Task<Message> {
+    if cfg!(not(target_os = "macos")) {
+        return Task::none();
+    }
+    iced::window::run(id, os::detach).discard()
 }
 
 /// Whether a retry of the attach is due: not attached, and not tried again yet (`tried` is set by asking).

@@ -2,10 +2,18 @@ use super::*;
 
 #[test]
 fn a_side_round_trips_through_its_word() {
-    for side in [Side::Left, Side::Right] {
+    for side in [Side::Left, Side::Right, Side::Above, Side::Below] {
         assert_eq!(side.as_str().parse(), Ok(side));
     }
     assert_eq!("up".parse::<Side>(), Err(UnknownSide));
+}
+
+#[test]
+fn the_side_between_two_screens_is_read_across_the_axis_they_differ_on() {
+    assert_eq!(Side::between((0, 0), (1440, 0)), Side::Right);
+    assert_eq!(Side::between((0, 0), (-1920, 0)), Side::Left);
+    assert_eq!(Side::between((0, 0), (0, -1080)), Side::Above);
+    assert_eq!(Side::between((0, 0), (0, 900)), Side::Below);
 }
 
 #[test]

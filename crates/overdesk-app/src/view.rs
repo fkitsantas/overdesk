@@ -379,8 +379,15 @@ impl App {
                 Space::new().height(16).into() // the line's height, so the page does not jump
             },
             Space::new().height(10),
-            aside(format!("Which side of {me} is the other computer on?")),
-            row![side(Side::Left, "On the left"), side(Side::Right, "On the right")].spacing(8),
+            aside(format!("Where is the other computer's screen, next to {me}'s?")),
+            // Laid out as the screens are, so the choice reads at a glance; tab order is above, left, right, below.
+            column![
+                side(Side::Above, "Above"),
+                row![side(Side::Left, "On the left"), side(Side::Right, "On the right")].spacing(8),
+                side(Side::Below, "Below"),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center),
             Space::new().height(6),
             column![text("Nearby devices").font(bold()), self.nearby_view(state)]
                 .spacing(8)

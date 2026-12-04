@@ -2,7 +2,7 @@
 //! `overdeskd`: run one Overdesk peer.
 //!
 //!   overdeskd listen [ADDR] [--pair] [--headless] [--name NAME]
-//!   overdeskd connect ADDR  [--pair] [--headless] [--name NAME] [--left]
+//!   overdeskd connect ADDR  [--pair] [--headless] [--name NAME] [--left|--above|--below]
 //!
 //! It drives the app's controller. `--pair` keeps pairing open for a listener; an unknown device is
 //! accepted after both users confirm the 6-digit code (answer `y` on stdin). `connect` offers pairing too.
@@ -69,7 +69,7 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
         Some("connect") => args.connect = Some(addr(a.next())?),
         _ => {
             return Err(
-                "usage: overdeskd listen [ADDR] | connect ADDR [--pair] [--headless] [--left] [--name N] [--exit-after SECS]"
+                "usage: overdeskd listen [ADDR] | connect ADDR [--pair] [--headless] [--left|--above|--below] [--name N] [--exit-after SECS]"
                     .into(),
             );
         }
@@ -79,6 +79,8 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
             "--pair" => args.pair = true,
             "--headless" => args.headless = true,
             "--left" => args.side = Side::Left,
+            "--above" => args.side = Side::Above,
+            "--below" => args.side = Side::Below,
             "--name" => args.name = a.next().ok_or("--name needs a value")?,
             "--exit-after" => {
                 let secs = a.next().ok_or("--exit-after needs seconds")?;

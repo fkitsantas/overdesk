@@ -409,11 +409,10 @@ impl Dial {
             return;
         }
         // Remember which side the peer's screen is on, for automatic reconnects.
-        let x = |p: PeerId| s.desk.screens.iter().find(|d| d.peer == p).map(|d| d.x);
-        let side = match (x(s.me), x(s.peer)) {
-            (Some(mine), Some(theirs)) => Some(if theirs > mine { Side::Right } else { Side::Left }),
-            _ => None,
-        };
+        let at = |p: PeerId| s.desk.screens.iter().find(|d| d.peer == p).map(|d| (d.x, d.y));
+        let side = at(s.me)
+            .zip(at(s.peer))
+            .map(|(mine, theirs)| Side::between(mine, theirs));
         // The name and OS the peer gave over the authenticated link are the ones to keep. The files
         // are written on the blocking pool, in one hop: fsync must not stall the async workers or Connected.
         let saver = shared.clone();

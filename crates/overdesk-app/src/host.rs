@@ -8,7 +8,7 @@ use iced::Task;
 use overdeskd::controller::{Command, Phase};
 
 use super::ext::{Opaque, Request};
-use super::{App, EditionReport, Message, SHUTDOWN_GRACE, Screen, diag, free_report, login, store_dir, tray, wayland};
+use super::{App, EditionReport, Message, SHUTDOWN_GRACE, Screen, a11y, diag, free_report, login, store_dir, tray};
 
 /// The messages about the app's place in the system: the tray, the login item, closing the window and
 /// the extension's requests.
@@ -81,13 +81,9 @@ pub(super) fn login_at_start() -> Task<Message> {
 /// that starts late is still found within a gap of the user's next focus.
 const TRAY_RETRY_GAP: Duration = Duration::from_secs(30);
 
-/// Brings the window `id` back from the tray or from minimised, and focuses it.
+/// Brings the open window `id` back from minimised, and focuses it.
 fn bring_forward(id: iced::window::Id) -> Task<Message> {
-    Task::batch([
-        iced::window::set_mode(id, iced::window::Mode::Windowed),
-        iced::window::minimize(id, false),
-        iced::window::gain_focus(id),
-    ])
+    Task::batch([iced::window::minimize(id, false), iced::window::gain_focus(id)])
 }
 
 impl App {
@@ -107,14 +103,14 @@ impl App {
             HostMsg::CloseRequested(id) => {
                 // With no tray there would be no way back, so closing must quit then.
                 if self.tray.is_some() {
-                    self.hide(id, wayland())
+                    self.hide(id)
                 } else {
                     iced::exit()
                 }
             }
             HostMsg::Tray(tray::Action::Show) => {
                 self.visible = true;
-                iced::window::oldest().and_then(bring_forward)
+                self.window.map_or_else(|| self.open_window(), bring_forward)
             }
             HostMsg::Tray(tray::Action::Connect(key)) => {
                 // The device's address is the one it announces now; a paired one is held to its pinned identity.
@@ -187,15 +183,21 @@ impl App {
         }
     }
 
-    /// Hides the window (the tray brings it back); pairing only stays open while the window is in use.
-    fn hide(&mut self, id: iced::window::Id, wayland: bool) -> Task<Message> {
+    /// Opens the window, focused, and attaches the screen reader to it. The state it shows is the app's, so a window
+    /// reopened after [`hide`](Self::hide) comes back as it was left; only the widgets' own focus and scroll start fresh.
+    pub(super) fn open_window(&mut self) -> Task<Message> {
+        let (id, opened) = iced::window::open(super::window_settings());
+        self.window = Some(id);
+        opened.then(|_| a11y::attach()).chain(iced::window::gain_focus(id))
+    }
+
+    /// Closes the window `id`, which frees its buffers (the tray brings a new one); pairing only stays open while the window is in use.
+    /// The id is dropped now, not when the close lands, so a Show right after opens one new window and never reuses this one.
+    fn hide(&mut self, id: iced::window::Id) -> Task<Message> {
         self.visible = false;
         self.focused = false;
-        if wayland {
-            iced::window::minimize(id, true)
-        } else {
-            iced::window::set_mode(id, iced::window::Mode::Hidden)
-        }
+        self.window = None;
+        a11y::detach(id).chain(iced::window::close(id))
     }
 
     /// Saves the diagnostics file off the UI thread through `save` ([`diag::run`]: it also opens the

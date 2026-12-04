@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Opening the window: the one place the app hands control to the windowing system. Everything
+//! Starting the app: the one place the app hands control to the windowing system. Everything
 //! it calls is tested on its own; this file only wires the pieces and runs the event loop, which
 //! no test can do.
 
@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use overdesk_net::sync::Relock;
 
 use super::{
-    App, EDITION, EXTENSION, Executor, Extension, HOST, Host, INTER, REQUESTS, SPAWN, Spawn, free_report, log_panics,
-    sys, window_settings,
+    App, EDITION, EXTENSION, Executor, Extension, HOST, Host, INTER, Message, REQUESTS, SPAWN, Spawn, free_report,
+    log_panics, sys,
 };
 use crate::Edition;
 
@@ -32,7 +32,7 @@ pub fn run_with(spawn: Spawn, edition: Edition, extension: Option<Arc<dyn Extens
     run(spawn)
 }
 
-/// Opens the window: Inter as the default font, the brand theme, and the controller's
+/// Runs the app: Inter as the default font, the brand theme, and the controller's
 /// state as a subscription. `spawn` starts the controller, so another build can bring its own.
 pub fn run(spawn: Spawn) -> iced::Result {
     log_panics();
@@ -57,13 +57,16 @@ pub fn run(spawn: Spawn) -> iced::Result {
         let _ = HOST.set(host.clone());
         extension.startup(host); // may end the process
     }
-    iced::application(App::boot, App::update, App::view)
+    /// The one window's view: whichever window asks, it is the app's screen.
+    fn view(app: &App, _: iced::window::Id) -> iced::Element<'_, Message> {
+        app.view()
+    }
+    // A daemon, not an application: it lives on with no window (the tray), and the app opens and closes the window itself.
+    iced::daemon(App::boot, App::update, view)
         .executor::<Executor>()
-        .title("Overdesk")
+        .title(|_: &App, _| "Overdesk".to_owned())
         .subscription(App::subscription)
-        .exit_on_close_request(false) // closing hides the window; the tray menu quits
-        .theme(App::theme)
-        .window(window_settings())
+        .theme(|app: &App, _| app.theme())
         .font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .default_font(INTER)

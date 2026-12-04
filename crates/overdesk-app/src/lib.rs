@@ -221,11 +221,10 @@ impl iced::Executor for Executor {
 }
 
 /// The window: 760x720 (never below 640x480), with a transparent title bar merged into the
-/// content on macOS so the backdrop runs to the top edge.
+/// content on macOS so the backdrop runs to the top edge. Closing it only asks (the app hides it, or quits with no tray).
 fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
-        // Opened at login (`--background`): stay in the tray until the user asks for the window.
-        visible: !background(),
+        exit_on_close_request: false,
         size: iced::Size::new(760.0, 720.0),
         min_size: Some(iced::Size::new(640.0, 480.0)),
         #[cfg(target_os = "macos")]
@@ -240,16 +239,6 @@ fn window_settings() -> iced::window::Settings {
 
 /// The argument the login item passes: start hidden in the tray instead of opening the window.
 pub(crate) const BACKGROUND_ARG: &str = "--background";
-
-/// Whether the session is Wayland, where winit ignores hiding a window: it is minimised instead.
-fn wayland() -> bool {
-    wayland_in(std::env::var_os("WAYLAND_DISPLAY"))
-}
-
-/// [`wayland`] for the value of `WAYLAND_DISPLAY`.
-fn wayland_in(display: Option<std::ffi::OsString>) -> bool {
-    display.is_some_and(|v| !v.is_empty())
-}
 
 /// Whether this run was started at login, to sit in the tray.
 fn background() -> bool {
@@ -319,6 +308,8 @@ struct App {
     epoch: Instant,
     /// Whether the window is on screen. A hidden window animates nothing.
     visible: bool,
+    /// The open window, if any: hiding closes it (its buffers are freed), showing opens it again. At most one.
+    window: Option<iced::window::Id>,
     /// The pairing code the user has answered, while waiting for the peer; a new code is unanswered.
     /// Reset whenever the phase leaves [`Phase::Pairing`].
     answered: Option<u32>,
@@ -478,6 +469,7 @@ impl App {
             phase: 0.0,
             epoch: Instant::now(),
             visible: !background(),
+            window: None,
             answered: None,
             show_paired: false,
             late_start: false,
@@ -548,6 +540,19 @@ impl App {
     /// Builds the first screen: the permissions check on macOS, otherwise starting the
     /// controller. With `OVERDESK_PREVIEW` set, renders a fixed preview state instead.
     fn boot() -> (Self, Task<Message>) {
+        Self::boot_with(background())
+    }
+
+    /// [`boot`](Self::boot) for a start `at_login` (`--background`) or not.
+    fn boot_with(at_login: bool) -> (Self, Task<Message>) {
+        let (mut app, task) = Self::boot_state();
+        // Opened at login: no window until the user asks for one.
+        let open = if at_login { Task::none() } else { app.open_window() };
+        (app, Task::batch([open, task]))
+    }
+
+    /// [`boot`](Self::boot) without the window: the first state and the tasks that read the system.
+    fn boot_state() -> (Self, Task<Message>) {
         #[cfg(feature = "preview")]
         let film = preview::film();
         #[cfg(feature = "preview")]
@@ -587,31 +592,21 @@ impl App {
                 None => (app, preview::shoot()),
             };
         }
-        Self::begin(first_screen(permissions()), background(), wayland())
+        Self::begin(first_screen(permissions()))
     }
 
-    /// The first screen, and the tasks that read the system's theme, tray, reduce-motion and login
-    /// settings; on Wayland a `background` start also minimises the window, which that
-    /// session cannot open hidden.
-    fn begin(screen: Screen, background: bool, wayland: bool) -> (Self, Task<Message>) {
+    /// The first screen, and the tasks that read the system's theme, tray, reduce-motion and login settings.
+    fn begin(screen: Screen) -> (Self, Task<Message>) {
         let starting = matches!(screen, Screen::Starting);
         let mut app = Self::new(screen, ThemeMode::Light);
         app.probing = true; // the probe below is the first
         app.last_probe = Some(std::time::Instant::now());
-        let mut theme = Task::batch([
+        let theme = Task::batch([
             iced::system::theme().map(Message::Theme),
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
             Task::perform(read_reduce_motion(), Message::ReduceMotion),
             host::login_at_start(),
-            a11y::attach(),
         ]);
-        if background && wayland {
-            // `visible: false` is ignored there, so the window is minimised as it opens.
-            theme = Task::batch([
-                theme,
-                iced::window::oldest().and_then(|id| iced::window::minimize(id, true)),
-            ]);
-        }
         (
             app,
             if starting {
@@ -733,9 +728,9 @@ impl App {
                 if !f {
                     // The user looked away: it was seen.
                     self.forget.dismiss();
-                    return iced::window::oldest()
-                        .and_then(iced::window::is_minimized)
-                        .map(|m| Message::Minimized(m.unwrap_or(false)));
+                    return self.window.map_or_else(Task::none, |id| {
+                        iced::window::is_minimized(id).map(|m| Message::Minimized(m.unwrap_or(false)))
+                    });
                 }
                 // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, read once at start.
                 if cfg!(not(free_unix)) {

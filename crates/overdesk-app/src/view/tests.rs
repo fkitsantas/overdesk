@@ -179,12 +179,16 @@ fn the_idle_page_says_where_the_other_computer_is_and_whether_pairing_is_open() 
     let mut ui = page(&app);
     assert!(has(&mut ui, "Pair a device"));
     assert!(has(&mut ui, "Share Studio's keyboard and mouse with another computer."));
-    assert!(has(&mut ui, "Which side of Studio is the other computer on?"));
+    assert!(has(&mut ui, "Where is the other computer's screen, next to Studio's?"));
     assert!(
         !has(&mut ui, "Ready to pair"),
         "pairing is closed until the window is focused"
     );
     assert!(has(&mut ui, "✓ On the right") && has(&mut ui, "On the left"));
+    assert!(
+        has(&mut ui, "Above") && has(&mut ui, "Below"),
+        "a screen may be stacked too"
+    );
     assert!(has(&mut ui, "Looking for computers on your network…"));
     assert!(has(&mut ui, "Open at login: Off"));
     drop(ui);

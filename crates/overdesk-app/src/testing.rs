@@ -89,7 +89,12 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> 
                 Action::Window(w) if window.is_some() => match w {
                     W::GetOldest(reply) => drop(reply.send(Some(id))),
                     W::GetMinimized(_, reply) => drop(reply.send(window.flatten())),
-                    W::SetMode(_, mode) => ran.window.push(format!("mode {mode:?}")),
+                    W::Open(id, _, reply) => {
+                        ran.window.push("open".into());
+                        let _ = reply.send(id);
+                    }
+                    W::Close(_) => ran.window.push("close".into()),
+                    W::Run(..) => ran.window.push("run".into()), // the screen reader's attach, which needs a real window
                     W::Minimize(_, on) => ran.window.push(format!("minimize {on}")),
                     W::GainFocus(_) => ran.window.push("focus".into()),
                     _ => {}

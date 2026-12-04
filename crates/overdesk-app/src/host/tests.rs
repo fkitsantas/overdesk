@@ -266,8 +266,12 @@ fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
         "no way back: quit"
     );
     assert!(app.visible && app.focused);
-    let hide = app.hide(id, false);
-    assert_eq!(hide.units(), 1);
+    let hide = app.hide(id);
+    assert_eq!(
+        hide.units(),
+        1 + usize::from(cfg!(target_os = "macos")),
+        "the reader lets go, then the window closes"
+    );
     assert!(!app.visible && !app.focused, "pairing closes with the window");
 }
 
@@ -275,12 +279,21 @@ fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
 fn showing_the_window_marks_it_visible_and_asks_the_window_to_come_forward() {
     let (mut app, _rx) = running("host-show");
     app.visible = false;
-    assert_eq!(host(&mut app, HostMsg::Tray(tray::Action::Show)).units(), 1);
-    assert!(app.visible);
+    assert_eq!(
+        host(&mut app, HostMsg::Tray(tray::Action::Show)).units(),
+        2,
+        "opened, then focused"
+    );
+    assert!(app.visible && app.window.is_some());
+    assert_eq!(
+        host(&mut app, HostMsg::Tray(tray::Action::Show)).units(),
+        2,
+        "forward: not minimised, focused"
+    );
     assert_eq!(
         bring_forward(iced::window::Id::unique()).units(),
-        3,
-        "windowed, not minimised, focused"
+        2,
+        "not minimised, focused"
     );
     assert!(matches!(show(), Message::Host(HostMsg::Tray(tray::Action::Show))));
 }
@@ -556,26 +569,55 @@ fn the_login_setting_reaches_the_tray_when_it_is_read_and_again_when_it_changes(
     assert_eq!(*calls.lock().unwrap(), ["login true", "login true", "login false"]);
 }
 
-#[test]
-fn closing_the_window_hides_it_and_on_wayland_minimises_it_instead() {
-    let (mut app, _rx) = running("host-hide");
-    let (tray, _) = FakeTray::showing(None);
-    app.tray = Some(tray);
-    let id = iced::window::Id::unique();
-    let ran = run_in_window(host(&mut app, HostMsg::CloseRequested(id)), None);
-    assert_eq!(ran.window, ["mode Hidden"]);
-    assert!(!ran.exited && !app.visible);
-    let ran = run_in_window(app.hide(id, true), None);
-    assert_eq!(ran.window, ["minimize true"], "winit ignores a hidden window there");
+/// What the window was asked, running `message` in a window that answers.
+fn windowed(app: &mut App, message: HostMsg) -> Vec<String> {
+    run_in_window(host(app, message), None).window
 }
 
 #[test]
-fn the_tray_brings_the_window_back_windowed_unminimised_and_focused() {
+fn showing_opens_one_window_and_a_second_show_focuses_it_instead() {
     let (mut app, _rx) = running("host-forward");
     app.visible = false;
-    let ran = run_in_window(host(&mut app, HostMsg::Tray(tray::Action::Show)), None);
-    assert_eq!(ran.window, ["mode Windowed", "minimize false", "focus"]);
+    let show = || HostMsg::Tray(tray::Action::Show);
+    let opened = windowed(&mut app, show());
+    let id = app.window.expect("open");
+    // The reader attaches (a `run` on the window) on a Mac only: elsewhere there is nothing to attach.
+    let want: &[&str] = if cfg!(target_os = "macos") {
+        &["open", "run", "focus"]
+    } else {
+        &["open", "focus"]
+    };
+    assert_eq!(opened, want);
     assert!(app.visible);
+    assert_eq!(
+        windowed(&mut app, show()),
+        ["minimize false", "focus"],
+        "no second window"
+    );
+    assert_eq!(app.window, Some(id));
+}
+
+#[test]
+fn hiding_closes_the_window_and_the_next_show_opens_a_new_one_with_the_state_kept() {
+    let (mut app, _rx) = running("host-hide");
+    let (tray, _) = FakeTray::showing(None);
+    app.tray = Some(tray);
+    app.form.address = "10.0.0.7".into();
+    let shown = |app: &mut App| windowed(app, HostMsg::Tray(tray::Action::Show));
+    let _ = shown(&mut app);
+    let first = app.window.expect("open");
+    let ran = run_in_window(host(&mut app, HostMsg::CloseRequested(first)), None);
+    let want: &[&str] = if cfg!(target_os = "macos") {
+        &["run", "close"]
+    } else {
+        &["close"]
+    };
+    assert_eq!(ran.window, want);
+    assert!(!ran.exited && !app.visible && app.window.is_none());
+    assert!(shown(&mut app).contains(&"open".to_owned()));
+    assert_ne!(app.window, Some(first), "a new window, not the closed one");
+    assert_eq!(app.form.address, "10.0.0.7", "what was typed stays");
+    assert!(matches!(app.screen, Screen::Running { .. }));
 }
 
 /// Opens a tray that records its calls, or fails as a desktop without a tray does.
@@ -663,7 +705,7 @@ fn the_first_refused_tray_schedules_one_timed_retry_and_the_start_up_probe_block
     let _ = app.create_tray(true, open_fake);
     assert_eq!(app.retry_tray(t0 + TRAY_RETRY_GAP * 3).units(), 0, "a tray is there");
     // `begin` stamps the start-up probe, so a focus within the gap after it asks nothing.
-    let (mut app, _) = App::begin(Screen::Failed("x".into()), false, false);
+    let (mut app, _) = App::begin(Screen::Failed("x".into()));
     app.probing = false;
     assert_eq!(
         app.retry_tray(Instant::now()).units(),

@@ -101,6 +101,7 @@ pub(super) fn attach(window: &dyn iced::window::Window) -> bool {
     match adapter {
         Ok(adapter) => {
             ADAPTER.with_borrow_mut(|a| *a = Some(adapter));
+            SENT.with_borrow_mut(|s| *s = None); // the new adapter has been given nothing yet
             true
         }
         Err(_) => {
@@ -108,6 +109,12 @@ pub(super) fn attach(window: &dyn iced::window::Window) -> bool {
             false
         }
     }
+}
+
+/// Lets go of the adapter, which holds the closed window's view (and with it the view's frame buffers) for as long as it lives.
+pub(super) fn detach(_: &dyn iced::window::Window) {
+    ADAPTER.with_borrow_mut(|a| *a = None);
+    SENT.with_borrow_mut(|s| *s = None);
 }
 
 /// Gives the adapter the screen as it is now, if it changed (see [`Sent`]), and tells VoiceOver.
