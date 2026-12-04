@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Where one computer's monitors sit against another's. A [`Block`] is a computer's monitors, rigid;
+//! a [`Placement`] is the one saved form of the arrangement (which monitor of ours, on which side,
+//! against which monitor of theirs, shifted by how much), and the Desk is derived from it.
+//! Only the other computer is ever moved: a computer's own monitors stay as its OS has them.
+
+use crate::{LayoutError, check_rect};
+use overdesk_proto::{Desk, DeskScreen, MAX_MONITORS, PeerId, Rect};
+
+/// Where the peer's screen sits relative to ours (the dialer decides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The peer's screen sits to the left of this device's screen.
+    Left,
+    /// The peer's screen sits to the right of this device's screen.
+    Right,
+    /// The peer's screen sits above this device's screen.
+    Above,
+    /// The peer's screen sits below this device's screen.
+    Below,
+}
+
+impl Side {
+    /// Every side, in a fixed order.
+    pub const ALL: [Side; 4] = [Self::Left, Self::Right, Self::Above, Self::Below];
+
+    /// The word the side is saved as.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Above => "above",
+            Self::Below => "below",
+        }
+    }
+
+    /// The side `theirs` is on, given the top-left corners of two screens that touch: across the
+    /// x axis when they differ there (side by side), else across the y axis (stacked).
+    pub fn between(mine: (i32, i32), theirs: (i32, i32)) -> Self {
+        match (theirs.0.cmp(&mine.0), theirs.1 < mine.1) {
+            (std::cmp::Ordering::Greater, _) => Self::Right,
+            (std::cmp::Ordering::Less, _) => Self::Left,
+            (_, true) => Self::Above,
+            (_, false) => Self::Below,
+        }
+    }
+
+    /// The side facing this one.
+    const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Above => Self::Below,
+            Self::Below => Self::Above,
+        }
+    }
+
+    /// Whether this is `Left` or `Right`: the shared edge then runs along y, else along x.
+    const fn horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    /// Whether this is `Right` or `Below`: towards larger coordinates.
+    const fn positive(self) -> bool {
+        matches!(self, Self::Right | Self::Below)
+    }
+
+    /// The unit step across the edge, in the form [`Rect::adjacent`] takes.
+    const fn dir(self) -> (i64, i64) {
+        match self {
+            Self::Left => (-1, 0),
+            Self::Right => (1, 0),
+            Self::Above => (0, -1),
+            Self::Below => (0, 1),
+        }
+    }
+}
+
+/// The text was not `left`, `right`, `above` or `below`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownSide;
+
+impl std::str::FromStr for Side {
+    type Err = UnknownSide;
+
+    fn from_str(s: &str) -> Result<Self, UnknownSide> {
+        Self::ALL.into_iter().find(|side| side.as_str() == s).ok_or(UnknownSide)
+    }
+}
+
+/// Why a block or a placement is not usable.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaceError {
+    /// A block has no monitor, or more than [`MAX_MONITORS`].
+    Monitors,
+    /// A monitor index is past the end of its block.
+    BadIndex,
+    /// The two monitors named do not share any part of an edge on the chosen side.
+    NoSharedEdge,
+    /// A monitor is empty, too large, or two of a block overlap (or a placed monitor overlaps ours).
+    Layout(LayoutError),
+}
+
+impl From<LayoutError> for PlaceError {
+    fn from(e: LayoutError) -> Self {
+        Self::Layout(e)
+    }
+}
+
+/// A plain sentence for a person.
+impl std::fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Monitors => f.write_str("a computer needs between one and sixteen monitors"),
+            Self::BadIndex => f.write_str("that monitor does not exist"),
+            Self::NoSharedEdge => f.write_str("the two monitors do not touch"),
+            Self::Layout(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PlaceError {}
+
+/// One computer's monitors, rigid: valid rectangles that do not overlap, with the top-left corner of
+/// the whole at the origin (the form [`overdesk_proto::Control::Monitors`] carries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block(Vec<Rect>);
+
+impl Block {
+    /// A block of `monitors`, moved so that its bounding box starts at the origin.
+    ///
+    /// # Errors
+    /// [`PlaceError::Monitors`] for none or more than [`MAX_MONITORS`]; [`PlaceError::Layout`] for
+    /// an empty or oversized monitor or two that overlap.
+    pub fn new(monitors: Vec<Rect>) -> Result<Self, PlaceError> {
+        if monitors.is_empty() || monitors.len() > MAX_MONITORS {
+            return Err(PlaceError::Monitors);
+        }
+        let (left, top) = monitors
+            .iter()
+            .fold((i32::MAX, i32::MAX), |(l, t), r| (l.min(r.x), t.min(r.y)));
+        let by = (left.checked_neg(), top.checked_neg());
+        let by = by.0.zip(by.1).ok_or(LayoutError::OutOfRange)?;
+        let monitors = monitors.iter().map(|r| shifted(r, by)).collect::<Result<Vec<_>, _>>()?;
+        let overlap = |(i, a): (usize, &Rect)| monitors[i + 1..].iter().any(|b| a.overlaps(b));
+        if monitors.iter().enumerate().any(overlap) {
+            return Err(LayoutError::Overlap.into());
+        }
+        Ok(Self(monitors))
+    }
+
+    /// The monitors, box-relative.
+    pub fn monitors(&self) -> &[Rect] {
+        &self.0
+    }
+
+    /// Monitor number `i`.
+    fn get(&self, i: u8) -> Result<&Rect, PlaceError> {
+        self.0.get(usize::from(i)).ok_or(PlaceError::BadIndex)
+    }
+}
+
+/// `r` moved by `by`, checked.
+fn shifted(r: &Rect, (dx, dy): (i32, i32)) -> Result<Rect, LayoutError> {
+    let (x, y) =
+        r.x.checked_add(dx)
+            .zip(r.y.checked_add(dy))
+            .ok_or(LayoutError::OutOfRange)?;
+    let moved = Rect { x, y, ..*r };
+    check_rect(&moved)?;
+    Ok(moved)
+}
+
+/// Start and length of `r` along the edge shared on `side`.
+fn along(r: &Rect, side: Side) -> (i64, i64) {
+    if side.horizontal() {
+        (i64::from(r.y), i64::from(r.h))
+    } else {
+        (i64::from(r.x), i64::from(r.w))
+    }
+}
+
+/// How far out `r` reaches on `side`; the larger, the more outward.
+fn reach(r: &Rect, side: Side) -> i64 {
+    match side {
+        Side::Right => r.right(),
+        Side::Below => r.bottom(),
+        Side::Left => -i64::from(r.x),
+        Side::Above => -i64::from(r.y),
+    }
+}
+
+/// The index of the first monitor of `b` that reaches furthest on `side`.
+fn outermost(b: &Block, side: Side) -> u8 {
+    let best = (0..b.0.len()).min_by_key(|&i| -reach(&b.0[i], side));
+    best.map_or(0, |i| u8::try_from(i).unwrap_or(0))
+}
+
+/// `i64` as `i32`.
+fn to_i32(v: i64) -> Result<i32, LayoutError> {
+    i32::try_from(v).map_err(|_| LayoutError::OutOfRange)
+}
+
+/// Where the other computer sits: its monitor `theirs` is on `side` of our monitor `mine`, and
+/// starts `offset` logical pixels further along the shared edge than ours does (down for `Left` and
+/// `Right`, right for `Above` and `Below`). Valid only against the two [`Block`]s it was made for;
+/// [`Placement::origin`] says whether it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// Index of our monitor the other computer is placed against.
+    pub mine: u8,
+    /// Which side of that monitor the other computer sits.
+    pub side: Side,
+    /// Index of the other computer's monitor that faces ours.
+    pub theirs: u8,
+    /// Their monitor's start along the edge minus ours: any value that keeps at least one pixel shared.
+    pub offset: i32,
+}
+
+impl Placement {
+    /// Where the other block's top-left corner lies in our coordinates, with the block placed.
+    fn place(self, mine: &Block, theirs: &Block) -> Result<((i32, i32), Vec<Rect>), PlaceError> {
+        let (m, t) = (mine.get(self.mine)?, theirs.get(self.theirs)?);
+        let off = i64::from(self.offset);
+        let (gx, gy) = match self.side {
+            Side::Right => (m.right(), i64::from(m.y) + off),
+            Side::Left => (i64::from(m.x) - i64::from(t.w), i64::from(m.y) + off),
+            Side::Below => (i64::from(m.x) + off, m.bottom()),
+            Side::Above => (i64::from(m.x) + off, i64::from(m.y) - i64::from(t.h)),
+        };
+        let at = (to_i32(gx - i64::from(t.x))?, to_i32(gy - i64::from(t.y))?);
+        let placed = theirs.0.iter().map(|r| shifted(r, at)).collect::<Result<Vec<_>, _>>()?;
+        let (dx, dy) = self.side.dir();
+        if !m.adjacent(&placed[usize::from(self.theirs)], dx, dy) {
+            return Err(PlaceError::NoSharedEdge);
+        }
+        if mine.0.iter().any(|a| placed.iter().any(|b| a.overlaps(b))) {
+            return Err(LayoutError::Overlap.into());
+        }
+        Ok((at, placed))
+    }
+
+    /// Where the other block's top-left corner goes in our coordinates.
+    ///
+    /// # Errors
+    /// [`PlaceError::BadIndex`], [`PlaceError::NoSharedEdge`] (corner-only counts as none), or
+    /// [`PlaceError::Layout`] when a monitor of theirs would overlap one of ours or leave range.
+    pub fn origin(self, mine: &Block, theirs: &Block) -> Result<(i32, i32), PlaceError> {
+        self.place(mine, theirs).map(|p| p.0)
+    }
+
+    /// Every placement of `theirs` against `mine`, in a fixed order.
+    fn all(mine: &Block, theirs: &Block) -> impl Iterator<Item = (u8, u8, Side)> {
+        let n = |b: &Block| u8::try_from(b.0.len()).unwrap_or(0);
+        let (nm, nt) = (n(mine), n(theirs));
+        (0..nm).flat_map(move |m| (0..nt).flat_map(move |t| Side::ALL.map(|s| (m, t, s))))
+    }
+
+    /// The placement that explains the other block's top-left corner `at`: the one with the longest
+    /// shared edge, the first in the fixed order on a tie. `None` if `at` is not a valid layout.
+    /// Several placements can explain one corner; this picks one, and `of(origin(p))` is `p` itself
+    /// only for that one.
+    pub fn of(mine: &Block, theirs: &Block, at: (i32, i32)) -> Option<Placement> {
+        let mut best: Option<(i64, Placement)> = None;
+        for (mi, ti, side) in Self::all(mine, theirs) {
+            let (m, t) = (&mine.0[usize::from(mi)], &theirs.0[usize::from(ti)]);
+            let Ok(p) = shifted(t, at) else { continue };
+            let (dx, dy) = side.dir();
+            if !m.adjacent(&p, dx, dy) {
+                continue;
+            }
+            let ((ms, ml), (ps, pl)) = (along(m, side), along(&p, side));
+            let span = (ms + ml).min(ps + pl) - ms.max(ps);
+            let Ok(offset) = to_i32(ps - ms) else { continue };
+            let cand = Placement {
+                mine: mi,
+                side,
+                theirs: ti,
+                offset,
+            };
+            if best.is_none_or(|(s, _)| span > s) && cand.origin(mine, theirs) == Ok(at) {
+                best = Some((span, cand));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// The valid placement whose corner is nearest to `want`, the corner a drag asks for: for each
+    /// pair of monitors and side the offset is the one that follows the pointer, kept to a shared edge.
+    /// `None` only if nothing fits (it cannot happen for blocks made by [`Block::new`]).
+    pub fn snap(mine: &Block, theirs: &Block, want: (i32, i32)) -> Option<Placement> {
+        Self::all(mine, theirs)
+            .filter_map(|(mi, ti, side)| {
+                let (m, t) = (&mine.0[usize::from(mi)], &theirs.0[usize::from(ti)]);
+                let ((ms, ml), (ts, tl)) = (along(m, side), along(t, side));
+                let want_along = if side.horizontal() { want.1 } else { want.0 };
+                let offset = to_i32((i64::from(want_along) + ts - ms).clamp(1 - tl, ml - 1)).ok()?;
+                let p = Placement {
+                    mine: mi,
+                    side,
+                    theirs: ti,
+                    offset,
+                };
+                let o = p.origin(mine, theirs).ok()?;
+                let dist = |a: i32, b: i32| (i64::from(a) - i64::from(b)).pow(2);
+                Some((dist(o.0, want.0) + dist(o.1, want.1), p))
+            })
+            .min_by_key(|c| c.0)
+            .map(|c| c.1)
+    }
+
+    /// The placement on `side` that lines the other block's top edges up when side by side and its
+    /// left edges when stacked: the monitors facing out on that side, offset kept to a shared edge.
+    pub fn from_side(side: Side, mine: &Block, theirs: &Block) -> Placement {
+        let (mi, ti) = (outermost(mine, side), outermost(theirs, side.opposite()));
+        let (m, t) = (&mine.0[usize::from(mi)], &theirs.0[usize::from(ti)]);
+        let ((ms, ml), (ts, tl)) = (along(m, side), along(t, side));
+        Placement {
+            mine: mi,
+            side,
+            theirs: ti,
+            offset: to_i32((ts - ms).clamp(1 - tl, ml - 1)).unwrap_or(0),
+        }
+    }
+
+    /// One keyboard step towards `dir`, always to a valid placement (or this one when none exists).
+    /// Along the edge it slides by an eighth of our monitor (10 pixels when `fine`), and at the end of
+    /// the edge goes round the corner onto the next side. Across the edge, away from us it moves to
+    /// our next monitor that way, and towards us it flips to the other side of the same monitor.
+    pub fn step(self, mine: &Block, theirs: &Block, dir: Side, fine: bool) -> Placement {
+        let valid = |p: Placement| p.origin(mine, theirs).is_ok().then_some(p);
+        let (Ok(m), Ok(t)) = (mine.get(self.mine), theirs.get(self.theirs)) else {
+            return self;
+        };
+        let ((ms, ml), (_, tl)) = (along(m, self.side), along(t, self.side));
+        let moved = if dir.horizontal() != self.side.horizontal() {
+            let amount = if fine { 10 } else { (ml / 8).max(1) };
+            let to = (i64::from(self.offset) + if dir.positive() { amount } else { -amount }).clamp(1 - tl, ml - 1);
+            if to == i64::from(self.offset) {
+                // At the end of the edge: onto side `dir`, flush with the edge it came along.
+                let ((_, ml2), (_, tl2)) = (along(m, dir), along(t, dir));
+                let flush = if self.side.positive() { ml2 - tl2 } else { 0 };
+                to_i32(flush).ok().and_then(|offset| {
+                    valid(Placement {
+                        side: dir,
+                        offset,
+                        ..self
+                    })
+                })
+            } else {
+                to_i32(to).ok().and_then(|offset| valid(Placement { offset, ..self }))
+            }
+        } else if dir == self.side.opposite() {
+            valid(Placement { side: dir, ..self })
+        } else {
+            // The next monitor of ours that reaches further out on this side.
+            let next = (0..mine.0.len())
+                .filter(|&j| reach(&mine.0[j], dir) > reach(m, dir))
+                .min_by_key(|&j| reach(&mine.0[j], dir));
+            next.and_then(|j| {
+                let (js, jl) = along(&mine.0[j], dir);
+                let offset = to_i32((i64::from(self.offset) + ms - js).clamp(1 - tl, jl - 1)).ok()?;
+                valid(Placement {
+                    mine: u8::try_from(j).ok()?,
+                    offset,
+                    ..self
+                })
+            })
+        };
+        moved.unwrap_or(self)
+    }
+}
+
+/// The Desk for `p`: our monitors where they are, the other computer's placed by `p`. Screens are
+/// named by id, the first of a computer's by the plain id and later ones with `:index` after it. The
+/// version is one past `prev`'s, authored by `me`.
+///
+/// # Errors
+/// Whatever [`Placement::origin`] says when `p` does not fit the two blocks.
+pub fn desk_for(
+    me: PeerId,
+    peer: PeerId,
+    mine: &Block,
+    theirs: &Block,
+    p: Placement,
+    prev: Option<&Desk>,
+) -> Result<Desk, PlaceError> {
+    let (_, placed) = p.place(mine, theirs)?;
+    let screens = [(me, mine.0.as_slice()), (peer, placed.as_slice())]
+        .into_iter()
+        .flat_map(|(id, rects)| {
+            rects.iter().enumerate().map(move |(i, r)| DeskScreen {
+                peer: id,
+                name: if i == 0 {
+                    id.to_hex()
+                } else {
+                    format!("{}:{i}", id.to_hex())
+                },
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            })
+        })
+        .collect();
+    Ok(Desk {
+        version: prev.map_or(1, |d| d.version.saturating_add(1)),
+        author: me,
+        screens,
+    })
+}
+
+#[cfg(test)]
+mod tests;

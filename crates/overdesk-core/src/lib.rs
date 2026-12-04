@@ -3,6 +3,7 @@
 //! cursor handoff between them, held-key tracking.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
+pub mod arrange;
 pub mod engine;
 
 pub use overdesk_proto::Rect;

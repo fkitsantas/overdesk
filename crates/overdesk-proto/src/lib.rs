@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub const MAX_SCREEN_SIDE: u32 = 65_535;
 
 /// Wire protocol revision announced in [`Control::Hello`]. Bumped on any change that
-/// makes old and new peers decode each other's frames differently. It stays at 1: later
-/// additions are negotiated with the `FEATURE_*` bits of [`Control::Hello`] instead, so a
+/// makes old and new peers decode each other's frames differently, or that a peer must not
+/// be spoken to without. Version 2 is the per-monitor Desk: every peer sends [`Control::Monitors`],
+/// so a version 1 peer is refused by the `Hello` check on both sides, with no second code path.
+/// Optional extras are negotiated with the `FEATURE_*` bits of [`Control::Hello`] instead, so a
 /// peer only sends what the other announced.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// [`Control::Hello`] feature bit: the peer types [`Control::KeyText`] (an Android TV).
 /// A sender must not send `KeyText` to a peer that did not announce it.
 pub const FEATURE_KEY_TEXT: u64 = 1;
@@ -37,6 +39,9 @@ pub const FEATURE_MAGIC_MOUSE: u64 = 8;
 pub const FEATURE_TRACKPAD: u64 = 16;
 /// [`Control::Hello`] feature bit: the sender understands [`Control::Lease`].
 pub const FEATURE_LEASE_BUILD: u64 = 32;
+/// [`Control::Hello`] feature bit: the peer takes [`Control::Monitors`] and mid-session
+/// [`Control::Desk`] edits. A sender must not send either to a peer that did not announce it.
+pub const FEATURE_ARRANGE: u64 = 64;
 /// Most bytes a [`Control::Lease`] may carry; larger is rejected on both encode and decode.
 pub const MAX_LEASE_LEN: usize = 1024;
 /// Frames above this are rejected before allocating, so a peer cannot exhaust memory.
@@ -314,6 +319,13 @@ pub enum Control {
     /// crate never looks inside). Only sent to a peer that announced [`FEATURE_LEASE`]; the
     /// open controller ignores it.
     Lease(#[serde(deserialize_with = "lease_bytes", serialize_with = "check_lease_bytes")] Vec<u8>),
+    /// The sender's monitors, in its own box coordinates (the box's top-left is the origin).
+    /// Only sent to a peer that announced [`FEATURE_ARRANGE`].
+    Monitors {
+        /// One rectangle per monitor, at most [`MAX_MONITORS`].
+        #[serde(deserialize_with = "capped::<_, _, MAX_MONITORS>")]
+        list: Vec<Rect>,
+    },
 }
 
 /// Whether a lease has a legal size: 1 to [`MAX_LEASE_LEN`] bytes.
@@ -345,6 +357,9 @@ pub const MAX_CLIP_ITEMS: usize = 1024;
 
 /// Most screens one [`Desk`] may hold: checked on decoding, so a sender must keep to it (the hub does).
 pub const MAX_DESK_SCREENS: usize = 64;
+
+/// Most monitors one [`Control::Monitors`] may list: checked on decoding, so a sender must keep to it.
+pub const MAX_MONITORS: usize = 16;
 
 /// Longest [`DeskScreen::name`] in bytes; names are 32-character hex ids in practice.
 pub const MAX_SCREEN_NAME_LEN: usize = 64;
@@ -562,6 +577,14 @@ pub struct Desk {
     /// Every screen on the Desk; rectangles must not overlap.
     #[serde(deserialize_with = "capped::<_, _, MAX_DESK_SCREENS>")]
     pub screens: Vec<DeskScreen>,
+}
+
+impl Desk {
+    /// Whether this document replaces `current`: the higher `(version, author)` wins, so two
+    /// edits made at the same version resolve the same way on both computers.
+    pub fn outranks(&self, current: &Desk) -> bool {
+        (self.version, self.author) > (current.version, current.author)
+    }
 }
 
 /// Pre-trust handshake (ARCHITECTURE §7). Its own type, and the only one decoded before trust, so

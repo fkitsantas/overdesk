@@ -273,7 +273,7 @@ fn hello_encoding_ends_with_the_feature_bits() {
         height: 2,
         features,
     };
-    let mut expected = vec![0, 0, 0, 24, 0, 1];
+    let mut expected = vec![0, 0, 0, 24, 0, PROTOCOL_VERSION as u8];
     expected.extend([7; 16]);
     expected.extend([1, 97, 2, 1, 2, 1]); // name "a", Linux, 1x2, features 1
     let frame = encode_frame(&hello(FEATURE_KEY_TEXT)).unwrap();
@@ -581,6 +581,9 @@ fn seq_gate_start_at_works_on_fresh_gate_and_across_wrap() {
 /// One frame of every `Control` variant (the shared list plus a `Desk`), each variant at least once.
 fn one_of_every_control() -> Vec<Control> {
     let mut all = all_controls();
+    all.push(Control::Monitors {
+        list: vec![Rect::whole(10, 20)],
+    });
     all.push(Control::Desk(Desk {
         version: 3,
         author: PEER,
@@ -608,9 +611,10 @@ fn one_of_every_control() -> Vec<Control> {
         Control::ClipCancel { .. } => 10,
         Control::KeyText { .. } => 11,
         Control::Lease(_) => 12,
+        Control::Monitors { .. } => 13,
     };
     let seen: std::collections::BTreeSet<_> = all.iter().map(index).collect();
-    assert_eq!(seen.len(), 13, "a Control variant has no sample frame");
+    assert_eq!(seen.len(), 14, "a Control variant has no sample frame");
     all
 }
 
@@ -750,4 +754,43 @@ fn scroll_units_become_pixels_and_waits_double_to_a_cap() {
         [s(5), s(10), s(20), s(40), s(60)]
     );
     assert_eq!(doubled(s(5), 99, cap), cap, "a huge step stays at the cap");
+}
+
+#[test]
+fn monitors_are_pinned_on_the_wire_and_the_version_and_bit_are_new() {
+    let monitors = |list| Control::Monitors { list };
+    let r = |x, y, w, h| Rect { x, y, w, h };
+    // Frame: 4-byte length, variant 13 (after Lease at 12), the count, then x y w h as varints (x, y zigzag).
+    assert_eq!(
+        encode_frame(&monitors(vec![r(0, -1, 1920, 1080)])).unwrap(),
+        [0, 0, 0, 8, 13, 1, 0, 1, 0x80, 0x0F, 0xB8, 0x08]
+    );
+    assert_eq!(encode_frame(&monitors(vec![])).unwrap(), [0, 0, 0, 2, 13, 0]);
+    assert_eq!((PROTOCOL_VERSION, FEATURE_ARRANGE, MAX_MONITORS), (2, 64, 16));
+}
+
+#[test]
+fn the_monitor_list_is_capped_on_decode() {
+    let back = |n: usize| {
+        let c = Control::Monitors {
+            list: vec![Rect::whole(1, 1); n],
+        };
+        decode_frame::<Control>(&encode_frame(&c).unwrap())
+    };
+    assert!(matches!(back(MAX_MONITORS), Ok(Some(_))));
+    assert!(matches!(back(MAX_MONITORS + 1), Err(FrameError::Malformed(_))));
+}
+
+#[test]
+fn the_higher_version_then_the_higher_author_outranks() {
+    let desk = |version, author: u8| Desk {
+        version,
+        author: PeerId([author; 16]),
+        screens: vec![],
+    };
+    assert!(desk(2, 1).outranks(&desk(1, 9)), "version first");
+    assert!(!desk(1, 9).outranks(&desk(2, 1)));
+    assert!(desk(1, 2).outranks(&desk(1, 1)), "then author");
+    assert!(!desk(1, 1).outranks(&desk(1, 2)));
+    assert!(!desk(1, 1).outranks(&desk(1, 1)), "equal does not outrank");
 }

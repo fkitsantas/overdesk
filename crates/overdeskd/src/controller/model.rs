@@ -6,6 +6,7 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use overdesk_core::arrange::{Side, UnknownSide};
 use overdesk_core::engine::Mode;
 use overdesk_net::session::Me;
 use overdesk_proto::{Os, PeerId};
@@ -172,60 +173,6 @@ impl AppState {
             nearby: Vec::new(),
             paired: Vec::new(),
             notice: None,
-        }
-    }
-}
-
-/// Where the peer's screen sits relative to ours (the dialer decides).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    /// The peer's screen sits to the left of this device's screen.
-    Left,
-    /// The peer's screen sits to the right of this device's screen.
-    Right,
-    /// The peer's screen sits above this device's screen.
-    Above,
-    /// The peer's screen sits below this device's screen.
-    Below,
-}
-
-impl Side {
-    /// The word the side is saved as.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Above => "above",
-            Self::Below => "below",
-        }
-    }
-
-    /// The side `theirs` is on, given the top-left corners of two screens that touch: across the
-    /// x axis when they differ there (side by side), else across the y axis (stacked).
-    pub fn between(mine: (i32, i32), theirs: (i32, i32)) -> Self {
-        match (theirs.0.cmp(&mine.0), theirs.1 < mine.1) {
-            (std::cmp::Ordering::Greater, _) => Self::Right,
-            (std::cmp::Ordering::Less, _) => Self::Left,
-            (_, true) => Self::Above,
-            (_, false) => Self::Below,
-        }
-    }
-}
-
-/// The text was not `left`, `right`, `above` or `below`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnknownSide;
-
-impl std::str::FromStr for Side {
-    type Err = UnknownSide;
-
-    fn from_str(s: &str) -> Result<Self, UnknownSide> {
-        match s {
-            "left" => Ok(Self::Left),
-            "right" => Ok(Self::Right),
-            "above" => Ok(Self::Above),
-            "below" => Ok(Self::Below),
-            _ => Err(UnknownSide),
         }
     }
 }

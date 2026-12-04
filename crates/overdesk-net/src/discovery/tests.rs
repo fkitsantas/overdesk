@@ -9,7 +9,7 @@ fn txt<'a>(id: &'a str, name: &'a str, os: &'a str, v: &'a str) -> Vec<(&'a str,
 }
 
 fn good() -> Vec<(&'static str, &'static str)> {
-    txt(HEX, "Studio Mac", "macos", "1")
+    txt(HEX, "Studio Mac", "macos", "2")
 }
 
 #[test]
@@ -91,24 +91,24 @@ fn bad_ids_are_rejected() {
         "zz0102030405060708090a0b0c0d0e0f",
         "é0102030405060708090a0b0c0d0e0",
     ] {
-        assert!(parse(&txt(bad, "n", "linux", "1"), &[V4], 1).is_none(), "{bad:?}");
+        assert!(parse(&txt(bad, "n", "linux", "2"), &[V4], 1).is_none(), "{bad:?}");
     }
 }
 
 #[test]
 fn overlong_name_is_truncated_to_64_chars() {
     let long = "é".repeat(200);
-    let n = parse(&txt(HEX, &long, "linux", "1"), &[V4], 1).expect("truncated, not rejected");
+    let n = parse(&txt(HEX, &long, "linux", "2"), &[V4], 1).expect("truncated, not rejected");
     assert_eq!(n.name.chars().count(), 64);
 }
 
 #[test]
 fn control_chars_are_stripped_and_a_missing_or_empty_name_is_unnamed() {
     assert_eq!(
-        parse(&txt(HEX, "a\nb\u{7}", "linux", "1"), &[V4], 1).unwrap().name,
+        parse(&txt(HEX, "a\nb\u{7}", "linux", "2"), &[V4], 1).unwrap().name,
         "ab"
     );
-    assert_eq!(parse(&txt(HEX, "\n\t", "linux", "1"), &[V4], 1).unwrap().name, "");
+    assert_eq!(parse(&txt(HEX, "\n\t", "linux", "2"), &[V4], 1).unwrap().name, "");
     let mut t = good();
     t.remove(1);
     assert_eq!(
@@ -123,11 +123,11 @@ fn invisible_and_direction_changing_characters_are_stripped() {
     // "Work PC" with a right-to-left override, zero-width space and BOM hidden inside.
     let sneaky = "Work\u{202E}\u{200B} PC\u{FEFF}\u{2028}";
     assert_eq!(
-        parse(&txt(HEX, sneaky, "linux", "1"), &[V4], 1).unwrap().name,
+        parse(&txt(HEX, sneaky, "linux", "2"), &[V4], 1).unwrap().name,
         "Work PC"
     );
     assert_eq!(
-        parse(&txt(HEX, "\u{200D}\u{2066}", "linux", "1"), &[V4], 1)
+        parse(&txt(HEX, "\u{200D}\u{2066}", "linux", "2"), &[V4], 1)
             .unwrap()
             .name,
         ""
@@ -136,22 +136,22 @@ fn invisible_and_direction_changing_characters_are_stripped() {
 
 #[test]
 fn unknown_os_is_rejected() {
-    assert!(parse(&txt(HEX, "n", "beos", "1"), &[V4], 1).is_none());
-    assert!(parse(&txt(HEX, "n", "MacOS", "1"), &[V4], 1).is_none());
+    assert!(parse(&txt(HEX, "n", "beos", "2"), &[V4], 1).is_none());
+    assert!(parse(&txt(HEX, "n", "MacOS", "2"), &[V4], 1).is_none());
 }
 
 #[test]
 fn an_announcement_is_checked_without_any_address() {
-    let a = parse_txt(&txt(HEX, "a\nb", "linux", "1")).unwrap();
+    let a = parse_txt(&txt(HEX, "a\nb", "linux", "2")).unwrap();
     assert_eq!((a.name.as_str(), a.os), ("ab", Os::Linux));
-    assert!(parse_txt(&txt(HEX, "n", "beos", "1")).is_none());
-    assert!(parse_txt(&txt(HEX, "n", "linux", "2")).is_none());
-    assert!(parse_txt(&txt("zz", "n", "linux", "1")).is_none());
+    assert!(parse_txt(&txt(HEX, "n", "beos", "2")).is_none());
+    assert!(parse_txt(&txt(HEX, "n", "linux", "1")).is_none());
+    assert!(parse_txt(&txt("zz", "n", "linux", "2")).is_none());
 }
 
 #[test]
 fn wrong_or_garbled_version_is_rejected() {
-    assert!(parse(&txt(HEX, "n", "linux", "2"), &[V4], 1).is_none());
+    assert!(parse(&txt(HEX, "n", "linux", "1"), &[V4], 1).is_none());
     assert!(parse(&txt(HEX, "n", "linux", "x"), &[V4], 1).is_none());
 }
 
@@ -275,7 +275,7 @@ fn announce(mdns: &Mdns, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
 /// [`announce`] through any daemon.
 fn announce_on(daemon: &ServiceDaemon, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
     let hex = id.to_hex();
-    let txt = [("id", hex.as_str()), ("os", "linux"), ("v", "1"), ("name", name)];
+    let txt = [("id", hex.as_str()), ("os", "linux"), ("v", "2"), ("name", name)];
     let info = ServiceInfo::new(
         SERVICE,
         &hex,

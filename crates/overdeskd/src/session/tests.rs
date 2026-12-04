@@ -1,10 +1,22 @@
 use super::*;
+use overdesk_proto::DeskScreen;
 
 const MINE: PeerId = PeerId([1; 16]);
 const THEIRS: PeerId = PeerId([2; 16]);
 
 fn me() -> Me {
     Me::new("me", Os::MacOs, 1440, 900)
+}
+
+fn screen(peer: PeerId, (x, y): (i32, i32), w: u32, h: u32) -> DeskScreen {
+    DeskScreen {
+        peer,
+        name: peer.to_hex(),
+        x,
+        y,
+        w,
+        h,
+    }
 }
 
 fn peer() -> PeerHello {

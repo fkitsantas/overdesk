@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use crate::controller::Side;
+use overdesk_core::arrange::{Block, PlaceError, Placement, Side, desk_for};
 use overdesk_core::engine::Engine;
 use overdesk_core::{LayoutError, desk_pair};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::{Me, PeerHello, SessionError, hello};
 use overdesk_net::transport::{CloseReason, Link, LinkRx, LinkTx, Role, SETUP_TIMEOUT};
-use overdesk_proto::{Control, Desk, DeskScreen, MAX_SCREEN_SIDE, Os, PeerId, Rect, log};
+use overdesk_proto::{Control, Desk, MAX_SCREEN_SIDE, Os, PeerId, Rect, log};
 
 /// Why a connection could not become a running session.
 #[derive(Debug, thiserror::Error)]
@@ -171,36 +171,20 @@ async fn establish_inner(
     })
 }
 
-/// A screen of `peer` at `(x, y)`, named by its id: two Macs both called "MacBook" must not collide.
-fn screen(peer: PeerId, (x, y): (i32, i32), w: u32, h: u32) -> DeskScreen {
-    DeskScreen {
-        peer,
-        name: peer.to_hex(),
-        x,
-        y,
-        w,
-        h,
-    }
-}
-
 /// The Desk the dialer proposes: its own screen at the origin and the peer's against its `side`,
 /// top edges aligned side by side and left edges aligned when stacked.
 fn author_desk(mine: PeerId, me: &Me, peer: &PeerHello, side: Side) -> Result<Desk, DaemonError> {
-    let side_len = |n: u32| i32::try_from(n).map_err(|_| LayoutError::OutOfRange);
-    let at = match side {
-        Side::Right => (side_len(me.width)?, 0),
-        Side::Left => (-side_len(peer.width)?, 0),
-        Side::Below => (0, side_len(me.height)?),
-        Side::Above => (0, -side_len(peer.height)?),
+    let block = |w, h| Block::new(vec![Rect::whole(w, h)]);
+    let layout = |e| match e {
+        PlaceError::Layout(l) => l,
+        _ => LayoutError::NotThisPair,
     };
-    Ok(Desk {
-        version: 1,
-        author: mine,
-        screens: vec![
-            screen(mine, (0, 0), me.width, me.height),
-            screen(peer.id, at, peer.width, peer.height),
-        ],
-    })
+    let (ours, theirs) = (
+        block(me.width, me.height).map_err(layout)?,
+        block(peer.width, peer.height).map_err(layout)?,
+    );
+    let placement = Placement::from_side(side, &ours, &theirs);
+    Ok(desk_for(mine, peer.id, &ours, &theirs, placement, None).map_err(layout)?)
 }
 
 /// The Desk the dialer sent, if it is one this device may adopt: authored by `peer`, placing

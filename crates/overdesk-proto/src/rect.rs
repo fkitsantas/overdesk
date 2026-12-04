@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The one rectangle type: monitors, desktop boxes and Desk screens.
 
+use serde::{Deserialize, Serialize};
+
 /// A screen or monitor rectangle in a global desktop plane: the Desk's logical (DPI-independent)
 /// coordinates in the engine, OS pixels or points in the platform adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     /// Left edge in global logical coordinates.
     pub x: i32,
