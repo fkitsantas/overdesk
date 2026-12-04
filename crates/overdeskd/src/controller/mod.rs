@@ -26,18 +26,18 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::Platform;
 use crate::platform::DynPlatform;
 use crate::task::AbortOnDrop;
+use crate::{Arrangement, Platform};
 use dial::{Auto, Dial};
-use persist::{load_peers, load_side};
+use persist::load_peers;
 use shared::Shared;
 pub use shared::{pairing_timer, pins_or_warn, set_pairing};
 use trust::{Direction, PinBook};
 
 pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};
 pub use model::{
-    AppState, Command, Config, DeskPair, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, ScreenView, Side,
+    AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
 };
 pub use nearby::{apply, kind_name, nearby_list, paired_list, pick};
@@ -90,10 +90,15 @@ async fn spawn_dyn(
         state,
         PinBook::new(config.store_dir.clone(), Arc::new(store)),
         peers,
-        config.me,
+        (config.me, peer_id(&identity.fingerprint())),
         config.admit,
         platform,
     ));
+    // The monitors for the idle desk, read off the startup path: a slow display server must not hold it up.
+    {
+        let (shared, platform) = (shared.clone(), shared.platform.clone());
+        tokio::spawn(async move { shared.set_mine(crate::Layout::read_dyn(platform).await.monitors) });
+    }
     // The real certificate goes to a paired device that proves its key and to anyone while pairing is
     // open; every other dialer gets a throwaway one, so the permanent id stays hidden.
     {
@@ -292,6 +297,8 @@ impl Supervisor {
     fn command(&mut self, cmd: Command) {
         let shared = &self.shared;
         match cmd {
+            Command::Arrange { peer, placement } => shared.arrange(peer, placement),
+            Command::ShowDesk(peer) => shared.show(peer),
             Command::Connect { address, side, expect } if !self.busy() || self.displaceable() => {
                 self.suppressed = false;
                 shared.left.relock().clear();
@@ -583,16 +590,11 @@ fn dial(
     let trust = shared.book.generation();
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
-        // `None`: the side saved for the peer, read on the blocking pool.
-        let side = match (side, expect) {
-            (Some(side), _) => side,
-            (None, Some(id)) => {
-                let (dir, id) = (task_shared.dir.clone(), id);
-                tokio::task::spawn_blocking(move || load_side(&dir, &id))
-                    .await
-                    .unwrap_or(Side::Right)
-            }
-            (None, None) => Side::Right,
+        // `None`: what is saved for the peer (the right for one never connected).
+        let place = match (side, expect) {
+            (Some(side), _) => Arrangement::Side(side),
+            (None, Some(id)) => task_shared.arrangement(id),
+            (None, None) => Arrangement::Side(Side::Right),
         };
         // A paired device's certificate is checked in the handshake, before ours is sent.
         let link = match expect.and_then(|id| task_shared.pin_of(id)) {
@@ -603,7 +605,7 @@ fn dial(
             task_shared.set(generation, Phase::Connecting { host }, None);
         }
         Dial::new(task_shared, generation, trust, auto)
-            .run(link, side, Direction::Outbound, expect)
+            .run(link, place, Direction::Outbound, expect)
             .await;
     })
 }

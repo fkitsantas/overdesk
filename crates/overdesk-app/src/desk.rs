@@ -9,17 +9,67 @@ use iced::{Color, Event};
 use iced::{Point, Rectangle, Renderer, Size, Theme, alignment};
 use overdesk_proto::Rect;
 use overdeskd::Mode;
-use overdeskd::controller::{DeskPair, ScreenView};
+use overdeskd::controller::{BlockView, DeskView};
 
 use crate::Message;
 use crate::motion::Shift;
 
 use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, mix, muted};
 
+/// One computer as the map draws it for now: the box around its monitors, named for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenView {
+    /// The device name shown on the screen.
+    pub name: String,
+    /// The box's left edge in Desk coordinates.
+    pub x: i32,
+    /// The box's top edge in Desk coordinates.
+    pub y: i32,
+    /// The box's width in pixels.
+    pub w: u32,
+    /// The box's height in pixels.
+    pub h: u32,
+}
+
+/// The two computers of a session, this device's and the peer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskPair {
+    /// This device's computer.
+    pub me: ScreenView,
+    /// The peer's computer.
+    pub peer: ScreenView,
+}
+
+impl DeskPair {
+    /// The two boxes of `desk`; `None` unless the other computer is on it.
+    pub fn of(desk: &DeskView) -> Option<Self> {
+        let screen = |b: &BlockView| {
+            let (x, y) = b
+                .monitors
+                .iter()
+                .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)));
+            let far = |edge: fn(&Rect) -> i64, at: i32| {
+                u32::try_from(b.monitors.iter().map(edge).max()? - i64::from(at)).ok()
+            };
+            Some(ScreenView {
+                name: b.name.clone(),
+                x,
+                y,
+                w: far(Rect::right, x)?,
+                h: far(Rect::bottom, y)?,
+            })
+        };
+        Some(Self {
+            me: screen(&desk.me)?,
+            peer: screen(desk.other.as_ref()?)?,
+        })
+    }
+}
+
 /// The Desk map widget: draws the two screens of a session, scaled to fit, on a canvas.
-pub struct DeskMap<'a> {
+pub struct DeskMap {
     /// The screens to draw, in Desk coordinates; nothing when `None`.
-    pub desk: Option<&'a DeskPair>,
+    pub desk: Option<DeskPair>,
     /// Where the cursor is, which decides the teal screen and the ribbon's flow.
     pub mode: Mode,
     /// 0.0..1.0, advanced by animation frames while the cursor is away.
@@ -59,7 +109,7 @@ const GAP: f32 = 24.0;
 /// The margin around the drawn Desk, in pixels.
 const PAD: f32 = 20.0;
 
-impl Program<Message> for DeskMap<'_> {
+impl Program<Message> for DeskMap {
     type State = DeskState;
 
     fn update(&self, state: &mut DeskState, event: &Event, _: Rectangle, _: Cursor) -> Option<canvas::Action<Message>> {
@@ -80,7 +130,9 @@ impl Program<Message> for DeskMap<'_> {
         bounds: Rectangle,
         _: Cursor,
     ) -> Vec<Geometry> {
-        let Some(desk) = self.desk else { return Vec::new() };
+        let Some(desk) = self.desk.as_ref() else {
+            return Vec::new();
+        };
         let dark = is_dark(theme);
         let on_me = self.on_me();
         let glow = state
@@ -129,7 +181,7 @@ impl Program<Message> for DeskMap<'_> {
     }
 }
 
-impl DeskMap<'_> {
+impl DeskMap {
     /// Whether this device's screen has the cursor.
     fn on_me(&self) -> bool {
         !matches!(self.mode, Mode::Driving)

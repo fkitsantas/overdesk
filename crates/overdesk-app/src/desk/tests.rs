@@ -86,11 +86,15 @@ fn neighbours() -> DeskPair {
     pair(screen(0, 0, 1000, 500), screen(1000, 0, 1000, 500))
 }
 
-fn map<'a>(desk: Option<&'a DeskPair>, mode: Mode, phase: f32) -> Rig<'a, Message> {
+fn map(desk: Option<&DeskPair>, mode: Mode, phase: f32) -> Rig<'static, Message> {
     Rig::new(
-        iced::widget::canvas(DeskMap { desk, mode, phase })
-            .width(Length::Fill)
-            .height(Length::Fill),
+        iced::widget::canvas(DeskMap {
+            desk: desk.cloned(),
+            mode,
+            phase,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill),
         SIZE,
     )
 }
@@ -113,7 +117,7 @@ fn the_glow_glides_and_frames_are_asked_for_only_while_it_does() {
     let t0 = Instant::now();
     let redraw = |m: Mode, state: &mut DeskState, at: Instant| {
         let map = DeskMap {
-            desk: Some(&desk),
+            desk: Some(desk.clone()),
             mode: m,
             phase: 0.0,
         };
@@ -449,4 +453,28 @@ fn a_stacked_pair_is_joined_down_the_left_and_across_to_the_right() {
         "the ribbon crosses the gap at ({x}, {y})"
     );
     assert_eq!(drawn.at(150, 120), BLACK, "and not on the other side of the page");
+}
+
+#[test]
+fn the_map_draws_each_computer_as_the_box_around_its_monitors() {
+    use overdeskd::controller::{BlockView, DeskView};
+    let block = |name: &str, monitors: Vec<Rect>| BlockView {
+        id: overdesk_proto::PeerId([1; 16]),
+        name: name.into(),
+        os: None,
+        monitors,
+        online: true,
+        placement: None,
+    };
+    let r = |x, y, w, h| Rect { x, y, w, h };
+    let me = block("me", vec![r(0, 0, 100, 50)]);
+    let mut desk = DeskView {
+        me: me.clone(),
+        other: None,
+    };
+    assert_eq!(DeskPair::of(&desk), None, "alone on the desk: nothing to join");
+    desk.other = Some(block("peer", vec![r(100, -20, 60, 40), r(160, 0, 40, 90)]));
+    let got = DeskPair::of(&desk).unwrap();
+    assert_eq!((got.peer.x, got.peer.y, got.peer.w, got.peer.h), (100, -20, 100, 110));
+    assert_eq!((got.me.x, got.me.y, got.me.w, got.me.h), (0, 0, 100, 50));
 }

@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use iced::Task;
 use iced::theme::Mode as ThemeMode;
+use overdesk_proto::Rect;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::Mode;
-use overdeskd::controller::{AppState, DeskPair, NearbyDevice, PeerView, Phase, ScreenView};
+use overdeskd::controller::{AppState, BlockView, DeskView, NearbyDevice, PeerView, Phase};
 
 use crate::Message;
 
@@ -17,21 +18,17 @@ use crate::Message;
 /// permissions screen is wanted instead).
 pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
     let peer = PeerId([2; 16]);
-    let desk = DeskPair {
-        me: ScreenView {
-            name: "MacBook Pro".into(),
-            x: 0,
-            y: 0,
-            w: 3840,
-            h: 2160,
-        },
-        peer: ScreenView {
-            name: "DESKTOP-7Q2K4LM".into(),
-            x: 3840,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        },
+    let block = |id, name: &str, os, x, w, h, online| BlockView {
+        id,
+        name: name.into(),
+        os: Some(os),
+        monitors: vec![Rect { x, y: 0, w, h }],
+        online,
+        placement: None,
+    };
+    let desk = DeskView {
+        me: block(PeerId([1; 16]), "MacBook Pro", Os::MacOs, 0, 3840, 2160, true),
+        other: Some(block(peer, "DESKTOP-7Q2K4LM", Os::Windows, 3840, 1920, 1080, true)),
     };
     let connected = |mode| Phase::Connected {
         peer: PeerView {

@@ -26,6 +26,9 @@ pub enum DaemonError {
     /// The two computers' monitors in the Desk do not touch, so the cursor could not cross.
     #[error("peer sent a Desk whose computers do not touch")]
     DeskApart,
+    /// The peer sent a Desk whose version is far ahead of ours, which would make every edit of ours lose.
+    #[error("peer sent a Desk whose version jumps too far ahead")]
+    DeskJump,
     /// The peer's monitors are not a usable set (none, too many, overlapping) or not the box its `Hello` announced.
     #[error("peer announced monitors that do not fit its screen")]
     BadMonitors,
@@ -57,6 +60,72 @@ pub type AdmitFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Re
 pub trait Admit: Send + Sync {
     /// Vets `peer`, whose certificate has `fingerprint`, on `link`.
     fn admit<'a>(&'a self, link: &'a mut Link, peer: &'a PeerHello, fingerprint: &'a Fingerprint) -> AdmitFuture<'a>;
+}
+
+/// Where the dialer puts the other computer when it authors the first Desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrangement {
+    /// On this side, the monitors facing out lined up by their tops or lefts (a command line or a first pairing).
+    Side(Side),
+    /// As saved from an earlier session. It is read as the one canonical placement of the two
+    /// computers' monitors as they are now; if it no longer fits them (a monitor was added or
+    /// removed), the other computer goes to the right.
+    Saved(Placement),
+}
+
+impl From<Side> for Arrangement {
+    fn from(side: Side) -> Self {
+        Self::Side(side)
+    }
+}
+
+impl Arrangement {
+    /// The placement of `theirs` against `mine` this asks for, always a valid one.
+    pub fn resolve(self, mine: &Block, theirs: &Block) -> Placement {
+        match self {
+            Self::Side(side) => Placement::from_side(side, mine, theirs),
+            Self::Saved(saved) => saved
+                .origin(mine, theirs)
+                .ok()
+                .and_then(|at| Placement::of(mine, theirs, at))
+                .unwrap_or_else(|| Placement::from_side(Side::Right, mine, theirs)),
+        }
+    }
+}
+
+/// A Desk read from this computer's side: both computers' monitors, each moved to its own origin,
+/// and where the peer's box lies against ours.
+pub(crate) struct Seen {
+    /// This computer's monitors.
+    pub(crate) mine: Block,
+    /// The peer's monitors.
+    pub(crate) theirs: Block,
+    /// The peer's top-left corner, in coordinates where ours is the origin.
+    pub(crate) at: (i32, i32),
+}
+
+impl Seen {
+    /// Reads `desk`; `None` unless it is this computer and `peer` with usable monitors.
+    pub(crate) fn of(desk: &Desk, me: PeerId, peer: PeerId) -> Option<Self> {
+        let (mine, theirs) = desk_sides(desk, me, peer).ok()?;
+        let origin = |rects: &[Rect]| {
+            rects
+                .iter()
+                .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)))
+        };
+        let (m, t) = (origin(&mine), origin(&theirs));
+        let at = (t.0.checked_sub(m.0)?, t.1.checked_sub(m.1)?);
+        Some(Self {
+            mine: Block::new(mine).ok()?,
+            theirs: Block::new(theirs).ok()?,
+            at,
+        })
+    }
+
+    /// The canonical placement that explains where the peer sits.
+    pub(crate) fn placement(&self) -> Option<Placement> {
+        Placement::of(&self.mine, &self.theirs, self.at)
+    }
 }
 
 /// A trusted, introduced peer with a shared Desk, ready to run.
@@ -170,7 +239,7 @@ async fn introduce_with(
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(SETUP_TIMEOUT.as_secs() * 2);
 
 /// Trusts a pinned peer, exchanges `Hello` and monitors (see [`introduce`]), refuses an Android TV peer
-/// (a Pro feature), agrees on one Desk (the dialer authors it from `side`, the listener validates it
+/// (a Pro feature), agrees on one Desk (the dialer authors it from `place`, a side or a saved placement; the listener validates it
 /// with `adopt_desk`, which checks every rule of a Desk), and splits the link. A peer that stalls (say, never sends the Desk) ends it with [`SessionError::TimedOut`]
 /// after twice [`SETUP_TIMEOUT`]. With an embedder's [`Admit`] hook, it runs after `Hello` and
 /// before anything else is decided about the peer (the time limit covers it); a refusal is
@@ -180,13 +249,13 @@ pub async fn establish(
     link: Link,
     pinned: impl Fn(&Fingerprint) -> bool,
     me: &Me,
-    side: Side,
+    place: impl Into<Arrangement>,
     admit: Option<&dyn Admit>,
     monitors: Vec<Rect>,
 ) -> Result<Session, DaemonError> {
     tokio::time::timeout(
         ESTABLISH_TIMEOUT,
-        establish_inner(link, pinned, me, side, admit, monitors),
+        establish_inner(link, pinned, me, place.into(), admit, monitors),
     )
     .await
     .unwrap_or(Err(SessionError::TimedOut.into()))
@@ -197,7 +266,7 @@ async fn establish_inner(
     mut link: Link,
     pinned: impl Fn(&Fingerprint) -> bool,
     me: &Me,
-    side: Side,
+    place: Arrangement,
     admit: Option<&dyn Admit>,
     monitors: Vec<Rect>,
 ) -> Result<Session, DaemonError> {
@@ -221,7 +290,7 @@ async fn establish_inner(
     );
     let desk = match link.role() {
         Role::Dialer => {
-            let placement = Placement::from_side(side, &ours, &theirs);
+            let placement = place.resolve(&ours, &theirs);
             let desk = desk_for(mine, peer.id, &ours, &theirs, placement, None).map_err(place_error)?;
             link.send_control(&Control::Desk(desk.clone()))
                 .await
@@ -260,7 +329,7 @@ async fn establish_inner(
 ///
 /// [`DaemonError::DeskMismatch`] for the author or a reshaped computer, [`DaemonError::Layout`] for a third
 /// computer, bounds or an overlap, [`DaemonError::DeskApart`] for computers that do not touch.
-fn adopt_desk(incoming: Desk, me: (PeerId, &Block), peer: (PeerId, &Block)) -> Result<Desk, DaemonError> {
+pub(crate) fn adopt_desk(incoming: Desk, me: (PeerId, &Block), peer: (PeerId, &Block)) -> Result<Desk, DaemonError> {
     if incoming.author != peer.0 {
         return Err(DaemonError::DeskMismatch);
     }

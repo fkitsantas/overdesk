@@ -15,11 +15,12 @@ use overdesk_proto::PeerId;
 use overdesk_proto::log::{self, short_id};
 use tokio::time::Instant;
 
-use super::model::{DeskPair, PeerView, Phase, ScreenView, Side};
+use super::model::{DeskView, PeerView, Phase};
 use super::shared::{Shared, backoff};
 use super::trust::{Direction, Unpaired, check_expected, pair_with_user};
-use crate::run::run_session;
-use crate::{DaemonError, Ended, Layout, Session, establish};
+use crate::run::{Live, run_session};
+use crate::session::Seen;
+use crate::{Arrangement, DaemonError, Ended, Layout, Session, establish};
 
 /// How long to leave a paired device alone after a failed automatic dial; each failure in a row
 /// doubles it (see `backoff`) up to [`RETRY_AFTER_UNEXPECTED`].
@@ -103,6 +104,7 @@ impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
         if self.0.generation.load(Ordering::SeqCst) == self.1 {
             *self.0.closer.relock() = None;
+            *self.0.edits.relock() = None;
         }
         // Closing a link that is already closed changes nothing, so this is always safe.
         self.2.close(CloseReason::Other);
@@ -144,7 +146,7 @@ impl Dial {
     }
 
     /// Publishes `phase`, with a new Desk view if given.
-    fn set(&self, phase: Phase, desk: Option<DeskPair>) {
+    fn set(&self, phase: Phase, desk: Option<DeskView>) {
         self.shared.set(self.generation, phase, desk);
     }
 
@@ -216,7 +218,7 @@ impl Dial {
     pub(super) async fn run(
         self,
         link: Result<Link, NetError>,
-        side: Side,
+        place: impl Into<Arrangement>,
         direction: Direction,
         expect: Option<PeerId>,
     ) {
@@ -250,7 +252,7 @@ impl Dial {
         // A paired computer that dialed in by itself and stalled did nothing the user should read about.
         let quiet = known && direction == Direction::Inbound;
         let shared = &self.shared;
-        let Some((session, layout, name)) = self.establish(link, side, &peer_fp, quiet).await else {
+        let Some((session, layout, name)) = self.establish(link, place.into(), &peer_fp, quiet).await else {
             return;
         };
         // This session starts, so a lost goodbye from before no longer stops reconnecting.
@@ -334,7 +336,7 @@ impl Dial {
     async fn establish(
         &self,
         link: Link,
-        side: Side,
+        place: Arrangement,
         peer_fp: &Fingerprint,
         quiet: bool,
     ) -> Option<(Session, Layout, String)> {
@@ -356,11 +358,13 @@ impl Dial {
         })
         .await
         .unwrap_or_else(|_| (Layout::default(), shared.me.clone()));
+        // Also what the idle desk draws: the monitors as they are now.
+        shared.set_mine(layout.monitors.clone());
         let s = match establish(
             link,
             |fp| pins.contains(fp),
             &me,
-            side,
+            place,
             shared.admit.as_deref(),
             layout.monitors.clone(),
         )
@@ -417,20 +421,21 @@ impl Dial {
         if shared.generation.load(Ordering::SeqCst) != generation {
             return;
         }
-        // Remember which side the peer's screen is on, for automatic reconnects.
-        let at = |p: PeerId| s.desk.screens.iter().find(|d| d.peer == p).map(|d| (d.x, d.y));
-        let side = at(s.me)
-            .zip(at(s.peer))
-            .map(|(mine, theirs)| Side::between(mine, theirs));
+        // Remember where the peer's monitors are and where they sit, for automatic reconnects and the idle desk.
+        let seen = Seen::of(&s.desk, s.me, s.peer);
+        if let Some(p) = seen.as_ref().and_then(Seen::placement) {
+            shared.want(s.peer, p);
+        }
         // The name and OS the peer gave over the authenticated link are the ones to keep. The files
         // are written on the blocking pool, in one hop: fsync must not stall the async workers or Connected.
         let saver = shared.clone();
         let (id, name, os) = (s.peer, s.peer_name.clone(), s.peer_os);
+        let monitors = seen.map(|s| s.theirs.monitors().to_vec()).unwrap_or_default();
         let fp = *peer_fp;
         // Not awaited: a stale generation makes the write a no-op, and Connected must not wait on fsync.
         drop(tokio::task::spawn_blocking(move || {
             if saver.generation.load(Ordering::SeqCst) == generation {
-                saver.learn_peer(&fp, id, (&name, os), side);
+                saver.learn_peer(&fp, id, (&name, os), monitors);
             }
         }));
         // A peer that sent no usable name is shown as "the other computer".
@@ -442,6 +447,14 @@ impl Dial {
         shared.vpn_warned.store(false, Ordering::SeqCst);
         let closer = s.tx.closer();
         *shared.closer.relock() = Some(closer.clone());
+        let (edits, edited) = tokio::sync::mpsc::unbounded_channel();
+        *shared.edits.relock() = Some((s.peer, edits.clone()));
+        // Moved while offline and not agreed by this session's first Desk (the other computer dialed): offer it as an edit.
+        if let Some(moved) = shared.moved.relock().remove(&s.peer)
+            && Seen::of(&s.desk, s.me, s.peer).and_then(|v| v.placement()) != Some(moved)
+        {
+            let _ = edits.send(moved);
+        }
         // A panic or abort must not leave the connection up for a peer that sees no loss.
         let _closing = CloseOnDrop(shared, generation, closer);
         let peer_id = s.peer;
@@ -461,7 +474,7 @@ impl Dial {
                 },
                 mode: Mode::Local,
             },
-            desk_view(&s, my_name),
+            shared.live_desk(&s.desk, (s.me, my_name), (s.peer, &peer, s.peer_os)),
         );
         let watcher = shared.clone();
         let mut on_mode = move |mode: Mode| {
@@ -482,11 +495,20 @@ impl Dial {
                 noticer.notify(text);
             }
         };
+        let mut on_desk = {
+            let (shared, peer, my_name) = (shared.clone(), peer.clone(), my_name.to_owned());
+            let (me, id, os) = (s.me, peer_id, s.peer_os);
+            move |desk: &overdesk_proto::Desk| shared.desk_changed(generation, desk, (me, &my_name), (id, &peer, os))
+        };
         let ended = run_session(
             s,
             shared.platform.capture(),
             shared.platform.clone(),
             layout,
+            Live {
+                edits: edited,
+                on_desk: &mut on_desk,
+            },
             &mut on_mode,
             &mut on_notice,
         )
@@ -535,24 +557,6 @@ pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> 
         me.features |= crate::native::input_features();
     }
     me
-}
-
-/// Turns the session's Desk into the two screens named for people; `None` if either is missing.
-fn desk_view(s: &Session, my_name: &str) -> Option<DeskPair> {
-    let screen = |id, name: &str| {
-        let d = s.desk.screens.iter().find(|d| d.peer == id)?;
-        Some(ScreenView {
-            name: name.to_owned(),
-            x: d.x,
-            y: d.y,
-            w: d.w,
-            h: d.h,
-        })
-    };
-    Some(DeskPair {
-        me: screen(s.me, my_name)?,
-        peer: screen(s.peer, &s.peer_name)?,
-    })
 }
 
 #[cfg(test)]

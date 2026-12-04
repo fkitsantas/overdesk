@@ -169,3 +169,59 @@ fn every_side_gives_the_dialer_a_desk_the_listener_adopts() {
         assert_eq!(got, sent, "{side:?}");
     }
 }
+
+#[test]
+fn a_saved_placement_is_made_canonical_and_one_that_no_longer_fits_goes_to_the_right() {
+    let (mine, theirs) = (ours(), theirs());
+    let right = Placement::from_side(Side::Right, &mine, &theirs);
+    // A saved placement reads back as the canonical one that explains the same layout.
+    let saved = Placement {
+        mine: 0,
+        side: Side::Below,
+        theirs: 1,
+        offset: 100,
+    };
+    let at = saved.origin(&mine, &theirs).unwrap();
+    let canonical = Placement::of(&mine, &theirs, at).unwrap();
+    assert_eq!(Arrangement::Saved(saved).resolve(&mine, &theirs), canonical);
+    // Out-of-range indices, a monitor that is gone, and a layout that no longer touches: the right.
+    for bad in [
+        Placement { mine: 1, ..canonical },
+        Placement { theirs: 2, ..canonical },
+        Placement {
+            mine: 255,
+            theirs: 255,
+            ..canonical
+        },
+        Placement {
+            offset: 100_000,
+            ..canonical
+        },
+        Placement {
+            offset: i32::MIN,
+            ..canonical
+        },
+    ] {
+        assert_eq!(Arrangement::Saved(bad).resolve(&mine, &theirs), right, "{bad:?}");
+    }
+    // A side word is the old author_desk: lined up by tops (sides) or lefts (stacked).
+    for side in Side::ALL {
+        assert_eq!(
+            Arrangement::from(side).resolve(&mine, &theirs),
+            Placement::from_side(side, &mine, &theirs)
+        );
+    }
+}
+
+#[test]
+fn a_session_desk_is_read_from_either_side_and_says_where_the_peer_sits() {
+    let sent = desk(THEIRS, (1440, -500), |_| {});
+    let ours_seen = Seen::of(&sent, MINE, THEIRS).unwrap();
+    assert_eq!(ours_seen.at, (1440, -500));
+    // The other computer reads the same Desk with itself at the origin.
+    let theirs_seen = Seen::of(&sent, THEIRS, MINE).unwrap();
+    assert_eq!(theirs_seen.at, (-1440, 500));
+    let p = ours_seen.placement().unwrap();
+    assert_eq!(p.origin(&ours_seen.mine, &ours_seen.theirs).unwrap(), (1440, -500));
+    assert!(Seen::of(&sent, MINE, PeerId([9; 16])).is_none());
+}

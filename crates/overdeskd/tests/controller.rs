@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use overdesk_core::arrange::{Placement, Side as Edge};
 use overdesk_core::engine::{Inject, Mode};
 use overdesk_net::discovery::{Browser, Mdns};
 use overdesk_net::pairing::Fingerprint;
@@ -16,9 +17,10 @@ use overdesk_net::store::Store;
 use overdesk_net::transport::{CloseReason, Link};
 use overdesk_net::transport::{Identity, Node};
 use overdesk_platform::input::Captured;
+use overdesk_proto::Rect;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
-use overdeskd::controller::{AppState, Command, Config, PeerView, Phase, StartError, spawn};
+use overdeskd::controller::{AppState, Command, Config, DeskView, PeerView, Phase, StartError, spawn};
 use overdeskd::testing::{Display, Silent, wait_for};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, PeerHello, Platform, Side};
 use tokio::sync::watch;
@@ -55,6 +57,11 @@ async fn wait(rx: &mut watch::Receiver<AppState>, what: &str, ok: impl Fn(&Phase
     }
 }
 
+/// The left edge of a computer's first monitor on the desk.
+fn x_of(b: &overdeskd::controller::BlockView) -> i32 {
+    b.monitors[0].x
+}
+
 #[tokio::test]
 async fn pair_connect_and_lose_a_peer() {
     let (a_cmd, mut a) = spawn(config("mac", Os::MacOs, 1440, 900), Silent).await.unwrap();
@@ -78,10 +85,11 @@ async fn pair_connect_and_lose_a_peer() {
     );
     assert!(matches!(sb.phase, Phase::Connected { ref peer, .. } if peer.name == "mac"));
     let desk = sa.desk.as_ref().unwrap();
+    let other = desk.other.as_ref().unwrap();
     assert_eq!(
         [
-            (desk.me.name.as_str(), desk.me.x),
-            (desk.peer.name.as_str(), desk.peer.x)
+            (desk.me.name.as_str(), desk.me.monitors[0].x),
+            (other.name.as_str(), other.monitors[0].x)
         ],
         [("mac", 0), ("pc", 1440)],
         "Desk uses device names, PC on the right"
@@ -94,12 +102,15 @@ async fn pair_connect_and_lose_a_peer() {
     let mut saved = String::new();
     for _ in 0..200 {
         saved = std::fs::read_to_string(&peers).unwrap_or_default();
-        if saved.trim_end().ends_with("\tright") {
+        if saved.contains("\tright\t0:right:0:0\t0,0,1920,1080\t") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(saved.trim_end().ends_with("\tright"), "saved side: {saved:?}");
+    assert!(
+        saved.contains("\tright\t0:right:0:0\t0,0,1920,1080\t1"),
+        "saved side, placement, monitors and rank: {saved:?}"
+    );
 
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
@@ -695,7 +706,7 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
     let (a_cmd, mut a) = spawn(config("rs-a", Os::MacOs, 1, 1), display).await.unwrap();
     let (b_cmd, mut b) = spawn(config("rs-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
-    let mine = |s: &AppState| s.desk.as_ref().map(|d| d.me.w);
+    let mine = |s: &AppState| s.desk.as_ref().map(|d| d.me.monitors[0].w);
     assert_eq!(mine(&a.borrow()), Some(1440), "not the 1 pixel it started with");
     a_cmd.send(Command::Disconnect).unwrap();
     wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
@@ -711,7 +722,11 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
     wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
     assert_eq!(mine(&a.borrow()), Some(1000));
     let wb = wait(&mut b, "B reconnected", |p| matches!(p, Phase::Connected { .. })).await;
-    assert_eq!(wb.desk.as_ref().map(|d| d.peer.w), Some(1000), "B sees the new size");
+    assert_eq!(
+        wb.desk.as_ref().and_then(|d| d.other.as_ref()).map(|o| o.monitors[0].w),
+        Some(1000),
+        "B sees the new size"
+    );
 }
 
 #[tokio::test]
@@ -833,7 +848,7 @@ async fn a_peer_with_a_blank_name_is_shown_as_the_other_computer() {
         "{:?}",
         a.borrow().phase
     );
-    assert_eq!(desk.peer.name, "the other computer");
+    assert_eq!(desk.other.unwrap().name, "the other computer");
 }
 
 #[tokio::test]
@@ -853,7 +868,10 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
     a_cmd.send(redial(Some(Side::Left))).unwrap();
     let left = wait(&mut a, "A on the left", |p| matches!(p, Phase::Connected { .. })).await;
     let desk = left.desk.unwrap();
-    assert!(desk.peer.x < desk.me.x, "the peer's screen is on the left");
+    assert!(
+        x_of(&desk.other.unwrap()) < x_of(&desk.me),
+        "the peer's screen is on the left"
+    );
     let peers = id_dir("side-a").join("peers.txt");
     for _ in 0..200 {
         if std::fs::read_to_string(&peers).is_ok_and(|t| t.contains("\tleft")) {
@@ -867,7 +885,7 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
     let again = wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
     let desk = again.desk.unwrap();
     assert!(
-        desk.peer.x < desk.me.x,
+        x_of(&desk.other.unwrap()) < x_of(&desk.me),
         "no side picked: the saved side, not the default right"
     );
 }
@@ -898,7 +916,10 @@ async fn a_dial_with_no_side_and_no_device_in_mind_puts_the_peer_on_the_right() 
         .await
         .desk
         .unwrap();
-    assert!(desk.peer.x > desk.me.x, "the default side is the right");
+    assert!(
+        x_of(&desk.other.unwrap()) > x_of(&desk.me),
+        "the default side is the right"
+    );
 }
 
 #[tokio::test]
@@ -954,4 +975,179 @@ async fn without_discovery_the_user_is_told_and_with_it_the_browser_is_freed_at_
     }
     assert!(freed.is_some(), "the browser is free again once the controller ended");
     drop(freed);
+}
+
+/// Waits until the published desk satisfies `ok`, and returns it.
+async fn wait_desk(rx: &mut watch::Receiver<AppState>, what: &str, ok: impl Fn(&DeskView) -> bool) -> DeskView {
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        rx.wait_for(|s| s.desk.as_ref().is_some_and(&ok))
+            .await
+            .map(|s| s.desk.clone())
+    })
+    .await;
+    match got {
+        Ok(Ok(Some(desk))) => desk,
+        _ => panic!("timed out waiting for {what}; last: {:?}", rx.borrow().desk),
+    }
+}
+
+/// Waits for `peers.txt` of the device `name` to contain `text`.
+async fn saved_has(name: &str, text: &str) {
+    let peers = id_dir(name).join("peers.txt");
+    for _ in 0..200 {
+        if std::fs::read_to_string(&peers).is_ok_and(|t| t.contains(text)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{name}: {text:?} never saved in {:?}", std::fs::read_to_string(&peers));
+}
+
+/// Where the other computer's first monitor is on the desk.
+fn other_at(d: &DeskView) -> Option<Rect> {
+    d.other.as_ref().map(|o| o.monitors[0])
+}
+
+#[tokio::test]
+async fn either_computer_may_rearrange_and_both_show_and_save_it_and_a_reconnect_keeps_it() {
+    let (a_cmd, mut a) = spawn(config("arr-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("arr-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    let (a_id, b_id) = (id_of("arr-a").await, id_of("arr-b").await);
+    let rect = |x, y, w, h| Rect { x, y, w, h };
+    assert_eq!(
+        other_at(&a.borrow().desk.clone().unwrap()),
+        Some(rect(1440, 0, 1920, 1080))
+    );
+
+    // A puts B below its screen, 100 along. Both show it, each in its own frame, and both save it.
+    let below = Placement {
+        mine: 0,
+        side: Edge::Below,
+        theirs: 0,
+        offset: 100,
+    };
+    a_cmd
+        .send(Command::Arrange {
+            peer: b_id,
+            placement: below,
+        })
+        .unwrap();
+    let on_a = wait_desk(&mut a, "A shows B below", |d| {
+        other_at(d) == Some(rect(100, 900, 1920, 1080))
+    })
+    .await;
+    let on_b = wait_desk(&mut b, "B shows A above", |d| {
+        other_at(d) == Some(rect(-100, -900, 1440, 900))
+    })
+    .await;
+    assert!(on_a.other.unwrap().online && on_b.other.unwrap().online);
+    saved_has("arr-a", "0:below:0:100").await;
+    saved_has("arr-b", "0:above:0:-100").await;
+
+    // Then B moves A, and the later edit wins on both.
+    let left = Placement {
+        mine: 0,
+        side: Edge::Left,
+        theirs: 0,
+        offset: 50,
+    };
+    b_cmd
+        .send(Command::Arrange {
+            peer: a_id,
+            placement: left,
+        })
+        .unwrap();
+    wait_desk(&mut a, "A shows B moved by B", |d| {
+        other_at(d) == Some(rect(1440, -50, 1920, 1080))
+    })
+    .await;
+    wait_desk(&mut b, "B shows A on its left", |d| {
+        other_at(d) == Some(rect(-1440, 50, 1440, 900))
+    })
+    .await;
+    saved_has("arr-a", "0:right:0:-50").await;
+
+    // Nothing was handed back and forth: both settle on exactly that and stay there.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        other_at(&a.borrow().desk.clone().unwrap()),
+        Some(rect(1440, -50, 1920, 1080))
+    );
+    assert_eq!(
+        other_at(&b.borrow().desk.clone().unwrap()),
+        Some(rect(-1440, 50, 1440, 900))
+    );
+
+    // Idle, the desk shows the computer last connected, dimmed, at the place it was left.
+    a_cmd.send(Command::Disconnect).unwrap();
+    wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
+    let idle = wait_desk(&mut a, "A idle desk", |d| d.other.as_ref().is_some_and(|o| !o.online)).await;
+    assert_eq!(other_at(&idle), Some(rect(1440, -50, 1920, 1080)));
+    assert_eq!(
+        idle.other.unwrap().placement,
+        Some(Placement {
+            mine: 0,
+            side: Edge::Right,
+            theirs: 0,
+            offset: -50
+        })
+    );
+
+    // Redialing with no side authors the saved place, not the default right.
+    a_cmd
+        .send(Command::Connect {
+            address: b.borrow().address.unwrap(),
+            side: None,
+            expect: Some(b_id),
+        })
+        .unwrap();
+    wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
+    wait_desk(&mut a, "the saved place", |d| {
+        other_at(d) == Some(rect(1440, -50, 1920, 1080))
+    })
+    .await;
+    wait_desk(&mut b, "the saved place on B", |d| {
+        other_at(d) == Some(rect(-1440, 50, 1440, 900))
+    })
+    .await;
+
+    // B (which will be the listener) moves A while they are apart; A dials with its own saved place,
+    // which B's first Desk would undo, and B's move is offered after it so it is what both end on.
+    a_cmd.send(Command::Disconnect).unwrap();
+    wait(&mut a, "A idle again", |p| *p == Phase::Idle).await;
+    wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
+    let above = Placement {
+        mine: 0,
+        side: Edge::Above,
+        theirs: 0,
+        offset: 20,
+    };
+    b_cmd
+        .send(Command::Arrange {
+            peer: a_id,
+            placement: above,
+        })
+        .unwrap();
+    wait_desk(&mut b, "B draws A dimmed above", |d| {
+        other_at(d) == Some(rect(20, -900, 1440, 900))
+    })
+    .await;
+    assert!(!b.borrow().desk.as_ref().unwrap().other.as_ref().unwrap().online);
+    a_cmd
+        .send(Command::Connect {
+            address: b.borrow().address.unwrap(),
+            side: None,
+            expect: Some(b_id),
+        })
+        .unwrap();
+    wait_desk(&mut b, "B's offline move", |d| {
+        d.other.as_ref().is_some_and(|o| o.online) && other_at(d) == Some(rect(20, -900, 1440, 900))
+    })
+    .await;
+    wait_desk(&mut a, "A takes B's offline move", |d| {
+        other_at(d) == Some(rect(-20, 900, 1920, 1080))
+    })
+    .await;
+    saved_has("arr-a", "0:below:0:-20").await;
 }

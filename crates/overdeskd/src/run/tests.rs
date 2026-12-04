@@ -1,5 +1,6 @@
 use super::*;
 use crate::testing::Display;
+use overdesk_proto::{Os, PeerId};
 use tokio::sync::mpsc::unbounded_channel;
 
 /// A platform that records what it was asked to do.
@@ -12,6 +13,9 @@ impl Platform for Spy {
     }
     fn inject(&self, action: Inject) {
         self.0.lock().unwrap().push(format!("{action:?}"));
+    }
+    fn set_neighbours(&self, edges: Option<[bool; 4]>) {
+        self.0.lock().unwrap().push(format!("neighbours {edges:?}"));
     }
 }
 
@@ -286,4 +290,154 @@ async fn reading_stops_when_nobody_is_left_to_hear_the_peer() {
         .expect("the reader ends")
         .unwrap();
     assert!(ended.await.is_err(), "no loss was reported: the peer is still there");
+}
+
+/// Two established sessions over loopback: A (1000x600, the dialer, which put B on its right) and B (800x600).
+async fn sessions() -> (Session, Session) {
+    use crate::session::establish;
+    use overdesk_net::session::Me;
+    use overdesk_net::transport::{Identity, Node};
+    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = b_node.local_addr().unwrap();
+    let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (a_fp, b_fp) = (a.local_fingerprint(), b.local_fingerprint());
+    let (a_me, b_me) = (Me::new("a", Os::MacOs, 1000, 600), Me::new("b", Os::Windows, 800, 600));
+    let (a, b) = tokio::join!(
+        establish(a, move |f| *f == b_fp, &a_me, crate::Side::Right, None, vec![]),
+        establish(b, move |f| *f == a_fp, &b_me, crate::Side::Right, None, vec![]),
+    );
+    (a.unwrap(), b.unwrap())
+}
+
+/// B's Desk at `version`, with A on B's left, `offset` down.
+fn from_b((a, b): (PeerId, PeerId), version: u64, offset: i32) -> Desk {
+    use overdesk_core::arrange::{Block, Side, desk_for};
+    let (mine, theirs) = (
+        Block::new(vec![Rect::whole(800, 600)]).unwrap(),
+        Block::new(vec![Rect::whole(1000, 600)]).unwrap(),
+    );
+    let at = Placement {
+        mine: 0,
+        side: Side::Left,
+        theirs: 0,
+        offset,
+    };
+    Desk {
+        version,
+        ..desk_for(b, a, &mine, &theirs, at, None).unwrap()
+    }
+}
+
+/// What B receives within `ms` milliseconds.
+async fn heard(b: &mut Session, ms: u64) -> Vec<Control> {
+    let mut got = Vec::new();
+    while let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_millis(ms), b.rx.recv_control()).await {
+        got.push(msg);
+    }
+    got
+}
+
+#[tokio::test]
+async fn a_change_mid_crossing_is_held_then_applied_and_a_peers_desk_is_never_echoed_or_flooded_through() {
+    use overdesk_core::arrange::Side;
+    let (a, mut b) = sessions().await;
+    let ids = (a.me, a.peer);
+    let (spy, seen) = (
+        Arc::new(Spy::default()),
+        Arc::new(std::sync::Mutex::new(Vec::<Desk>::new())),
+    );
+    let (local, capture) = unbounded_channel();
+    let (edit, edits) = unbounded_channel();
+    let task = tokio::spawn({
+        let (spy, seen) = (spy.clone(), seen.clone());
+        async move {
+            let mut on_desk = move |d: &Desk| seen.lock().unwrap().push(d.clone());
+            let live = Live {
+                edits,
+                on_desk: &mut on_desk,
+            };
+            run_session(a, capture, spy, Layout::default(), live, &mut |_| {}, &mut |_| {}).await
+        }
+    });
+    // Push past A's right edge: the cursor is on B.
+    local
+        .send(Captured::Moved {
+            dx: 5,
+            dy: 0,
+            x: 999,
+            y: 300,
+        })
+        .unwrap();
+    assert!(matches!(heard(&mut b, 300).await[..], [Control::Focus { .. }]));
+    // The user moves B below A while it is there: sent and shown at once, but laid out only when the cursor is home.
+    let below = Placement {
+        mine: 0,
+        side: Side::Below,
+        theirs: 0,
+        offset: 10,
+    };
+    edit.send(below).unwrap();
+    let sent = heard(&mut b, 300).await;
+    let [Control::Desk(mine)] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(mine.version, 2);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let neighbours = || {
+        spy.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("neighbours"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        neighbours(),
+        ["neighbours Some([false, true, false, false])"],
+        "still the old edges"
+    );
+    local.send(Captured::Escape).unwrap();
+    crate::testing::wait_for("the held Desk is laid out", || neighbours().len() == 2).await;
+    assert_eq!(
+        neighbours()[1],
+        "neighbours Some([false, false, false, true])",
+        "B is below now"
+    );
+    assert!(!heard(&mut b, 200).await.iter().any(|m| matches!(m, Control::Desk(_))));
+
+    // B's own edit is taken (it outranks) and shown, and nothing is sent back for it.
+    let theirs = from_b(ids, 3, 5);
+    b.tx.send_control(&Control::Desk(theirs.clone())).await.unwrap();
+    crate::testing::wait_for("B's Desk adopted", || seen.lock().unwrap().last() == Some(&theirs)).await;
+    assert!(
+        !heard(&mut b, 300).await.iter().any(|m| matches!(m, Control::Desk(_))),
+        "no echo"
+    );
+    // A flood inside the gap: one is taken, the newest of the rest after it, nothing in between.
+    for v in 4..=7 {
+        b.tx.send_control(&Control::Desk(from_b(ids, v, 5 + v as i32)))
+            .await
+            .unwrap();
+    }
+    crate::testing::wait_for("the newest of the flood", || {
+        seen.lock().unwrap().last().is_some_and(|d| d.version == 7)
+    })
+    .await;
+    let versions: Vec<u64> = seen.lock().unwrap().iter().map(|d| d.version).collect();
+    assert!(
+        versions.len() <= 5 && versions.windows(2).all(|w| w[0] < w[1]),
+        "{versions:?}"
+    );
+    assert!(
+        !heard(&mut b, 300).await.iter().any(|m| matches!(m, Control::Desk(_))),
+        "no echo"
+    );
+    drop(edit);
+    drop(local);
+    drop(b);
+    assert!(task.await.is_ok());
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Platform;
+use crate::{Platform, Side};
 use overdesk_proto::Os;
 
 #[tokio::test]
@@ -121,7 +121,7 @@ fn shared(name: &str, platform: impl Platform + Sync) -> (Arc<Shared>, watch::Re
         state,
         book,
         Ok(Default::default()),
-        me,
+        (me, PeerId([0xee; 16])),
         None,
         Arc::new(platform),
     );
@@ -368,7 +368,11 @@ async fn a_forget_during_setup_stops_the_connection_before_it_starts() {
         far_end(far, Peer::Establishes(Os::Windows))
     );
     let state = rx.borrow().clone();
-    assert_eq!((state.phase, state.notice, state.desk), (Phase::Idle, None, None));
+    assert_eq!((state.phase, state.notice), (Phase::Idle, None));
+    assert!(
+        state.desk.is_some_and(|d| d.other.is_none()),
+        "only this computer on the idle desk"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -557,7 +561,11 @@ async fn a_session_that_the_user_has_left_before_it_starts_publishes_nothing() {
         .expect("the attempt ends");
     // `hold` never ends, so the attempt ended by itself: with no screen and no closer left behind.
     let state = rx.borrow().clone();
-    assert_eq!((state.phase, state.desk, state.notice), (Phase::Idle, None, None));
+    assert_eq!((state.phase, state.notice), (Phase::Idle, None));
+    assert!(
+        state.desk.is_some_and(|d| d.other.is_none()),
+        "only this computer on the idle desk"
+    );
     assert!(shared.closer.relock().is_none());
 }
 

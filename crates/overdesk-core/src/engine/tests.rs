@@ -1100,3 +1100,72 @@ fn the_engine_reports_the_monitors_it_was_given_or_the_whole_screen() {
     let two = vec![r(0, 0, 720, 900), r(720, 0, 720, 900)];
     assert_eq!(engine_on(MAC, two.clone()).monitors(), two);
 }
+
+/// The Mac and PC desk with the PC moved to `x`, 300 below the Mac's top (`laid` tells it apart).
+fn moved_desk(author: PeerId, mac_x: i32, pc_x: i32) -> Desk {
+    Desk {
+        version: 2,
+        author,
+        screens: vec![ds(MAC, mac_x, 1440, 900), ds(PC, pc_x, 1920, 1080)],
+    }
+}
+
+#[test]
+fn a_new_desk_applies_at_once_while_local_and_keeps_the_cursor_on_this_screen() {
+    let mut mac = engine(MAC);
+    assert_eq!(mac.laid(), 0);
+    // The PC now sits on the left: the right edge has nothing across, the left one has.
+    mac.set_desk(&moved_desk(MAC, 1920, 0)).unwrap();
+    assert_eq!((mac.laid(), mac.neighbours()), (1, [true, false, false, false]));
+    mac.handle(mv(0, 0, 700, 300), 0);
+    assert!(mac.handle(mv(5, 0, 1439, 450), 1).is_empty(), "a wall now");
+    assert_eq!(mac.mode(), Mode::Local);
+    assert!(!mac.handle(mv(-5, 0, 0, 450), 2).is_empty());
+    assert_eq!(mac.mode(), Mode::Driving);
+}
+
+#[test]
+fn a_desk_whose_origin_moved_keeps_the_local_position() {
+    // The author's own computer sits at the origin: ours is placed after it, so our box origin is not 0.
+    let mut pc = engine(PC);
+    pc.handle(mv(0, 0, 700, 300), 0);
+    pc.set_desk(&moved_desk(PC, 1920, 0)).unwrap();
+    // 1920 across to the right is the Mac's: pushing the right edge of the PC crosses.
+    pc.handle(mv(5, 0, 1919, 450), 1);
+    assert_eq!(pc.mode(), Mode::Driving);
+}
+
+#[test]
+fn a_desk_is_held_while_driving_or_driven_and_applies_after_the_event_that_returns_local() {
+    let mut mac = driving();
+    mac.set_desk(&moved_desk(MAC, 1920, 0)).unwrap();
+    assert_eq!(mac.laid(), 0, "the cursor is on the peer: nothing moves under it");
+    // A newer one replaces the held one.
+    mac.set_desk(&moved_desk(MAC, 0, 1440)).unwrap();
+    assert_eq!(mac.laid(), 0);
+    mac.handle(Event::Escape, 10);
+    assert_eq!((mac.mode(), mac.laid()), (Mode::Local, 1));
+    assert_eq!(mac.neighbours(), [false, true, false, false]);
+    let mut driven_pc = driven(0);
+    driven_pc.set_desk(&moved_desk(MAC, 1920, 0)).unwrap();
+    assert_eq!(driven_pc.laid(), 0);
+    driven_pc.handle(Event::PeerLost, 5);
+    assert_eq!((driven_pc.mode(), driven_pc.laid()), (Mode::Local, 1));
+}
+
+#[test]
+fn a_bad_desk_is_refused_and_the_one_in_force_stays() {
+    let mut mac = engine(MAC);
+    let third = Desk {
+        screens: vec![ds(MAC, 0, 10, 10), ds(OTHER, 10, 10, 10)],
+        ..moved_desk(MAC, 0, 0)
+    };
+    assert_eq!(mac.set_desk(&third), Err(LayoutError::NotThisPair));
+    assert_eq!(mac.set_desk(&moved_desk(MAC, 0, 100)), Err(LayoutError::Overlap));
+    assert_eq!(mac.laid(), 0);
+    // A held one that was refused is not held.
+    let mut driving = driving();
+    assert!(driving.set_desk(&third).is_err());
+    driving.handle(Event::Escape, 1);
+    assert_eq!(driving.laid(), 0);
+}

@@ -356,18 +356,19 @@ fn the_header_names_each_phase_the_screens_and_what_is_nearby_without_names() {
         },
         mode,
     };
-    let screen = |w| overdeskd::controller::ScreenView {
-        name: "x".into(),
-        w,
-        h: 900,
-        x: 0,
-        y: 10,
+    let block = |id: u8, name: &str, w, online| overdeskd::controller::BlockView {
+        id: PeerId([id; 16]),
+        name: name.into(),
+        os: None,
+        monitors: vec![overdesk_proto::Rect { x: 0, y: 10, w, h: 900 }],
+        online,
+        placement: None,
     };
     let state = AppState {
         phase: peer(overdeskd::Mode::Driving),
-        desk: Some(overdeskd::controller::DeskPair {
-            me: screen(1440),
-            peer: screen(1920),
+        desk: Some(overdeskd::controller::DeskView {
+            me: block(9, "x", 1440, true),
+            other: Some(block(1, "x", 1920, true)),
         }),
         nearby: vec![
             NearbyDevice {

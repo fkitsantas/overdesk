@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use overdesk_core::arrange::{Block, Placement};
 use overdesk_net::discovery::rid::Rids;
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
@@ -16,18 +17,20 @@ use overdesk_net::sync::Relock;
 use overdesk_net::text::sanitize_name;
 use overdesk_net::transport::{Closer, NetError};
 use overdesk_proto::log;
-use overdesk_proto::{Os, PeerId};
+use overdesk_proto::{Desk, Os, PeerId, Rect};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::Side;
-use super::model::{AppState, DeskPair, Phase};
+use super::model::{AppState, BlockView, DeskView, Phase};
 use super::nearby::{apply_capped, drop_at, nearby_list, paired_list, recognise};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
-use crate::Admit;
 use crate::platform::DynPlatform;
+use crate::session::Seen;
 use crate::task::AbortOnDrop;
+use crate::{Admit, Arrangement};
 
 /// The longest the notice may grow by joining before a newer one replaces it.
 const NOTICE_LIMIT: usize = 400;
@@ -154,6 +157,21 @@ pub(super) struct Shared {
     pub(super) vpn: fn() -> bool,
     /// The OS adapter that captures and injects input.
     pub(super) platform: DynPlatform,
+    /// This device's id.
+    id: PeerId,
+    /// This device's monitors, box-relative, as last read; empty until read (then the whole screen).
+    mine: Mutex<Vec<Rect>>,
+    /// The newest placement decided for each peer, by a session or by the user. It may not be on
+    /// disk yet: a write takes the value from here when it runs, so saves that finish out of order
+    /// cannot bring an older one back.
+    placed: Mutex<BTreeMap<PeerId, Placement>>,
+    /// Peers moved while offline whose place no session has agreed yet: offered as an edit once the
+    /// next session starts, so the dialer's first Desk cannot undo it. Not kept across a restart.
+    pub(super) moved: Mutex<BTreeMap<PeerId, Placement>>,
+    /// The computer the idle desk shows, if the user picked one.
+    shown: Mutex<Option<PeerId>>,
+    /// Where the running session takes the user's arrangements, and with whom it is.
+    pub(super) edits: Mutex<Option<(PeerId, UnboundedSender<Placement>)>>,
 }
 
 impl Shared {
@@ -164,7 +182,7 @@ impl Shared {
         state: watch::Sender<AppState>,
         book: PinBook,
         peers: Result<BTreeMap<PeerId, Known>, NetError>,
-        me: Me,
+        (me, id): (Me, PeerId),
         admit: Option<Arc<dyn Admit>>,
         platform: DynPlatform,
     ) -> Self {
@@ -198,6 +216,12 @@ impl Shared {
             vpn_warned: AtomicBool::new(false),
             vpn: overdesk_net::discovery::vpn_active,
             platform,
+            id,
+            mine: Mutex::default(),
+            placed: Mutex::default(),
+            moved: Mutex::default(),
+            shown: Mutex::default(),
+            edits: Mutex::default(),
         };
         if peers_unreadable {
             this.notify(
@@ -268,10 +292,10 @@ impl Shared {
         }
     }
 
-    /// Keeps what an authenticated peer said of itself (and the side its screen is on), unless it
-    /// was forgotten meanwhile (its pin is gone): the check and the write share a lock
-    /// with [`forget_files`](Self::forget_files). Blocks on the file.
-    pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), side: Option<Side>) {
+    /// Keeps what an authenticated peer said of itself, its monitors and where it sits (the newest
+    /// in `placed`), and ranks it the most recent, unless it was forgotten meanwhile (its pin is
+    /// gone): the check and the write share a lock with [`forget_files`](Self::forget_files). Blocks on the file.
+    pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), monitors: Vec<Rect>) {
         let _files = self.files.relock();
         if !self.book.contains(fp) {
             return;
@@ -280,10 +304,22 @@ impl Shared {
         let mut peers = self.peers.relock().clone();
         let old = peers.entry(id).or_default().clone();
         let name = sanitize_name(name);
+        let top = peers.values().map(|k| k.last).max().unwrap_or(0);
         let known = Known {
             name: if name.is_empty() { old.name.clone() } else { name },
             os: Some(os),
-            side: side.or(old.side),
+            placement: self.placed.relock().get(&id).copied().or(old.placement),
+            monitors: if monitors.is_empty() {
+                old.monitors.clone()
+            } else {
+                monitors
+            },
+            last: if old.last == top && top > 0 {
+                top
+            } else {
+                top.saturating_add(1)
+            },
+            ..old.clone()
         };
         if known == old {
             return;
@@ -294,6 +330,200 @@ impl Shared {
         *self.peers.relock() = peers;
         self.saved(saved);
         self.refresh_nearby();
+    }
+
+    /// Decides that `peer` sits at `placement`, in memory at once; [`flush_placement`](Self::flush_placement) writes it.
+    pub(super) fn want(&self, peer: PeerId, placement: Placement) {
+        self.placed.relock().insert(peer, placement);
+    }
+
+    /// Writes the newest placement of `peer` to the file, if a line for it exists (a computer that
+    /// was forgotten has none, and is not brought back). Blocks on the file.
+    pub(super) fn flush_placement(&self, peer: PeerId) {
+        let _files = self.files.relock();
+        let mut peers = self.peers.relock().clone();
+        let placed = self.placed.relock().get(&peer).copied();
+        let Some((known, placed)) = peers.get_mut(&peer).zip(placed) else {
+            return;
+        };
+        if known.placement == Some(placed) {
+            return;
+        }
+        known.placement = Some(placed);
+        let saved = self.save_peers(&peers);
+        *self.peers.relock() = peers;
+        self.saved(saved);
+        self.refresh_nearby();
+    }
+
+    /// [`want`](Self::want) and then [`flush_placement`](Self::flush_placement) on the blocking pool.
+    pub(super) fn place(self: &Arc<Self>, peer: PeerId, placement: Placement) {
+        self.want(peer, placement);
+        let this = self.clone();
+        drop(tokio::task::spawn_blocking(move || this.flush_placement(peer)));
+    }
+
+    /// The user's arrangement of `peer`: sent to the running session with it, else (the computer is
+    /// not connected) saved and shown, and offered when it next connects.
+    pub(super) fn arrange(self: &Arc<Self>, peer: PeerId, placement: Placement) {
+        if let Some((with, edits)) = &*self.edits.relock()
+            && *with == peer
+            && edits.send(placement).is_ok()
+        {
+            return;
+        }
+        let Some(mine) = self.my_block() else { return };
+        let theirs = {
+            let known = self.peers.relock();
+            let gone = self.forgetting.relock().contains(&peer);
+            known
+                .get(&peer)
+                .filter(|_| !gone)
+                .and_then(|k| Block::new(k.monitors.clone()).ok())
+        };
+        // The canonical form, as a session would keep it.
+        let canonical = theirs.and_then(|t| {
+            let at = placement.origin(&mine, &t).ok()?;
+            Placement::of(&mine, &t, at)
+        });
+        let Some(canonical) = canonical else {
+            log::info(format_args!("ignored an arrangement of {}", log::short_id(&peer)));
+            return;
+        };
+        self.moved.relock().insert(peer, canonical);
+        self.place(peer, canonical);
+        self.refresh_nearby();
+    }
+
+    /// Picks the computer the idle desk shows (`None`: the most recent).
+    pub(super) fn show(&self, peer: Option<PeerId>) {
+        *self.shown.relock() = peer;
+        self.refresh_nearby();
+    }
+
+    /// Records this computer's monitors as read now, for the desk drawn while idle.
+    pub(super) fn set_mine(&self, monitors: Vec<Rect>) {
+        if std::mem::replace(&mut *self.mine.relock(), monitors.clone()) != monitors {
+            self.refresh_nearby();
+        }
+    }
+
+    /// This computer's monitors as a block: as read, else its whole screen.
+    fn my_block(&self) -> Option<Block> {
+        let list = self.mine.relock().clone();
+        let list = if list.is_empty() {
+            vec![Rect::whole(self.me.width, self.me.height)]
+        } else {
+            list
+        };
+        Block::new(list).ok()
+    }
+
+    /// What the dialer authors the Desk from for `peer`: the newest placement decided, else what is saved.
+    pub(super) fn arrangement(&self, peer: PeerId) -> Arrangement {
+        if let Some(p) = self.placed.relock().get(&peer) {
+            return Arrangement::Saved(*p);
+        }
+        self.peers
+            .relock()
+            .get(&peer)
+            .map_or(Arrangement::Side(Side::Right), Known::arrangement)
+    }
+
+    /// The desk drawn while no session runs: this computer and the one that [`DeskView::other`] says,
+    /// at its saved place read against the monitors as they are now. `peers` is the locked peers map.
+    fn idle_desk(&self, peers: &BTreeMap<PeerId, Known>) -> Option<DeskView> {
+        let mine = self.my_block()?;
+        let me = BlockView::new(
+            (self.id, self.me.name.clone(), Some(self.me.os)),
+            &mine,
+            (0, 0),
+            true,
+            None,
+        );
+        let forgetting = self.forgetting.relock().clone();
+        let usable = |id: &PeerId| !forgetting.contains(id) && peers.get(id).is_some_and(|k| !k.monitors.is_empty());
+        let shown = (*self.shown.relock()).filter(usable);
+        let id = shown.or_else(|| {
+            peers
+                .iter()
+                .filter(|(id, _)| usable(id))
+                .max_by_key(|(_, k)| k.last)
+                .map(|(id, _)| *id)
+        });
+        let other = id.and_then(|id| {
+            let known = peers.get(&id)?;
+            let theirs = Block::new(known.monitors.clone()).ok()?;
+            let arrangement = match self.placed.relock().get(&id) {
+                Some(p) => Arrangement::Saved(*p),
+                None => known.arrangement(),
+            };
+            let placement = arrangement.resolve(&mine, &theirs);
+            let at = placement.origin(&mine, &theirs).ok()?;
+            let name = if known.name.is_empty() {
+                "A paired computer".to_owned()
+            } else {
+                known.name.clone()
+            };
+            Some(BlockView::new(
+                (id, name, known.os),
+                &theirs,
+                at,
+                false,
+                Some(placement),
+            ))
+        });
+        Some(DeskView { me, other })
+    }
+
+    /// The desk of a running session with `peer`, which is `desk` read from this computer's side.
+    pub(super) fn live_desk(&self, desk: &Desk, me: (PeerId, &str), peer: (PeerId, &str, Os)) -> Option<DeskView> {
+        let seen = Seen::of(desk, me.0, peer.0)?;
+        let me = BlockView::new(
+            (me.0, me.1.to_owned(), Some(self.me.os)),
+            &seen.mine,
+            (0, 0),
+            true,
+            None,
+        );
+        let other = BlockView::new(
+            (peer.0, peer.1.to_owned(), Some(peer.2)),
+            &seen.theirs,
+            seen.at,
+            true,
+            seen.placement(),
+        );
+        Some(DeskView { me, other: Some(other) })
+    }
+
+    /// A Desk of the running session `generation` with `peer` took the place of the one in force
+    /// (the user's arrangement or the peer's): shows it, and saves where the peer now sits.
+    pub(super) fn desk_changed(
+        self: &Arc<Self>,
+        generation: u64,
+        desk: &Desk,
+        me: (PeerId, &str),
+        peer: (PeerId, &str, Os),
+    ) {
+        let Some(view) = self.live_desk(desk, me, peer) else {
+            return;
+        };
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Some(p) = view.other.as_ref().and_then(|o| o.placement) {
+            self.moved.relock().remove(&peer.0);
+            self.place(peer.0, p);
+        }
+        self.state.send_if_modified(|s| {
+            let live = matches!(&s.phase, Phase::Connected { peer: p, .. } if p.id == peer.0);
+            let changed =
+                live && self.generation.load(Ordering::SeqCst) == generation && s.desk.as_ref() != Some(&view);
+            if changed {
+                s.desk = Some(view);
+            }
+            changed
+        });
     }
 
     /// Reacts to one change heard on the network, reading the pins once: a change of this
@@ -398,21 +628,28 @@ impl Shared {
         let name = |id: &PeerId| peers.get(id).map(|k| k.name.as_str()).filter(|n| !n.is_empty());
         let list = nearby_list(&self.found.relock(), pins, name);
         let paired = paired_list(pins, &list, name, |id| peers.get(id).and_then(|k| k.os));
+        let idle = self.idle_desk(&peers);
         self.state.send_if_modified(|s| {
-            let changed = s.nearby != list || s.paired != paired;
+            let mut changed = s.nearby != list || s.paired != paired;
             (s.nearby, s.paired) = (list, paired);
+            // A running session's desk is the session's own.
+            if !matches!(s.phase, Phase::Connected { .. }) && s.desk != idle {
+                s.desk = idle;
+                changed = true;
+            }
             changed
         });
     }
 
-    /// Publishes a new phase and Desk, unless `generation` is stale.
-    pub(super) fn set(&self, generation: u64, phase: Phase, desk: Option<DeskPair>) {
+    /// Publishes a new phase and Desk (the idle desk if none is given), unless `generation` is stale.
+    pub(super) fn set(&self, generation: u64, phase: Phase, desk: Option<DeskView>) {
         self.set_noticing(generation, phase, desk, None);
     }
 
     /// [`Shared::set`] and, in the same update, a notice (shown even if `generation` is stale, like
     /// [`Shared::notify`]), so the UI never sees the phase without its reason.
-    pub(super) fn set_noticing(&self, generation: u64, phase: Phase, desk: Option<DeskPair>, notice: Option<String>) {
+    pub(super) fn set_noticing(&self, generation: u64, phase: Phase, desk: Option<DeskView>, notice: Option<String>) {
+        let desk = desk.or_else(|| self.idle_desk(&self.peers.relock()));
         self.state.send_if_modified(|s| {
             let mut changed = notice.is_some_and(|text| add_notice(&mut s.notice, text));
             // Checked under the state lock, so it is atomic with `begin`.
@@ -424,14 +661,15 @@ impl Shared {
         });
     }
 
-    /// Invalidates every running session, publishes `phase` with no Desk, and
+    /// Invalidates every running session, publishes `phase` with the idle desk, and
     /// returns the new generation for the session (if any) that follows.
     pub(super) fn begin(&self, phase: Phase) -> u64 {
         let mut generation = 0;
+        let idle = self.idle_desk(&self.peers.relock());
         self.state.send_if_modified(|s| {
             generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let changed = s.phase != phase || s.desk.is_some();
-            (s.phase, s.desk) = (phase, None);
+            let changed = s.phase != phase || s.desk != idle;
+            (s.phase, s.desk) = (phase, idle);
             changed
         });
         generation
@@ -476,6 +714,13 @@ impl Shared {
             *self.peers.relock() = peers;
             self.saved(saved);
         }
+        self.placed.relock().remove(&peer);
+        self.moved.relock().remove(&peer);
+        let mut shown = self.shown.relock();
+        if *shown == Some(peer) {
+            *shown = None;
+        }
+        drop(shown);
         self.forgetting.relock().remove(&peer);
         self.refresh_nearby();
     }

@@ -44,15 +44,24 @@ message.
 
 Both computers must hold the same Desk before any input flows:
 
-- After `Hello` the **dialer authors a two-screen Desk once** (its own screen and the peer's, side by
-  side, each at the size its owner announced) and sends it. The **listener checks it** and adopts it
-  only if:
+- After `Hello` each computer sends its monitors, and the **dialer authors the first Desk**: one screen
+  per monitor, the other computer placed by a saved placement (else a side) against this one's. The
+  **listener checks it** and adopts it only if:
   - its `author` is the authenticated peer that sent it;
-  - it places exactly one screen for each of the two computers and nothing else;
-  - each screen is the size its owner announced, within the allowed range;
-  - the layout is valid, with no overlaps and no zero sizes.
-- The open core never edits the Desk after a session starts. A change of display size or monitors ends
-  the session, and the reconnect announces the new layout.
+  - it places only the two computers' monitors and nothing else;
+  - each computer's monitors are exactly as that computer announced them (only the place of the whole is the author's to choose), within the allowed range;
+  - the layout is valid, with no overlaps and no zero sizes, and a monitor of one computer touches a monitor of the other.
+- **Either computer may rearrange while connected, and the latest edit wins.** An edit is a new Desk, one
+  version past the one in force and authored by the editor, sent as `Control::Desk`. The receiver applies
+  the same checks as above, then adopts it only if its `(version, author)` is higher than the Desk in force
+  (so two simultaneous edits end on the same Desk on both sides), its version is at most 2²⁰ ahead, and it
+  does not come faster than ten a second (a newer one inside the gap is held, and the newest is taken
+  when the gap ends). A Desk that was adopted is never sent back. While the cursor is on the other computer
+  or driven by it, the new Desk is held and laid out once the cursor is home. A change of display size or
+  monitors still ends the session, and the reconnect announces the new layout.
+- Each computer saves where the other sits, with the other's last monitors, in `peers.txt`; the next
+  session's first Desk is authored from it. A computer that is not connected is drawn dimmed at its saved
+  place and can still be moved there.
 - There is no master configuration file, and the Desk carries layout only, never trust.
 
 Pro, with three or more devices, replicates the Desk as a versioned document that every peer keeps

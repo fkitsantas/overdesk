@@ -6,17 +6,19 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use overdesk_core::Rect;
+use overdesk_core::arrange::Placement;
 use overdesk_core::engine::{Action, Engine, Event, Inject, Local, Mode};
-use overdesk_core::{Rect, desk_sides};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, MotionSender, NetError};
 use overdesk_platform::input::Captured;
-use overdesk_proto::Control;
 use overdesk_proto::log;
+use overdesk_proto::{Control, Desk};
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 use tokio::sync::oneshot;
 
 use crate::clipboard::{ClipboardPump, Reading};
 use crate::platform::DynPlatform;
+use crate::rearrange::{DeskSync, Heard};
 use crate::redact::{redact_action, redact_event};
 use crate::task::AbortOnDrop;
 use crate::{Platform, Session};
@@ -194,17 +196,22 @@ struct Feed<'a> {
 }
 
 /// Gives `event` to the engine at its clock time, leaving what it made in `scratch`, and tells
-/// `on_mode` if the cursor mode changed. Returns the mode before.
+/// `on_mode` if the cursor mode changed. Returns the mode before. A Desk the engine held until the
+/// cursor came home is in place by now, and the platform is told which edges have the peer across them.
 fn step(
     engine: &mut Engine,
     event: Event,
     epoch: Instant,
     scratch: &mut Vec<Action>,
     on_mode: &mut dyn FnMut(Mode),
+    platform: &(dyn Platform + Sync),
 ) -> Mode {
-    let before = engine.mode();
+    let (before, laid) = (engine.mode(), engine.laid());
     scratch.clear();
     engine.handle_into(event, epoch.elapsed().as_millis() as u64, scratch);
+    if engine.laid() != laid {
+        platform.set_neighbours(Some(engine.neighbours()));
+    }
     if engine.mode() != before {
         on_mode(engine.mode());
     }
@@ -252,7 +259,7 @@ async fn perform(
                         biased;
                         r = &mut send => break r,
                         event = feed.sources.local_event() => {
-                            let before = step(feed.engine, event, feed.epoch, feed.scratch, feed.on_mode);
+                            let before = step(feed.engine, event, feed.epoch, feed.scratch, feed.on_mode, platform);
                             route(&mut feed.scratch.drain(..), actions, platform);
                             if matches!(before, Mode::Driving) && feed.engine.mode() != before {
                                 // The write is dropped with `send`; the stream is now garbage.
@@ -312,6 +319,10 @@ enum Step {
     Stop,
     /// The display layout changed since the session was agreed.
     Display,
+    /// The user arranged the other computer anew.
+    Arrange(Placement),
+    /// A Desk held for coming too soon may be taken now.
+    DeskDue,
 }
 
 /// Compares the display layout with `layout` every [`DISPLAY_EVERY`] and fires `changed` on a
@@ -353,6 +364,12 @@ struct Sources {
     display_changed: oneshot::Receiver<()>,
     /// Whether `display_changed` may still fire (a oneshot must not be polled after it completed).
     display_open: bool,
+    /// The user's arrangements from the controller.
+    edits: UnboundedReceiver<Placement>,
+    /// Whether `edits` may still deliver.
+    edits_open: bool,
+    /// When a Desk held for coming too soon is due.
+    desk_due: Option<tokio::time::Instant>,
 }
 
 /// The next local event from `local`, or never once it is closed (`open` goes false). Cancel-safe.
@@ -390,6 +407,17 @@ impl Sources {
                 }
             },
             event = self.queue.recv() => event.map_or(Step::Stop, Step::Event),
+            p = self.edits.recv(), if self.edits_open => p.map_or_else(
+                || {
+                    self.edits_open = false;
+                    Step::Skip
+                },
+                Step::Arrange,
+            ),
+            () = tokio::time::sleep_until(self.desk_due.unwrap_or_else(tokio::time::Instant::now)), if self.desk_due.is_some() => {
+                self.desk_due = None;
+                Step::DeskDue
+            }
             Some(now) = clip.next_reading() => Step::Reading(now),
             r = &mut self.display_changed, if self.display_open => {
                 self.display_open = false;
@@ -421,15 +449,43 @@ pub async fn run_with(
     mut hear_mode: impl FnMut(Mode) + Send,
     mut on_notice: impl FnMut(String) + Send,
 ) -> Ended {
+    // Nobody arranges from here; a Desk the peer sends is still taken and applied.
+    let (_edits, edits) = tokio::sync::mpsc::unbounded_channel();
+    let live = Live {
+        edits,
+        on_desk: &mut |_| {},
+    };
     run_session(
         session,
         local,
         Arc::new(platform),
         layout,
+        live,
         &mut hear_mode,
         &mut on_notice,
     )
     .await
+}
+
+/// What a controller lends a session so the Desk can change while it runs.
+pub(crate) struct Live<'a> {
+    /// The user's arrangements, to be built into a Desk and sent.
+    pub(crate) edits: UnboundedReceiver<Placement>,
+    /// Told of every Desk that takes the place of the one in force, whoever wrote it.
+    pub(crate) on_desk: &'a mut (dyn FnMut(&Desk) + Send),
+}
+
+/// Puts `desk` in place on the engine and platform, and tells `on_desk`.
+fn lay(engine: &mut Engine, platform: &(dyn Platform + Sync), desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) {
+    let laid = engine.laid();
+    if let Err(e) = engine.set_desk(desk) {
+        log::warn(format_args!("a Desk could not be laid out: {e}"));
+        return;
+    }
+    if engine.laid() != laid {
+        platform.set_neighbours(Some(engine.neighbours()));
+    }
+    on_desk(desk);
 }
 
 /// [`run_with`] on the one platform type and the one pair of listeners the controller uses, so the loop
@@ -439,21 +495,18 @@ pub(crate) async fn run_session(
     local: UnboundedReceiver<Captured>,
     platform: DynPlatform,
     layout: Layout,
+    live: Live<'_>,
     hear_mode: &mut (dyn FnMut(Mode) + Send),
     on_notice: &mut (dyn FnMut(String) + Send),
 ) -> Ended {
-    // The screen edges that have the peer's screen across them; an edge without one needs no guard.
-    let neighbours = desk_sides(&session.desk, session.me, session.peer)
-        .ok()
-        .map(|(mine, theirs)| {
-            [(-1, 0), (1, 0), (0, -1), (0, 1)]
-                .map(|(sx, sy)| mine.iter().any(|m| theirs.iter().any(|t| m.adjacent(t, sx, sy))))
-        });
+    let Live { edits, on_desk } = live;
+    let mut sync = DeskSync::new(&session.desk, session.me, session.peer);
     let Session {
         mut engine, mut tx, rx, ..
     } = session;
     let _cleanup = Cleanup(platform.clone());
-    platform.set_neighbours(neighbours);
+    // The screen edges that have the peer's screen across them; an edge without one needs no guard.
+    platform.set_neighbours(Some(engine.neighbours()));
     platform.set_move_filter(Some(engine.monitors()));
     // Plain moves matter to the engine only while it is `Local` (see `Platform::set_move_filter`);
     // in `Driven` a local move is the takeover, and `Driving` swallows. So every mode change
@@ -483,6 +536,9 @@ pub(crate) async fn run_session(
         queue,
         display_changed,
         display_open: true,
+        edits,
+        edits_open: true,
+        desk_due: None,
     };
     // The screen size and monitors this session was agreed on: the peer was told them, and the
     // protocol has no message to change them mid-session, so a change ends the session and the
@@ -516,9 +572,35 @@ pub(crate) async fn run_session(
             .await
         };
     }
+    let ms = || epoch.elapsed().as_millis() as u64;
     loop {
+        sources.desk_due = sync
+            .as_ref()
+            .and_then(DeskSync::due)
+            .map(|due| tokio::time::Instant::from_std(epoch + Duration::from_millis(due)));
         let event = match sources.next(&mut clip).await {
             Step::Event(event) => event,
+            Step::Arrange(placement) => {
+                match sync.as_mut().map(|s| s.local(placement)) {
+                    Some(Ok(Some(desk))) => {
+                        lay(&mut engine, &*platform, &desk, on_desk);
+                        actions.push_back(Action::Send(Control::Desk(desk)));
+                        if let Some(e) = flush!() {
+                            from_send = Some(e);
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => log::warn(format_args!("that arrangement does not fit: {e}")),
+                    _ => {}
+                }
+                continue;
+            }
+            Step::DeskDue => {
+                if let Some(desk) = sync.as_mut().and_then(|s| s.take_due(ms())) {
+                    lay(&mut engine, &*platform, &desk, on_desk);
+                }
+                continue;
+            }
             Step::Reading(now) => {
                 if let Some(text) = clip.on_reading(now, on_notice) {
                     actions.push_back(Action::Send(Control::Clipboard { text }));
@@ -537,6 +619,15 @@ pub(crate) async fn run_session(
                 break;
             }
         };
+        // What the peer sends is judged by the rules in `rearrange`, and never sent back.
+        if let Event::Peer(Control::Desk(desk)) = event {
+            match sync.as_mut().map(|s| s.incoming(desk, ms())) {
+                Some(Ok(Heard::Adopted(desk))) => lay(&mut engine, &*platform, &desk, on_desk),
+                Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
+                _ => {}
+            }
+            continue;
+        }
         let Some(event) = intercept(event, &mut clip) else {
             continue;
         };
@@ -544,7 +635,7 @@ pub(crate) async fn run_session(
         // still run before the loop stops.
         let lost = event == Event::PeerLost;
         trace(debug, || format!("{:?} <- {:?}", engine.mode(), redact_event(&event)));
-        step(&mut engine, event, epoch, &mut scratch, &mut on_mode);
+        step(&mut engine, event, epoch, &mut scratch, &mut on_mode, &*platform);
         if !scratch.is_empty() {
             trace(debug, || {
                 format!("  -> {:?}", scratch.iter().map(redact_action).collect::<Vec<_>>())

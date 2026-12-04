@@ -86,13 +86,17 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
             .filter(|n| !n.paired)
             .map(|n| format!("nearby: {} {}", log::short_id(&n.id), n.os.id())),
     );
-    lines.extend(
-        state
-            .desk
+    lines.extend(state.desk.iter().flat_map(|d| {
+        let peer = d
+            .other
             .iter()
-            .flat_map(|d| [("this computer", &d.me), ("peer", &d.peer)])
-            .map(|(who, s)| format!("screen: {who} {}x{} at {},{}", s.w, s.h, s.x, s.y)),
-    );
+            .map(|o| (if o.online { "peer" } else { "peer (offline)" }, o));
+        [("this computer", &d.me)].into_iter().chain(peer).flat_map(|(who, b)| {
+            b.monitors
+                .iter()
+                .map(move |r| format!("screen: {who} {}x{} at {},{}", r.w, r.h, r.x, r.y))
+        })
+    }));
     let peers = state
         .paired
         .iter()

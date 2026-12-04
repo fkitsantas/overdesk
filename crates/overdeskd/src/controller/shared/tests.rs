@@ -1,4 +1,5 @@
 use super::*;
+use crate::controller::persist::load_peers;
 
 #[test]
 fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
@@ -16,7 +17,7 @@ fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
         state,
         PinBook::new(dir.clone(), store),
         loaded,
-        me,
+        (me, PeerId([0xee; 16])),
         None,
         Arc::new(crate::testing::Silent),
     );
@@ -26,7 +27,7 @@ fn an_unreadable_peers_file_is_not_written_over_and_the_user_is_told_once() {
             .as_deref()
             .is_some_and(|n| n.contains("Couldn't read the saved names"))
     );
-    shared.learn_peer(&fp, id, ("Desk", Os::Linux), None);
+    shared.learn_peer(&fp, id, ("Desk", Os::Linux), vec![]);
     assert_eq!(shared.peers.relock()[&id].name, "Desk", "still known for this run");
     assert_eq!(
         std::fs::read(dir.join(super::super::persist::PEERS_FILE)).unwrap(),
@@ -74,7 +75,7 @@ fn fresh(
         state,
         PinBook::new(dir.clone(), store.clone()),
         Ok(Default::default()),
-        me,
+        (me, PeerId([0xee; 16])),
         None,
         Arc::new(crate::testing::Silent),
     );
@@ -183,7 +184,230 @@ fn a_peer_being_forgotten_is_untrusted_at_once_and_an_unpinned_peer_is_not_learn
     assert_eq!(shared.pin_of(peer_id(&going)), None);
     assert_eq!(shared.pin_of(peer_id(&keep)).map(|p| p.0), Some(keep));
     let stranger = ([9; 32], PeerId([9; 16]));
-    shared.learn_peer(&stranger.0, stranger.1, ("Nobody", Os::Linux), None);
+    shared.learn_peer(&stranger.0, stranger.1, ("Nobody", Os::Linux), vec![]);
     assert!(!shared.peers.relock().contains_key(&stranger.1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+/// A computer that connected: its line, with one 100x100 monitor, as the `rank`th.
+fn known(shared: &Shared, id: u8, rank: u32, monitors: Vec<Rect>) -> PeerId {
+    let id = PeerId([id; 16]);
+    shared.peers.relock().insert(
+        id,
+        Known {
+            name: format!("pc{}", id.0[0]),
+            os: Some(Os::Linux),
+            monitors,
+            last: rank,
+            ..Known::default()
+        },
+    );
+    id
+}
+
+fn other(rx: &watch::Receiver<AppState>) -> Option<PeerId> {
+    rx.borrow().desk.as_ref()?.other.as_ref().map(|o| o.id)
+}
+
+#[test]
+fn the_idle_desk_shows_the_most_recent_computer_that_has_monitors_unless_one_is_picked() {
+    let (shared, rx, dir, _store) = fresh("idle-choice");
+    shared.refresh_nearby();
+    let me = rx.borrow().desk.clone().unwrap().me;
+    assert_eq!(
+        (me.monitors, me.online, me.placement),
+        (vec![rect(0, 0, 1, 1)], true, None)
+    );
+    assert_eq!(other(&rx), None, "nobody paired: this computer alone");
+    let (a, b) = (
+        known(&shared, 1, 3, vec![rect(0, 0, 100, 100)]),
+        known(&shared, 2, 5, vec![rect(0, 0, 200, 100)]),
+    );
+    // The latest rank, but nothing known of its screen (an old file): it cannot be drawn.
+    let c = known(&shared, 3, 9, vec![]);
+    shared.refresh_nearby();
+    assert_eq!(other(&rx), Some(b));
+    let seen = rx.borrow().desk.clone().unwrap().other.unwrap();
+    assert!(!seen.online, "idle: drawn dimmed");
+    assert_eq!(
+        seen.monitors,
+        [rect(1, 0, 200, 100)],
+        "to the right by default, beside the 1x1 screen"
+    );
+    assert_eq!(seen.name, "pc2");
+    // A selected row overrides; one with nothing to draw does not; None goes back to the most recent.
+    shared.show(Some(a));
+    assert_eq!(other(&rx), Some(a));
+    shared.show(Some(c));
+    assert_eq!(other(&rx), Some(b));
+    shared.show(Some(PeerId([77; 16])));
+    assert_eq!(other(&rx), Some(b), "not a paired computer");
+    shared.show(Some(a));
+    shared.show(None);
+    assert_eq!(other(&rx), Some(b));
+    // A forgotten computer is gone from it at once, before its files are.
+    shared.forgetting.relock().insert(b);
+    shared.refresh_nearby();
+    assert_eq!(other(&rx), Some(a));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn moving_an_offline_computer_saves_the_place_shows_it_and_is_offered_at_the_next_session() {
+    let (shared, rx, dir, store) = fresh("offline-move");
+    let shared = Arc::new(shared);
+    let fp = [5; 32];
+    store.pin(fp).unwrap();
+    let id = peer_id(&fp);
+    shared.learn_peer(
+        &fp,
+        id,
+        ("Studio", Os::MacOs),
+        vec![rect(0, 0, 100, 50), rect(100, 0, 100, 50)],
+    );
+    shared.refresh_nearby();
+    assert_eq!(
+        rx.borrow().desk.as_ref().unwrap().other.as_ref().unwrap().monitors[0],
+        rect(1, 0, 100, 50)
+    );
+    let above = Placement {
+        mine: 0,
+        side: Side::Above,
+        theirs: 1,
+        offset: 0,
+    };
+    shared.arrange(id, above);
+    let seen = rx.borrow().desk.clone().unwrap().other.unwrap();
+    assert_eq!(
+        seen.monitors,
+        [rect(-100, -50, 100, 50), rect(0, -50, 100, 50)],
+        "theirs[1] is over our monitor"
+    );
+    assert_eq!(seen.placement, Some(above));
+    assert!(!seen.online);
+    assert_eq!(
+        shared.moved.relock().get(&id),
+        Some(&above),
+        "offered at the next session"
+    );
+    let path = dir.join(super::super::persist::PEERS_FILE);
+    for _ in 0..200 {
+        if std::fs::read_to_string(&path).is_ok_and(|t| t.contains("0:above:1:0")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.contains("\tabove\t0:above:1:0\t0,0,100,50;100,0,100,50\t1\n"),
+        "{saved:?}"
+    );
+    // What does not fit, or is nobody's, changes nothing.
+    shared.arrange(
+        id,
+        Placement {
+            offset: 10_000,
+            ..above
+        },
+    );
+    shared.arrange(id, Placement { theirs: 9, ..above });
+    shared.arrange(PeerId([99; 16]), above);
+    assert_eq!(
+        rx.borrow().desk.as_ref().unwrap().other.as_ref().unwrap().placement,
+        Some(above)
+    );
+    assert_eq!(shared.moved.relock().len(), 1);
+    // The dialer authors it for the next session.
+    assert_eq!(shared.arrangement(id), Arrangement::Saved(above));
+    assert_eq!(shared.arrangement(PeerId([98; 16])), Arrangement::Side(Side::Right));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_computer_that_needs_monitors_cannot_be_moved_until_they_are_known() {
+    let (shared, rx, dir, store) = fresh("offline-unknown");
+    let shared = Arc::new(shared);
+    let fp = [6; 32];
+    store.pin(fp).unwrap();
+    let id = peer_id(&fp);
+    // Paired by a build that did not keep monitors.
+    shared.learn_peer(&fp, id, ("Old", Os::Linux), vec![]);
+    shared.arrange(
+        id,
+        Placement {
+            mine: 0,
+            side: Side::Left,
+            theirs: 0,
+            offset: 0,
+        },
+    );
+    assert!(shared.moved.relock().is_empty());
+    assert_eq!(other(&rx), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saves_that_finish_out_of_order_cannot_bring_an_older_placement_back() {
+    let (shared, _rx, dir, store) = fresh("save-order");
+    let fp = [8; 32];
+    store.pin(fp).unwrap();
+    let id = peer_id(&fp);
+    let at = |offset| Placement {
+        mine: 0,
+        side: Side::Right,
+        theirs: 0,
+        offset,
+    };
+    // The connect decides one place, the user a newer one, and then the connect's write runs last.
+    shared.want(id, at(1));
+    shared.learn_peer(&fp, id, ("Desk", Os::Linux), vec![rect(0, 0, 10, 10)]);
+    assert_eq!(shared.peers.relock()[&id].placement, Some(at(1)));
+    shared.want(id, at(2));
+    shared.learn_peer(
+        &fp,
+        id,
+        ("Desk", Os::Linux),
+        vec![rect(0, 0, 10, 10), rect(10, 0, 10, 10)],
+    );
+    assert_eq!(
+        shared.peers.relock()[&id].placement,
+        Some(at(2)),
+        "the write takes the newest, not the one it was started with"
+    );
+    shared.flush_placement(id);
+    assert_eq!(shared.peers.relock()[&id].placement, Some(at(2)));
+    assert_eq!(load_peers(&dir).unwrap()[&id].placement, Some(at(2)));
+    // A flush for a computer that has no line (forgotten) writes nothing and brings nothing back.
+    shared.forget_files(id);
+    shared.want(id, at(3));
+    shared.flush_placement(id);
+    assert!(
+        !std::fs::read_to_string(dir.join(super::super::persist::PEERS_FILE))
+            .unwrap_or_default()
+            .contains(&id.to_hex())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_most_recent_rank_goes_to_the_computer_that_connects() {
+    let (shared, _rx, dir, store) = fresh("rank");
+    let (f1, f2) = ([1; 32], [2; 32]);
+    store.pin(f1).unwrap();
+    store.pin(f2).unwrap();
+    let (a, b) = (peer_id(&f1), peer_id(&f2));
+    for (fp, id) in [(f1, a), (f2, b), (f1, a), (f1, a)] {
+        shared.learn_peer(&fp, id, ("n", Os::Linux), vec![rect(0, 0, 5, 5)]);
+    }
+    let last = |id| shared.peers.relock()[&id].last;
+    assert_eq!(
+        (last(a), last(b)),
+        (3, 2),
+        "each connect after another's goes one higher; a repeat keeps its rank"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

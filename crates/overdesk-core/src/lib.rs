@@ -236,6 +236,16 @@ impl Switcher {
         })
     }
 
+    /// The edges of this computer's monitors (left, right, top, bottom) that have a monitor of the
+    /// peer directly across them.
+    pub fn neighbours(&self) -> [bool; 4] {
+        [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(sx, sy)| {
+            self.mine
+                .iter()
+                .any(|m| self.theirs.iter().any(|t| m.adjacent(t, sx, sy)))
+        })
+    }
+
     /// The bounding box of this computer's monitors.
     pub fn mine(&self) -> Rect {
         self.mine_box

@@ -6,10 +6,11 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use overdesk_core::arrange::{Block, Placement};
 pub use overdesk_core::arrange::{Side, UnknownSide};
 use overdesk_core::engine::Mode;
 use overdesk_net::session::Me;
-use overdesk_proto::{Os, PeerId};
+use overdesk_proto::{Os, PeerId, Rect};
 
 use crate::Admit;
 
@@ -76,28 +77,62 @@ pub struct PeerView {
     pub features: u64,
 }
 
-/// One screen of the shared Desk, named for people.
+/// One computer on the desk: its name and its monitors, rigid, as the UI draws them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScreenView {
-    /// The device name shown on the screen.
+pub struct BlockView {
+    /// The computer's id.
+    pub id: PeerId,
+    /// The computer's name as shown.
     pub name: String,
-    /// The screen's left edge in Desk coordinates.
-    pub x: i32,
-    /// The screen's top edge in Desk coordinates.
-    pub y: i32,
-    /// The screen's width in pixels.
-    pub w: u32,
-    /// The screen's height in pixels.
-    pub h: u32,
+    /// Its operating system, if known.
+    pub os: Option<Os>,
+    /// Its monitors in desk coordinates: this computer's own start at the origin, the other's are
+    /// where they sit against them. At least one, at most 16, and none overlap.
+    pub monitors: Vec<Rect>,
+    /// Whether a session with it is running, so a move goes to it at once. A computer that is not
+    /// online is drawn dimmed at its saved place, and moving it only saves the place.
+    pub online: bool,
+    /// Where it sits against this computer's monitors, in the canonical form
+    /// ([`Placement::of`]); `None` for this computer itself.
+    pub placement: Option<Placement>,
 }
 
-/// The two screens of a session: this device's and the peer's, side by side.
+/// The desk the UI draws: this computer and at most one other. Always in this computer's frame: its
+/// monitors keep the places the OS gave them, so the UI may hand them straight to
+/// [`overdesk_core::arrange::Block::new`] and [`Placement::snap`] together with the other's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeskPair {
-    /// This device's screen.
-    pub me: ScreenView,
-    /// The peer's screen.
-    pub peer: ScreenView,
+pub struct DeskView {
+    /// This computer.
+    pub me: BlockView,
+    /// The other computer: the connected one, else (while idle) the one picked with
+    /// [`Command::ShowDesk`], else the most recently connected one that has monitors saved. `None`
+    /// when no paired computer has ever been connected.
+    pub other: Option<BlockView>,
+}
+
+impl BlockView {
+    /// A computer with `block` moved by `at`.
+    pub(super) fn new(
+        (id, name, os): (PeerId, String, Option<Os>),
+        block: &Block,
+        at: (i32, i32),
+        online: bool,
+        placement: Option<Placement>,
+    ) -> Self {
+        let moved = |r: &Rect| Rect {
+            x: r.x.saturating_add(at.0),
+            y: r.y.saturating_add(at.1),
+            ..*r
+        };
+        Self {
+            id,
+            name,
+            os,
+            monitors: block.monitors().iter().map(moved).collect(),
+            online,
+            placement,
+        }
+    }
 }
 
 /// Another Overdesk computer seen on the local network.
@@ -146,8 +181,9 @@ pub struct AppState {
     pub address: Option<SocketAddrV4>,
     /// The current connection lifecycle phase.
     pub phase: Phase,
-    /// The two screens of the session; `None` unless connected.
-    pub desk: Option<DeskPair>,
+    /// The desk: while connected, the live one; otherwise the computer chosen as in [`DeskView::other`]
+    /// at its saved place. `None` until a computer with saved monitors exists.
+    pub desk: Option<DeskView>,
     /// Whether unknown devices may currently start pairing with this one.
     pub pairing_open: bool,
     /// Other Overdesk computers on the network, sorted by name.
@@ -184,8 +220,8 @@ pub enum Command {
     Connect {
         /// The other device's address.
         address: SocketAddrV4,
-        /// Where the other device's screen sits relative to this one; `None` for the side saved
-        /// for `expect` (the right if nothing is saved).
+        /// Where the other device's screen sits relative to this one, as the dialer authors the Desk;
+        /// `None` for the placement saved for `expect` (the right if nothing is saved).
         side: Option<Side>,
         /// The device this must turn out to be. The UI sets it when the user picked a
         /// nearby device shown as paired: mDNS is unauthenticated, so the dialed peer's
@@ -207,6 +243,20 @@ pub enum Command {
     DismissNotice,
     /// Forgets a paired device: any session with it ends, it is unpinned and it is not reconnected until paired again. Naming a device that is not paired removes nothing, though an attempt aimed at no known device ends.
     Forget(PeerId),
+    /// Moves a paired computer on the desk to `placement`, which must fit the two computers' monitors
+    /// (what [`Placement::snap`] and [`Placement::step`] make does). While a session with it runs the
+    /// new Desk is sent and applied on both; otherwise the place is saved, and is offered to the
+    /// computer when it next connects. Ignored for a computer that is not paired, whose monitors are
+    /// not known yet, or for a placement that does not fit.
+    Arrange {
+        /// The computer to move.
+        peer: PeerId,
+        /// Where it goes.
+        placement: Placement,
+    },
+    /// Chooses which paired computer the idle desk shows (`None`: back to the most recent). Has no
+    /// effect on a session in progress.
+    ShowDesk(Option<PeerId>),
     /// Opens (for [`PAIRING_WINDOW`]) or closes pairing for devices that dial in.
     AllowPairing(bool),
 }

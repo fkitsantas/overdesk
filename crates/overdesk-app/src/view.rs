@@ -255,7 +255,7 @@ impl App {
         column![
             container(
                 canvas(desk::DeskMap {
-                    desk: state.desk.as_ref(),
+                    desk: state.desk.as_ref().and_then(desk::DeskPair::of),
                     mode,
                     phase: self.phase,
                 })

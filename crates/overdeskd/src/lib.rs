@@ -11,6 +11,7 @@ pub mod gestures;
 #[cfg(any(target_os = "macos", windows, free_unix))]
 pub mod native;
 mod platform;
+mod rearrange;
 mod redact;
 mod run;
 mod session;
@@ -43,6 +44,6 @@ pub use run::next_local;
 #[cfg(feature = "testing")]
 pub use run::run_with;
 pub use run::{DISPLAY_EVERY, Ended, Layout, changed_twice, to_local};
-pub use session::{Admit, AdmitFuture, DaemonError, Session, establish, introduce};
+pub use session::{Admit, AdmitFuture, Arrangement, DaemonError, Session, establish, introduce};
 #[doc(hidden)]
 pub use task::AbortOnDrop;

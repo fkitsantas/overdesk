@@ -203,6 +203,10 @@ pub struct Engine {
     /// `now_ms` when this device last became `Driven`; the takeover hold
     /// ([`TAKEOVER_HOLD_MS`]) counts from here.
     mode_since_ms: u64,
+    /// A newer Desk's screens `(mine, theirs)`, held while the cursor is not on this computer.
+    pending: Option<(Vec<Rect>, Vec<Rect>)>,
+    /// How many times a Desk has been put in place since the engine was made (not counting the first).
+    laid: u32,
 }
 
 /// The injection a peer's input message asks of the receiving device, or `None` for a message
@@ -259,7 +263,56 @@ impl Engine {
             seq: 0,
             gate: SeqGate::default(),
             mode_since_ms: 0,
+            pending: None,
+            laid: 0,
         })
+    }
+
+    /// Changes the Desk the engine crosses on. While the cursor is on this computer it takes effect at
+    /// once, with the cursor where it was on this screen; while it is on the peer (`Driving`) or
+    /// the peer drives it (`Driven`) the newest Desk is held, and takes effect at the end of the
+    /// first event after which the engine is `Local` again, so the cursor and held keys never
+    /// move under a rectangle. This computer's monitors must be the ones it was made with, only
+    /// placed elsewhere (the daemon checks that before it asks).
+    ///
+    /// # Errors
+    /// A [`LayoutError`] as for [`Engine::new`]; the Desk in force is kept.
+    pub fn set_desk(&mut self, desk: &Desk) -> Result<(), LayoutError> {
+        let sides = desk_sides(desk, self.me, self.peer)?;
+        Switcher::new(sides.0.clone(), sides.1.clone())?;
+        self.pending = Some(sides);
+        self.lay_pending();
+        Ok(())
+    }
+
+    /// Puts a held Desk in place if the cursor is on this computer.
+    fn lay_pending(&mut self) {
+        if self.mode != Mode::Local {
+            return;
+        }
+        let Some((mine, theirs)) = self.pending.take() else {
+            return;
+        };
+        let here = (!self.switcher.spot().0).then(|| self.switcher.local());
+        let Ok(mut switcher) = Switcher::new(mine, theirs) else {
+            return;
+        };
+        if let Some((x, y)) = here {
+            switcher.set_mine(x, y);
+        }
+        self.switcher = switcher;
+        self.laid = self.laid.wrapping_add(1);
+    }
+
+    /// How many times a Desk has replaced the first one; changes whenever [`Engine::neighbours`] may have.
+    pub fn laid(&self) -> u32 {
+        self.laid
+    }
+
+    /// The edges of this computer's screen (left, right, top, bottom) that have a monitor of the
+    /// peer across them; an edge without one needs no guard.
+    pub fn neighbours(&self) -> [bool; 4] {
+        self.switcher.neighbours()
     }
 
     /// This device's monitors as the engine uses them: rectangles local to its screen, as the Desk has them.
@@ -286,6 +339,15 @@ impl Engine {
     /// Applies one event like `Engine::handle` (test builds only), but appends the actions to
     /// `out` (not cleared first), so a caller can reuse one buffer for every event.
     pub fn handle_into(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
+        self.dispatch(event, now_ms, out);
+        // After the event: the cursor has been put back by then, so a held Desk never meets a stale spot.
+        if self.pending.is_some() {
+            self.lay_pending();
+        }
+    }
+
+    /// [`Engine::handle_into`] without the held Desk.
+    fn dispatch(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
         // Held local buttons are tracked in every mode (toggle is idempotent), so a button pressed
         // while driven, which takes over, still holds the drag guard until it is released.
         match event {
