@@ -71,10 +71,23 @@ fn a_turned_away_peer_is_named_only_when_the_reason_is_known() {
 }
 
 #[test]
-fn only_a_version_mismatch_tells_the_user_to_update() {
-    let mismatch = DaemonError::Session(SessionError::VersionMismatch { ours: 1, theirs: 2 });
-    assert!(setup_text(&mismatch).contains("Update both"));
+fn an_old_or_new_or_unable_peer_is_named_with_the_computer_to_update() {
+    let version = |ours, theirs| {
+        DaemonError::Session(SessionError::VersionMismatch {
+            ours,
+            theirs,
+            name: "Studio".into(),
+        })
+    };
+    assert_eq!(setup_text(&version(2, 1)), "Update Overdesk on Studio, then try again.");
+    assert_eq!(
+        setup_text(&version(2, 3)),
+        "Studio has a newer Overdesk. Update Overdesk on this computer, then try again."
+    );
+    let unable = DaemonError::NeedsUpdate { name: "Den".into() };
+    assert_eq!(setup_text(&unable), "Update Overdesk on Den, then try again.");
     assert!(setup_text(&DaemonError::NeedsPro).starts_with("Couldn't connect"));
+    assert!(setup_text(&DaemonError::DeskMismatch).starts_with("Couldn't connect"));
 }
 
 use crate::testing::{Display, Silent};
@@ -155,9 +168,11 @@ async fn far_end(mut far: Link, peer: Peer) -> (Option<Control>, Link) {
                 os,
                 width: 100,
                 height: 100,
-                features: 0,
+                features: overdesk_proto::FEATURE_ARRANGE,
             };
             far.send_control(&hello).await.unwrap();
+            let list = vec![overdesk_proto::Rect::whole(100, 100)];
+            far.send_control(&Control::Monitors { list }).await.unwrap();
             // What this side announced about itself, then the end of the link.
             let heard = far.recv_control().await.ok();
             far.close(CloseReason::Other);
@@ -260,7 +275,7 @@ async fn a_peer_on_another_protocol_version_is_told_to_update() {
     });
     assert_eq!(
         rx.borrow().phase,
-        Phase::Error("The other computer runs a different version of Overdesk. Update both.".into())
+        Phase::Error("far has a newer Overdesk. Update Overdesk on this computer, then try again.".into())
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

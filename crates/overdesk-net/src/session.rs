@@ -2,7 +2,7 @@
 //! What runs on a fresh link: pairing for unknown peers, `Hello` for trusted ones.
 //! An untrusted link only ever decodes `Pairing`, never `Control`.
 
-use overdesk_proto::{Control, MAX_SCREEN_SIDE, Os, PROTOCOL_VERSION, Pairing, PeerId};
+use overdesk_proto::{Control, MAX_SCREEN_SIDE, Os, PROTOCOL_VERSION, Pairing, PeerId, Rect};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::pairing::{Dialer, Fingerprint, Listener, Nonce, PairError, PairKey, peer_id};
@@ -35,7 +35,12 @@ pub enum SessionError {
         ours: u16,
         /// The version the peer announced.
         theirs: u16,
+        /// The peer's device name, made safe with [`sanitize_name`], so the notice can say which computer to update.
+        name: String,
     },
+    /// The peer's answer to our [`Control::Monitors`] was another message.
+    #[error("expected Monitors")]
+    NoMonitors,
     /// The peer id in the peer's `Hello` is not derived from the certificate it
     /// authenticated with, so it is trying to pass as another device.
     #[error("peer's Hello claims an id that does not match its certificate")]
@@ -262,6 +267,9 @@ pub struct PeerHello {
     pub height: u32,
     /// The `FEATURE_*` bits the peer announced.
     pub features: u64,
+    /// The peer's monitors as it announced them in [`monitors`], unchecked beyond the decode cap;
+    /// empty from [`hello`] alone.
+    pub monitors: Vec<Rect>,
 }
 
 /// Whether `side` is a width or height a `Hello` may carry.
@@ -347,6 +355,7 @@ async fn hello_inner(link: &mut Link, me: &Me) -> Result<PeerHello, SessionError
         return Err(SessionError::VersionMismatch {
             ours: PROTOCOL_VERSION,
             theirs: version,
+            name: sanitize_name(&name),
         });
     }
     if peer != peer_id(&link.peer_fingerprint()) {
@@ -362,7 +371,51 @@ async fn hello_inner(link: &mut Link, me: &Me) -> Result<PeerHello, SessionError
         width,
         height,
         features,
+        monitors: Vec::new(),
     })
+}
+
+/// Limit on the [`monitors`] exchange, so a peer that says `Hello` and then nothing cannot hold the link.
+pub(crate) const MONITORS_TIMEOUT: std::time::Duration = crate::transport::SETUP_TIMEOUT;
+
+/// Sends `mine` as [`Control::Monitors`] and returns the peer's list, which the decode caps at
+/// [`overdesk_proto::MAX_MONITORS`] entries. Both sides send first, so neither waits on the other.
+/// Bounded by `MONITORS_TIMEOUT`; on timeout the link is closed. Only for a peer that announced
+/// `FEATURE_ARRANGE`.
+///
+/// # Errors
+///
+/// [`SessionError::Net`] if the link fails or the list is too long to decode, [`SessionError::NoMonitors`]
+/// for any other message, [`SessionError::TimedOut`].
+pub async fn monitors(link: &mut Link, mine: &[Rect]) -> Result<Vec<Rect>, SessionError> {
+    monitors_with_timeout(link, mine, MONITORS_TIMEOUT).await
+}
+
+/// [`monitors`] with an explicit time limit.
+///
+/// # Errors
+///
+/// As for [`monitors`], with [`SessionError::TimedOut`] after `limit`.
+#[doc(hidden)]
+pub async fn monitors_with_timeout(
+    link: &mut Link,
+    mine: &[Rect],
+    limit: std::time::Duration,
+) -> Result<Vec<Rect>, SessionError> {
+    let exchange = async {
+        link.send_control(&Control::Monitors { list: mine.to_vec() }).await?;
+        match link.recv_control().await? {
+            Control::Monitors { list } => Ok(list),
+            _ => Err(SessionError::NoMonitors),
+        }
+    };
+    let r = tokio::time::timeout(limit, exchange)
+        .await
+        .unwrap_or(Err(SessionError::TimedOut));
+    if matches!(r, Err(SessionError::TimedOut)) {
+        link.close(CloseReason::HelloTimedOut);
+    }
+    r
 }
 
 #[cfg(test)]

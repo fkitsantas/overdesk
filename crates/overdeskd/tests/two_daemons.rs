@@ -318,7 +318,14 @@ async fn a_desk_whose_sizes_differ_from_hello_is_refused() {
         [(1440, 900), (0, 0)],
     ] {
         let r = listener_gets(|a, b| Some(desk_of(a, b, sizes))).await;
-        assert!(matches!(r, Err(overdeskd::DaemonError::DeskMismatch)), "{sizes:?}");
+        // A resized screen is not as announced; a zero-sized one is no screen at all.
+        assert!(
+            matches!(
+                r,
+                Err(overdeskd::DaemonError::DeskMismatch | overdeskd::DaemonError::Layout(_))
+            ),
+            "{sizes:?}"
+        );
     }
 }
 
@@ -563,4 +570,195 @@ fn the_debug_trace_shows_what_the_engine_did_and_never_what_was_typed() {
         !trace.contains("pressed") && !trace.contains("code:"),
         "a key shows neither its code nor whether it went down: {trace}"
     );
+}
+
+// ---- the per-monitor desk and the refusals of a peer that cannot arrange monitors ----
+
+use overdesk_net::session::{SessionError, hello};
+use overdesk_proto::{FEATURE_ARRANGE, PROTOCOL_VERSION, Rect};
+
+const fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+/// A listener under test, `b`, and a dialer a test drives by hand: `drive` gets the dialer's trusted
+/// link and the listener's fingerprint, and returns the link to keep it open while `b` decides.
+async fn listener_vs<F: std::future::Future<Output = Link>>(
+    drive: impl FnOnce(Link, Fingerprint) -> F,
+) -> Result<Session, DaemonError> {
+    let (a_link, b_link, a_fp, b_fp) = linked().await;
+    let b_me = me("b", Os::MacOs);
+    let listener = establish(b_link, |fp| *fp == a_fp, &b_me, Side::Right, None, vec![]);
+    let (b, _link) = tokio::join!(listener, async {
+        let mut link = a_link;
+        link.trust(|fp| *fp == b_fp).unwrap();
+        drive(link, b_fp).await
+    });
+    b
+}
+
+/// What the listener makes of a peer that says `Hello` as `name` on `version` with `features`, then `monitors`.
+async fn after_hello(
+    version: u16,
+    features: u64,
+    size: (u32, u32),
+    monitors: Option<Control>,
+) -> Result<Session, DaemonError> {
+    listener_vs(|mut link, _| async move {
+        if version == PROTOCOL_VERSION {
+            let mut peer = Me::new("old-mac", Os::MacOs, size.0, size.1);
+            peer.features = features;
+            // `hello` ends in the listener's own Hello being read; the monitors come after it.
+            hello(&mut link, &peer).await.unwrap();
+        } else {
+            let message = Control::Hello {
+                version,
+                peer: overdesk_net::pairing::peer_id(&link.local_fingerprint()),
+                name: "old-mac".into(),
+                os: Os::MacOs,
+                width: size.0,
+                height: size.1,
+                features,
+            };
+            link.send_control(&message).await.unwrap();
+        }
+        if let Some(m) = monitors {
+            link.send_control(&m).await.unwrap();
+        }
+        link
+    })
+    .await
+}
+
+fn monitors_msg(list: Vec<Rect>) -> Option<Control> {
+    Some(Control::Monitors { list })
+}
+
+#[tokio::test]
+async fn an_older_or_newer_protocol_is_refused_naming_the_device_and_the_computer_to_update() {
+    let old = after_hello(PROTOCOL_VERSION - 1, 0, (100, 100), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&old, DaemonError::Session(SessionError::VersionMismatch { name, .. }) if name == "old-mac"),
+        "{old:?}"
+    );
+    assert_eq!(
+        overdeskd::controller::setup_text(&old),
+        "Update Overdesk on old-mac, then try again."
+    );
+    let new = after_hello(PROTOCOL_VERSION + 1, 0, (100, 100), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        overdeskd::controller::setup_text(&new),
+        "old-mac has a newer Overdesk. Update Overdesk on this computer, then try again."
+    );
+}
+
+#[tokio::test]
+async fn a_current_peer_that_cannot_arrange_monitors_is_refused_naming_the_device() {
+    let r = after_hello(PROTOCOL_VERSION, 0, (100, 100), None).await.err().unwrap();
+    assert!(
+        matches!(&r, DaemonError::NeedsUpdate { name } if name == "old-mac"),
+        "{r:?}"
+    );
+    assert_eq!(
+        overdeskd::controller::setup_text(&r),
+        "Update Overdesk on old-mac, then try again."
+    );
+    // The bit is the whole rule: every other feature without it is still refused.
+    let others = !FEATURE_ARRANGE;
+    let r = after_hello(PROTOCOL_VERSION, others, (100, 100), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(r, DaemonError::NeedsUpdate { .. }), "{r:?}");
+}
+
+#[tokio::test]
+async fn announced_monitors_that_are_unusable_or_not_the_box_of_hello_are_refused() {
+    let bad = |size, m| after_hello(PROTOCOL_VERSION, FEATURE_ARRANGE, size, m);
+    for (size, list) in [
+        ((100, 100), vec![]),
+        ((100, 100), vec![rect(0, 0, 60, 100), rect(50, 0, 50, 100)]),
+        ((100, 100), vec![rect(0, 0, 0, 100)]),
+        ((100, 100), vec![rect(0, 0, 200, 200)]),
+        ((100, 100), vec![rect(0, 0, 50, 100)]),
+    ] {
+        let r = bad(size, monitors_msg(list.clone())).await.err().unwrap();
+        assert!(
+            matches!(r, DaemonError::BadMonitors | DaemonError::Layout(_)),
+            "{list:?}: {r}"
+        );
+        assert!(
+            !matches!(r, DaemonError::Session(_)),
+            "a clean refusal, not a stall: {list:?}"
+        );
+    }
+    let not = bad((100, 100), Some(Control::Key { code: 4, pressed: true }))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(not, DaemonError::Session(SessionError::NoMonitors)), "{not:?}");
+}
+
+#[tokio::test]
+async fn establish_gives_up_on_a_peer_that_says_hello_and_never_its_monitors() {
+    let started = std::time::Instant::now();
+    let r = after_hello(PROTOCOL_VERSION, FEATURE_ARRANGE, (100, 100), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(r, DaemonError::Session(SessionError::TimedOut)), "{r:?}");
+    // The monitors' own limit, not the whole establish's twice as long.
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn two_monitor_computers_share_one_per_monitor_desk_and_cross_one_to_one() {
+    let (a_link, b_link, a_fp, b_fp) = linked().await;
+    let (a_me, b_me) = (me("a", Os::MacOs), me("b", Os::Windows));
+    // A is 2440 wide in two monitors; B is 1600x1200 in two, its first only 600 tall.
+    let a_monitors = vec![rect(0, 0, 1440, 900), rect(1440, 0, 1000, 900)];
+    let b_monitors = vec![rect(0, 0, 800, 600), rect(800, 0, 800, 1200)];
+    let (a, b) = tokio::join!(
+        establish(a_link, |fp| *fp == b_fp, &a_me, Side::Right, None, a_monitors.clone()),
+        establish(b_link, |fp| *fp == a_fp, &b_me, Side::Right, None, b_monitors.clone()),
+    );
+    let (mut a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.desk, b.desk, "both ends hold the one Desk the dialer authored");
+    let at = |s: &overdesk_proto::DeskScreen| rect(s.x, s.y, s.w, s.h);
+    let (mine, theirs): (Vec<_>, Vec<_>) = a.desk.screens.iter().partition(|s| s.peer == a.me);
+    assert_eq!(mine.iter().map(|s| at(s)).collect::<Vec<_>>(), a_monitors);
+    // B's box sits against A's outermost right monitor, tops aligned.
+    let want = [rect(2440, 0, 800, 600), rect(3240, 0, 800, 1200)];
+    assert_eq!(theirs.iter().map(|s| at(s)).collect::<Vec<_>>(), want);
+    assert_eq!(
+        (a.engine.monitors(), b.engine.monitors()),
+        (&a_monitors[..], &b_monitors[..])
+    );
+    // Each box is announced at the size of its monitors, not the `Me` size.
+    assert_eq!(a.peer_name, "b");
+
+    use overdesk_core::engine::{Event, Local};
+    let push = |y| {
+        Event::Local(Local::Move {
+            dx: 5,
+            dy: 0,
+            x: 2439,
+            y,
+        })
+    };
+    let mut out = Vec::new();
+    // Where a monitor of B is directly across, the cursor crosses at the same height ...
+    a.engine.handle_into(push(450), 0, &mut out);
+    assert_eq!(a.engine.mode(), Mode::Driving);
+    // ... and where none is (below B's 600-tall first monitor), the edge is a wall.
+    a.engine.handle_into(Event::PeerLost, 1, &mut out);
+    assert_eq!(a.engine.mode(), Mode::Local);
+    a.engine.handle_into(push(700), 2, &mut out);
+    assert_eq!(a.engine.mode(), Mode::Local);
 }

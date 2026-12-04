@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use overdesk_core::arrange::{Block, PlaceError, Placement, Side, desk_for};
 use overdesk_core::engine::Engine;
-use overdesk_core::{LayoutError, desk_sides};
+use overdesk_core::{LayoutError, check_rect, desk_sides};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::{Me, PeerHello, SessionError, hello};
 use overdesk_net::transport::{CloseReason, Link, LinkRx, LinkTx, Role, SETUP_TIMEOUT};
-use overdesk_proto::{Control, Desk, MAX_SCREEN_SIDE, Os, PeerId, Rect, log};
+use overdesk_proto::{Control, Desk, FEATURE_ARRANGE, Os, PeerId, Rect, log};
 
 /// Why a connection could not become a running session.
 #[derive(Debug, thiserror::Error)]
@@ -20,9 +20,21 @@ pub enum DaemonError {
     /// The agreed Desk cannot be laid out on this device.
     #[error("the Desk cannot be laid out: {0}")]
     Layout(#[from] LayoutError),
-    /// The dialer's Desk was not written by the dialer, or a screen is not the size its owner announced.
-    #[error("peer sent a Desk that does not match its Hello")]
+    /// The dialer's Desk was not written by the dialer, or a computer's monitors are not as its owner announced them.
+    #[error("peer sent a Desk that does not match its monitors")]
     DeskMismatch,
+    /// The two computers' monitors in the Desk do not touch, so the cursor could not cross.
+    #[error("peer sent a Desk whose computers do not touch")]
+    DeskApart,
+    /// The peer's monitors are not a usable set (none, too many, overlapping) or not the box its `Hello` announced.
+    #[error("peer announced monitors that do not fit its screen")]
+    BadMonitors,
+    /// The peer is a version of Overdesk that cannot arrange monitors; its user must update it.
+    #[error("Update Overdesk on {name}")]
+    NeedsUpdate {
+        /// The peer's device name, made safe to show.
+        name: String,
+    },
     /// The peer sent a control message other than the one this step expects.
     #[error("unexpected message from the peer")]
     UnexpectedMessage,
@@ -69,15 +81,67 @@ pub struct Session {
     pub desk: Desk,
 }
 
-/// Trusts a pinned peer and exchanges `Hello`; nothing else is sent, so the caller
-/// decides what Desk (if any) follows. The link stays whole.
+/// This device's monitors as announced: `monitors` (box-relative), or the whole `me` screen when empty.
+fn own_block(me: &Me, monitors: Vec<Rect>) -> Result<Block, DaemonError> {
+    let list = if monitors.is_empty() {
+        vec![Rect::whole(me.width, me.height)]
+    } else {
+        monitors
+    };
+    Block::new(list).map_err(place_error)
+}
+
+/// Where a [`PlaceError`] is a [`DaemonError`]: a geometry fault as itself, a bad monitor list as [`DaemonError::BadMonitors`].
+fn place_error(e: PlaceError) -> DaemonError {
+    match e {
+        PlaceError::Layout(l) => l.into(),
+        _ => DaemonError::BadMonitors,
+    }
+}
+
+/// The width and height of the box around `block`, which is at the origin.
+fn box_size(block: &Block) -> (u32, u32) {
+    let far = |edge: fn(&Rect) -> i64| u32::try_from(block.monitors().iter().map(edge).max().unwrap_or(0)).unwrap_or(0);
+    (far(Rect::right), far(Rect::bottom))
+}
+
+/// Trusts a pinned peer, exchanges `Hello`, and then each side's monitors; nothing else is sent, so
+/// the caller decides what Desk (if any) follows. The link stays whole.
+///
+/// Every device announces `FEATURE_ARRANGE` here, and the Hello size is the box around `monitors`
+/// (the whole screen when empty), so the two cannot disagree. A peer without the bit, or that is
+/// on another protocol version, is turned away naming its device. Pro and the Android TV come through
+/// here too, so there is one rule and no exception.
+///
+/// # Errors
+///
+/// [`DaemonError::NeedsUpdate`] for a peer without the bit, [`DaemonError::BadMonitors`] when its monitors
+/// are not a valid set or do not make the box its `Hello` announced, and the session and layout errors.
 pub async fn introduce(
     link: &mut Link,
     pinned: impl Fn(&Fingerprint) -> bool,
     me: &Me,
 ) -> Result<PeerHello, DaemonError> {
+    introduce_with(link, pinned, me, Vec::new()).await
+}
+
+/// [`introduce`] announcing `monitors` (empty: the whole screen).
+async fn introduce_with(
+    link: &mut Link,
+    pinned: impl Fn(&Fingerprint) -> bool,
+    me: &Me,
+    monitors: Vec<Rect>,
+) -> Result<PeerHello, DaemonError> {
+    let mine = own_block(me, monitors)?;
+    let (width, height) = box_size(&mine);
+    let me = Me {
+        width,
+        height,
+        features: me.features | FEATURE_ARRANGE,
+        ..me.clone()
+    };
     link.trust(pinned).map_err(SessionError::from)?;
-    let peer = hello(link, me).await?;
+    let mut peer = hello(link, &me).await?;
     // Version, OS, screen and features only: nothing the peer typed or copied is ever in a Hello.
     log::info(format_args!(
         "peer introduced: {} \"{}\", {}, screen {}x{}, protocol v{}, features {:#x}",
@@ -89,19 +153,29 @@ pub async fn introduce(
         overdesk_proto::PROTOCOL_VERSION,
         peer.features
     ));
+    if peer.features & FEATURE_ARRANGE == 0 {
+        link.close(CloseReason::Other);
+        return Err(DaemonError::NeedsUpdate { name: peer.name });
+    }
+    let list = overdesk_net::session::monitors(link, mine.monitors()).await?;
+    let theirs = Block::new(list).map_err(place_error)?;
+    if box_size(&theirs) != (peer.width, peer.height) {
+        return Err(DaemonError::BadMonitors);
+    }
+    peer.monitors = theirs.monitors().to_vec();
     Ok(peer)
 }
 
 /// How long [`establish`] may take in all once the link is up (the `Hello` exchange and the Desk).
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(SETUP_TIMEOUT.as_secs() * 2);
 
-/// Trusts a pinned peer, exchanges `Hello`, refuses an Android TV peer (a Pro feature), agrees
-/// on one Desk (the dialer authors it, the listener validates it), and splits the
-/// link. A peer that stalls (say, never sends the Desk) ends it with [`SessionError::TimedOut`]
+/// Trusts a pinned peer, exchanges `Hello` and monitors (see [`introduce`]), refuses an Android TV peer
+/// (a Pro feature), agrees on one Desk (the dialer authors it from `side`, the listener validates it
+/// with `adopt_desk`, which checks every rule of a Desk), and splits the link. A peer that stalls (say, never sends the Desk) ends it with [`SessionError::TimedOut`]
 /// after twice [`SETUP_TIMEOUT`]. With an embedder's [`Admit`] hook, it runs after `Hello` and
 /// before anything else is decided about the peer (the time limit covers it); a refusal is
-/// [`DaemonError::Refused`]. `monitors` are this device's real monitors for the engine (see
-/// [`Engine::new`]); empty means the screen is one monitor.
+/// [`DaemonError::Refused`]. `monitors` are this device's real monitors, box-relative, as announced to
+/// the peer; empty means the screen is one monitor.
 pub async fn establish(
     link: Link,
     pinned: impl Fn(&Fingerprint) -> bool,
@@ -127,7 +201,7 @@ async fn establish_inner(
     admit: Option<&dyn Admit>,
     monitors: Vec<Rect>,
 ) -> Result<Session, DaemonError> {
-    let peer = introduce(&mut link, pinned, me).await?;
+    let peer = introduce_with(&mut link, pinned, me, monitors.clone()).await?;
     if let Some(admit) = admit {
         let fingerprint = link.peer_fingerprint();
         if let Err(why) = admit.admit(&mut link, &peer, &fingerprint).await {
@@ -141,9 +215,14 @@ async fn establish_inner(
         return Err(DaemonError::NeedsPro);
     }
     let mine = peer_id(&link.local_fingerprint());
+    let (ours, theirs) = (
+        own_block(me, monitors)?,
+        Block::new(peer.monitors.clone()).map_err(place_error)?,
+    );
     let desk = match link.role() {
         Role::Dialer => {
-            let desk = author_desk(mine, me, &peer, side)?;
+            let placement = Placement::from_side(side, &ours, &theirs);
+            let desk = desk_for(mine, peer.id, &ours, &theirs, placement, None).map_err(place_error)?;
             link.send_control(&Control::Desk(desk.clone()))
                 .await
                 .map_err(SessionError::from)?;
@@ -153,10 +232,10 @@ async fn establish_inner(
             let Control::Desk(incoming) = link.recv_control().await.map_err(SessionError::from)? else {
                 return Err(DaemonError::UnexpectedMessage);
             };
-            adopt_incoming(incoming, mine, me, &peer)?
+            adopt_desk(incoming, (mine, &ours), (peer.id, &theirs))?
         }
     };
-    let engine = Engine::new((mine, me.os), (peer.id, peer.os), &desk, monitors)?;
+    let engine = Engine::new((mine, me.os), (peer.id, peer.os), &desk)?;
     let (tx, rx) = link.split().map_err(SessionError::from)?;
     Ok(Session {
         engine,
@@ -171,41 +250,38 @@ async fn establish_inner(
     })
 }
 
-/// The Desk the dialer proposes: its own screen at the origin and the peer's against its `side`,
-/// top edges aligned side by side and left edges aligned when stacked.
-fn author_desk(mine: PeerId, me: &Me, peer: &PeerHello, side: Side) -> Result<Desk, DaemonError> {
-    let block = |w, h| Block::new(vec![Rect::whole(w, h)]);
-    let layout = |e| match e {
-        PlaceError::Layout(l) => l,
-        _ => LayoutError::NotThisPair,
-    };
-    let (ours, theirs) = (
-        block(me.width, me.height).map_err(layout)?,
-        block(peer.width, peer.height).map_err(layout)?,
-    );
-    let placement = Placement::from_side(side, &ours, &theirs);
-    Ok(desk_for(mine, peer.id, &ours, &theirs, placement, None).map_err(layout)?)
-}
-
-/// The Desk the dialer sent, if it is one this device may adopt: authored by `peer`, placing
-/// only the two of them, each screen the size its owner announced.
-fn adopt_incoming(incoming: Desk, mine: PeerId, me: &Me, peer: &PeerHello) -> Result<Desk, DaemonError> {
-    if incoming.author != peer.id {
+/// A Desk from `peer` that this device may adopt, or why not. Everything is checked, in this order:
+/// the author is the peer; the screens are only this device's and the peer's; every screen is within
+/// bounds; each computer's monitors are exactly as it announced them (`(id, block)` each; rigid, only
+/// the box's place is the author's to choose); the two computers do not overlap; and a monitor of one
+/// touches a monitor of the other, so the cursor can cross.
+///
+/// # Errors
+///
+/// [`DaemonError::DeskMismatch`] for the author or a reshaped computer, [`DaemonError::Layout`] for a third
+/// computer, bounds or an overlap, [`DaemonError::DeskApart`] for computers that do not touch.
+fn adopt_desk(incoming: Desk, me: (PeerId, &Block), peer: (PeerId, &Block)) -> Result<Desk, DaemonError> {
+    if incoming.author != peer.0 {
         return Err(DaemonError::DeskMismatch);
     }
-    let (m, p) = desk_sides(&incoming, mine, peer.id)?;
-    // One box each until the monitors are exchanged.
-    let ([m], [p]) = (m.as_slice(), p.as_slice()) else {
+    let (mine, theirs) = desk_sides(&incoming, me.0, peer.0)?;
+    mine.iter().chain(&theirs).try_for_each(check_rect)?;
+    let rigid = |rects: &[Rect], block: &Block| Block::new(rects.to_vec()).is_ok_and(|b| b == *block);
+    if !(rigid(&mine, me.1) && rigid(&theirs, peer.1)) {
         return Err(DaemonError::DeskMismatch);
+    }
+    if mine.iter().any(|a| theirs.iter().any(|b| a.overlaps(b))) {
+        return Err(LayoutError::Overlap.into());
+    }
+    let touch = |a: &Rect, b: &Rect| {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(x, y)| a.adjacent(b, x, y))
     };
-    // Each screen must be the size its owner announced, or the Desk misplaces the edges.
-    let sized = |r: &Rect, (w, h): (u32, u32)| {
-        (r.w, r.h) == (w, h) && (1..=MAX_SCREEN_SIDE).contains(&w) && (1..=MAX_SCREEN_SIDE).contains(&h)
-    };
-    if sized(m, (me.width, me.height)) && sized(p, (peer.width, peer.height)) {
+    if mine.iter().any(|a| theirs.iter().any(|b| touch(a, b))) {
         Ok(incoming)
     } else {
-        Err(DaemonError::DeskMismatch)
+        Err(DaemonError::DeskApart)
     }
 }
 

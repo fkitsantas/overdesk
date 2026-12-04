@@ -73,12 +73,18 @@ fn turned_away(why: CloseReason) -> &'static str {
     }
 }
 
-/// What the user reads when the link could not be set up after it came up.
-pub fn setup_text(e: &DaemonError) -> &'static str {
-    if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
-        "The other computer runs a different version of Overdesk. Update both."
-    } else {
-        "Couldn't connect to the other computer. Try again."
+/// What the user reads when the link could not be set up after it came up. A peer that is not
+/// the same version of Overdesk, or cannot arrange monitors, is named (its `Hello` name, made
+/// safe to show) with the computer to update: a newer peer means this one.
+pub fn setup_text(e: &DaemonError) -> String {
+    match e {
+        DaemonError::Session(SessionError::VersionMismatch { ours, theirs, name }) if theirs > ours => {
+            format!("{name} has a newer Overdesk. Update Overdesk on this computer, then try again.")
+        }
+        DaemonError::Session(SessionError::VersionMismatch { name, .. }) | DaemonError::NeedsUpdate { name } => {
+            format!("Update Overdesk on {name}, then try again.")
+        }
+        _ => "Couldn't connect to the other computer. Try again.".to_owned(),
     }
 }
 
@@ -301,12 +307,15 @@ impl Dial {
             );
             let line = format_args!("automatic dial failed: {e}");
             if security { log::warn(line) } else { log::info(line) }
-        } else if matches!(e, DaemonError::Session(SessionError::VersionMismatch { .. })) {
+        } else if matches!(
+            e,
+            DaemonError::Session(SessionError::VersionMismatch { .. }) | DaemonError::NeedsUpdate { .. }
+        ) {
             log::info(format_args!("attempt failed: {e}"));
         } else {
             log::warn(format_args!("could not set up the link: {e}"));
         }
-        setup_text(e).to_owned()
+        setup_text(e)
     }
 
     /// A failed setup: for a `quiet` (peer-initiated, paired) attempt back to idle with no error screen, else

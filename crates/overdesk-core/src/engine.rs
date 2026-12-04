@@ -188,8 +188,7 @@ pub struct Engine {
     peer_os: Os,
     /// Cursor position across this device's screen and the peer's.
     switcher: Switcher,
-    /// This device's real monitors, local to its screen; the screen itself until
-    /// `monitors` given to [`Engine::new`] say it has holes.
+    /// This device's real monitors, local to its screen, read from the Desk.
     monitors: Vec<Rect>,
     /// Current handoff role.
     mode: Mode,
@@ -225,35 +224,28 @@ pub fn inject_for(msg: Control, from_os: Os, to_os: Os) -> Option<Inject> {
 }
 
 impl Engine {
-    /// An engine for `me` and its `peer`, each with its OS, on the Desk's two screens.
-    /// `monitors` are this device's real monitors (rectangles local to its screen) when they
-    /// do not fill it, so the cursor can leave from, and arrive on, a real monitor; see
-    /// [`exit_push`]. Empty keeps the screen as one monitor.
+    /// An engine for `me` and its `peer`, each with its OS, on the Desk's screens: this device's monitors
+    /// (the real ones, so the cursor leaves from, and arrives on, a real monitor; see [`exit_push`]) are
+    /// its screens in the Desk, which is the only place they come from.
     ///
     /// # Errors
     /// A [`LayoutError`] if `desk` holds anything but screens of `me` and of `peer`, or the
     /// screens are unusable (no size, out of range, the two computers overlapping).
-    pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk, monitors: Vec<Rect>) -> Result<Self, LayoutError> {
+    pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk) -> Result<Self, LayoutError> {
         let (mine, theirs) = desk_sides(desk, me.0, peer.0)?;
-        // The monitors are local to this computer's box, which its Desk screens place.
+        // The monitors are local to this computer's box, whose top-left is the least of its screens.
         let (ox, oy) = mine
             .iter()
             .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)));
-        let shift = |(dx, dy): (i32, i32)| {
-            move |r: &Rect| Rect {
-                x: r.x.saturating_add(dx),
-                y: r.y.saturating_add(dy),
+        let monitors = mine
+            .iter()
+            .map(|r| Rect {
+                x: r.x.saturating_sub(ox),
+                y: r.y.saturating_sub(oy),
                 ..*r
-            }
-        };
-        let monitors = if monitors.is_empty() {
-            mine.iter()
-                .map(shift((ox.saturating_neg(), oy.saturating_neg())))
-                .collect()
-        } else {
-            monitors
-        };
-        let switcher = Switcher::new(monitors.iter().map(shift((ox, oy))).collect(), theirs)?;
+            })
+            .collect();
+        let switcher = Switcher::new(mine, theirs)?;
         Ok(Self {
             me: me.0,
             peer: peer.0,
@@ -270,8 +262,7 @@ impl Engine {
         })
     }
 
-    /// This device's monitors as the engine uses them: rectangles local to its screen, the whole
-    /// screen when [`Engine::new`] was given none.
+    /// This device's monitors as the engine uses them: rectangles local to its screen, as the Desk has them.
     pub fn monitors(&self) -> &[Rect] {
         &self.monitors
     }

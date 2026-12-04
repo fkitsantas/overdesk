@@ -41,16 +41,32 @@ fn engine(me: PeerId) -> Engine {
     engine_on(me, vec![])
 }
 
-/// Like [`engine`], on a screen whose real monitors are `monitors`.
+/// Like [`engine`], on a screen whose real monitors are `monitors` (the Mac's screens in the Desk).
 fn engine_on(me: PeerId, monitors: Vec<Rect>) -> Engine {
+    let mut screens = vec![ds(PC, 1440, 1920, 1080)];
+    let macs = if monitors.is_empty() {
+        vec![r(0, 0, 1440, 900)]
+    } else {
+        monitors
+    };
+    screens.splice(
+        0..0,
+        macs.iter().map(|m| DeskScreen {
+            x: m.x,
+            y: m.y,
+            w: m.w,
+            h: m.h,
+            ..ds(MAC, 0, 1, 1)
+        }),
+    );
     let desk = Desk {
         version: 1,
         author: MAC,
-        screens: vec![ds(MAC, 0, 1440, 900), ds(PC, 1440, 1920, 1080)],
+        screens,
     };
     let (mac, pc) = ((MAC, Os::MacOs), (PC, Os::Windows));
     let (me, peer) = if me == MAC { (mac, pc) } else { (pc, mac) };
-    Engine::new(me, peer, &desk, monitors).unwrap()
+    Engine::new(me, peer, &desk).unwrap()
 }
 
 /// Who the first focus message in `actions` says holds focus, and where.
@@ -83,7 +99,7 @@ fn rejects_a_desk_that_is_not_this_device_and_its_peer() {
         author: MAC,
         screens: vec![],
     };
-    let new = |d: &Desk| Engine::new((MAC, Os::MacOs), (PC, Os::Windows), d, vec![]).err();
+    let new = |d: &Desk| Engine::new((MAC, Os::MacOs), (PC, Os::Windows), d).err();
     assert_eq!(new(&desk), Some(LayoutError::NotThisPair));
     let ok = vec![ds(MAC, 0, 10, 10), ds(PC, 10, 10, 10)];
     let with = |screens| Desk {

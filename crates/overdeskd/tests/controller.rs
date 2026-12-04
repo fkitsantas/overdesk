@@ -71,7 +71,7 @@ async fn pair_connect_and_lose_a_peer() {
                 id: id_of("pc").await,
                 name: "pc".into(),
                 os: Os::Windows,
-                features: overdeskd::native::input_features(), // both peers announce what this host has
+                features: overdeskd::native::input_features() | overdesk_proto::FEATURE_ARRANGE, // both announce what this host has
             },
             mode: Mode::Local
         }

@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use overdesk_net::pairing::peer_id;
-use overdesk_net::session::{Me, SessionError, hello, hello_with_timeout, pair, pair_with_limits};
+use overdesk_net::session::{
+    Me, SessionError, hello, hello_with_timeout, monitors, monitors_with_timeout, pair, pair_with_limits,
+};
 use overdesk_net::transport::{CloseReason, Identity, Link, NetError, Node, Role};
-use overdesk_proto::{Control, FrameError, MAX_FRAME_LEN, Motion, Os, PROTOCOL_VERSION, Pairing};
+use overdesk_proto::{Control, FrameError, MAX_FRAME_LEN, Motion, Os, PROTOCOL_VERSION, Pairing, Rect};
 
 /// Every test is bounded: a hang is a failure, not a stuck CI job.
 async fn within<T>(f: impl Future<Output = T>) -> T {
@@ -361,10 +363,11 @@ async fn hello_with_wrong_version_or_forged_id_is_rejected() {
             features: 0,
         };
         p.dialer.send_control(&future).await.unwrap();
-        assert!(matches!(
-            hello(&mut p.listener, &me("pc")).await,
-            Err(SessionError::VersionMismatch { .. })
-        ));
+        let r = hello(&mut p.listener, &me("pc")).await;
+        assert!(
+            matches!(&r, Err(SessionError::VersionMismatch { ours: PROTOCOL_VERSION, theirs, name }) if *theirs == PROTOCOL_VERSION + 1 && name == "future"),
+            "the error names the device: {r:?}"
+        );
     })
     .await;
 }
@@ -709,6 +712,55 @@ async fn our_own_impossible_screen_is_not_announced() {
         bad.width = 0;
         let r = hello(&mut p.dialer, &bad).await;
         assert!(matches!(r, Err(SessionError::OwnScreen { width: 0, .. })), "{r:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn monitors_cross_both_ways_and_a_list_over_the_cap_is_refused() {
+    within(async {
+        let mut p = trusted().await;
+        let (a, b) = (
+            vec![Rect::whole(10, 10)],
+            vec![
+                Rect::whole(20, 20),
+                Rect {
+                    x: 20,
+                    ..Rect::whole(5, 5)
+                },
+            ],
+        );
+        let (d, l) = tokio::join!(monitors(&mut p.dialer, &a), monitors(&mut p.listener, &b));
+        assert_eq!((d.unwrap(), l.unwrap()), (b, a));
+
+        // A peer listing more than MAX_MONITORS is cut off at the decode, not allocated.
+        let mut p = trusted().await;
+        let many = Control::Monitors {
+            list: vec![Rect::whole(1, 1); overdesk_proto::MAX_MONITORS + 1],
+        };
+        p.dialer.send_control(&many).await.unwrap();
+        let r = monitors(&mut p.listener, &[Rect::whole(1, 1)]).await;
+        assert!(matches!(r, Err(SessionError::Net(_))), "{r:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn monitors_wants_monitors_and_gives_up_on_a_silent_peer() {
+    within(async {
+        let mut p = trusted().await;
+        p.dialer
+            .send_control(&Control::Key { code: 4, pressed: true })
+            .await
+            .unwrap();
+        let r = monitors(&mut p.listener, &[Rect::whole(1, 1)]).await;
+        assert!(matches!(r, Err(SessionError::NoMonitors)), "{r:?}");
+
+        let mut p = trusted().await;
+        let started = Instant::now();
+        let r = monitors_with_timeout(&mut p.listener, &[Rect::whole(1, 1)], Duration::from_millis(100)).await;
+        assert!(matches!(r, Err(SessionError::TimedOut)), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     })
     .await;
 }
