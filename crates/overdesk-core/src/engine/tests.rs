@@ -589,13 +589,15 @@ fn sparse_sensor_noise_never_takes_over_but_a_small_push_does() {
 }
 
 #[test]
-fn a_lost_button_release_stops_blocking_a_refocus() {
+fn a_lost_button_release_blocks_a_refocus_until_a_click_or_escape() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 1000); // the release never arrives
-    e.handle(focus(PC, 0, 450, 1), 1000 + BUTTON_STALE_MS - 1);
-    assert_eq!(e.mode(), Mode::Local, "a fresh hold still blocks");
-    e.handle(focus(PC, 0, 450, 2), 1000 + BUTTON_STALE_MS);
-    assert_eq!(e.mode(), Mode::Driven);
+    e.handle(focus(PC, 0, 450, 1), 1000 + LONG);
+    assert_eq!(e.mode(), Mode::Local, "a hold is never guessed away");
+    e.handle(btn(Button::Left, true), 2000 + LONG); // the next click clears it
+    e.handle(btn(Button::Left, false), 2001 + LONG);
+    e.handle(focus(PC, 0, 450, 2), 2001 + LONG + REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven, "a click ends the lost hold");
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 1000);
     e.handle(Event::Escape, 1001);
@@ -1000,25 +1002,27 @@ fn the_users_own_crossings_back_and_forth_never_grow_the_cooldown() {
 }
 
 #[test]
-fn a_held_local_button_refuses_a_refocus_until_its_hold_is_stale() {
+fn a_held_local_button_refuses_a_refocus_until_it_is_released() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 0);
-    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), BUTTON_STALE_MS - 1)).is_some());
+    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), LONG)).is_some());
     assert_eq!(e.mode(), Mode::Local);
-    e.handle(btn(Button::Left, false), BUTTON_STALE_MS);
+    e.handle(btn(Button::Left, false), LONG);
     e.handle(focus(PC, 0, 450, 2), 70_000);
     assert_eq!(e.mode(), Mode::Driven);
 }
 
 #[test]
-fn a_lost_release_stops_guarding_once_the_pointer_rests() {
+fn a_drag_held_still_keeps_guarding_until_released() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 0);
     e.handle(mv(1, 0, 100, 100), 100);
     assert!(e.guard.buttons_down(), "a drag in motion is a live hold");
-    // Still for the stale time with the button "down": its release was lost.
-    e.handle(mv(1, 0, 101, 100), 100 + BUTTON_STALE_MS);
-    assert!(!e.guard.buttons_down(), "the lost release no longer blocks a crossing");
+    // Held still for a long time, then moved: still a drag, so it must not cross.
+    e.handle(mv(1, 0, 101, 100), 100 + LONG);
+    assert!(e.guard.buttons_down(), "a drag held still is still a drag");
+    e.handle(Event::Escape, 101 + LONG);
+    assert!(!e.guard.buttons_down(), "Escape clears a lost release");
 }
 
 #[test]
@@ -1055,7 +1059,7 @@ fn a_drag_held_still_while_driving_still_cannot_cross_home() {
     e.handle(mv(-5, 0, 0, 0), 2);
     assert_eq!(e.mode(), Mode::Driving, "a drag in motion stays on the peer");
     // Held still past the stale time, then pushed home: the drag stays on the peer, undropped.
-    let out = e.handle(mv(-5, 0, 0, 0), 2 + BUTTON_STALE_MS);
+    let out = e.handle(mv(-5, 0, 0, 0), 2 + LONG);
     assert_eq!(e.mode(), Mode::Driving);
     assert!(releases(&out).is_empty(), "{out:?}");
 }
@@ -1208,3 +1212,6 @@ fn a_bad_desk_is_refused_and_the_one_in_force_stays() {
     driving.handle(Event::Escape, 1);
     assert_eq!(driving.laid(), 0);
 }
+
+/// Far longer than any hold a guess could time out: a held button is never guessed away.
+const LONG: u64 = 60_000;

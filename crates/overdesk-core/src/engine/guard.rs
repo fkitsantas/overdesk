@@ -4,7 +4,7 @@
 
 use overdesk_proto::{Button, Control};
 
-use super::{BUTTON_STALE_MS, REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS};
+use super::{REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS};
 
 /// Records a change of `item` in `held`, in press order; a repeated press adds no duplicate.
 fn toggle<T: PartialEq>(held: &mut Vec<T>, item: T, pressed: bool) {
@@ -67,8 +67,6 @@ impl Held {
 pub struct LocalGuard {
     /// Buttons held on this device's own hardware, in press order.
     local_buttons: Vec<Button>,
-    /// `now_ms` of the last local button event; a hold older than [`BUTTON_STALE_MS`] is a lost release.
-    last_button_ms: u64,
     /// When the user last pressed a key or button, or took focus back; `None` before any.
     last_local_ms: Option<u64>,
     /// How long after local activity a peer's `Focus` is refused now; starts at
@@ -89,7 +87,6 @@ impl Default for LocalGuard {
     fn default() -> Self {
         Self {
             local_buttons: Vec::new(),
-            last_button_ms: 0,
             last_local_ms: None,
             refocus_cooldown_ms: REFOCUS_COOLDOWN_MS,
             retaken_ms: None,
@@ -105,7 +102,6 @@ impl LocalGuard {
     /// A press also counts as the user being at the device.
     pub fn note_button(&mut self, button: Button, pressed: bool, now_ms: u64) {
         toggle(&mut self.local_buttons, button, pressed);
-        self.last_button_ms = now_ms;
         if pressed {
             self.last_local_ms = Some(now_ms);
         }
@@ -121,19 +117,12 @@ impl LocalGuard {
         self.local_buttons.clear();
     }
 
-    /// A local move arrived. A drag in motion is a live hold; a button that has been down with
-    /// neither a button event nor motion for [`BUTTON_STALE_MS`] lost its release and is forgotten,
-    /// so moving again can cross to the peer. `local_move` (the delta of a move while this device
-    /// is `Local`) counts as the user being there once it adds up the way a takeover does, so
-    /// sensor jitter cannot refuse every hand-off from the peer.
+    /// A local move arrived. `local_move` (the delta of a move while this device is `Local`)
+    /// counts as the user being there once it adds up the way a takeover does, so sensor jitter
+    /// cannot refuse every hand-off from the peer. A held button is never guessed away, however
+    /// long it rests: a drag held still must not cross. A lost release is cleared by the next
+    /// click of that button or by Escape.
     pub fn note_move(&mut self, now_ms: u64, local_move: Option<(i32, i32)>) {
-        if !self.local_buttons.is_empty() {
-            if self.button_held(now_ms) {
-                self.last_button_ms = now_ms;
-            } else {
-                self.local_buttons.clear();
-            }
-        }
         if local_move.is_some_and(|(dx, dy)| self.add_motion(now_ms, dx, dy)) {
             self.last_local_ms = Some(now_ms);
         }
@@ -142,11 +131,6 @@ impl LocalGuard {
     /// Whether any local button is down (a drag must not carry the cursor onto the peer).
     pub fn buttons_down(&self) -> bool {
         !self.local_buttons.is_empty()
-    }
-
-    /// Whether a button is held and its last event is recent enough to be a live hold.
-    fn button_held(&self, now_ms: u64) -> bool {
-        self.buttons_down() && now_ms.saturating_sub(self.last_button_ms) < BUTTON_STALE_MS
     }
 
     /// Whether a peer's grab of focus is refused now: a button is held, or the user was active
@@ -160,7 +144,7 @@ impl LocalGuard {
             self.refocus_cooldown_ms = REFOCUS_COOLDOWN_MS;
         }
         let cooldown = self.refocus_cooldown_ms;
-        if !(self.button_held(now_ms) || self.last_local_ms.is_some_and(|t| since(t) < cooldown)) {
+        if !(self.buttons_down() || self.last_local_ms.is_some_and(|t| since(t) < cooldown)) {
             return false;
         }
         if self.retaken_ms.is_some_and(|t| since(t) < cooldown) {

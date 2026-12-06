@@ -31,8 +31,6 @@ pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 5000;
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
 /// Local motion is summed over windows this long, so sparse sensor noise never adds up.
 pub(crate) const TAKEOVER_WINDOW_MS: u64 = 500;
-/// A held local button with no button event and no motion for this long is taken as a lost release.
-pub(crate) const BUTTON_STALE_MS: u64 = 5000;
 
 /// Input from this device's own hardware, as the daemon captured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,8 +499,8 @@ impl Engine {
             return; // nothing moved: no datagram, no sequence number
         }
         // Local cursor is frozen while swallowed: dead-reckon on the peer's screen.
-        // Only what the peer was sent counts, never the local guard's stale-time guess: a drag
-        // held still must not cross home and drop at the peer's edge. Escape undoes a lost release.
+        // Only what the peer was sent counts: a drag held still must not cross home and drop at
+        // the peer's edge. Escape undoes a lost release.
         if self.sent.buttons_down() {
             // No screen changes mid-drag: a crossing axis is undone, the other one still moves.
             let step = |me: &mut Self, dx, dy| {
