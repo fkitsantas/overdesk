@@ -930,6 +930,10 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
         said(Kind::Heading, "Your desk").is_some(),
         "the desk is a heading to jump to"
     );
+    assert!(
+        said(Kind::Heading, "Nearby devices").is_some_and(|h| h.level == 2),
+        "the list with Pair and Connect is a section to jump to"
+    );
     assert!(said(Kind::Button, "On the left").is_none(), "there are no side buttons");
 }
 

@@ -143,8 +143,9 @@ impl Collapse {
 }
 
 /// The open log file and its size, so a line costs one write, not a stat, open and close.
-/// A second process on the same folder (the app and its daemon) counts its own bytes and may
-/// rotate a little early or late; its stale handle only ever appends to the old file.
+/// A second process on the same folder (the app and its daemon) counts only its own bytes, so
+/// before rotating, [`append`] reopens the file and reads its real size: if the other process
+/// has rotated already, the lines go to its fresh file instead of deleting it.
 #[derive(Default)]
 struct Sink {
     /// The current file, opened on the first line and again after a rotation.
@@ -234,6 +235,11 @@ fn format_line(secs: u64, level: &str, what: &str) -> String {
 /// the rename, so a rotation never leaves a handle on the old file.
 fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
     let path = dir.join(FILE);
+    let over = |size: u64| size > 0 && size + text.len() as u64 > limit;
+    if over(sink.size) {
+        // The count may be stale: the other process may have rotated, leaving this handle on the old file.
+        sink.file = None;
+    }
     if sink.file.is_none() {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
@@ -244,7 +250,7 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
         sink.size = file.metadata()?.len();
         sink.file = Some(file);
     }
-    if sink.size > 0 && sink.size + text.len() as u64 > limit {
+    if over(sink.size) {
         sink.file = None;
         // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.
         if std::fs::rename(&path, dir.join(OLD)).is_err() {

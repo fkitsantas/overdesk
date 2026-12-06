@@ -56,6 +56,31 @@ async fn a_reject_that_arrives_with_the_hang_up_is_a_decline() {
 }
 
 #[tokio::test]
+async fn a_confirm_that_arrives_with_the_hang_up_is_a_decline_not_an_attack() {
+    // The dialer's user confirmed, waited and cancelled: the honest device must not be charged as sure.
+    let r = listener_prompt_ended_by(Some(true)).await;
+    assert!(matches!(r, Err(SessionError::Declined)), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_dialer_whose_own_time_limit_ends_the_pairing_is_a_network_error_not_an_attack() {
+    let (mut d, mut l) = links().await;
+    let (r, _) = tokio::join!(
+        pair(&mut l, async |_| std::future::pending().await),
+        pair_with_limits(
+            &mut d,
+            async |_| std::future::pending().await,
+            EXCHANGE_TIMEOUT,
+            std::time::Duration::from_millis(800),
+        )
+    );
+    assert!(
+        matches!(r, Err(SessionError::Net(NetError::Refused(CloseReason::PairingFailed)))),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_connection_that_ends_with_no_verdict_and_no_reason_is_a_network_error_not_an_attack() {
     let r = listener_prompt_ended_by(None).await;
     assert!(matches!(r, Err(SessionError::Net(NetError::Closed(_)))), "{r:?}");
@@ -105,7 +130,8 @@ async fn a_listener_refuses_a_first_message_that_is_no_commitment_and_a_reveal_t
         d.send_pairing(&Pairing::Confirm).await.unwrap();
         let _ = d.recv_pairing().await;
     });
-    assert!(matches!(r, Err(SessionError::Pairing(_))), "{r:?}");
+    // Anything but a reveal once the code is out is charged like silence, or a relay could grind codes.
+    assert!(matches!(r, Err(SessionError::Pairing(PairError::Dangling))), "{r:?}");
 }
 
 #[tokio::test]

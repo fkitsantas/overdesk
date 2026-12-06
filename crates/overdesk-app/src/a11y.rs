@@ -2,13 +2,14 @@
 //! What a screen reader is told about the window. After a message changes the screen, an iced
 //! operation walks the laid-out widgets once ([`Walk`]): the kit's buttons say what they are
 //! ([`Probe`], from `Fx`) and every `text` widget says what it reads. That list ([`Item`]) becomes an
-//! `accesskit` tree ([`tree`]) and goes to the OS adapter (`os.rs`, macOS only so far). Nothing runs
-//! until a screen reader asks for the tree ([`active`]), and a window at rest never walks: the walk
-//! follows messages, not frames.
+//! `accesskit` tree ([`tree`]) and goes to the OS adapter (`os.rs`: VoiceOver on macOS, NVDA and
+//! Narrator on Windows, Orca on Linux). Nothing runs until a screen reader asks for the tree
+//! ([`active`]), and a window at rest never walks: the walk follows messages, not frames.
 //!
 //! A text field is named by the label just above it and reads its value (a password field's is
-//! already masked by iced). Text inside a status line (`kit::live`) is a polite live region, so a
-//! notice, an error or a hint is said when it appears.
+//! already masked by iced; wrapped in `kit::secret`, it is called a password field). Text inside a
+//! status line (`kit::live`) is a polite live region, so a notice, an error or a hint is said when
+//! it appears.
 //!
 //! A button's name is the text inside it (or the name the screen gives it: "Pair, Ada's PC"). Its node
 //! id comes from the widget's own `Id` when it has one, so it outlives a rebuilt tree and a list that
@@ -89,6 +90,8 @@ pub struct Item {
     pub live: bool,
     /// A heading's level: 1 for a screen's title, 2 for a section's.
     pub level: u8,
+    /// A field that masks what is typed: a reader calls it a password field.
+    pub secret: bool,
 }
 
 impl Item {
@@ -106,6 +109,7 @@ impl Item {
             placeholder: None,
             live: false,
             level: 1,
+            secret: false,
         }
     }
 }
@@ -170,8 +174,14 @@ pub(crate) enum Flag {
     Live,
     /// A title of this level: its text is [`Kind::Heading`].
     Heading(u8),
-    /// A text field with nothing typed: what iced reports as its text is the placeholder.
-    Blank,
+    /// A text field: `blank` when nothing is typed (what iced reports as its text is then the
+    /// placeholder), `secret` when it masks what is typed (a password).
+    Field {
+        /// Nothing is typed.
+        blank: bool,
+        /// It masks what is typed.
+        secret: bool,
+    },
 }
 
 /// A widget id as a number, the same for the same id for as long as the app runs.
@@ -207,6 +217,8 @@ struct Walk {
     heading: u8,
     /// Inside a field with nothing typed: its reported text is its placeholder.
     blank: bool,
+    /// Inside a field that masks what is typed: a reader is told it is a password.
+    secret: bool,
 }
 
 impl Operation<Vec<Item>> for Walk {
@@ -261,6 +273,7 @@ impl Operation<Vec<Item>> for Walk {
             key: id.map(key_of),
             value: Some(value),
             placeholder,
+            secret: self.secret,
             ..Item::new(Kind::Field, label, bounds)
         });
     }
@@ -297,7 +310,7 @@ impl Operation<Vec<Item>> for Walk {
                 Flag::Skip => self.skip = on,
                 Flag::Live => self.live = on,
                 Flag::Heading(level) => self.heading = if on { level } else { 0 },
-                Flag::Blank => self.blank = on,
+                Flag::Field { blank, secret } => (self.blank, self.secret) = (blank && on, secret && on),
             }
             return;
         }
@@ -414,7 +427,11 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
                 n
             }
             Kind::Field => {
-                let mut n = Node::new(Role::TextInput);
+                let mut n = Node::new(if item.secret {
+                    Role::PasswordInput
+                } else {
+                    Role::TextInput
+                });
                 n.set_value(item.value.as_deref().unwrap_or_default());
                 if let Some(hint) = item.placeholder.as_deref().filter(|h| !h.is_empty()) {
                     n.set_placeholder(hint);
@@ -502,6 +519,7 @@ pub fn reading<'a, M>(page: impl Into<iced::Element<'a, M>>, size: iced::Size) -
         live: false,
         heading: 0,
         blank: false,
+        secret: false,
     };
     page.as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut black_box(&mut walk));
@@ -518,6 +536,7 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
         live: false,
         heading: 0,
         blank: false,
+        secret: false,
     })
 }
 

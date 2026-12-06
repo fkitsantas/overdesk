@@ -123,9 +123,9 @@ pub enum Inject {
         pressed: bool,
     },
     /// Type `text`: the sender's own layout already produced it ([`Control::KeyText`]), for
-    /// a receiver with no keyboard of its own. Desktop adapters ignore it.
+    /// a receiver with no keyboard of its own. Desktop adapters type it.
     Text {
-        /// Validated by [`overdesk_proto::key_text_is_valid`].
+        /// Every producer checks it with [`overdesk_proto::key_text_is_valid`].
         text: String,
     },
     /// A scroll event.

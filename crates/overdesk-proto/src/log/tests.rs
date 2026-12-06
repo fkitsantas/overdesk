@@ -64,6 +64,22 @@ fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2, "no third file");
 }
 
+#[test]
+fn a_rotation_by_the_other_process_is_not_undone() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let (mut app, mut daemon) = (Sink::default(), Sink::default());
+    append(&mut app, dir, "app 1\n", 14).unwrap();
+    append(&mut daemon, dir, "dmn 1\n", 14).unwrap();
+    // The daemon rotates; the app's handle still points at what is now the old file.
+    append(&mut daemon, dir, "dmn 2\n", 14).unwrap();
+    append(&mut app, dir, "app 2\n", 14).unwrap();
+    // The app's own count says rotate, but the real file is the daemon's fresh one: append to it.
+    append(&mut app, dir, "app 3\n", 14).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "app 1\ndmn 1\napp 2\n");
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn 2\napp 3\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_refused_rotation_drops_the_old_lines_and_logging_goes_on() {

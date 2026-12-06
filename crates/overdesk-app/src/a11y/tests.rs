@@ -51,6 +51,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
         live: false,
         heading: 0,
         blank: false,
+        secret: false,
     };
     rig.el
         .as_widget_mut()
@@ -203,6 +204,7 @@ fn item(kind: Kind, label: &str) -> Item {
         placeholder: None,
         live: false,
         level: 1,
+        secret: false,
     }
 }
 
@@ -484,7 +486,8 @@ fn focusing_a_field_from_a_reader_moves_the_keyboard_there_and_off_the_button() 
 /// A field that holds `typed` (or nothing), with `above` printed above it, wrapped as the app wraps its fields.
 fn typed<'a>(above: &'a str, typed: &str, secure: bool) -> Rig<'a, u8> {
     let input = iced::widget::text_input("hint", typed).secure(secure).on_input(|_| 1);
-    let page: Element<'a, u8> = column![text(above), kit::field(input, typed)].into();
+    let wrap = if secure { kit::secret } else { kit::field };
+    let page: Element<'a, u8> = column![text(above), wrap(input, typed)].into();
     Rig::new(page, Size::new(300.0, 400.0))
 }
 
@@ -510,6 +513,25 @@ fn an_empty_field_reads_as_empty_with_its_hint_and_a_typed_one_reads_what_was_ty
         items[0].value.as_deref(),
         Some("\u{2022}".repeat(7).as_str()),
         "still masked"
+    );
+    let role = |items: &[Item]| {
+        tree(items, 1.0)
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Password"))
+            .map(|(_, n)| n.role())
+    };
+    assert_eq!(role(&items), Some(Role::PasswordInput), "a password field says so");
+    let items = walked(&mut typed("Password", "", true), None);
+    assert_eq!(role(&items), Some(Role::PasswordInput), "empty too");
+    assert_eq!(items[0].placeholder.as_deref(), Some("hint"));
+    let input = |v| iced::widget::text_input("hint", v).on_input(|_| 1);
+    let page: Element<'_, u8> = column![kit::secret(input("x").secure(true), "x"), input("y")].into();
+    let items = walked(&mut Rig::new(page, Size::new(300.0, 400.0)), None);
+    assert_eq!(
+        items.iter().map(|i| i.secret).collect::<Vec<_>>(),
+        [true, false],
+        "only the field inside is secret, not a bare one after it"
     );
 }
 

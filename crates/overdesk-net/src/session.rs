@@ -20,8 +20,8 @@ pub enum SessionError {
     /// does not match its commitment. Treat it as a possible attack.
     #[error("pairing protocol: {0}")]
     Pairing(#[from] PairError),
-    /// The exchange completed but at least one user rejected the code. Nothing is
-    /// pinned.
+    /// The exchange completed but at least one user rejected the code, or the peer hung up after
+    /// its verdict while ours was still being asked. Nothing is pinned.
     #[error("pairing declined")]
     Declined,
     /// The peer hung up on purpose, with no verdict, while its code was on this screen, so nobody
@@ -114,9 +114,11 @@ pub struct Paired {
 ///
 /// # Errors
 ///
-/// Returns [`SessionError::Declined`] if either user rejects the code,
+/// Returns [`SessionError::Declined`] if either user rejects the code (or the peer hangs up after
+/// its verdict while ours is asked),
 /// [`SessionError::Pairing`] if the peer breaks the protocol (`Dangling` when a dialer saw the
-/// code and then went silent: a timeout or a connection that ended without a close reason),
+/// code and then went silent or answered with anything but a reveal: a timeout, a connection that
+/// ended without a close reason, or a message out of order),
 /// `SessionError::TimedOut` after `PAIRING_TIMEOUT` overall or `EXCHANGE_TIMEOUT` for the
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
@@ -166,10 +168,14 @@ async fn pair_inner(
         .await
         .unwrap_or(Err(SessionError::TimedOut))
     {
-        // The dialer has seen the code: going silent without a valid reveal is a probe, not a fault.
-        // Only a timeout or a connection that ended without a word counts; a deliberate leave or a
-        // refusal is the peer saying why, and it keeps its own error.
-        Err(SessionError::TimedOut | SessionError::Net(NetError::Closed(_))) if sent_nonce.load(Relaxed) => {
+        // The dialer has seen the code: going silent or sending anything but a reveal is a probe, not
+        // a fault (an honest dialer reveals at once). A deliberate leave or a refusal is the peer
+        // saying why, and it keeps its own error.
+        Err(
+            SessionError::TimedOut
+            | SessionError::Pairing(PairError::Unexpected)
+            | SessionError::Net(NetError::Closed(_)),
+        ) if sent_nonce.load(Relaxed) => {
             return Err(PairError::Dangling.into());
         }
         r => r?,
@@ -197,14 +203,16 @@ async fn pair_inner(
     }
 }
 
-/// Why the peer is gone while its user was being asked. Its `Reject` may have been sent just before
-/// it hung up and is still readable then, and that is a [`SessionError::Declined`]. A connection that
-/// ended without a close reason (a network blip) stays a [`SessionError::Net`]; only a deliberate
-/// hang-up with no verdict is [`SessionError::PeerGone`].
+/// Why the peer is gone while our user was being asked. Its verdict may have been sent before it hung
+/// up and is still readable then: either one is a [`SessionError::Declined`] (an honest dialer that
+/// confirmed and then gave up waiting, by its cancel or its own time limit, is no attacker). A
+/// connection that ended without a close reason (a network blip) or the peer's own pairing time limit
+/// stays a [`SessionError::Net`]; only another deliberate hang-up with no verdict is
+/// [`SessionError::PeerGone`].
 async fn hung_up(link: &mut Link) -> SessionError {
     match link.recv_pairing().await {
-        Ok(Pairing::Reject) => SessionError::Declined,
-        Err(e @ NetError::Closed(_)) => e.into(),
+        Ok(Pairing::Reject | Pairing::Confirm) => SessionError::Declined,
+        Err(e @ (NetError::Closed(_) | NetError::Refused(CloseReason::PairingFailed))) => e.into(),
         _ => SessionError::PeerGone,
     }
 }
@@ -215,6 +223,9 @@ async fn hung_up(link: &mut Link) -> SessionError {
 ///
 /// [`SessionError::Pairing`] for a broken protocol, [`SessionError::Net`] if the link fails.
 /// `sent_nonce` is set once a listener's nonce (and so the code) has gone out.
+///
+/// The listener hashes its real certificate's fingerprint. A link it served the decoy certificate on
+/// (pairing opened mid-handshake) so shows two different codes and fails safely.
 async fn exchange_code(link: &mut Link, nonce: Nonce, sent_nonce: &AtomicBool) -> Result<(u32, PairKey), SessionError> {
     let (my_fp, peer_fp) = (link.local_fingerprint(), link.peer_fingerprint());
     Ok(match link.role() {

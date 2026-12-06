@@ -363,9 +363,12 @@ impl App {
             Space::new().height(10),
             self.desk_view(state, Mode::Local, 180, true),
             Space::new().height(6),
-            column![text("Nearby devices").font(bold()), self.nearby_view(state)]
-                .spacing(8)
-                .width(Fill),
+            column![
+                Motion::new(text("Nearby devices").font(bold())).heading(2),
+                self.nearby_view(state)
+            ]
+            .spacing(8)
+            .width(Fill),
             self.paired_view(state),
             self.address_view(state),
         ]

@@ -493,8 +493,13 @@ pub fn dot<'a, M: 'a>() -> Element<'a, M> {
 /// The text field `input`, which holds `typed`: a screen reader reads an empty field as empty (its
 /// placeholder is a hint, not a value). Wrap every field in it.
 pub fn field<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Element<'a, M> {
-    let fx = Fx::new(input);
-    if typed.is_empty() { fx.blank().into() } else { fx.into() }
+    Fx::new(input).field(typed.is_empty(), false).into()
+}
+
+/// [`field`] for a `.secure(true)` input: a screen reader calls it a password field, not a plain one
+/// (iced does not tell the walk the input is secure).
+pub fn secret<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Element<'a, M> {
+    Fx::new(input).field(typed.is_empty(), true).into()
 }
 
 /// A dismissible notice strip above the current screen; `dismiss` is what pressing Dismiss sends.

@@ -209,8 +209,8 @@ impl iced::Executor for Executor {
     fn new() -> Result<Self, std::io::Error> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            // The start-up blocking threads are idle after the start; let them go soon, not after tokio's 10 s.
-            .thread_keep_alive(std::time::Duration::from_secs(1))
+            // Idle blocking threads go after 5 s, not tokio's 10 s, yet outlive the 2 s display poll so it reuses one.
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .enable_all()
             .build()
             .map(|runtime| Self(Some(runtime)))

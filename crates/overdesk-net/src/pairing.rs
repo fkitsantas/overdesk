@@ -4,7 +4,9 @@
 //! Commit-then-reveal: the dialer commits to a fresh nonce before it sees the
 //! listener's, so a man in the middle cannot grind keys or nonces until both screens
 //! show the same code; it gets one guess in a million per attempt. The code also binds
-//! both certificate fingerprints exactly as seen on this connection.
+//! both certificate fingerprints: each side hashes its own real one and the peer's as seen
+//! on this connection, so a listener that served the decoy certificate (see
+//! `transport::gate`) shows a different code and the pairing fails safely.
 
 use overdesk_proto::{Pairing, PeerId};
 use ring::digest::{Context, SHA256};

@@ -129,19 +129,61 @@ pub fn classify(sym: u32) -> Sym {
 /// Where `c` is typed under `map` in `group`: the keycode and whether Shift and AltGr must be held.
 /// The lowest level wins, then the lowest keycode. `None` when no key gives it, or in a group the
 /// core mapping does not list (see [`pick`]). Keypad keys are skipped: Num Lock changes them.
-pub fn locate(map: &KeyMap, group: usize, c: char) -> Option<(u8, bool, bool)> {
+/// AltGr levels are tried only when `alt_gr` says Right Alt is AltGr; otherwise holding it would
+/// press an Alt shortcut. With `caps` (Caps Lock on), a cased `c` is only taken from the first two
+/// levels of a key whose two levels are a lower and upper case pair, the only keys where XKB lets
+/// Shift undo Caps Lock; elsewhere Caps Lock would change its case, so it is not found.
+pub fn locate(map: &KeyMap, group: usize, c: char, caps: bool, alt_gr: bool) -> Option<(u8, bool, bool)> {
     if group > 1 {
         return None;
     }
     let keys = u8::try_from(map.syms.len() / map.per.max(1)).ok()?;
+    let cased = c.is_lowercase() || c.is_uppercase();
     [(false, false), (true, false), (false, true), (true, true)]
         .into_iter()
-        .find_map(|(shift, alt_gr)| {
+        .filter(|&(_, level3)| alt_gr || !level3)
+        .find_map(|(shift, level3)| {
             (map.min..=map.min.saturating_add(keys.saturating_sub(1))).find_map(|keycode| {
-                let sym = pick(map.of(keycode)?, group, shift, alt_gr, false, false);
-                (!(0xFF80..=0xFFBF).contains(&sym) && classify(sym) == Sym::Char(c)).then_some((keycode, shift, alt_gr))
+                let syms = map.of(keycode)?;
+                let pair = caps && case_pair(syms, group);
+                if caps && cased && (level3 || !pair) {
+                    return None;
+                }
+                let sym = pick(syms, group, shift, level3, pair, false);
+                (!(0xFF80..=0xFFBF).contains(&sym) && classify(sym) == Sym::Char(c)).then_some((keycode, shift, level3))
             })
         })
+}
+
+/// Whether levels 1 and 2 of `group` on this key are a lowercase letter and its uppercase.
+fn case_pair(syms: &[u32], group: usize) -> bool {
+    let at = |l| column(syms.len(), group, l).map(|c| classify(syms[c]));
+    match (at(0), at(1)) {
+        (Some(Sym::Char(lo)), Some(Sym::Char(up))) => lo.is_lowercase() && one(lo.to_uppercase()) == Some(up),
+        _ => false,
+    }
+}
+
+/// The only character of `it`, if it has exactly one.
+fn one(mut it: impl Iterator<Item = char>) -> Option<char> {
+    it.next().filter(|_| it.next().is_none())
+}
+
+/// The `per` keysyms to give the spare keycode while it types `c`, and whether Shift must be held.
+/// Every level gives `c`, except with Caps Lock on for a letter with a one-character case pair:
+/// then the levels alternate lower and upper case, which makes XKB treat the key as alphabetic,
+/// so Shift undoes Caps Lock and the lowercase letter is typed with Shift held.
+/// `shortcut:` a letter given only as a Unicode keysym may not be seen as a pair by the server;
+/// upgrade if hand tests show it typed in the wrong case.
+pub fn spare_syms(c: char, per: usize, caps: bool) -> (Vec<u32>, bool) {
+    let sym = |c: char| Keysym::from_char(c).raw();
+    match (one(c.to_lowercase()), one(c.to_uppercase())) {
+        (Some(lo), Some(up)) if caps && lo != up && (c == lo || c == up) => (
+            (0..per).map(|i| sym(if i % 2 == 0 { lo } else { up })).collect(),
+            c == lo,
+        ),
+        _ => (vec![sym(c); per], false),
+    }
 }
 
 /// A keycode that gives no keysym at all, free to borrow for a character the layout lacks (the

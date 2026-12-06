@@ -29,7 +29,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::events::x_button;
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
-use super::keysym::{KeyMap, locate, spare};
+use super::keysym::{KeyMap, locate, spare, spare_syms};
 use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
     xtest_devices,
@@ -41,7 +41,6 @@ use crate::input::{
 use crate::scale::{Map, xft_dpi};
 use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use xkeysym::Keysym;
 
 /// Command telling the capture thread to start grabbing local input.
 const CMD_GRAB: u32 = 1;
@@ -782,6 +781,10 @@ impl Injector {
             overdesk_proto::log::warn("X11: the keyboard layout could not be read; text was not typed");
             return;
         };
+        // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt.
+        let alt_gr = code_to_keycode(0xE6)
+            .and_then(|k| map.of(k))
+            .is_some_and(|s| s.contains(&0xFE03));
         let mut skipped = 0;
         for piece in pieces {
             match piece {
@@ -792,11 +795,9 @@ impl Injector {
                 }
                 Piece::Text(t) => {
                     for c in t.chars() {
-                        // Caps Lock would change the case of a found key: the spare key is exact.
-                        let found = if caps { None } else { locate(&map, group, c) };
-                        if !match found {
+                        if !match locate(&map, group, c, caps, alt_gr) {
                             Some((keycode, shift, alt_gr)) => self.tap(keycode, shift, alt_gr),
-                            None => self.tap_borrowed(&map, c),
+                            None => self.tap_borrowed(&map, c, caps),
                         } {
                             skipped += 1;
                         }
@@ -850,21 +851,23 @@ impl Injector {
     }
 
     /// Types `c` through a spare keycode that is mapped to it only while the key goes down and up (the
-    /// xdotool way); `false` when there is no spare keycode. The mapping is always put back.
-    fn tap_borrowed(&mut self, map: &KeyMap, c: char) -> bool {
+    /// xdotool way); `false` when there is no spare keycode. The mapping is always put back. With
+    /// `caps` (Caps Lock on) a letter is mapped so that it keeps its case (see `spare_syms`).
+    fn tap_borrowed(&mut self, map: &KeyMap, c: char, caps: bool) -> bool {
         let Some(spare) = spare(map) else { return false };
         let per = map.per;
-        let sym = Keysym::from_char(c).raw();
-        let set = |this: &Self, syms: u32| {
-            this.check(this.conn.change_keyboard_mapping(1, spare, per as u8, &vec![syms; per]));
+        let (mut syms, shift) = spare_syms(c, per, caps);
+        let set = |this: &Self, syms: &[u32]| {
+            this.check(this.conn.change_keyboard_mapping(1, spare, per as u8, syms));
             // The round trip makes the server apply it before the key events that follow.
             this.check(this.conn.get_input_focus().map(|c| c.reply()));
         };
-        set(self, sym);
-        self.tap(spare, false, false);
+        set(self, &syms);
+        self.tap(spare, shift, false);
         // Apps read the new mapping when they get the change; give them a moment before it reverts.
         std::thread::sleep(std::time::Duration::from_millis(10));
-        set(self, 0);
+        syms.fill(0);
+        set(self, &syms);
         true
     }
 

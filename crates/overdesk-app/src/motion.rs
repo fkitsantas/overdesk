@@ -233,10 +233,11 @@ impl<'a, M> Fx<'a, M> {
         self
     }
 
-    /// Tells a screen reader the content is a text field with nothing typed, so it reads as empty
-    /// (iced reports the placeholder as the text of an empty field).
-    pub fn blank(mut self) -> Self {
-        self.flag = Some(Flag::Blank);
+    /// Tells a screen reader the content is a text field: one with nothing typed (`blank`) reads as
+    /// empty (iced reports the placeholder as the text of an empty field), and one that masks what
+    /// is typed (`secret`) is a password field.
+    pub fn field(mut self, blank: bool, secret: bool) -> Self {
+        self.flag = Some(Flag::Field { blank, secret });
         self
     }
 

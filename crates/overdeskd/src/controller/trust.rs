@@ -579,12 +579,14 @@ impl PairingWindow {
 
     /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
     /// source's charges. A stranger's own doing is charged to its source (a relay could otherwise
-    /// lock the user out from anywhere): a code seen and never revealed or revealed wrongly, or a
-    /// deliberate hang-up with no verdict while the code was on screen, at once; a stall or drop
-    /// before any code was shown (it holds the one pairing slot meanwhile), and a decline or a link
-    /// lost without a word while the code was on screen (the stranger chooses how it ends, so it
-    /// must not buy endless prompts), from the second one within ten minutes with no success
-    /// between, so a flaky network or an honest "no" never locks a real device out. The backoff for every address counts what costs the
+    /// lock the user out from anywhere): a code seen and then not revealed, revealed wrongly or
+    /// answered out of order, or a deliberate hang-up with no verdict while the code was on screen,
+    /// at once; a stall or drop before any code was shown (it holds the one pairing slot
+    /// meanwhile), and a decline, a hang-up after its verdict, its own time limit or a link lost
+    /// without a word while the code was on screen (the stranger chooses how it ends, so it must
+    /// not buy endless prompts), from the second one within ten minutes with no success between.
+    /// So one flaky drop or honest "no" costs nothing, and `FREE_DANGLES` more of them within ten
+    /// minutes refuse the source as that many sure ones do. The backoff for every address counts what costs the
     /// user a prompt, however the stranger ended it: the user's own "doesn't match", a hang-up, or a
     /// link that failed after the code was `prompted`.
     pub fn record<T>(&self, from: std::net::IpAddr, result: &Result<T, SessionError>, prompted: bool) {

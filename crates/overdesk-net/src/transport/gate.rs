@@ -24,6 +24,9 @@ use crate::sync::Relock;
 /// strangers from learning the certificate, not an on-path host that sees the dial to the device's
 /// own address (it can replay that for about three days). The listener's fingerprint is part of it,
 /// so it is good for that device only. A letter first and 128 bits of hex make a valid DNS label.
+/// The price of the binding: behind a port forward or other address translation the dialed address
+/// is not the one the device sees, so it serves the decoy and a paired dialer refuses it until
+/// pairing is opened again on the device.
 pub fn dial_name(key: &PairKey, listener: &Fingerprint, to: SocketAddr, day: u32) -> String {
     let ip = match to.ip().to_canonical() {
         IpAddr::V4(a) => a.octets().to_vec(),

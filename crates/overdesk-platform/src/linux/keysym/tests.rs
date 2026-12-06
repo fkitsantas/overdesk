@@ -127,20 +127,60 @@ fn typing_map() -> KeyMap {
 #[test]
 fn a_character_is_found_at_its_lowest_level() {
     let m = typing_map();
-    assert_eq!(locate(&m, 0, 'q'), Some((10, false, false)));
-    assert_eq!(locate(&m, 0, 'Q'), Some((10, true, false)));
-    assert_eq!(locate(&m, 0, '!'), Some((11, true, false)));
-    assert_eq!(locate(&m, 0, '@'), Some((10, false, true)));
-    assert_eq!(locate(&m, 0, '€'), Some((11, false, true)));
+    assert_eq!(locate(&m, 0, 'q', false, true), Some((10, false, false)));
+    assert_eq!(locate(&m, 0, 'Q', false, true), Some((10, true, false)));
+    assert_eq!(locate(&m, 0, '!', false, true), Some((11, true, false)));
+    assert_eq!(locate(&m, 0, '@', false, true), Some((10, false, true)));
+    assert_eq!(locate(&m, 0, '€', false, true), Some((11, false, true)));
 }
 
 #[test]
 fn a_missing_character_or_a_keypad_key_or_an_unlisted_group_is_not_found() {
     let m = typing_map();
-    assert_eq!(locate(&m, 0, 'é'), None);
-    assert_eq!(locate(&m, 0, '7'), None, "KP_7 changes with Num Lock");
-    assert_eq!(locate(&m, 2, 'q'), None);
-    assert_eq!(locate(&m, 0, '\n'), None);
+    assert_eq!(locate(&m, 0, 'é', false, true), None);
+    assert_eq!(locate(&m, 0, '7', false, true), None, "KP_7 changes with Num Lock");
+    assert_eq!(locate(&m, 2, 'q', false, true), None);
+    assert_eq!(locate(&m, 0, '\n', false, true), None);
+}
+
+#[test]
+fn without_altgr_the_altgr_levels_are_not_used() {
+    let m = typing_map();
+    assert_eq!(locate(&m, 0, '@', false, false), None, "Right Alt would be a plain Alt");
+    assert_eq!(locate(&m, 0, 'Q', false, false), Some((10, true, false)));
+}
+
+#[test]
+fn with_caps_lock_a_letter_flips_shift_only_on_a_case_pair_key() {
+    let mut m = typing_map();
+    m.syms[18..24].copy_from_slice(&[0xE9, 0x32, 0, 0, 0, 0]); // 13: eacute 2 (AZERTY)
+    assert_eq!(locate(&m, 0, 'q', true, true), Some((10, true, false)));
+    assert_eq!(locate(&m, 0, 'Q', true, true), Some((10, false, false)));
+    assert_eq!(
+        locate(&m, 0, '!', true, true),
+        Some((11, true, false)),
+        "not a letter: Shift as usual"
+    );
+    assert_eq!(
+        locate(&m, 0, '2', true, true),
+        Some((13, true, false)),
+        "not a pair: Caps Lock picks no level"
+    );
+    assert_eq!(locate(&m, 0, 'é', true, true), None, "Caps Lock would make it É");
+    assert_eq!(locate(&m, 0, '@', true, true), Some((10, false, true)));
+}
+
+#[test]
+fn the_spare_row_keeps_the_case_under_caps_lock() {
+    assert_eq!(spare_syms('é', 4, false), (vec![0xE9; 4], false));
+    assert_eq!(spare_syms('é', 4, true), (vec![0xE9, 0xC9, 0xE9, 0xC9], true));
+    assert_eq!(spare_syms('É', 3, true), (vec![0xE9, 0xC9, 0xE9], false));
+    assert_eq!(spare_syms('€', 2, true), (vec![0x20AC, 0x20AC], false), "no case");
+    assert_eq!(
+        spare_syms('ß', 2, true),
+        (vec![0xDF, 0xDF], false),
+        "its uppercase is two letters"
+    );
 }
 
 #[test]
