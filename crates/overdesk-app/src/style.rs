@@ -85,9 +85,11 @@ pub fn accent(theme: &Theme) -> Color {
     }
 }
 
-/// The "PRO" badge beside the logo: a hairline pill, like the site's Pro tag.
+/// The "PRO" badge beside the logo: a hairline pill, like the site's Pro tag. It is filled with the page's
+/// base colour, because the backdrop's glows under it would take its small text below 4.5:1 on light.
 pub fn badge(theme: &Theme) -> container::Style {
     container::Style {
+        background: Some(Background::Color(theme.palette().background)),
         border: Border {
             color: alpha(ink(theme), 0.12),
             width: 1.0,

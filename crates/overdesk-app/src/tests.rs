@@ -67,6 +67,24 @@ fn forgetting_a_paired_device_asks_first_and_can_be_cancelled() {
 }
 
 #[test]
+fn dismissing_a_notice_hands_the_focus_on() {
+    let (mut app, mut rx) = testing::running("dismiss-focus");
+    let step = app.apply(Message::Tab(false)).units();
+    app.notice = Some("hi".into());
+    assert_eq!(
+        app.apply(Message::DismissNotice).units(),
+        step,
+        "Dismiss is gone: the focus moves on"
+    );
+    assert_eq!(
+        app.apply(Message::Send(Command::DismissNotice)).units(),
+        step,
+        "the controller's notice too"
+    );
+    assert_eq!(sent(&mut rx), [Command::DismissNotice]);
+}
+
+#[test]
 fn swapping_the_forget_control_hands_the_focus_on() {
     let id = id_of(5);
     let mut app = App::new(Screen::Starting, ThemeMode::Light);

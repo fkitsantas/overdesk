@@ -61,7 +61,36 @@ fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
     assert_eq!(new, "line 9\n");
     assert_eq!(old, "line 6\nline 7\nline 8\n");
     assert!(new.len() <= 25 && old.len() <= 25);
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2, "no third file");
+    assert_eq!(
+        std::fs::read_dir(dir).unwrap().count(),
+        3,
+        "no log file but these two and the lock"
+    );
+}
+
+#[test]
+fn a_rotation_waits_for_the_other_process_and_never_replaces_its_fresh_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().to_owned();
+    let mut sink = Sink::default();
+    append(&mut sink, &dir, "app 1\n", 8).unwrap();
+    // The other process holds the lock, mid-rotation: the app's next line passes the length check, then waits.
+    let other = open(&dir.join(LOCK)).unwrap();
+    other.lock().unwrap();
+    let app = std::thread::spawn({
+        let dir = dir.clone();
+        // Room for the other's fresh line and this one, so a thread too slow to reach the lock ends the same.
+        move || append(&mut sink, &dir, "app 2\n", 11).unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!dir.join(OLD).exists(), "no rotation while the other holds the lock");
+    std::fs::rename(dir.join(FILE), dir.join(OLD)).unwrap();
+    // Lengths tell the files apart, as a full log and a fresh one always differ.
+    std::fs::write(dir.join(FILE), "dmn\n").unwrap();
+    other.unlock().unwrap();
+    app.join().unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "app 1\n");
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn\napp 2\n");
 }
 
 #[test]

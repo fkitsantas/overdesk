@@ -369,8 +369,8 @@ fn a_link_that_was_let_in_is_not_turned_away_when_the_window_closes_under_it() {
     assert!(w.admit(at));
     w.set(None);
     assert!(
-        !w.admitted(at),
-        "the user closing the window with nothing on screen withdraws it"
+        w.admitted(at),
+        "a close that lands before the link claims the pairing does not turn it away"
     );
 }
 

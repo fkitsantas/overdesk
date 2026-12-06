@@ -295,16 +295,37 @@ fn the_arrows_slide_round_the_corner_and_flip() {
         p = p.step(&mine, &theirs, Side::Above, false);
     }
     assert_eq!((p.side, to(p)), (Side::Above, (700, -100)));
-    // Every side is reachable from every other by pressing its arrow.
-    for from in Side::ALL {
-        for goal in Side::ALL {
-            let mut p = Placement::from_side(from, &mine, &theirs);
-            for _ in 0..40 {
-                p = p.step(&mine, &theirs, goal, false);
+    // Every side is reachable from every other by pressing its arrow, with one monitor of ours or two.
+    let pair = Block::new(vec![r(0, 0, 800, 800), r(800, 0, 800, 800)]).unwrap();
+    for mine in [mine, pair] {
+        for from in Side::ALL {
+            for goal in Side::ALL {
+                let mut p = Placement::from_side(from, &mine, &theirs);
+                for _ in 0..40 {
+                    p = p.step(&mine, &theirs, goal, false);
+                }
+                assert_eq!(p.side, goal, "{from:?} to {goal:?}");
             }
-            assert_eq!(p.side, goal, "{from:?} to {goal:?}");
         }
     }
+}
+
+#[test]
+fn a_flip_past_our_other_monitor_goes_to_the_far_side_of_both() {
+    let mine = Block::new(vec![r(0, 0, 1920, 1080), r(1920, 0, 1920, 1080)]).unwrap();
+    let theirs = whole(1920, 1080);
+    let p = Placement::from_side(Side::Right, &mine, &theirs);
+    assert_eq!(p.mine, 1);
+    let q = p.step(&mine, &theirs, Side::Left, false);
+    assert_eq!((q.side, q.mine), (Side::Left, 0));
+    assert!(q.origin(&mine, &theirs).unwrap().0 < 0);
+    // Round the corner from above our right monitor, the left side is ours on the left too.
+    let mut p = Placement::from_side(Side::Above, &mine, &theirs);
+    p.mine = 1;
+    for _ in 0..40 {
+        p = p.step(&mine, &theirs, Side::Left, false);
+    }
+    assert_eq!((p.side, p.mine), (Side::Left, 0));
 }
 
 #[test]

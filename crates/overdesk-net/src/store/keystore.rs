@@ -863,6 +863,14 @@ fn plan(ss: Option<Option<&[u8]>>, file: Option<&[u8]>, file_trusted: bool) -> P
     }
 }
 
+/// Whether a Secret Service delete left no copy behind, from what the Linux `with_collection` saw:
+/// outer `None` when there was no service or no default collection, so no item to remove; inner
+/// `None` when it was locked or an item would not go, so a copy may remain.
+#[cfg(any(free_unix, test))]
+fn ss_cleared(reached: Option<Option<()>>) -> bool {
+    reached.is_none_or(|done| done.is_some())
+}
+
 /// The `key.der` found next to a Secret Service key `held`. One identical to it is a leftover of an
 /// interrupted migration: removed, and a failed delete is retried on the next load. A different one
 /// that was not trusted is left alone, and said so.
@@ -900,7 +908,7 @@ fn secret_file_is_ours(dir: &Path, name: &str) -> bool {
 mod imp {
     use super::{
         NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, file, file_may_replace, finish_import, plan,
-        remove_stale_key_file, secret_file_is_ours, settle_key_file,
+        remove_stale_key_file, secret_file_is_ours, settle_key_file, ss_cleared,
     };
     use crate::transport::io;
     use secret_service::EncryptionType;
@@ -908,25 +916,22 @@ mod imp {
     use std::collections::HashMap;
 
     /// Runs `f` against the default collection on a fresh thread, so the blocking zbus
-    /// calls can never run inside the caller's tokio runtime (that would panic). `None`
-    /// if the service is unreachable or the collection is locked: unlocking could pop an
-    /// interactive prompt, so a locked keyring counts as unavailable. The DH session is
-    /// used so the secret is encrypted on the bus.
-    fn with_collection<T: Send>(f: impl FnOnce(&Collection<'_>) -> Option<T> + Send) -> Option<T> {
+    /// calls can never run inside the caller's tokio runtime (that would panic). Outer `None`
+    /// if the service is unreachable or has no default collection; inner `None` if the
+    /// collection is locked (unlocking could pop an interactive prompt, so a locked keyring
+    /// counts as unavailable), `f` gave up, or the thread panicked. The DH session is used so
+    /// the secret is encrypted on the bus.
+    fn with_collection<T: Send>(f: impl FnOnce(&Collection<'_>) -> Option<T> + Send) -> Option<Option<T>> {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let ss = SecretService::connect(EncryptionType::Dh).ok()?;
                 // Never `get_any_collection`: it falls back to the volatile `session` collection, whose
                 // key vanishes at logout after the 0600 file was already deleted.
                 let col = ss.get_default_collection().ok()?;
-                if col.is_locked().ok()? {
-                    return None;
-                }
-                f(&col)
+                Some(if col.is_locked().unwrap_or(true) { None } else { f(&col) })
             })
             .join()
-            .ok()
-            .flatten()
+            .unwrap_or(Some(None))
         })
     }
 
@@ -958,6 +963,7 @@ mod imp {
                 None => Some(None),
             }
         })
+        .flatten()
     }
 
     /// Stores the key and reads it back; `true` only if it came back identical.
@@ -969,20 +975,21 @@ mod imp {
                 .ok()
                 .map(|_| ())
         });
-        stored.is_some() && ss_get(dir, name).is_some_and(|k| k.is_some_and(|k| k.as_slice() == key))
+        stored.flatten().is_some() && ss_get(dir, name).is_some_and(|k| k.is_some_and(|k| k.as_slice() == key))
     }
 
     /// Removes every Secret Service item of the device key or of a named secret. `false` if the
-    /// service could not be reached or an item could not be removed, so a secret may remain.
+    /// keyring is locked or an item could not be removed, so a secret may remain. No service at all
+    /// is `true`: a machine with no keyring daemon keeps its secrets in files only. If the daemon
+    /// is merely down while an older copy sits in the keyring, that copy comes back on the next load.
     fn ss_delete(dir: &Path, name: Option<&str>) -> bool {
         let a = attrs(dir, name);
-        with_collection(|c| {
+        ss_cleared(with_collection(|c| {
             for i in c.search_items(borrowed(&a)).ok()? {
                 i.delete().ok()?;
             }
             Some(())
-        })
-        .is_some()
+        }))
     }
 
     /// Backend of [`super::load`]. A named secret is the Secret Service's, else the file's;
@@ -1068,7 +1075,7 @@ mod imp {
             Ok(())
         } else {
             Err(io(
-                "the Secret Service could not be reached or cleared; the secret may remain",
+                "the Secret Service is locked or could not be cleared; the secret may remain",
             ))
         }
     }

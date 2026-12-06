@@ -271,3 +271,38 @@ fn a_spare_letter_under_caps_lock_holds_shift_for_lowercase() {
     let b = batch(&m, 0, &['é'], true, true, &spares(&m));
     assert_eq!(b.taps, vec![(13, true, false)]);
 }
+
+#[test]
+fn only_a_text_a_batch_cannot_finish_wants_the_lent_spares_back() {
+    let m = typing_map();
+    let all: Vec<char> = "q!€".chars().collect();
+    assert!(
+        batch(&m, 0, &all, false, true, &[]).types_all(all.len()),
+        "every key on the layout: no wait"
+    );
+    let more: Vec<char> = "éÉü".chars().collect();
+    assert!(
+        !batch(&m, 0, &more, false, true, &spares(&m)).types_all(more.len()),
+        "a third spare needed"
+    );
+    let missing: Vec<char> = "qé".chars().collect();
+    let b = batch(&m, 0, &missing, false, true, &[]);
+    assert_eq!(b.used, missing.len());
+    assert!(!b.types_all(missing.len()), "no spare: é would be skipped");
+}
+
+#[test]
+fn a_lent_keycode_a_reload_has_rebound_is_left_alone() {
+    let mut m = typing_map();
+    m.syms[18..24].fill(0xE9); // 13: é, as lent
+    m.syms[24..30].fill(0xFC); // 14: ü, as lent
+    let lent = vec![(14, vec![0xFC; 6]), (13, vec![0xE9; 6])];
+    assert_eq!(still_lent(&m, &lent), vec![13, 14], "ascending, so one run");
+    m.syms[24..30].copy_from_slice(&[0x61, 0x41, 0, 0, 0, 0]); // 14 is now a real `a` key
+    assert_eq!(still_lent(&m, &lent), vec![13]);
+    assert_eq!(
+        still_lent(&m, &[(200, vec![0; 6])]),
+        Vec::<u8>::new(),
+        "outside the map"
+    );
+}

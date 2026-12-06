@@ -329,12 +329,14 @@ pub const RETRY_AFTER: Duration = Duration::from_millis(200);
 /// clean (private, changing), `Err(true)` when it failed to read (worth trying again), as opposed to
 /// `Ok(Reading::Text(None))` for a clean read of no text. An oversize text is dropped here, right
 /// after the read. A text whose key is `last` is returned without the second read, since the caller
-/// will not publish it again.
-async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<Reading, bool> {
+/// will not publish it again. The reading comes with its [`Key`], so the text is digested once.
+async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<(Reading, Key), bool> {
     tokio::task::spawn_blocking(move || {
         // A read that failed at all makes the copy "failed", not "changing": with no change counter
         // a failed half and a good half differ, and that must not end the retries.
         let failed = std::cell::Cell::new(false);
+        // The digest `unchanged` takes of the first text read, which is the one returned.
+        let seen = std::cell::Cell::new(None);
         match read_checked_unless(
             &*p,
             |q: &(dyn Clipboard + Sync)| {
@@ -343,12 +345,21 @@ async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<R
                 r
             },
             |t| matches!(t, Some(Some(t)) if !fits_frame(t)),
-            |t| matches!(t, Some(t) if last == Some((0, t.as_deref().map(digest)))),
+            |t| {
+                let d = t.as_ref().map(|t| t.as_deref().map(digest));
+                seen.set(d);
+                d.is_some_and(|d| last == Some((0, d)))
+            },
         ) {
             None => Err(failed.get()),
             Some(None) => Err(true),
-            Some(Some(Some(t))) if !fits_frame(&t) => Ok(Reading::TooLarge(digest(&t))),
-            Some(Some(t)) => Ok(Reading::Text(t)),
+            Some(Some(t)) => {
+                let d = seen.get().unwrap_or_else(|| t.as_deref().map(digest));
+                Ok(match (t, d) {
+                    (Some(t), Some(d)) if !fits_frame(&t) => (Reading::TooLarge(d), (1, Some(d))),
+                    (t, d) => (Reading::Text(t), (0, d)),
+                })
+            }
         }
     })
     .await
@@ -420,9 +431,9 @@ async fn watch_clipboard(
         .await
         .ok()
         .flatten()
-        .unwrap_or(Reading::Unreadable);
-    let mut published = Some(key(&baseline));
-    readings.put(baseline);
+        .unwrap_or_else(|| (Reading::Unreadable, key(&Reading::Unreadable)));
+    let mut published = Some(baseline.1);
+    readings.put(baseline.0);
     let mut pacer = Pacer::new(every, watch.is_none() && last.is_none());
     let mut watching = watch.is_some();
     loop {
@@ -446,12 +457,12 @@ async fn watch_clipboard(
         }
         // Not a clean read (private, changing, failed): nothing is published, so a clipboard that
         // was merely held for a moment is not taken for cleared and its old text for a new copy.
-        let Some(reading) = read_retrying(&platform, published).await else {
+        let Some((reading, k)) = read_retrying(&platform, published).await else {
             pacer.observe(false);
             continue;
         };
         // Where nothing moves the session is not woken for an unchanged clipboard.
-        let k = Some(key(&reading));
+        let k = Some(k);
         let changed = published != k;
         if changed {
             published = k;
@@ -463,12 +474,12 @@ async fn watch_clipboard(
 
 /// The session's first reading: "no text" is looked at twice (see [`baseline`]), so only a second
 /// empty reading counts as empty; a text found then becomes the baseline.
-async fn baseline_reading(p: &Arc<dyn Clipboard + Sync>) -> Option<Reading> {
-    baseline(|| read_retrying(p, None), |r| *r == Reading::Text(None)).await
+async fn baseline_reading(p: &Arc<dyn Clipboard + Sync>) -> Option<(Reading, Key)> {
+    baseline(|| read_retrying(p, None), |r| r.0 == Reading::Text(None)).await
 }
 
 /// [`read_clean`], made again while the read failed (see [`retrying`]).
-async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<Reading> {
+async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<(Reading, Key)> {
     retrying(|| read_clean(p.clone(), last)).await
 }
 

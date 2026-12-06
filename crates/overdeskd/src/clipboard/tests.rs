@@ -80,12 +80,13 @@ fn a_copy_too_big_to_send_is_not_read_twice() {
 #[tokio::test]
 async fn an_unchanged_reading_is_not_read_again() {
     let p = held("same".into());
-    let last = Some(key(&Reading::Text(some("same"))));
-    let got = read_clean(p.clone(), last).await;
-    assert_eq!(got, Ok(Reading::Text(some("same"))));
+    let same = key(&Reading::Text(some("same")));
+    let got = read_clean(p.clone(), Some(same)).await;
+    assert_eq!(got, Ok((Reading::Text(some("same")), same)));
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     // A different previous reading gets the full stability check.
-    let _ = read_clean(p.clone(), Some(key(&Reading::Text(None)))).await;
+    let got = read_clean(p.clone(), Some(key(&Reading::Text(None)))).await;
+    assert_eq!(got, Ok((Reading::Text(some("same")), same)), "the key of what was read");
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
@@ -270,7 +271,8 @@ fn an_oversize_reading_is_a_digest_reported_once() {
 async fn a_large_read_keeps_a_digest_not_the_text() {
     let big = "x".repeat(overdesk_proto::MAX_FRAME_LEN);
     let p = held(big.clone());
-    assert_eq!(read_clean(p, None).await, Ok(Reading::TooLarge(digest(&big))));
+    let large = Reading::TooLarge(digest(&big));
+    assert_eq!(read_clean(p, None).await, Ok((large.clone(), key(&large))));
 }
 
 #[tokio::test]

@@ -30,6 +30,12 @@ fn small_text_meets_wcag_aa_on_both_backdrops() {
         let t = theme(mode);
         let bg = t.palette().background;
         assert!(contrast(teal_text(&t), bg) >= 4.5, "teal text, {mode:?}");
+        assert_eq!(
+            badge(&t).background,
+            Some(Background::Color(bg)),
+            "the badge is opaque, {mode:?}"
+        );
+        assert!(contrast(accent(&t), bg) >= 4.5, "the PRO badge, {mode:?}");
         assert!(
             contrast(over(muted(&t), bg), bg) >= 4.5,
             "muted text and placeholder, {mode:?}"

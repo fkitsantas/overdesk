@@ -518,13 +518,9 @@ impl PairingWindow {
     pub fn set(&self, until: Option<Instant>) {
         // No reset of the delays: the open app re-sends this on every focus change, so strangers'
         // delays fade only by DECLINE_MEMORY or a successful pairing.
+        // Admissions stay: the app closes the window as soon as a link is let in, perhaps before
+        // that link reaches its turn, and they are one-shot and gone after ADMIT_TTL anyway.
         *self.until.relock() = until;
-        // Closing is the user's (or the timer's), so links let in under it are no longer welcome,
-        // except while a pairing is on screen: the app closes the window then, and a link let in
-        // before must still reach its turn.
-        if until.is_none() && !self.busy.load(Ordering::SeqCst) {
-            self.admitted.relock().clear();
-        }
     }
 
     /// Whether the window is still the one that closes at `deadline`, that is, nobody re-armed

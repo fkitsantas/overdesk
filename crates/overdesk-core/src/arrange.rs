@@ -316,9 +316,12 @@ impl Placement {
     /// Along the edge it slides by an eighth of our monitor (10 pixels when `fine`), stopping flush
     /// against another of our monitors in the way, and at the end of the edge goes round the corner
     /// onto the next side. Across the edge, away from us it moves to our next monitor that way,
-    /// and towards us it flips to the other side of the same monitor.
+    /// and towards us it flips to the other side of the same monitor. When another of our monitors
+    /// is in the way of a flip or a turn round the corner, it goes to the far side of all of ours.
     pub fn step(self, mine: &Block, theirs: &Block, dir: Side, fine: bool) -> Placement {
         let valid = |p: Placement| p.origin(mine, theirs).is_ok().then_some(p);
+        // With more than one monitor of ours, the same monitor's other side can be covered by another.
+        let or_block = |p: Option<Placement>| p.or_else(|| valid(Placement::from_side(dir, mine, theirs)));
         let (Ok(m), Ok(t)) = (mine.get(self.mine), theirs.get(self.theirs)) else {
             return self;
         };
@@ -330,13 +333,13 @@ impl Placement {
                 // At the end of the edge: onto side `dir`, flush with the edge it came along.
                 let ((_, ml2), (_, tl2)) = (along(m, dir), along(t, dir));
                 let flush = if self.side.positive() { ml2 - tl2 } else { 0 };
-                to_i32(flush).ok().and_then(|offset| {
+                or_block(to_i32(flush).ok().and_then(|offset| {
                     valid(Placement {
                         side: dir,
                         offset,
                         ..self
                     })
-                })
+                }))
             } else {
                 // Walk back towards here, so a step blocked by another of our monitors stops flush with it.
                 let (cur, back) = (i64::from(self.offset), if dir.positive() { -1 } else { 1 });
@@ -345,7 +348,7 @@ impl Placement {
                     .find_map(|o| to_i32(o).ok().and_then(|offset| valid(Placement { offset, ..self })))
             }
         } else if dir == self.side.opposite() {
-            valid(Placement { side: dir, ..self })
+            or_block(valid(Placement { side: dir, ..self }))
         } else {
             // The next monitor of ours that reaches further out on this side.
             let next = (0..mine.0.len())

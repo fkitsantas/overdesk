@@ -765,7 +765,11 @@ impl App {
                 self.visible &= !m; // a hidden window stays hidden
                 self.focused &= !m;
             }
-            Message::DismissNotice => self.notice = None,
+            Message::DismissNotice => {
+                self.notice = None;
+                // Dismiss is gone with its notice: with nothing focused, the next control is the screen's first.
+                return focus::step(false);
+            }
             Message::PickGesture(t) => {
                 // Opening or closing a list shifts the controls after it: the toggle keeps the focus by id.
                 let toggle = t.or(self.picking);
@@ -928,6 +932,7 @@ impl App {
             self.answered = Some(*code);
         }
         let forgotten = if let Command::Forget(id) = &c { Some(*id) } else { None };
+        let dismissed = matches!(c, Command::DismissNotice);
         self.send(c);
         // The confirming Forget button is gone, in this app's nearby and paired lists (Pro's
         // TV rows hand on their own focus).
@@ -938,6 +943,10 @@ impl App {
         // user is in: the tray can answer too).
         if waits && self.focused {
             return focus::to(view::PAIRING_CANCEL);
+        }
+        // The controller's notice goes with its Dismiss button, as in `Message::DismissNotice`.
+        if dismissed {
+            return focus::step(false);
         }
         Task::none()
     }

@@ -25,6 +25,8 @@ use crate::{PeerId, hex};
 pub const FILE: &str = "overdesk.log";
 /// The previous log file's name, replaced at every rotation.
 pub const OLD: &str = "overdesk.log.1";
+/// The empty file the app and the daemon lock while one of them rotates.
+const LOCK: &str = "overdesk.log.lock";
 /// Longest message in characters; the rest is cut, so one huge line cannot fill the file and rotate away the log.
 const MAX_LINE_CHARS: usize = 512;
 /// Size at which the current file becomes the old one.
@@ -146,13 +148,16 @@ impl Collapse {
 /// A second process on the same folder (the app and its daemon) writes to the file too, so
 /// before each line [`append`] compares the handle's length with the file's at the log's path:
 /// if they differ, the other process has rotated, and the line goes to its fresh file instead
-/// of the old one, which the next rotation would delete.
+/// of the old one, which the next rotation would delete. A rotation itself runs under a lock on
+/// [`LOCK`] shared by both processes, so two never cross.
 #[derive(Default)]
 struct Sink {
     /// The current file, opened on the first line and again after a rotation.
     file: Option<std::fs::File>,
     /// Bytes in the current file.
     size: u64,
+    /// The lock file, opened at the first rotation.
+    lock: Option<std::fs::File>,
 }
 
 /// Everything one log line touches, behind one lock: held while writing, so lines stay in order
@@ -167,7 +172,11 @@ struct State {
 /// What has been logged last and where it goes.
 static LAST: Mutex<State> = Mutex::new(State {
     collapse: Collapse { last: None, repeats: 0 },
-    sink: Sink { file: None, size: 0 },
+    sink: Sink {
+        file: None,
+        size: 0,
+        lock: None,
+    },
 });
 
 /// Writes the "repeated N times" line a run of identical lines still owes. Call before reading
@@ -245,26 +254,52 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
         }
     }
     if sink.file.is_none() {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        // The log names devices and addresses: the owner only.
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path)?;
+        let file = open(&path)?;
         sink.size = file.metadata()?.len();
         sink.file = Some(file);
     }
     if over(sink.size) {
-        sink.file = None;
-        // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.
-        if std::fs::rename(&path, dir.join(OLD)).is_err() {
-            std::fs::remove_file(&path)?;
+        // Without the lock both processes could pass the check above and the second rename would
+        // move the first one's fresh file over the old lines. No lock file still rotates, unguarded.
+        let lock = sink.lock.take().or_else(|| open(&dir.join(LOCK)).ok());
+        let held = lock.as_ref().is_some_and(|l| l.lock().is_ok());
+        let rotated = rotate(sink, dir, &path);
+        if let Some(l) = lock.as_ref().filter(|_| held) {
+            let _ = l.unlock();
         }
+        sink.lock = lock;
+        rotated?;
         return append(sink, dir, text, u64::MAX);
     }
     let file = sink.file.as_mut().expect("opened above");
     file.write_all(text.as_bytes())?;
     sink.size += text.len() as u64;
+    Ok(())
+}
+
+/// Opens `path` to append, creating it private to the user: the log names devices and addresses.
+fn open(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    // Read access too: Windows locks only a handle opened to read or write, and append alone is neither.
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Moves the full log at `path` to the old name, unless the other process already has: then the
+/// line goes to its fresh file. Either way `sink` lets go of its handle. Call with the lock held.
+fn rotate(sink: &mut Sink, dir: &Path, path: &Path) -> std::io::Result<()> {
+    let ours = sink.file.take().and_then(|f| f.metadata().ok());
+    // Re-read under the lock: the check in [`append`] ran before it was held.
+    let current = std::fs::metadata(path).ok();
+    if !ours.zip(current).is_some_and(|(a, b)| a.len() == b.len()) {
+        return Ok(());
+    }
+    // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.
+    if std::fs::rename(path, dir.join(OLD)).is_err() {
+        std::fs::remove_file(path)?;
+    }
     Ok(())
 }
 

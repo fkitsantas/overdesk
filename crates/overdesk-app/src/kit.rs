@@ -535,7 +535,10 @@ pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
     container(
         row![
             live(aside(text_).width(Fill)),
-            small("Dismiss").style(style::secondary).on_press(dismiss),
+            small("Dismiss")
+                .named("Dismiss notice") // two notices can show at once: say which control this is
+                .style(style::secondary)
+                .on_press(dismiss),
         ]
         .spacing(10)
         .align_y(Alignment::Center),

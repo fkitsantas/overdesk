@@ -229,6 +229,14 @@ pub struct Batch {
     pub skipped: usize,
 }
 
+impl Batch {
+    /// Whether this batch types all `len` characters of a text: if not, spares still lent are wanted back.
+    pub fn types_all(&self, len: usize) -> bool {
+        // With no spare, a character the layout lacks is counted as used and as skipped.
+        self.used == len && self.skipped == 0
+    }
+}
+
 /// The batch that types the start of `chars` (see [`locate`] for `group`, `caps` and `alt_gr`):
 /// it ends before the first character that needs one more spare than `spares` (see [`spares`]) has.
 pub fn batch(map: &KeyMap, group: usize, chars: &[char], caps: bool, alt_gr: bool, spares: &[u8]) -> Batch {
@@ -252,6 +260,19 @@ pub fn batch(map: &KeyMap, group: usize, chars: &[char], caps: bool, alt_gr: boo
         b.used += 1;
     }
     b
+}
+
+/// The `lent` keycodes (each with the keysyms last written to it) that `map` still gives exactly
+/// those keysyms, in ascending order: the ones safe to empty again. A keymap reload may have given
+/// a lent keycode real keys since, and those are the user's.
+pub fn still_lent(map: &KeyMap, lent: &[(u8, Vec<u32>)]) -> Vec<u8> {
+    let mut keys: Vec<u8> = lent
+        .iter()
+        .filter(|(k, written)| map.of(*k) == Some(written.as_slice()))
+        .map(|(k, _)| *k)
+        .collect();
+    keys.sort_unstable();
+    keys
 }
 
 #[cfg(test)]

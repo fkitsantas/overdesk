@@ -30,7 +30,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::events::x_button;
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
-use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares};
+use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares, still_lent};
 use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
     xtest_devices,
@@ -689,9 +689,9 @@ pub struct Injector {
     pinch: Notches,
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
-    /// Spare keycode runs still holding borrowed characters, as first keycode, count and keysyms
-    /// per keycode: put back once typing has been quiet for `SETTLE`, so no late key event finds them empty.
-    lent: Vec<(u8, u8, u8)>,
+    /// Spare keycodes still holding borrowed characters, each with the keysyms last written to it: put
+    /// back once typing has been quiet for `SETTLE`, so no late key event finds them empty.
+    lent: Vec<(u8, Vec<u32>)>,
     /// When `text` last tapped keys.
     typed_at: Instant,
 }
@@ -819,18 +819,19 @@ impl Injector {
             overdesk_proto::log::warn("X11: the keyboard layout could not be read; text was not typed");
             return;
         };
-        // The last text holds every spare: take them back once its taps have settled, or this
-        // text's missing characters would be skipped.
-        if spares(&map).is_empty() && !self.lent.is_empty() {
+        // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt. A lent
+        // spare never is that key (it had no keysym), so taking spares back below does not change this.
+        let alt_gr = code_to_keycode(0xE6)
+            .and_then(|k| map.of(k))
+            .is_some_and(|s| s.contains(&0xFE03));
+        // The last text holds spares this one needs: take them back once its taps have settled (at most
+        // one wait), rather than wait between many small batches or skip characters.
+        if !self.lent.is_empty() && !batch(&map, group, &chars, caps, alt_gr, &spares(&map)).types_all(chars.len()) {
             self.restore_spares();
             if let Some((fresh, ..)) = self.typing_state() {
                 map = fresh;
             }
         }
-        // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt.
-        let alt_gr = code_to_keycode(0xE6)
-            .and_then(|k| map.of(k))
-            .is_some_and(|s| s.contains(&0xFE03));
         let spares = spares(&map);
         let (mut rest, mut skipped, mut mapped_at) = (&chars[..], 0, None);
         while !rest.is_empty() {
@@ -859,13 +860,7 @@ impl Injector {
 
     /// The keyboard mapping, active group and whether Caps Lock is on; `None` if the server does not answer.
     fn typing_state(&self) -> Option<(KeyMap, usize, bool)> {
-        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
-        let r = self.conn.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
-        let map = KeyMap {
-            min,
-            per: usize::from(r.keysyms_per_keycode),
-            syms: r.keysyms,
-        };
+        let map = self.key_map()?;
         let xkb_on = xkb::use_extension(&self.conn, 1, 0)
             .ok()?
             .reply()
@@ -877,6 +872,17 @@ impl Injector {
             (usize::from(u8::from(s.group)), u16::from(s.locked_mods) & 0x02 != 0)
         });
         Some((map, group, caps))
+    }
+
+    /// The core keyboard mapping; `None` if the server does not answer.
+    fn key_map(&self) -> Option<KeyMap> {
+        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
+        let r = self.conn.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
+        Some(KeyMap {
+            min,
+            per: usize::from(r.keysyms_per_keycode),
+            syms: r.keysyms,
+        })
     }
 
     /// Presses and releases `keycode`, holding Shift and AltGr around it as asked.
@@ -907,9 +913,11 @@ impl Injector {
                 .take(usize::from(count))
                 .flat_map(|&c| spare_syms(c, map.per, caps).0)
                 .collect();
-            let run = (first, count, map.per as u8);
-            if !self.lent.contains(&run) {
-                self.lent.push(run);
+            for (keycode, written) in (first..=u8::MAX).zip(syms.chunks(map.per.max(1))) {
+                match self.lent.iter_mut().find(|(k, _)| *k == keycode) {
+                    Some((_, last)) => written.clone_into(last),
+                    None => self.lent.push((keycode, written.to_vec())),
+                }
             }
             self.set_mapping(count, first, map.per as u8, &syms);
         }
@@ -925,14 +933,20 @@ impl Injector {
         self.check(self.conn.get_input_focus().map(|c| c.reply()));
     }
 
-    /// Puts every lent spare keycode back to no keysym, once its last taps have settled.
+    /// Puts every lent spare keycode back to no keysym, once its last taps have settled. A keycode a
+    /// keymap reload has since given other keysyms is left alone (see `still_lent`).
     fn restore_spares(&mut self) {
         if self.lent.is_empty() {
             return;
         }
         settle(self.typed_at);
-        for (first, count, per) in std::mem::take(&mut self.lent) {
-            self.set_mapping(count, first, per, &vec![0; usize::from(count) * usize::from(per)]);
+        let lent = std::mem::take(&mut self.lent);
+        // No answer: the connection is gone, and the keycodes with it.
+        let Some(map) = self.key_map() else {
+            return;
+        };
+        for (first, count) in runs(&still_lent(&map, &lent)) {
+            self.set_mapping(count, first, map.per as u8, &vec![0; usize::from(count) * map.per]);
         }
         while let Ok(Some(_)) = self.conn.poll_for_event() {}
     }

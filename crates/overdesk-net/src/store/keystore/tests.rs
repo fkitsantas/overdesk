@@ -4,7 +4,7 @@ use super::StoreWarning;
 use super::Zeroizing;
 #[cfg(free_unix)]
 use super::finish_import;
-use super::{Plan, plan};
+use super::{Plan, plan, ss_cleared};
 
 /// The backend choice for every combination of Secret Service state and file key.
 #[test]
@@ -25,6 +25,14 @@ fn plan_covers_all_states() {
         Plan::UseFile,
         "a file others could have written is not copied into the keyring either"
     );
+}
+
+/// A delete fails only when a Secret Service copy may remain, never for a machine with no service.
+#[test]
+fn a_delete_with_no_secret_service_is_clean_but_a_locked_one_is_not() {
+    assert!(ss_cleared(None), "no service, no default collection: nothing to remove");
+    assert!(ss_cleared(Some(Some(()))), "every item removed");
+    assert!(!ss_cleared(Some(None)), "locked, or an item would not go");
 }
 
 /// A scratch store folder holding a fresh `cert.der` and the `key.der` of the same identity.
