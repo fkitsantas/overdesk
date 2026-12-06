@@ -571,6 +571,25 @@ async fn a_vpn_hint_ends_a_manual_error_and_never_shows_without_a_vpn() {
 }
 
 #[tokio::test]
+async fn a_paired_computer_that_answers_with_another_certificate_gets_its_own_sentence_and_no_vpn_hint() {
+    let (mut sh, rx) = shared("not-the-paired");
+    sh.vpn = || true;
+    let sh = Arc::new(sh);
+    let dial = Dial::new(sh.clone(), sh.begin(Phase::Idle), sh.book.generation(), None);
+    dial.run(
+        Err(NetError::NotThePairedDevice),
+        Side::Right,
+        Direction::Outbound,
+        Some(OTHER),
+    )
+    .await;
+    assert!(
+        matches!(&rx.borrow().phase, Phase::Error(m) if m.starts_with("That computer didn't recognise") && !m.contains("VPN")),
+        "the computer answered, so the VPN is not the cause"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_save_tells_the_user_once() {
     let (shared, rx) = shared("saves");
     let failure = || Err(NetError::Io("disk full".into()));

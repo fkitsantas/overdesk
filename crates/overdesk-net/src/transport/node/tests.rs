@@ -221,7 +221,10 @@ async fn a_paired_peer_connects_through_a_closed_gate_a_day_either_side() {
         listened.unwrap();
     }
     let (dialed, _) = dial(102).await;
-    assert!(dialed.is_err(), "two days off is a stranger");
+    assert!(
+        matches!(dialed, Err(NetError::NotThePairedDevice)),
+        "two days off is a stranger, so the dial says the paired device did not answer"
+    );
     let (dialed, _) = dial(100).await;
     assert!(dialed.is_ok(), "and the next dial still works");
 }
@@ -235,7 +238,7 @@ async fn keyed_dial_shows_real_certificate(
     (addr, named): (SocketAddr, SocketAddr),
 ) -> bool {
     let (provider, resolver) = &client.tls;
-    let verifier = Arc::new(Expect(PinLater(provider.clone()), server_fp));
+    let verifier = Arc::new(Expect::new(provider.clone(), server_fp));
     let config = client_config(provider, verifier, resolver, false).unwrap();
     let name = dial_name(&key, &server_fp, named, 100);
     let cfp = client_id.fingerprint();
@@ -296,7 +299,7 @@ async fn a_dial_to_a_paired_device_aborts_when_another_certificate_answers() {
     let (dialed, listened) = tokio::join!(client.connect_paired(addr, expected, None), async {
         impostor.accept().await.unwrap().await
     });
-    assert!(dialed.is_err());
+    assert!(matches!(dialed, Err(NetError::NotThePairedDevice)));
     assert!(
         listened.is_err(),
         "the handshake never completed, so no client certificate arrived"

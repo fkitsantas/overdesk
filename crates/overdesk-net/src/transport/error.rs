@@ -45,6 +45,10 @@ pub enum NetError {
     /// Control or motion on a link whose peer is not pinned.
     #[error("peer is not trusted")]
     Untrusted,
+    /// A dial to a paired device was answered with a certificate other than the pinned one, so the
+    /// handshake was aborted: the device did not recognise the dial, or another device answered.
+    #[error("not the paired device")]
+    NotThePairedDevice,
 }
 
 /// Wraps any displayable error as [`NetError::Tls`], for use with `map_err`.

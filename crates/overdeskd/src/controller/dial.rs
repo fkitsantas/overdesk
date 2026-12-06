@@ -59,6 +59,9 @@ fn friendly(e: &NetError) -> &'static str {
         NetError::Refused(CloseReason::HelloTimedOut) => "The other computer didn't answer in time.",
         NetError::Refused(CloseReason::PairingFailed) => "Pairing didn't work. Try again.",
         NetError::Untrusted => "This computer isn't paired with that one. Pair them first.",
+        NetError::NotThePairedDevice => {
+            "That computer didn't recognise this connection. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again."
+        }
         _ => {
             "Couldn't reach the other computer. Check that Overdesk is open there and that both are on the same network."
         }
@@ -226,7 +229,9 @@ impl Dial {
         let mut link = match link {
             Ok(l) => l,
             // The other computer answered and said no: a VPN is not the cause, so no VPN hint.
-            Err(e @ NetError::Refused(_)) => return self.fail(dial_failed(&e), RETRY_AFTER),
+            Err(e @ (NetError::Refused(_) | NetError::NotThePairedDevice)) => {
+                return self.fail(dial_failed(&e), RETRY_AFTER);
+            }
             Err(e) => return self.unreachable(dial_failed(&e), RETRY_AFTER),
         };
         let peer_fp = link.peer_fingerprint();

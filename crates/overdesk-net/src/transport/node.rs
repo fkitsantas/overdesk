@@ -499,7 +499,8 @@ async fn dial_on(
 ///
 /// # Errors
 ///
-/// As [`connect_on`], and [`NetError::Tls`] if the dial's TLS configuration cannot be built.
+/// As [`connect_on`], [`NetError::Tls`] if the dial's TLS configuration cannot be built, and
+/// [`NetError::NotThePairedDevice`] if the server presents another certificate.
 #[doc(hidden)]
 pub async fn connect_paired_on(
     endpoint: &Endpoint,
@@ -552,13 +553,21 @@ async fn paired_on(
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
-    let verifier = Arc::new(Expect(PinLater(provider.clone()), to.peer));
-    let client = client_config(provider, verifier, resolver, transfers)?;
+    let verifier = Arc::new(Expect::new(provider.clone(), to.peer));
+    let client = client_config(provider, verifier.clone(), resolver, transfers)?;
     let name = to.key.map_or_else(
         || SERVER_NAME.to_owned(),
         |key| dial_name(&key, &to.peer, to.addr, to.day),
     );
-    dial_on(endpoint, Some(client), &name, to.addr, local, transfers, setup_timeout).await
+    dial_on(endpoint, Some(client), &name, to.addr, local, transfers, setup_timeout)
+        .await
+        .map_err(|e| {
+            if verifier.refused() {
+                NetError::NotThePairedDevice
+            } else {
+                e
+            }
+        })
 }
 
 /// The next incoming connection of `endpoint` whose source address is validated (QUIC Retry, so
@@ -726,7 +735,7 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// As [`Node::connect`]; [`NetError::Closed`] too when the server is someone else.
+    /// As [`Node::connect`]; [`NetError::NotThePairedDevice`] when the server presents another certificate.
     pub async fn connect_paired(
         &self,
         addr: SocketAddrV4,

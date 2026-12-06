@@ -2,6 +2,7 @@
 //! This device's certificate and key, and the verifier that leaves trust to the pinned fingerprint.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
@@ -120,9 +121,21 @@ impl Identity {
 pub(super) struct PinLater(pub(super) Arc<CryptoProvider>);
 
 /// [`PinLater`] for a dial to a paired device: the server's certificate must be the pinned one, or the
-/// handshake aborts before our client certificate is sent.
+/// handshake aborts before our client certificate is sent, and the flag records that it did.
 #[derive(Debug)]
-pub(super) struct Expect(pub(super) PinLater, pub(super) Fingerprint);
+pub(super) struct Expect(pub(super) PinLater, pub(super) Fingerprint, pub(super) AtomicBool);
+
+impl Expect {
+    /// Expects the certificate with fingerprint `peer`.
+    pub(super) fn new(provider: Arc<CryptoProvider>, peer: Fingerprint) -> Self {
+        Self(PinLater(provider), peer, AtomicBool::new(false))
+    }
+
+    /// Whether the server presented a certificate other than the expected one.
+    pub(super) fn refused(&self) -> bool {
+        self.2.load(Ordering::SeqCst)
+    }
+}
 
 /// The signature half of both verifier traits, which are identical for the server and client side.
 macro_rules! signature_methods {
@@ -195,6 +208,7 @@ impl ServerCertVerifier for Expect {
         if fingerprint(end_entity) == self.1 {
             Ok(ServerCertVerified::assertion())
         } else {
+            self.2.store(true, Ordering::SeqCst);
             Err(rustls::Error::General("not the paired device".into()))
         }
     }

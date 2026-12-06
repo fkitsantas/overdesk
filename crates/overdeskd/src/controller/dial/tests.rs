@@ -62,6 +62,10 @@ fn every_refusal_has_its_own_sentence_and_none_echoes_the_peer() {
         friendly(&NetError::Untrusted),
         "This computer isn't paired with that one. Pair them first."
     );
+    assert_eq!(
+        friendly(&NetError::NotThePairedDevice),
+        "That computer didn't recognise this connection. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again."
+    );
 }
 
 #[test]

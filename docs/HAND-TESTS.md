@@ -107,6 +107,7 @@ Neither has been run yet: the code is cross-linted for FreeBSD from a Mac only, 
 - [ ] **7.2 Forget asks first, from both lists.** Steps: click Forget on a row under Nearby devices, and on one under Paired devices. Expected: both ask "Forget <name>? You'll need to pair again." and Cancel changes nothing. If it fails, record: which list.
 - [ ] **7.3 Open at login starts hidden.** Setup: an installed build with "Open at login" on. Steps: log out and in. Expected: no window opens; the tray icon is there (with no tray, the window opens instead); "Show Overdesk" brings the window. If it fails, record: OS and what appeared.
 - [ ] **7.4 Names survive a restart.** Steps: pair, quit both apps, start only one. Expected: under Paired devices the other computer has its name, not a string of hex digits. If it fails, record: what is shown.
+- [ ] **7.5 A port forward explains itself.** Setup: a Linux VM on NAT networking with a port forwarded to Overdesk on the guest (or a router port forward), paired once by typing the forwarded address. Steps: quit and restart Overdesk in the guest, then click Connect next to it under Paired devices on the other computer. Expected: an error that reads "That computer didn't recognise this connection. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again.", with no VPN advice. If it fails, record: the message shown and the networking mode.
 
 ## 8. VPN on one computer (macOS, Windows, Linux)
 
