@@ -415,9 +415,12 @@ impl Store {
 
     /// The body of [`Store::identity`], with the directory lock held by the caller.
     fn identity_locked(&self, w: &mut Vec<StoreWarning>) -> Result<Identity, NetError> {
-        // Refused like the pins: another user who can write the folder could plant, delete or swap the key files.
+        // Refused like the pins: another user who can write the folder or a key file could plant, delete or swap the identity.
         #[cfg(unix)]
-        if let Some(warning) = shared_with_others(std::slice::from_ref(&self.dir), effective_uid()) {
+        if let Some(warning) = shared_with_others(
+            &[self.dir.clone(), self.dir.join("cert.der"), self.dir.join("key.der")],
+            effective_uid(),
+        ) {
             return Err(io(warning.to_string()));
         }
         let cert_path = self.dir.join("cert.der");

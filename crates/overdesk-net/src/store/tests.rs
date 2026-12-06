@@ -393,6 +393,10 @@ fn the_identity_in_a_folder_others_can_write_is_refused_and_left_alone() {
         fp,
         "the same identity once private again"
     );
+    let cert = dir.join("cert.der");
+    std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(s.identity().is_err(), "nor a certificate others can write");
+    std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
     cleanup(dir);
 }
 
