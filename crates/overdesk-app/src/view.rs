@@ -710,7 +710,7 @@ fn show_button<'a>(state: &AppState, id: PeerId, name: &str) -> Element<'a, Mess
         .into()
 }
 
-/// The id of the Move button, which keeps the keyboard focus while a computer is picked up.
+/// The id of the Move button: the keyboard focus goes back to it after a step or Escape while a computer is picked up.
 pub(crate) const MOVE_BUTTON: &str = "move-computer";
 
 impl App {

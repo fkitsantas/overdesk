@@ -30,7 +30,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::events::x_button;
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
-use super::keysym::{Batch, KeyMap, batch, spare_syms, spares};
+use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares};
 use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
     xtest_devices,
@@ -815,10 +815,18 @@ impl Injector {
         if self.typed_at.elapsed() >= SETTLE {
             self.restore_spares();
         }
-        let Some((map, group, caps)) = self.typing_state() else {
+        let Some((mut map, group, caps)) = self.typing_state() else {
             overdesk_proto::log::warn("X11: the keyboard layout could not be read; text was not typed");
             return;
         };
+        // The last text holds every spare: take them back once its taps have settled, or this
+        // text's missing characters would be skipped.
+        if spares(&map).is_empty() && !self.lent.is_empty() {
+            self.restore_spares();
+            if let Some((fresh, ..)) = self.typing_state() {
+                map = fresh;
+            }
+        }
         // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt.
         let alt_gr = code_to_keycode(0xE6)
             .and_then(|k| map.of(k))
@@ -826,22 +834,16 @@ impl Injector {
         let spares = spares(&map);
         let (mut rest, mut skipped, mut mapped_at) = (&chars[..], 0, None);
         while !rest.is_empty() {
-            let b = batch(&map, group, rest, caps, alt_gr, spares);
+            let b = batch(&map, group, rest, caps, alt_gr, &spares);
             rest = &rest[b.used..];
             skipped += b.skipped;
-            let first = spares.map_or(0, |s| s.0);
-            if !b.borrowed.is_empty() {
-                // A later batch reuses the same spares: let the earlier taps settle first.
-                if let Some(at) = mapped_at {
-                    settle(at);
-                }
-                // At most one spare run of keycodes, so the count fits a u8.
-                let run = (first, b.borrowed.len() as u8, map.per as u8);
-                if !self.lent.contains(&run) {
-                    self.lent.push(run);
-                }
+            // A later batch (more distinct characters than spares) reuses them: let the earlier taps settle first.
+            if !b.borrowed.is_empty()
+                && let Some(at) = mapped_at
+            {
+                settle(at);
             }
-            self.type_batch(&map, &b, first, caps);
+            self.type_batch(&map, &b, &spares, caps);
             if !b.borrowed.is_empty() {
                 mapped_at = Some(Instant::now());
             }
@@ -894,18 +896,22 @@ impl Injector {
         }
     }
 
-    /// Taps the keys of `b`. Its borrowed characters are first mapped on the spare keycodes from `first`
-    /// (the xdotool way) in one request; `restore_spares` puts them back later. With `caps` (Caps Lock
-    /// on) a letter is mapped so that it keeps its case (see `spare_syms`).
-    fn type_batch(&mut self, map: &KeyMap, b: &Batch, first: u8, caps: bool) {
-        let syms: Vec<u32> = b
-            .borrowed
-            .iter()
-            .flat_map(|&c| spare_syms(c, map.per, caps).0)
-            .collect();
-        if !syms.is_empty() {
-            // At most one spare run of keycodes, so the count fits a u8.
-            self.set_mapping(b.borrowed.len() as u8, first, map.per as u8, &syms);
+    /// Taps the keys of `b`. Its borrowed characters are first mapped on `spares` (the xdotool way),
+    /// one request per run of neighbouring keycodes, and each run is lent until `restore_spares` puts
+    /// it back. With `caps` (Caps Lock on) a letter is mapped so that it keeps its case (see `spare_syms`).
+    fn type_batch(&mut self, map: &KeyMap, b: &Batch, spares: &[u8], caps: bool) {
+        let mut chars = b.borrowed.iter();
+        for (first, count) in runs(&spares[..b.borrowed.len()]) {
+            let syms: Vec<u32> = chars
+                .by_ref()
+                .take(usize::from(count))
+                .flat_map(|&c| spare_syms(c, map.per, caps).0)
+                .collect();
+            let run = (first, count, map.per as u8);
+            if !self.lent.contains(&run) {
+                self.lent.push(run);
+            }
+            self.set_mapping(count, first, map.per as u8, &syms);
         }
         for &(keycode, shift, alt_gr) in &b.taps {
             self.tap(keycode, shift, alt_gr);

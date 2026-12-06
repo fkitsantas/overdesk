@@ -118,6 +118,18 @@ fn diagonal_corner_exit_still_switches() {
     assert_eq!(s.move_by(5, -5), switched(4, 0));
 }
 
+#[test]
+fn a_monitor_meeting_ours_only_at_a_corner_is_not_crossed_into() {
+    // The peer's second monitor touches our top-right corner and nothing else.
+    let mut s = Switcher::new(
+        vec![r(0, 0, 100, 100)],
+        vec![r(-100, 0, 100, 100), r(100, -100, 100, 100)],
+    )
+    .unwrap();
+    s.set_mine(99, 0);
+    assert_eq!(s.move_by(5, -5), within(99, 0));
+}
+
 const L_CTRL: u32 = 0xE0;
 const L_ALT: u32 = 0xE2;
 const L_GUI: u32 = 0xE3;

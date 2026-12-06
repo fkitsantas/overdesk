@@ -451,9 +451,10 @@ async fn watch_clipboard(
             continue;
         };
         // Where nothing moves the session is not woken for an unchanged clipboard.
-        let changed = published != Some(key(&reading));
+        let k = Some(key(&reading));
+        let changed = published != k;
         if changed {
-            published = Some(key(&reading));
+            published = k;
             readings.put(reading);
         }
         pacer.observe(changed);

@@ -263,13 +263,14 @@ pub trait ProUi: Send + Sync {
     }
     /// A message made with [`Msg::ext`] came back from a view.
     fn update(&self, _msg: &dyn Any, _host: &Host) {}
-    /// Whether a computer is picked up on the extension's own desk, so the app passes it the arrow keys.
-    fn holding(&self) -> bool {
-        false
+    /// While a computer is picked up on the extension's own desk, the id of its Move button (`Button::id`): the app
+    /// passes the extension the arrow keys, and puts the focus back on that button after a step or Escape.
+    fn holding(&self) -> Option<String> {
+        None
     }
-    /// An arrow key while [`ProUi::holding`]: a step towards `side`, a small one when `fine`.
+    /// An arrow key or a step button while [`ProUi::holding`]: a step towards `side`, a small one when `fine`.
     fn nudge(&self, _side: overdeskd::Side, _fine: bool) {}
-    /// Escape, Tab or the window losing the focus: the extension puts back what it holds.
+    /// Escape, Tab past the step buttons or the window losing the focus: the extension puts back what it holds.
     fn cancel_move(&self) {}
     /// The user asked to connect to `text`, which the app could not read as an address. `true` if the
     /// extension reads it and dials it; otherwise nothing happens.

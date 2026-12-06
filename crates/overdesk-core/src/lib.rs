@@ -298,8 +298,9 @@ impl Switcher {
         let edge = nearest(cur, target).unwrap_or(target);
         // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
         let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
-        // Probe the pixel just past the edge; for corner exits try each axis alone.
-        for (px, py) in [(sx, sy), (sx, 0), (0, sy)] {
+        // Probe the pixel just past the edge, one axis at a time: a monitor that meets ours only
+        // at a corner is no neighbour (as in `neighbours`), so the diagonal pixel is never tried.
+        for (px, py) in [(sx, 0), (0, sy)] {
             if (px, py) == (0, 0) {
                 continue;
             }

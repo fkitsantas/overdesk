@@ -42,6 +42,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use iced::advanced::widget::operation::{Focusable, Outcome};
+use iced::advanced::widget::{Id, Operation, operate};
 use iced::futures::SinkExt;
 use iced::theme::Mode as ThemeMode;
 use iced::{Font, Subscription, Task, Theme};
@@ -439,10 +441,12 @@ enum Message {
     Address(String),
     /// The Move button of a computer on the desk: picks it up, or drops it where it is.
     Move(PeerId),
-    /// An arrow key while a computer is picked up: the way, and whether Shift made it a fine step.
+    /// An arrow key or a step button while a computer is picked up: the way, and whether Shift made it a fine step.
     Nudge(Side, bool),
-    /// Escape, or the window lost the focus, while a computer is picked up.
+    /// Escape while a computer is picked up.
     CancelMove,
+    /// Tab took the focus off the picked-up computer's Move button and its step buttons: it goes back.
+    TabbedOut,
     /// The pointer dropped a computer at a place on the desk.
     Arrange(PeerId, Placement),
     /// The user asked to connect to the typed address.
@@ -769,9 +773,13 @@ impl App {
                 return toggle.map_or_else(Task::none, |t| focus::to(view::gesture_id(t)));
             }
             Message::Tab(back) => {
-                self.cancel_moves(); // leaving the Move button ends the pick-up
-                return focus::step(back);
+                // The step buttons under the Move button belong to the pick-up: only Tab past them puts it back.
+                return match self.held_move() {
+                    Some(id) => focus::step(back).chain(tabbed_out(id)),
+                    None => focus::step(back),
+                };
             }
+            Message::TabbedOut => self.cancel_moves(),
             Message::Page(by) => return focus::page(by),
             Message::Scrolled(y) => self.scroll = y,
             Message::Gesture(trigger, action) => {
@@ -807,13 +815,17 @@ impl App {
                 if let Some(ui) = self.ext_ui() {
                     ui.nudge(dir, fine);
                 }
+                // A step button pressed keeps the focus otherwise, and Enter would step again instead of dropping.
+                if let Some(id) = self.held_move() {
+                    return focus::to(id);
+                }
             }
             Message::CancelMove => {
-                let held = self.moves.held().is_some();
+                let held = self.held_move();
                 self.cancel_moves();
                 // Escape removes the step buttons: one a screen reader focused must not leave the focus nowhere.
-                if held {
-                    return focus::to(view::MOVE_BUTTON);
+                if let Some(id) = held {
+                    return focus::to(id);
                 }
             }
             Message::Arrange(peer, placement) => {
@@ -1081,6 +1093,12 @@ impl App {
         Task::none()
     }
 
+    /// The id of the Move button of the computer picked up, here or on the extension's own desk.
+    fn held_move(&self) -> Option<String> {
+        let own = self.moves.held().map(|_| view::MOVE_BUTTON.to_owned());
+        own.or_else(|| self.ext_ui().and_then(|ui| ui.holding()))
+    }
+
     /// Puts back any computer picked up, here or in the extension's own desk.
     fn cancel_moves(&mut self) {
         self.moves.cancel();
@@ -1133,7 +1151,7 @@ impl App {
         ];
         // Arrows move the computer picked up, Escape puts it back: only while one is held, so they
         // are free for everything else the rest of the time.
-        if self.moves.held().is_some() || self.ext_ui().is_some_and(|ui| ui.holding()) {
+        if self.held_move().is_some() {
             subs.push(iced::event::listen_with(move_key));
         }
         subs.push(Subscription::run(a11y::events).map(Message::A11y));
@@ -1268,6 +1286,50 @@ fn move_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id
         Named::ArrowDown => step(Side::Below),
         Named::Escape => Some(Message::CancelMove),
         _ => None,
+    }
+}
+
+/// After Tab moved the focus: [`Message::TabbedOut`] unless it is on `held` (the picked-up computer's Move button)
+/// or one of its step buttons.
+fn tabbed_out(held: String) -> Task<Message> {
+    operate(OnPickUp::of(held)).then(|on| {
+        if on {
+            Task::none()
+        } else {
+            Task::done(Message::TabbedOut)
+        }
+    })
+}
+
+/// Finds whether the focused control is one of `keep`; unlike iced's `find_focused`, it answers when none is.
+struct OnPickUp {
+    /// The Move button and the step buttons of the computer picked up.
+    keep: Vec<Id>,
+    /// Whether the focused control is one of them.
+    on: bool,
+}
+
+impl OnPickUp {
+    /// The check for the computer whose Move button is `held`, and the step buttons under it.
+    fn of(held: String) -> Self {
+        let keep = kit::STEPS.map(Id::new).into_iter().chain([Id::from(held)]).collect();
+        Self { keep, on: false }
+    }
+}
+
+impl Operation<bool> for OnPickUp {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<bool>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, _bounds: iced::Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.on = id.is_some_and(|id| self.keep.contains(id));
+        }
+    }
+
+    fn finish(&self) -> Outcome<bool> {
+        Outcome::Some(self.on)
     }
 }
 

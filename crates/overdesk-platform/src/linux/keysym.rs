@@ -186,31 +186,40 @@ pub fn spare_syms(c: char, per: usize, caps: bool) -> (Vec<u32>, bool) {
     }
 }
 
-/// The longest run of keycodes that give no keysym at all, as its first keycode and length: free to
-/// borrow for characters the layout lacks, so a whole batch is mapped in one request. Of equal runs
-/// the highest wins, where real keys are least likely.
-pub fn spares(map: &KeyMap) -> Option<(u8, u8)> {
-    let keys = u8::try_from(map.syms.len() / map.per.max(1)).ok()?;
-    let (mut best, mut run) = ((0, 0), (0, 0));
-    for k in map.min..=map.min.saturating_add(keys.saturating_sub(1)) {
-        run = if map.of(k).is_some_and(|s| s.iter().all(|&x| x == 0)) {
-            (if run.1 == 0 { k } else { run.0 }, run.1 + 1)
-        } else {
-            (0, 0)
-        };
-        if run.1 > 0 && run.1 >= best.1 {
-            best = run;
-        }
-    }
-    (best.1 > 0).then_some(best)
+/// Every keycode that gives no keysym at all: free to borrow for characters the layout lacks, so a
+/// long text needs no remapping (and no wait) part way. They come as runs of neighbouring keycodes,
+/// each ascending so it is mapped in one request: the longest first, and of equal runs the highest,
+/// where real keys are least likely.
+pub fn spares(map: &KeyMap) -> Vec<u8> {
+    let Ok(keys) = u8::try_from(map.syms.len() / map.per.max(1)) else {
+        return Vec::new();
+    };
+    let empty: Vec<u8> = (map.min..=map.min.saturating_add(keys.saturating_sub(1)))
+        .filter(|&k| map.of(k).is_some_and(|s| s.iter().all(|&x| x == 0)))
+        .collect();
+    let mut runs: Vec<&[u8]> = runs_of(&empty).collect();
+    runs.sort_by_key(|r| std::cmp::Reverse((r.len(), r[0])));
+    runs.concat()
 }
 
-/// One batch of typing: every character to give a spare keycode, in order from the first spare, and
+/// The runs of neighbouring keycodes in `keys`, in order.
+fn runs_of(keys: &[u8]) -> impl Iterator<Item = &[u8]> {
+    keys.chunk_by(|&a, &b| a.checked_add(1) == Some(b))
+}
+
+/// The runs of neighbouring keycodes in `keys` (the start of [`spares`]), as first keycode and
+/// count: each is mapped in one request.
+pub fn runs(keys: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {
+    // Keycodes are distinct u8s from 8 up (X never uses 0 to 7), so a run has at most 248.
+    runs_of(keys).map(|r| (r[0], r.len() as u8))
+}
+
+/// One batch of typing: every character to give a spare keycode, in the order of [`spares`], and
 /// every key to tap, in order. A spare keeps its character for the whole batch, so it is never
 /// remapped while a key event of the old character may still be on its way to an app.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Batch {
-    /// The characters the spares give, the first on the first spare.
+    /// The characters the spares give, in the order of [`spares`].
     pub borrowed: Vec<char>,
     /// Each key to tap: keycode, and whether Shift and AltGr are held.
     pub taps: Vec<(u8, bool, bool)>,
@@ -221,24 +230,22 @@ pub struct Batch {
 }
 
 /// The batch that types the start of `chars` (see [`locate`] for `group`, `caps` and `alt_gr`):
-/// it ends before the first character that needs one more spare than `spares` (first keycode and
-/// count, see [`spares`]) has.
-pub fn batch(map: &KeyMap, group: usize, chars: &[char], caps: bool, alt_gr: bool, spares: Option<(u8, u8)>) -> Batch {
+/// it ends before the first character that needs one more spare than `spares` (see [`spares`]) has.
+pub fn batch(map: &KeyMap, group: usize, chars: &[char], caps: bool, alt_gr: bool, spares: &[u8]) -> Batch {
     let mut b = Batch::default();
     for &c in chars {
         if let Some(tap) = locate(map, group, c, caps, alt_gr) {
             b.taps.push(tap);
-        } else if let Some((first, count)) = spares {
+        } else if !spares.is_empty() {
             let at = match b.borrowed.iter().position(|&x| x == c) {
                 Some(at) => at,
-                None if b.borrowed.len() < usize::from(count) => {
+                None if b.borrowed.len() < spares.len() => {
                     b.borrowed.push(c);
                     b.borrowed.len() - 1
                 }
                 None => break,
             };
-            // `at` is below `count`, and the run of spares ends at a valid keycode.
-            b.taps.push((first + at as u8, spare_syms(c, map.per, caps).1, false));
+            b.taps.push((spares[at], spare_syms(c, map.per, caps).1, false));
         } else {
             b.skipped += 1;
         }

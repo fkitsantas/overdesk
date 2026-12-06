@@ -184,32 +184,45 @@ fn the_spare_row_keeps_the_case_under_caps_lock() {
 }
 
 #[test]
-fn the_spares_are_the_longest_empty_run() {
+fn the_spares_are_every_empty_keycode_longest_run_first() {
     let mut m = typing_map();
-    assert_eq!(spares(&m), Some((13, 2)));
+    assert_eq!(spares(&m), vec![13, 14]);
     m.syms[24] = 1;
-    assert_eq!(spares(&m), Some((13, 1)));
+    assert_eq!(spares(&m), vec![13]);
     m.syms[18] = 1;
-    assert_eq!(spares(&m), None);
+    assert_eq!(spares(&m), Vec::<u8>::new());
     let mut m = typing_map();
     m.syms[0..6].fill(0);
     m.syms[24] = 1;
-    assert_eq!(spares(&m), Some((13, 1)), "of equal runs the highest");
+    assert_eq!(spares(&m), vec![13, 10], "of equal runs the highest");
     m.syms[6..12].fill(0);
-    assert_eq!(spares(&m), Some((10, 2)), "the longest run");
+    assert_eq!(spares(&m), vec![10, 11, 13], "the longest run");
     let top = KeyMap {
         min: 254,
         per: 2,
         syms: vec![0; 4],
     };
-    assert_eq!(spares(&top), Some((254, 2)), "keycode 255 counts");
+    assert_eq!(spares(&top), vec![254, 255], "keycode 255 counts");
+}
+
+#[test]
+fn spares_are_mapped_one_run_at_a_time() {
+    assert_eq!(
+        runs(&[250, 251, 13, 14, 10]).collect::<Vec<_>>(),
+        vec![(250, 2), (13, 2), (10, 1)]
+    );
+    assert_eq!(
+        runs(&[255, 8]).collect::<Vec<_>>(),
+        vec![(255, 1), (8, 1)],
+        "no overflow past 255"
+    );
 }
 
 #[test]
 fn a_batch_maps_each_missing_character_once_in_order() {
     let m = typing_map();
     let text: Vec<char> = "éqéÉ!€ü".chars().collect();
-    let b = batch(&m, 0, &text, false, true, spares(&m));
+    let b = batch(&m, 0, &text, false, true, &spares(&m));
     assert_eq!(b.borrowed, vec!['é', 'É']);
     assert_eq!(
         b.taps,
@@ -223,7 +236,7 @@ fn a_batch_maps_each_missing_character_once_in_order() {
         ]
     );
     assert_eq!((b.used, b.skipped), (6, 0), "ü needs a third spare: the next batch");
-    let rest = batch(&m, 0, &text[b.used..], false, true, spares(&m));
+    let rest = batch(&m, 0, &text[b.used..], false, true, &spares(&m));
     assert_eq!(
         (rest.borrowed, rest.taps, rest.used),
         (vec!['ü'], vec![(13, false, false)], 1)
@@ -231,10 +244,21 @@ fn a_batch_maps_each_missing_character_once_in_order() {
 }
 
 #[test]
+fn a_batch_borrows_across_every_run() {
+    let mut m = typing_map();
+    m.syms[6..12].fill(0); // 11 empty too: runs 13-14 and 11
+    let text: Vec<char> = "éÉü".chars().collect();
+    let b = batch(&m, 0, &text, false, true, &spares(&m));
+    assert_eq!(b.borrowed, vec!['é', 'É', 'ü']);
+    assert_eq!(b.taps, vec![(13, false, false), (14, false, false), (11, false, false)]);
+    assert_eq!(b.used, 3, "one batch, so no wait for the spares to settle");
+}
+
+#[test]
 fn without_spares_a_missing_character_is_skipped() {
     let m = typing_map();
     let text: Vec<char> = "éqü".chars().collect();
-    let b = batch(&m, 0, &text, false, true, None);
+    let b = batch(&m, 0, &text, false, true, &[]);
     assert_eq!(
         (b.borrowed.len(), b.taps, b.used, b.skipped),
         (0, vec![(10, false, false)], 3, 2)
@@ -244,6 +268,6 @@ fn without_spares_a_missing_character_is_skipped() {
 #[test]
 fn a_spare_letter_under_caps_lock_holds_shift_for_lowercase() {
     let m = typing_map();
-    let b = batch(&m, 0, &['é'], true, true, spares(&m));
+    let b = batch(&m, 0, &['é'], true, true, &spares(&m));
     assert_eq!(b.taps, vec![(13, true, false)]);
 }

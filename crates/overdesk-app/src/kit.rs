@@ -291,23 +291,29 @@ pub fn small<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
     button(text(label).size(13)).padding([6, 12])
 }
 
+/// The ids of the step buttons [`nudges`] shows, left, up, down and right: Tab may walk onto them without
+/// putting the computer back.
+pub(crate) const STEPS: [&str; 4] = ["step-left", "step-up", "step-down", "step-right"];
+
 /// While the computer `name` is picked up, four buttons that step it left, up, down and right as the arrow keys do,
 /// so a pointer that cannot drag moves it without a keyboard. Otherwise nothing, in the same slot, so the focus stays.
+/// Tab reaches them from the Move button; a step hands the focus back to it, so Enter drops as the live line says.
 pub fn nudges<'a>(name: &str, held: bool) -> Element<'a, crate::Msg> {
     if !held {
         return Space::new().into();
     }
-    let step = |label: &'static str, side| {
+    let step = |label: &'static str, side, id: &'static str| {
         small(label)
+            .id(id)
             .named(format!("Move {name} {}", label.to_lowercase()))
             .style(style::secondary)
             .on_press(crate::Msg(crate::Message::Nudge(side, false)))
     };
     row![
-        step("Left", overdeskd::Side::Left),
-        step("Up", overdeskd::Side::Above),
-        step("Down", overdeskd::Side::Below),
-        step("Right", overdeskd::Side::Right),
+        step("Left", overdeskd::Side::Left, STEPS[0]),
+        step("Up", overdeskd::Side::Above, STEPS[1]),
+        step("Down", overdeskd::Side::Below, STEPS[2]),
+        step("Right", overdeskd::Side::Right, STEPS[3]),
     ]
     .spacing(6)
     .into()

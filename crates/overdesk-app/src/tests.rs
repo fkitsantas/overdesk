@@ -1303,7 +1303,7 @@ fn the_move_button_picks_a_computer_up_the_arrows_step_it_and_the_next_press_sen
 fn escape_looking_away_and_tab_put_a_picked_up_computer_back_and_send_nothing() {
     let (mut app, mut rx) = running("move-cancel");
     let _ = app.on_state(desk_state(Some(true)));
-    for undo in [Message::CancelMove, Message::Focus(false), Message::Tab(false)] {
+    for undo in [Message::CancelMove, Message::Focus(false), Message::TabbedOut] {
         let _ = app.apply(Message::Move(id_of(2)));
         let _ = app.apply(Message::Nudge(Side::Below, false));
         let _ = app.apply(undo);
@@ -1420,4 +1420,59 @@ fn escape_puts_the_focus_back_on_the_move_button_only_after_a_pick_up() {
         run(app.apply(Message::CancelMove)).focused.is_empty(),
         "nothing held, focus stays put"
     );
+}
+
+#[test]
+fn a_step_button_hands_the_focus_back_to_the_move_button_so_enter_drops() {
+    let (mut app, _rx) = running("move-step-focus");
+    let _ = app.on_state(desk_state(Some(true)));
+    assert!(
+        run(app.apply(Message::Nudge(Side::Left, false))).focused.is_empty(),
+        "nothing held"
+    );
+    let _ = app.apply(Message::Move(id_of(2)));
+    assert_eq!(
+        run(app.apply(Message::Nudge(Side::Left, false))).focused,
+        [view::MOVE_BUTTON]
+    );
+}
+
+#[test]
+fn tab_keeps_the_pick_up_until_it_leaves_the_move_and_step_buttons() {
+    let (mut app, _rx) = running("move-tab");
+    let _ = app.on_state(desk_state(Some(true)));
+    let _ = app.apply(Message::Move(id_of(2)));
+    let _ = app.apply(Message::Tab(false));
+    assert_eq!(app.moves.held(), Some(id_of(2)), "Tab onto a step button");
+    let _ = app.apply(Message::TabbedOut);
+    assert_eq!(app.moves.held(), None);
+}
+
+/// A control that is focused, or not.
+struct Focused(bool);
+
+impl Focusable for Focused {
+    fn is_focused(&self) -> bool {
+        self.0
+    }
+    fn focus(&mut self) {}
+    fn unfocus(&mut self) {}
+}
+
+/// What [`OnPickUp`] answers for a page whose focused control has the id `focused` (none for `None`).
+fn on_pick_up(focused: Option<&'static str>) -> bool {
+    let mut op = OnPickUp::of(view::MOVE_BUTTON.into());
+    let rect = iced::Rectangle::default();
+    op.focusable(Some(&Id::new("other")), rect, &mut Focused(false));
+    op.focusable(focused.map(Id::new).as_ref(), rect, &mut Focused(true));
+    op.focusable(Some(&Id::new("after")), rect, &mut Focused(false));
+    matches!(op.finish(), Outcome::Some(true))
+}
+
+#[test]
+fn the_pick_up_survives_tab_only_on_its_move_and_step_buttons() {
+    assert!(on_pick_up(Some(kit::STEPS[3])));
+    assert!(on_pick_up(Some(view::MOVE_BUTTON)));
+    assert!(!on_pick_up(Some("other")), "a control past the step buttons");
+    assert!(!on_pick_up(None), "a control without an id, or none focused");
 }

@@ -783,9 +783,14 @@ impl Extension for Held {
     }
 }
 
+/// The id [`Held`] gives its Move button: one the test runner offers to a focus task.
+fn held_move() -> String {
+    crate::kit::forget_cancel_id(&Id([9; 16]))
+}
+
 impl ProUi for Held {
-    fn holding(&self) -> bool {
-        true
+    fn holding(&self) -> Option<String> {
+        Some(held_move())
     }
     fn nudge(&self, side: overdeskd::Side, fine: bool) {
         self.0.lock().unwrap().push(format!("{} {fine}", side.as_str()));
@@ -802,9 +807,22 @@ fn an_extension_that_holds_a_computer_gets_the_arrows_and_every_way_of_putting_i
     app.ext = Some(held.clone());
     let _ = app.apply(Message::Nudge(overdeskd::Side::Left, true));
     let _ = app.apply(Message::CancelMove);
-    let _ = app.apply(Message::Tab(false));
+    let _ = app.apply(Message::Tab(false)); // onto a step button, perhaps: only TabbedOut puts it back
+    let _ = app.apply(Message::TabbedOut);
     let _ = app.apply(Message::Focus(false));
     assert_eq!(*held.0.lock().unwrap(), ["left true", "cancel", "cancel", "cancel"]);
+}
+
+#[test]
+fn a_step_or_escape_puts_the_focus_back_on_the_extensions_own_move_button() {
+    let mut app = idle(|_| {});
+    app.ext = Some(Arc::new(Held::default()));
+    let step = crate::testing::run(app.apply(Message::Nudge(overdeskd::Side::Left, false)));
+    assert_eq!(step.focused, [held_move()], "Enter after a step button drops");
+    assert_eq!(
+        crate::testing::run(app.apply(Message::CancelMove)).focused,
+        [held_move()]
+    );
 }
 
 #[test]
@@ -1468,7 +1486,10 @@ fn the_move_button_is_reachable_by_tab_and_keeps_one_id_whether_or_not_it_is_hel
     let _ = app.apply(Message::Move(Id([2; 16])));
     // The four step buttons come right after Move, so nothing before them moves in the Tab order.
     let mut held = ids.clone();
-    held.splice(1..1, std::iter::repeat_n(None, 4));
+    held.splice(
+        1..1,
+        crate::kit::STEPS.map(|s| Some(iced::advanced::widget::Id::new(s))),
+    );
     assert_eq!(focus_ids(app.view()), held, "picking it up keeps the focus where it is");
     // Tab from the top reaches it: a Move button is among the controls the walk visits.
     let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
@@ -1552,4 +1573,32 @@ fn the_connected_page_draws_the_same_desk_with_the_same_move_button() {
             .iter()
             .any(|i| i.live && i.label == "Studio, right of your monitor 2")
     );
+}
+
+#[test]
+fn tab_walks_from_the_held_move_button_through_its_four_step_buttons_and_out() {
+    use iced::advanced::widget::operation::{self, focusable};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut app = with_studio(Some(true));
+    let _ = app.apply(Message::Move(Id([2; 16])));
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
+    // What `tabbed_out` asks once Tab has moved the focus: is it still on the pick-up?
+    let on_pick_up = |rig: &mut crate::motion::tests::Rig<'_, Message>| {
+        let on = Arc::new(AtomicBool::new(false));
+        let seen = on.clone();
+        rig.run(operation::map(crate::OnPickUp::of(MOVE_BUTTON.into()), move |o| {
+            seen.store(o, Ordering::Relaxed);
+        }));
+        on.load(Ordering::Relaxed)
+    };
+    rig.run(focusable::focus(MOVE_BUTTON.into()));
+    for step in crate::kit::STEPS {
+        rig.run(focusable::focus_next());
+        assert!(on_pick_up(&mut rig), "Tab onto {step} keeps it held");
+    }
+    rig.run(focusable::focus_next());
+    assert!(!on_pick_up(&mut rig), "Tab past Right puts it back");
+    rig.run(focusable::focus(MOVE_BUTTON.into()));
+    rig.run(focusable::focus_previous());
+    assert!(!on_pick_up(&mut rig), "Shift+Tab before Move puts it back");
 }
