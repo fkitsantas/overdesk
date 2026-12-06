@@ -317,14 +317,11 @@ fn own_subnets() -> Vec<Subnet> {
 }
 
 /// Whether `a` and `b` share their first `prefix` bits; link-local addresses never count, as
-/// every link has the same 169.254/16.
+/// every link has the same 169.254/16, and nor does a /0 (some virtual adapters report one), which
+/// would make every address, public ones too, near.
 fn same_subnet(a: Ipv4Addr, (b, prefix): Subnet) -> bool {
     let prefix = prefix.min(32);
-    !a.is_link_local()
-        && (u32::from(a) ^ u32::from(b))
-            .checked_shr(u32::from(32 - prefix))
-            .unwrap_or(0)
-            == 0
+    prefix > 0 && !a.is_link_local() && (u32::from(a) ^ u32::from(b)) >> (32 - prefix) == 0
 }
 
 /// The IPv4 addresses among `addrs`: an announced IPv6 address is dropped, as only IPv4 is dialed.

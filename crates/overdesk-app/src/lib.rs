@@ -808,7 +808,14 @@ impl App {
                     ui.nudge(dir, fine);
                 }
             }
-            Message::CancelMove => self.cancel_moves(),
+            Message::CancelMove => {
+                let held = self.moves.held().is_some();
+                self.cancel_moves();
+                // Escape removes the step buttons: one a screen reader focused must not leave the focus nowhere.
+                if held {
+                    return focus::to(view::MOVE_BUTTON);
+                }
+            }
             Message::Arrange(peer, placement) => {
                 let command = desk_of(&self.screen).map(|d| self.moves.arranged(d, peer, placement));
                 self.send_some(command);

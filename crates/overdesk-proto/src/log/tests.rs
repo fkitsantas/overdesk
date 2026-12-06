@@ -73,11 +73,14 @@ fn a_rotation_by_the_other_process_is_not_undone() {
     append(&mut daemon, dir, "dmn 1\n", 14).unwrap();
     // The daemon rotates; the app's handle still points at what is now the old file.
     append(&mut daemon, dir, "dmn 2\n", 14).unwrap();
+    // The app's next line goes to the daemon's fresh file, not the old one the next rotation replaces.
     append(&mut app, dir, "app 2\n", 14).unwrap();
-    // The app's own count says rotate, but the real file is the daemon's fresh one: append to it.
+    assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "app 1\ndmn 1\n");
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn 2\napp 2\n");
+    // The app's own count missed the daemon's line; the real size makes it rotate, not overfill.
     append(&mut app, dir, "app 3\n", 14).unwrap();
-    assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "app 1\ndmn 1\napp 2\n");
-    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn 2\napp 3\n");
+    assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "dmn 2\napp 2\n");
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "app 3\n");
 }
 
 #[cfg(unix)]

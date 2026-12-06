@@ -351,10 +351,10 @@ static HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// call, so the app runs its Keychain calls in a short-lived child of its own executable. The
 /// child is started with `OVERDESK_KEYCHAIN_HELPER` set and a Unix socket (from the parent's
 /// `socketpair`) as stdin and stdout. Here it checks that the process at the socket's other end
-/// (on Darwin the last one to write on it, not necessarily its creator) runs this very code (by its
-/// audit token and the code signature), before reading the request and again after it, right before
-/// acting on it. It does the one operation requested, replies on the socket and exits.
-/// Any other peer gets no reply and exit code 1. In any other process this only
+/// (on Darwin the last one to write on it, not necessarily its creator) is its own parent and runs
+/// this very code (by its audit token and the code signature), before reading the request and
+/// again after it, right before acting on it. It does the one operation requested, replies on the
+/// socket and exits. Any other peer gets no reply and exit code 1. In any other process this only
 /// marks the executable as able to be the helper. On other platforms it does nothing.
 #[doc(hidden)]
 pub fn keychain_helper_main() {
@@ -476,7 +476,7 @@ mod imp {
             (f(&raw mut out) == 0 && !out.is_null()).then(|| Owned(out))
         }
 
-        /// Whether the process at `sock`'s other end is running this process's code.
+        /// Whether the process at `sock`'s other end is `pid` and is running this process's code.
         ///
         /// The peer is identified by its audit token (`LOCAL_PEERTOKEN`, which on Darwin is that of
         /// the last process to write on the peer end, not necessarily the creator), which holds the
@@ -484,12 +484,14 @@ mod imp {
         /// process that has exec'd since it created the socket no longer resolves to any code.
         /// That code is then checked against this process's own designated requirement (the
         /// signature identity, or the code hash for an ad-hoc build). Any failure is "no".
-        pub(super) fn is_our_code(sock: &UnixStream) -> bool {
-            check(sock).unwrap_or(false)
+        /// The pid matters because the last writer need not be who wrote the request: another
+        /// process could queue a request, then hand the socket to a signed app that writes after it.
+        pub(super) fn is_our_code(sock: &UnixStream, pid: i32) -> bool {
+            check(sock, pid).unwrap_or(false)
         }
 
-        /// [`is_our_code`], `None` where any of the system calls fails.
-        fn check(sock: &UnixStream) -> Option<bool> {
+        /// [`is_our_code`], `None` where any of the system calls fails or the peer is another pid.
+        fn check(sock: &UnixStream, pid: i32) -> Option<bool> {
             let mut token = [0u32; TOKEN_LEN / 4];
             let mut len = TOKEN_LEN as u32;
             // SAFETY: `token` is a writable buffer of `len` bytes; getsockopt keeps no pointer.
@@ -502,7 +504,8 @@ mod imp {
                     &mut len,
                 )
             };
-            if got != 0 || len as usize != TOKEN_LEN {
+            // The token's sixth word is the pid (`audit_token_to_pid`).
+            if got != 0 || len as usize != TOKEN_LEN || token[5].cast_signed() != pid {
                 return None;
             }
             // SAFETY: each call gets live arguments (the token buffer, references owned above it),
@@ -532,24 +535,31 @@ mod imp {
         }
     }
 
-    /// The helper process: the socket is its stdin and stdout. The peer is checked before the
-    /// request is read and again after it, with nothing between that check and the Keychain call; a failed
-    /// check ends it silently. Returns whether it answered. Nothing is logged.
-    #[allow(unsafe_code)] // adopting descriptor 0
+    /// The helper process: the socket is its stdin and stdout. The peer must be this process's
+    /// parent (only [`via_child`] starts a helper on its own socket; a helper reparented to
+    /// launchd fails). It is checked before the request is read and again after it, with nothing
+    /// between that check and the Keychain call; a failed check ends it silently. Returns whether
+    /// it answered. Nothing is logged.
+    #[allow(unsafe_code)] // adopting descriptor 0, and one argument-less libc call
     pub(super) fn serve() -> bool {
         use std::os::fd::FromRawFd;
+        unsafe extern "C" {
+            fn getppid() -> i32;
+        }
+        // SAFETY: `getppid` takes nothing, touches no memory and always succeeds.
+        let parent = unsafe { getppid() };
         // SAFETY: descriptor 0 is open and owned by this process, which exits after this call;
         // if it is no socket, the peer check fails.
-        serve_on(unsafe { UnixStream::from_raw_fd(0) })
+        serve_on(unsafe { UnixStream::from_raw_fd(0) }, parent)
     }
 
-    /// [`serve`] on any socket.
-    pub(super) fn serve_on(mut sock: UnixStream) -> bool {
-        if !peer::is_our_code(&sock) {
+    /// [`serve`] on any socket, whose peer must be process `pid`.
+    pub(super) fn serve_on(mut sock: UnixStream, pid: i32) -> bool {
+        if !peer::is_our_code(&sock, pid) {
             return false;
         }
         let request = helper::decode_request(&mut sock);
-        if !peer::is_our_code(&sock) {
+        if !peer::is_our_code(&sock, pid) {
             return false;
         }
         let (status, payload) = match request {

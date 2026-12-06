@@ -332,6 +332,24 @@ fn a_step_across_moves_on_to_our_next_monitor() {
 }
 
 #[test]
+fn a_step_blocked_by_our_other_monitor_stops_flush_with_it() {
+    // An L: their monitor sits right of the lower one, just below the upper one's corner.
+    let mine = Block::new(vec![r(0, 0, 100, 100), r(0, 100, 50, 100)]).unwrap();
+    let theirs = whole(40, 40);
+    let p = Placement {
+        mine: 1,
+        side: Side::Right,
+        theirs: 0,
+        offset: 5,
+    };
+    for fine in [false, true] {
+        let q = p.step(&mine, &theirs, Side::Above, fine);
+        assert_eq!(q, Placement { offset: 0, ..p }, "fine {fine}");
+        assert_eq!(q.origin(&mine, &theirs), Ok((50, 100)));
+    }
+}
+
+#[test]
 fn a_desk_names_every_monitor_and_outranks_the_one_before() {
     let mine = Block::new(vec![r(0, 0, 100, 100), r(100, 0, 100, 100)]).unwrap();
     let theirs = Block::new(vec![r(0, 0, 50, 50), r(50, 0, 50, 50)]).unwrap();

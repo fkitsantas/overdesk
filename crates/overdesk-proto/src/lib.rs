@@ -478,7 +478,9 @@ pub fn key_text_is_valid(text: &str) -> bool {
 /// embeddings/overrides (U+2028-202E), word joiner, invisible operators and bidi isolates
 /// (U+2060-206F), the BOM, the unassigned specials and interlinear annotation controls
 /// (U+FFF0-FFFB), shorthand format controls (U+1BCA0-1BCA3), musical format controls
-/// (U+1D173-1D17A), tag characters (U+E0000-E007F), noncharacters, the Mongolian vowel separator and the default-ignorable
+/// (U+1D173-1D17A), Egyptian hieroglyph format controls (U+13430-1343F), tag characters and
+/// the reserved default-ignorables around the variation selectors supplement (U+E0000-E00FF,
+/// U+E01F0-E0FFF), noncharacters, the Mongolian vowel separator and the default-ignorable
 /// fillers (U+034F, U+115F, U+1160, U+17B4, U+17B5, U+3164, U+FFA0). It excludes the
 /// joiners ZWJ and ZWNJ, which emoji and many scripts need.
 fn is_hidden(c: char) -> bool {
@@ -503,9 +505,11 @@ fn is_hidden(c: char) -> bool {
             | 0xFEFF
             | 0xFFA0
             | 0xFFF0..=0xFFFB
+            | 0x13430..=0x1343F
             | 0x1BCA0..=0x1BCA3
             | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE007F
+            | 0xE0000..=0xE00FF
+            | 0xE01F0..=0xE0FFF
     ) || u & 0xFFFE == 0xFFFE
 }
 

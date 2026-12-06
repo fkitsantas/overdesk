@@ -298,9 +298,10 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
 /// The server and client sides of the QUIC endpoint for `identity`: mutual TLS 1.3 only, client
 /// certificates mandatory, only the [`ALPN`] protocol, no session tickets, and the transport
 /// settings and incoming-connection bound of [`Node`]. With `transfers` the peer may also open one
-/// transfer stream. The server hands its certificate to every dialer; [`endpoint_configs_gated`]
-/// can withhold it. It is for dialing only: an endpoint that accepts needs the [`Acceptor`] of
-/// [`endpoint_configs_gated`].
+/// transfer stream. The server hands the real certificate only to the dialers `gate` allows
+/// (given the address each reached) and a throwaway one to the rest. The server configuration is the
+/// endpoint's default, which knows no address, so it gives the real certificate to no gated dialer:
+/// the connections to accept come through the [`Acceptor`] ([`accept_admitted`]).
 ///
 /// Not part of the stable API: it is the one piece of TLS and transport setup that an endpoint of
 /// another address family (Overdesk Pro's) shares with [`Node`], and it chooses no address.
@@ -309,25 +310,6 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
 ///
 /// Returns [`NetError::Tls`] if the TLS configuration cannot be built (for example a key that does
 /// not match the certificate).
-#[doc(hidden)]
-pub fn endpoint_configs(
-    identity: &Identity,
-    transfers: bool,
-) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
-    let (server, client, _) = endpoint_configs_gated(identity, transfers, Arc::default())?;
-    Ok((server, client))
-}
-
-/// [`endpoint_configs`], whose server hands the real certificate only to the dialers `gate` allows
-/// (given the address each reached) and a throwaway one to the rest. The server configuration is the
-/// endpoint's default, which knows no address, so it gives the real certificate to no gated dialer:
-/// the connections to accept come through the [`Acceptor`] ([`accept_admitted`]).
-///
-/// Not part of the stable API.
-///
-/// # Errors
-///
-/// As [`endpoint_configs`].
 #[doc(hidden)]
 pub fn endpoint_configs_gated(
     identity: &Identity,
@@ -442,10 +424,11 @@ fn client_config(
     Ok(client)
 }
 
-/// A QUIC endpoint on `socket` that accepts and dials with `identity` (see [`endpoint_configs`]).
+/// A QUIC endpoint on `socket` that accepts and dials with `identity` (see [`endpoint_configs_gated`]),
+/// with no gate: its server hands the real certificate to every dialer, which only tests may want.
 #[cfg(test)]
 pub(crate) fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> Result<Endpoint, NetError> {
-    let (server, client) = endpoint_configs(identity, transfers)?;
+    let (server, client, _) = endpoint_configs_gated(identity, transfers, Arc::default())?;
     endpoint_with(server, client, socket)
 }
 
@@ -509,7 +492,7 @@ async fn dial_on(
         .map_err(|_| closed("setup timed out"))?
 }
 
-/// [`Node::connect_paired`] on an endpoint of [`endpoint_configs`]: dials the paired device with certificate
+/// [`Node::connect_paired`] on an endpoint of [`endpoint_configs_gated`]: dials the paired device with certificate
 /// fingerprint `peer` at `addr` (either family) as `identity`, checking its certificate before ours is sent.
 ///
 /// Not part of the stable API.

@@ -135,18 +135,43 @@ fn emptying_a_key_file_never_follows_a_link_or_creates_one() {
     assert_eq!(std::fs::read(&link).unwrap(), b"");
 }
 
+/// This process's pid, as the peer [`imp::serve_on`] expects.
+#[cfg(target_os = "macos")]
+fn me() -> i32 {
+    std::process::id().cast_signed()
+}
+
 /// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.
 #[cfg(target_os = "macos")]
 fn ask(frame: &[u8]) -> (u8, Vec<u8>) {
     use std::io::{Read, Write};
     let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     mine.write_all(frame).unwrap();
-    let served = std::thread::spawn(move || super::imp::serve_on(theirs));
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
     let mut reply = Vec::new();
     mine.read_to_end(&mut reply).unwrap();
     assert!(served.join().unwrap(), "it answered");
     let (status, payload) = super::helper::decode_reply(&reply).unwrap();
     (status, payload.to_vec())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn our_own_code_is_answered_only_when_it_is_the_expected_process() {
+    use super::helper::{FAILED, Op, encode_request};
+    use std::io::{Read, Write};
+    // Another service is refused by the frame decoder, so the Keychain is never reached.
+    let frame = encode_request(Op::Load, "not-ours", "/x", &[]);
+    assert_eq!(ask(&frame).0, FAILED, "the expected process gets an answer");
+    let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    mine.write_all(&frame).unwrap();
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me() + 1));
+    let mut reply = Vec::new();
+    mine.read_to_end(&mut reply).unwrap();
+    assert!(
+        !served.join().unwrap() && reply.is_empty(),
+        "same code, other process: no answer"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -342,9 +367,10 @@ fn a_loaded_reply_is_the_secret_nothing_or_an_error() {
 fn a_peer_that_is_no_socket_is_refused_before_anything_is_read() {
     use std::os::fd::OwnedFd;
     let file = std::fs::File::open("/dev/null").unwrap();
-    assert!(!super::imp::serve_on(std::os::unix::net::UnixStream::from(
-        OwnedFd::from(file)
-    )));
+    assert!(!super::imp::serve_on(
+        std::os::unix::net::UnixStream::from(OwnedFd::from(file)),
+        me()
+    ));
 }
 
 #[cfg(target_os = "macos")]
@@ -352,7 +378,7 @@ fn a_peer_that_is_no_socket_is_refused_before_anything_is_read() {
 fn a_peer_that_leaves_before_its_request_is_complete_gets_no_answer() {
     // Gone before or after the server starts reading: either way it gets no answer.
     let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let served = std::thread::spawn(move || super::imp::serve_on(theirs));
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
     drop(mine);
     assert!(!served.join().unwrap());
 }

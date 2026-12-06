@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use x11rb::connection::Connection;
@@ -688,6 +689,20 @@ pub struct Injector {
     pinch: Notches,
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
+    /// Spare keycode runs still holding borrowed characters, as first keycode, count and keysyms
+    /// per keycode: put back once typing has been quiet for `SETTLE`, so no late key event finds them empty.
+    lent: Vec<(u8, u8, u8)>,
+    /// When `text` last tapped keys.
+    typed_at: Instant,
+}
+
+/// How long an app may take to handle a typed key: GDK and Qt read the keymap when they handle the
+/// event, not when it was sent, so a spare keycode is not remapped until its taps are this old.
+const SETTLE: Duration = Duration::from_millis(150);
+
+/// Sleeps until `SETTLE` has passed since `at`.
+fn settle(at: Instant) {
+    std::thread::sleep(SETTLE.saturating_sub(at.elapsed()));
 }
 
 impl Injector {
@@ -703,6 +718,8 @@ impl Injector {
             scroll: Notches::default(),
             pinch: Notches::default(),
             dead: AtomicBool::new(false),
+            lent: Vec::new(),
+            typed_at: Instant::now(),
         })
     }
 
@@ -786,12 +803,17 @@ impl Injector {
     }
 
     /// Types `text` (see `typing::typed`). A character the keymap has is typed with its key and
-    /// Shift or AltGr; any other borrows a spare keycode for an instant. Characters that cannot be typed
-    /// are skipped, and counted in the log. The text is never logged.
+    /// Shift or AltGr; any other borrows a spare keycode, which keeps it until typing has been quiet
+    /// for `SETTLE`. Characters that cannot be typed are skipped, and counted in the log. The text is
+    /// never logged.
     pub fn text(&mut self, text: &str) {
         let chars: Vec<char> = typed(text).chars().collect();
         if chars.is_empty() {
             return;
+        }
+        // Spares still lent count as taken below, so a quick next call borrows other keycodes.
+        if self.typed_at.elapsed() >= SETTLE {
+            self.restore_spares();
         }
         let Some((map, group, caps)) = self.typing_state() else {
             overdesk_proto::log::warn("X11: the keyboard layout could not be read; text was not typed");
@@ -802,13 +824,29 @@ impl Injector {
             .and_then(|k| map.of(k))
             .is_some_and(|s| s.contains(&0xFE03));
         let spares = spares(&map);
-        let (mut rest, mut skipped) = (&chars[..], 0);
+        let (mut rest, mut skipped, mut mapped_at) = (&chars[..], 0, None);
         while !rest.is_empty() {
             let b = batch(&map, group, rest, caps, alt_gr, spares);
             rest = &rest[b.used..];
             skipped += b.skipped;
-            self.type_batch(&map, &b, spares.map_or(0, |s| s.0), caps);
+            let first = spares.map_or(0, |s| s.0);
+            if !b.borrowed.is_empty() {
+                // A later batch reuses the same spares: let the earlier taps settle first.
+                if let Some(at) = mapped_at {
+                    settle(at);
+                }
+                // At most one spare run of keycodes, so the count fits a u8.
+                let run = (first, b.borrowed.len() as u8, map.per as u8);
+                if !self.lent.contains(&run) {
+                    self.lent.push(run);
+                }
+            }
+            self.type_batch(&map, &b, first, caps);
+            if !b.borrowed.is_empty() {
+                mapped_at = Some(Instant::now());
+            }
         }
+        self.typed_at = Instant::now();
         // Nothing else reads this connection's events, and each mapping change sends every client a
         // MappingNotify: drop them, or they pile up for the connection's life.
         while let Ok(Some(_)) = self.conn.poll_for_event() {}
@@ -857,34 +895,40 @@ impl Injector {
     }
 
     /// Taps the keys of `b`. Its borrowed characters are first mapped on the spare keycodes from `first`
-    /// (the xdotool way) and put back after, in one request each, with one wait for apps for the whole
-    /// batch rather than one per character. With `caps` (Caps Lock on) a letter is mapped so that it
-    /// keeps its case (see `spare_syms`).
+    /// (the xdotool way) in one request; `restore_spares` puts them back later. With `caps` (Caps Lock
+    /// on) a letter is mapped so that it keeps its case (see `spare_syms`).
     fn type_batch(&mut self, map: &KeyMap, b: &Batch, first: u8, caps: bool) {
-        let mut syms: Vec<u32> = b
+        let syms: Vec<u32> = b
             .borrowed
             .iter()
             .flat_map(|&c| spare_syms(c, map.per, caps).0)
             .collect();
-        let set = |this: &Self, syms: &[u32]| {
-            // At most one spare run of keycodes, so the count fits a u8.
-            let count = b.borrowed.len() as u8;
-            this.check(this.conn.change_keyboard_mapping(count, first, map.per as u8, syms));
-            // The round trip makes the server apply it before the key events that follow.
-            this.check(this.conn.get_input_focus().map(|c| c.reply()));
-        };
         if !syms.is_empty() {
-            set(self, &syms);
+            // At most one spare run of keycodes, so the count fits a u8.
+            self.set_mapping(b.borrowed.len() as u8, first, map.per as u8, &syms);
         }
         for &(keycode, shift, alt_gr) in &b.taps {
             self.tap(keycode, shift, alt_gr);
         }
-        if !syms.is_empty() {
-            // Apps read the new mapping when they get the change; give them a moment before it reverts.
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            syms.fill(0);
-            set(self, &syms);
+    }
+
+    /// Maps `count` keycodes from `first` to `syms`, `per` keysyms each.
+    fn set_mapping(&self, count: u8, first: u8, per: u8, syms: &[u32]) {
+        self.check(self.conn.change_keyboard_mapping(count, first, per, syms));
+        // The round trip makes the server apply it before the key events that follow.
+        self.check(self.conn.get_input_focus().map(|c| c.reply()));
+    }
+
+    /// Puts every lent spare keycode back to no keysym, once its last taps have settled.
+    fn restore_spares(&mut self) {
+        if self.lent.is_empty() {
+            return;
         }
+        settle(self.typed_at);
+        for (first, count, per) in std::mem::take(&mut self.lent) {
+            self.set_mapping(count, first, per, &vec![0; usize::from(count) * usize::from(per)]);
+        }
+        while let Ok(Some(_)) = self.conn.poll_for_event() {}
     }
 
     /// Scrolls by `dx`, `dy` in `unit`s as wheel clicks (buttons 4/5 vertical, 6/7
@@ -912,7 +956,7 @@ impl Injector {
     }
 }
 
-tracked_injector!(Injector, drop);
+tracked_injector!(Injector, drop, pre = restore_spares);
 
 /// How long to wait for the selection owner to answer `TARGETS`. This runs on each copy
 /// event, so it stays short.

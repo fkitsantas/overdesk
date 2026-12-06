@@ -142,10 +142,11 @@ impl Collapse {
     }
 }
 
-/// The open log file and its size, so a line costs one write, not a stat, open and close.
-/// A second process on the same folder (the app and its daemon) counts only its own bytes, so
-/// before rotating, [`append`] reopens the file and reads its real size: if the other process
-/// has rotated already, the lines go to its fresh file instead of deleting it.
+/// The open log file and its size, so a line costs one write and two stats, not an open and close.
+/// A second process on the same folder (the app and its daemon) writes to the file too, so
+/// before each line [`append`] compares the handle's length with the file's at the log's path:
+/// if they differ, the other process has rotated, and the line goes to its fresh file instead
+/// of the old one, which the next rotation would delete.
 #[derive(Default)]
 struct Sink {
     /// The current file, opened on the first line and again after a rotation.
@@ -236,9 +237,12 @@ fn format_line(secs: u64, level: &str, what: &str) -> String {
 fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Result<()> {
     let path = dir.join(FILE);
     let over = |size: u64| size > 0 && size + text.len() as u64 > limit;
-    if over(sink.size) {
-        // The count may be stale: the other process may have rotated, leaving this handle on the old file.
-        sink.file = None;
+    if let Some(file) = &sink.file {
+        // Same file, same length; a different length means the other process rotated, leaving this handle on the old file.
+        match (file.metadata(), std::fs::metadata(&path)) {
+            (Ok(ours), Ok(current)) if ours.len() == current.len() => sink.size = ours.len(),
+            _ => sink.file = None,
+        }
     }
     if sink.file.is_none() {
         let mut options = std::fs::OpenOptions::new();

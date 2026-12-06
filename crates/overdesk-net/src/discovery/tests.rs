@@ -427,10 +427,12 @@ fn a_subnet_matches_by_prefix_and_link_local_never_does() {
         vec![other, V4],
         "169.254 is on every link; V4 is a local range"
     );
-    assert!(same_subnet(V4, (V4, 32)) && same_subnet(V4, (V4, 0)));
+    assert!(same_subnet(V4, (V4, 32)));
     assert!(!same_subnet(V4, (Ipv4Addr::new(192, 168, 2, 7), 24)));
-    // A /0 shifts by the whole width, which must not panic.
-    assert!(same_subnet(V4, (Ipv4Addr::new(10, 0, 0, 1), 0)));
+    // A /0 is near nothing, so a forged announcement cannot aim a dial at a public address.
+    assert!(!same_subnet(V4, (V4, 0)) && !same_subnet(V4, (Ipv4Addr::new(10, 0, 0, 1), 0)));
+    let public = Ipv4Addr::new(8, 8, 8, 8);
+    assert!(on_our_lan(&[public], &[(Ipv4Addr::new(10, 0, 0, 1), 0)]).is_empty());
 }
 
 #[test]

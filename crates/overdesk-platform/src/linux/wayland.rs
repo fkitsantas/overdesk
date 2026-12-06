@@ -498,8 +498,9 @@ impl Injector {
         true
     }
 
-    /// Types `text` (see `typing::typed`): each character as a keysym the compositor maps itself, so
-    /// any character works. The text is never logged.
+    /// Types `text` (see `typing::typed`): each character as a keysym the compositor maps itself.
+    /// A compositor may type a keysym only when its active layout has it and drop others without an
+    /// error, so an emoji or a character from another script may be lost unseen. The text is never logged.
     pub fn text(&mut self, text: &str) {
         for c in typed(text).chars() {
             let sym = i32::try_from(xkeysym::Keysym::from_char(c).raw()).unwrap_or(0);

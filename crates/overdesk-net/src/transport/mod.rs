@@ -37,7 +37,7 @@ pub use link::{Link, Role};
 #[doc(hidden)]
 pub use node::{
     Acceptor, Admission, HANDSHAKE_GRACE, HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP, MAX_UNPAIRED,
-    MAX_UNPAIRED_PER_IP, Slot, accept_admitted, close_endpoint, connect_on, connect_paired_on, endpoint_configs,
-    endpoint_configs_gated, finish_incoming,
+    MAX_UNPAIRED_PER_IP, Slot, accept_admitted, close_endpoint, connect_on, connect_paired_on, endpoint_configs_gated,
+    finish_incoming,
 };
 pub use node::{Node, SETUP_TIMEOUT};

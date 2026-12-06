@@ -313,9 +313,10 @@ impl Placement {
     }
 
     /// One keyboard step towards `dir`, always to a valid placement (or this one when none exists).
-    /// Along the edge it slides by an eighth of our monitor (10 pixels when `fine`), and at the end of
-    /// the edge goes round the corner onto the next side. Across the edge, away from us it moves to
-    /// our next monitor that way, and towards us it flips to the other side of the same monitor.
+    /// Along the edge it slides by an eighth of our monitor (10 pixels when `fine`), stopping flush
+    /// against another of our monitors in the way, and at the end of the edge goes round the corner
+    /// onto the next side. Across the edge, away from us it moves to our next monitor that way,
+    /// and towards us it flips to the other side of the same monitor.
     pub fn step(self, mine: &Block, theirs: &Block, dir: Side, fine: bool) -> Placement {
         let valid = |p: Placement| p.origin(mine, theirs).is_ok().then_some(p);
         let (Ok(m), Ok(t)) = (mine.get(self.mine), theirs.get(self.theirs)) else {
@@ -337,7 +338,11 @@ impl Placement {
                     })
                 })
             } else {
-                to_i32(to).ok().and_then(|offset| valid(Placement { offset, ..self }))
+                // Walk back towards here, so a step blocked by another of our monitors stops flush with it.
+                let (cur, back) = (i64::from(self.offset), if dir.positive() { -1 } else { 1 });
+                std::iter::successors(Some(to), |o| Some(o + back))
+                    .take_while(|&o| o != cur)
+                    .find_map(|o| to_i32(o).ok().and_then(|offset| valid(Placement { offset, ..self })))
             }
         } else if dir == self.side.opposite() {
             valid(Placement { side: dir, ..self })

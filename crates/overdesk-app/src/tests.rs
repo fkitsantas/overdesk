@@ -1405,3 +1405,19 @@ fn only_a_held_computer_listens_for_arrows() {
     let _ = app.apply(Message::CancelMove);
     assert_eq!(app.subscription().units(), idle);
 }
+
+#[test]
+fn escape_puts_the_focus_back_on_the_move_button_only_after_a_pick_up() {
+    let (mut app, _rx) = running("move-escape-focus");
+    let _ = app.on_state(desk_state(Some(true)));
+    let _ = app.apply(Message::Move(id_of(2)));
+    assert_eq!(
+        run(app.apply(Message::CancelMove)).focused,
+        [view::MOVE_BUTTON],
+        "a focused step button goes away with the pick-up"
+    );
+    assert!(
+        run(app.apply(Message::CancelMove)).focused.is_empty(),
+        "nothing held, focus stays put"
+    );
+}
