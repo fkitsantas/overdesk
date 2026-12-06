@@ -192,20 +192,6 @@ pub(crate) struct Switcher {
     pos: (i32, i32),
 }
 
-/// The smallest rectangle holding all of `rects`.
-fn bounds(rects: &[Rect]) -> Result<Rect, LayoutError> {
-    let min = |f: fn(&Rect) -> i32| rects.iter().map(f).min().unwrap_or(0);
-    let max = |f: fn(&Rect) -> i64| rects.iter().map(f).max().unwrap_or(0);
-    let (x, y) = (min(|r| r.x), min(|r| r.y));
-    let side = |far: i64, near: i32| u32::try_from(far - i64::from(near)).map_err(|_| LayoutError::OutOfRange);
-    Ok(Rect {
-        x,
-        y,
-        w: side(max(Rect::right), x)?,
-        h: side(max(Rect::bottom), y)?,
-    })
-}
-
 impl Switcher {
     /// Starts at the center of `mine`.
     ///
@@ -220,6 +206,8 @@ impl Switcher {
         if mine.iter().any(|m| theirs.iter().any(|t| m.overlaps(t))) {
             return Err(LayoutError::Overlap);
         }
+        // Checked above: both sides have a screen, and each fits i32 coordinates, so the box fits too.
+        let bounds = |rects: &[Rect]| Rect::bounding(rects).ok_or(LayoutError::NotThisPair);
         let (mine_box, theirs_box) = (bounds(&mine)?, bounds(&theirs)?);
         let centre = (
             i64::from(mine_box.x) + i64::from(mine_box.w / 2),

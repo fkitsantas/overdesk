@@ -20,7 +20,7 @@ mod task;
 pub mod testing;
 
 #[doc(hidden)]
-pub use clipboard::{CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, baseline, retrying};
+pub use clipboard::{CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, baseline, change_count, retrying};
 pub use clipboard::{ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, clipboard_moved, poll_interval, read_checked};
 pub use controller::Side;
 #[doc(hidden)]

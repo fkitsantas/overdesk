@@ -46,6 +46,14 @@ fn a_banner_shows_its_text_and_dismiss_sends_what_it_was_given() {
         ui.into_messages().collect::<Vec<_>>().as_slice(),
         [Message::DismissNotice]
     ));
+    let read = crate::a11y::reading(
+        banner("Saved your settings", Message::DismissNotice),
+        iced::Size::new(400.0, 100.0),
+    );
+    assert!(
+        read.iter().any(|i| i.label == "Dismiss: Saved your settings"),
+        "names its notice"
+    );
 }
 
 #[test]

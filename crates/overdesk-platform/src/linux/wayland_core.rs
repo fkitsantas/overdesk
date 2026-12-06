@@ -6,7 +6,7 @@
 use overdesk_proto::{Button, Phase, ScrollUnit};
 
 use super::keymap::keycode_to_code;
-use crate::input::{Captured, EscapeChord, Notches, Rect, Subpixel, bounding_box};
+use crate::input::{Captured, EscapeChord, Notches, Rect, Subpixel};
 
 /// How long an activation may stay unclaimed. The engine answers an edge crossing with
 /// `set_swallow(true)` at once; no answer means it ignored the crossing (no neighbour on that
@@ -77,7 +77,7 @@ fn clamp(z: &Rect, p: (f64, f64)) -> (f64, f64) {
 /// The engine's screen: the bounding box of every zone, as a [`Rect`]. `None` without zones.
 /// The zones need not fill it; see [`crate::input::box_relative`] and the engine's monitors.
 pub(crate) fn desk_bounds(zones: &[Rect]) -> Option<Rect> {
-    bounding_box(zones.iter().copied())
+    Rect::bounding(zones)
 }
 
 /// A box corner pixel that lies on a zone, relative to the box: top-left when it does,

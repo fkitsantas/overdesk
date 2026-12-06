@@ -124,30 +124,13 @@ impl Subpixel {
     }
 }
 
-/// The bounding box of `rects`, or `None` when there are none. This is a device's
-/// "screen" on the Desk: capture reports positions relative to its origin and injection
-/// adds the origin back, so OS origins may be negative. The monitors need not fill it;
-/// the engine gets their rectangles from [`box_relative`] for the holes.
-pub(crate) fn bounding_box(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
-    rects.into_iter().fold(None, |acc, rect| {
-        let Some(acc) = acc else {
-            return Some(rect);
-        };
-        let (nx, ny) = (acc.x.min(rect.x), acc.y.min(rect.y));
-        let (nr, nb) = (acc.right().max(rect.right()), acc.bottom().max(rect.bottom()));
-        Some(Rect {
-            x: nx,
-            y: ny,
-            w: (nr - i64::from(nx)) as u32,
-            h: (nb - i64::from(ny)) as u32,
-        })
-    })
-}
-
-/// `rects` relative to their own [`bounding_box`] origin, the form the engine takes.
+/// `rects` relative to the origin of their [`Rect::bounding`] box, the form the engine takes. That
+/// box is a device's "screen" on the Desk: capture reports positions relative to its origin and
+/// injection adds the origin back, so OS origins may be negative. The monitors need not fill it;
+/// these rectangles give the engine the holes.
 #[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
-    let (ox, oy) = bounding_box(rects.iter().copied()).map_or((0, 0), |b| (b.x, b.y));
+    let (ox, oy) = Rect::bounding(rects).map_or((0, 0), |b| (b.x, b.y));
     rects
         .iter()
         .map(|r| Rect {

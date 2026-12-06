@@ -536,7 +536,7 @@ pub fn banner<'a, M: Clone + 'a>(text_: &'a str, dismiss: M) -> Element<'a, M> {
         row![
             live(aside(text_).width(Fill)),
             small("Dismiss")
-                .named("Dismiss notice") // two notices can show at once: say which control this is
+                .named(format!("Dismiss: {text_}")) // two notices can show at once: say which this closes
                 .style(style::secondary)
                 .on_press(dismiss),
         ]

@@ -404,7 +404,7 @@ pub async fn baseline<T, F: Future<Output = Option<T>>>(
 
 /// The clipboard's change counter, read on the blocking pool: on macOS it takes the clipboard lock,
 /// which a slow read elsewhere may hold, and that must not park an async worker.
-async fn change_count(p: &Arc<dyn Clipboard + Sync>) -> Option<i64> {
+pub async fn change_count(p: &Arc<dyn Clipboard + Sync>) -> Option<i64> {
     let p = p.clone();
     tokio::task::spawn_blocking(move || p.clipboard_change_count())
         .await

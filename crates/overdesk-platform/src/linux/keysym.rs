@@ -262,13 +262,17 @@ pub fn batch(map: &KeyMap, group: usize, chars: &[char], caps: bool, alt_gr: boo
     b
 }
 
-/// The `lent` keycodes (each with the keysyms last written to it) that `map` still gives exactly
-/// those keysyms, in ascending order: the ones safe to empty again. A keymap reload may have given
-/// a lent keycode real keys since, and those are the user's.
+/// The `lent` keycodes (each with the keysyms last written to it) that `map` still gives only
+/// those keysyms, in ascending order: the ones safe to empty again. An XKB server reads a row back
+/// reshaped (`c c c c` then `NoSymbol`s for a written `[c; 6]`), so blanks are ignored. A keymap
+/// reload may have given a lent keycode real keys since, and those are the user's.
 pub fn still_lent(map: &KeyMap, lent: &[(u8, Vec<u32>)]) -> Vec<u8> {
     let mut keys: Vec<u8> = lent
         .iter()
-        .filter(|(k, written)| map.of(*k) == Some(written.as_slice()))
+        .filter(|(k, written)| {
+            map.of(*k)
+                .is_some_and(|now| now.iter().any(|&s| s != 0) && now.iter().all(|&s| s == 0 || written.contains(&s)))
+        })
         .map(|(k, _)| *k)
         .collect();
     keys.sort_unstable();

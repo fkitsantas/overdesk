@@ -465,6 +465,9 @@ impl Store {
     /// [`NetError::Io`] if `name` is not allowed or the secret cannot be protected or written.
     pub fn save_secret(&self, name: &str, secret: &[u8]) -> Result<(), NetError> {
         check_secret_name(name)?;
+        // The two processes share the store: a load moving a file copy into the keyring must not
+        // land after a newer save.
+        let _dir = self.lock_dir()?;
         self.warned(|w| keystore::save(&self.dir, Some(name), secret, w))
     }
 
@@ -476,6 +479,7 @@ impl Store {
     /// [`NetError::Io`] if `name` is not allowed or the store cannot be read.
     pub fn load_secret(&self, name: &str) -> Result<Option<Vec<u8>>, NetError> {
         check_secret_name(name)?;
+        let _dir = self.lock_dir()?;
         // Moves the buffer out, so the caller owns the one copy (it is not wiped from here).
         let result = self.warned(|w| keystore::load(&self.dir, Some(name), w));
         result.map(|s| s.map(|mut s| std::mem::take(&mut *s)))
@@ -488,6 +492,7 @@ impl Store {
     /// [`NetError::Io`] if `name` is not allowed or the store refuses the removal.
     pub fn delete_secret(&self, name: &str) -> Result<(), NetError> {
         check_secret_name(name)?;
+        let _dir = self.lock_dir()?;
         keystore::delete(&self.dir, Some(name))
     }
 
@@ -565,7 +570,8 @@ impl Store {
     }
 
     /// Takes an exclusive lock on `<dir>/.lock`, held until the returned file drops, so that two
-    /// processes sharing this directory cannot generate mismatched keys or lose a pin.
+    /// processes sharing this directory cannot generate mismatched keys, lose a pin or bring back an
+    /// older secret.
     fn lock_dir(&self) -> Result<std::fs::File, NetError> {
         let f = std::fs::OpenOptions::new()
             .write(true)

@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::input::{Rect, Stamped, bounding_box, box_relative};
+use crate::input::{Rect, Stamped, box_relative};
 
 /// How long a [`desktop_bounds`] reading is trusted. Nothing here is told of a display
 /// change, so this bounds how long a hot-plug can go unnoticed.
@@ -24,7 +24,7 @@ pub(super) fn desktop_bounds() -> Rect {
 /// Queries CoreGraphics for [`desktop_bounds`].
 fn read_desktop_bounds() -> Rect {
     let displays = read_displays();
-    bounding_box(displays.iter().copied()).unwrap_or_else(main_display_rect)
+    Rect::bounding(&displays).unwrap_or_else(main_display_rect)
 }
 
 /// The main display's bounds, for when the active list is unavailable.

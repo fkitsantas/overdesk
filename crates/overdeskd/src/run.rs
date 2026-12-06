@@ -342,17 +342,8 @@ async fn watch_display(platform: DynPlatform, mut layout: Layout, changed: onesh
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let p = platform.clone();
-        let now = match tokio::task::spawn_blocking(move || Layout::read_now(&*p)).await {
-            Ok(now) => now,
-            Err(e) => {
-                static PANICKED: log::Latch = log::Latch::new();
-                PANICKED.warn_once(format_args!(
-                    "reading the display failed ({e}); display changes go unnoticed until it reads again"
-                ));
-                continue;
-            }
-        };
+        // A failed reading is empty, which `changed_twice` never counts.
+        let now = Layout::read_dyn(platform.clone()).await;
         if changed_twice(&mut seen, &mut layout, now) {
             log::info("the display layout changed; reconnecting to announce it");
             let _ = changed.send(());

@@ -454,12 +454,7 @@ fn box_relative_moves_the_origin_to_the_box_corner() {
 }
 
 #[test]
-fn bounding_box_spans_monitors_with_negative_origins() {
-    assert_eq!(bounding_box([]), None);
-    assert_eq!(bounding_box([rect(0, 0, 1920, 1080)]), Some(rect(0, 0, 1920, 1080)));
-    // A second monitor to the left and above the main one.
-    let two = [rect(0, 0, 1920, 1080), rect(-1280, -200, 1280, 1024)];
-    assert_eq!(bounding_box(two), Some(rect(-1280, -200, 3200, 1280)));
+fn to_local_measures_from_a_negative_origin() {
     assert_eq!(to_local(-1280, -1280), 0);
 }
 

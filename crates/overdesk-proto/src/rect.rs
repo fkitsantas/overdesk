@@ -73,6 +73,23 @@ impl Rect {
             _ => false,
         }
     }
+
+    /// The smallest rectangle holding all of `rects`, or `None` when there are none. A side too
+    /// long for `u32`, which only rectangles past `i32` coordinates can make, is cut to `u32::MAX`.
+    pub fn bounding(rects: &[Rect]) -> Option<Rect> {
+        let (x, y) = (rects.iter().map(|r| r.x).min()?, rects.iter().map(|r| r.y).min()?);
+        let (right, bottom) = (
+            rects.iter().map(Rect::right).max()?,
+            rects.iter().map(Rect::bottom).max()?,
+        );
+        let side = |far: i64, near: i32| u32::try_from(far - i64::from(near)).unwrap_or(u32::MAX);
+        Some(Rect {
+            x,
+            y,
+            w: side(right, x),
+            h: side(bottom, y),
+        })
+    }
 }
 
 #[cfg(test)]

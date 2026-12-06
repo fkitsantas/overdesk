@@ -298,6 +298,13 @@ fn a_lent_keycode_a_reload_has_rebound_is_left_alone() {
     m.syms[24..30].fill(0xFC); // 14: ü, as lent
     let lent = vec![(14, vec![0xFC; 6]), (13, vec![0xE9; 6])];
     assert_eq!(still_lent(&m, &lent), vec![13, 14], "ascending, so one run");
+    m.syms[18..24].copy_from_slice(&[0xE9, 0xE9, 0xE9, 0xE9, 0, 0]); // as XKB reads it back
+    m.syms[24..30].copy_from_slice(&[0xFC, 0xDC, 0xFC, 0xDC, 0, 0]); // Caps Lock pairs, reshaped
+    let caps = vec![(14, [0xFC, 0xDC].repeat(3)), (13, vec![0xE9; 6])];
+    assert_eq!(still_lent(&m, &caps), vec![13, 14], "a reshaped read-back");
+    m.syms[18..24].fill(0);
+    assert_eq!(still_lent(&m, &caps), vec![14], "already empty: nothing to take back");
+    m.syms[18..24].fill(0xE9);
     m.syms[24..30].copy_from_slice(&[0x61, 0x41, 0, 0, 0, 0]); // 14 is now a real `a` key
     assert_eq!(still_lent(&m, &lent), vec![13]);
     assert_eq!(

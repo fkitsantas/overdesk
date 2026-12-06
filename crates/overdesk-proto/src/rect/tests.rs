@@ -71,3 +71,43 @@ fn clamp_of_a_zero_size_rectangle_goes_to_its_corner() {
     let r = Rect { x: 3, y: 4, w: 0, h: 0 };
     assert_eq!(r.clamp((100, -100)), (3, 4));
 }
+
+#[test]
+fn bounding_spans_negative_origins_and_saturates() {
+    assert_eq!(Rect::bounding(&[]), None);
+    assert_eq!(Rect::bounding(&[R]), Some(R));
+    // A second monitor to the left and above the main one.
+    let two = [
+        Rect::whole(1920, 1080),
+        Rect {
+            x: -1280,
+            y: -200,
+            w: 1280,
+            h: 1024,
+        },
+    ];
+    assert_eq!(
+        Rect::bounding(&two),
+        Some(Rect {
+            x: -1280,
+            y: -200,
+            w: 3200,
+            h: 1280
+        })
+    );
+    let wide = [
+        Rect {
+            x: i32::MIN,
+            y: 0,
+            w: 1,
+            h: 1,
+        },
+        Rect {
+            x: i32::MAX,
+            y: 0,
+            w: u32::MAX,
+            h: 1,
+        },
+    ];
+    assert_eq!(Rect::bounding(&wide).map(|b| b.w), Some(u32::MAX), "cut, never wrapped");
+}
