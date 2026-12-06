@@ -17,14 +17,20 @@ pub(crate) struct Ran {
     pub(crate) focused: Vec<String>,
 }
 
-/// The ids a focus task is offered: the fixed ones (the Move button too), the Forget Cancel of the test devices `[n; 16]`, and one decoy.
+/// The ids a focus task is offered: the fixed ones (the Move button and the address toggle too), the Forget Cancel of the test devices `[n; 16]`, and one decoy.
 fn probed() -> Vec<String> {
     let cancels = (0..10).map(|n| kit::forget_cancel_id(&PeerId([n; 16])));
-    [view::PAIRING_CANCEL, view::LICENCE_BUTTON, view::MOVE_BUTTON, "decoy"]
-        .map(String::from)
-        .into_iter()
-        .chain(cancels)
-        .collect()
+    [
+        view::PAIRING_CANCEL,
+        view::LICENCE_BUTTON,
+        view::MOVE_BUTTON,
+        view::ADDRESS_TOGGLE,
+        "decoy",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain(cancels)
+    .collect()
 }
 
 /// A control that only notes it was focused.

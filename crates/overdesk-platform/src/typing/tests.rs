@@ -13,11 +13,9 @@ fn any_control_refuses_everything() {
 }
 
 #[test]
-fn a_call_is_capped() {
-    let long = "é".repeat(MAX_CHARS + 10);
-    assert_eq!(typed(&long), "é".repeat(MAX_CHARS));
-    let edge = "a".repeat(MAX_CHARS);
-    assert_eq!(typed(&edge), edge, "exactly the cap is kept whole");
+fn the_wire_rule_refuses_long_and_hidden_text() {
+    assert_eq!(typed("abcdefghi"), "", "more than MAX_KEY_TEXT_CHARS");
+    assert_eq!(typed("a\u{202e}b"), "", "a hidden character");
 }
 
 #[test]

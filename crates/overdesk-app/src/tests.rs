@@ -657,6 +657,29 @@ fn answering_a_match_hands_the_focus_to_the_waiting_cancel() {
 }
 
 #[test]
+fn ending_a_session_hands_the_focus_to_the_address_toggle() {
+    let (mut app, _rx) = running("end-focus");
+    let idle = state_of(&app).clone();
+    let lost = AppState {
+        phase: Phase::Lost { peer: "PC".into() },
+        ..idle.clone()
+    };
+    app.focused = true;
+    let _ = app.update_for(Message::State(lost.clone()), false);
+    assert_eq!(
+        run(app.update_for(Message::State(idle.clone()), false)).focused,
+        [view::ADDRESS_TOGGLE],
+        "OK is gone with the page: the address toggle takes the focus"
+    );
+    app.focused = false;
+    let _ = app.update_for(Message::State(lost), false);
+    assert!(
+        run(app.update_for(Message::State(idle), false)).focused.is_empty(),
+        "an unfocused window keeps its focus where it was"
+    );
+}
+
+#[test]
 fn a_code_answered_with_a_match_waits_and_a_no_does_not() {
     let (mut app, mut rx) = running("answer");
     let _ = app.apply(Message::Send(Command::Answer {

@@ -197,8 +197,8 @@ impl Moves {
         Command::Arrange { peer, placement }
     }
 
-    /// The controller published a new desk. Other computers than before, or one that moved by itself (the
-    /// other computer moved it), end a pick-up; a move not made here is said.
+    /// The controller published a new desk. Other computers than before, or one whose placement changed by
+    /// itself (the other computer moved it), end a pick-up; a move not made here is said.
     pub fn settle<S: Seats + ?Sized>(&mut self, old: Option<&S>, new: Option<&S>) {
         let (Some(old), Some(new)) = (old, new) else {
             *self = Self::default();
@@ -210,7 +210,9 @@ impl Moves {
             return;
         }
         for (before, after) in old.others().iter().zip(new.others()) {
-            if before.monitors == after.monitors {
+            // The same placement over moved rectangles is our own monitors changing, not a move.
+            if before.monitors == after.monitors || (before.placement.is_some() && before.placement == after.placement)
+            {
                 continue;
             }
             let ours = self

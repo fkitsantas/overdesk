@@ -225,6 +225,26 @@ fn a_move_made_on_the_other_computer_is_said_and_one_made_here_is_not() {
 }
 
 #[test]
+fn our_own_monitors_changing_is_not_said_as_a_move() {
+    let before = right();
+    // This computer's second monitor grew: Studio's rectangles shift, its placement does not.
+    let mut after = right();
+    after.me.monitors[1].w += 320;
+    after.other.as_mut().unwrap().monitors[0].x += 320;
+    let mut m = Moves::default();
+    m.press(&before, OTHER);
+    m.settle(Some(&before), Some(&after));
+    assert_eq!(m.held(), Some(OTHER), "the pick-up goes on");
+    assert!(!m.line(&after).contains("was moved"), "{}", m.line(&after));
+    // No placement on either side proves nothing: moved rectangles are still a move.
+    let (mut before, mut after) = (before, after);
+    before.other.as_mut().unwrap().placement = None;
+    after.other.as_mut().unwrap().placement = None;
+    m.settle(Some(&before), Some(&after));
+    assert_eq!(m.held(), None);
+}
+
+#[test]
 fn another_computer_or_none_on_the_desk_clears_what_was_held_and_said() {
     let d = right();
     let mut m = Moves::default();
@@ -304,8 +324,7 @@ fn a_desk_that_places_against_any_computer_says_and_draws_what_it_decides() {
 #[test]
 fn any_other_computer_that_moved_by_itself_is_said_and_ends_the_pick_up() {
     let before = Three(right());
-    let mut after = Three(right());
-    after.0.other.as_mut().unwrap().monitors[0].y = 40;
+    let after = Three(desk(Some(other_at((4160, 40), true))));
     let mut m = Moves::default();
     m.press(&before, OTHER);
     m.settle(Some(&before), Some(&after));

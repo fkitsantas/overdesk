@@ -34,14 +34,20 @@ impl Live {
         let (mut group, mut num) = (0, false);
         // Without XKB the first group is used and never changes.
         if xkb::use_extension(&conn, 1, 0).ok()?.reply().is_ok_and(|r| r.supported) {
-            let all = xkb::EventType::STATE_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY;
+            // State changes only for the group and the locks: every modifier press would queue an
+            // event that nothing reads between sessions.
+            let read = xkb::StatePart::GROUP_STATE | xkb::StatePart::MODIFIER_LOCK;
+            let state_notify = xkb::SelectEventsAuxStateNotify {
+                affect_state: read,
+                state_details: read,
+            };
             conn.xkb_select_events(
                 xkb::ID::USE_CORE_KBD.into(),
                 xkb::EventType::from(0u16),
-                all,
+                xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
                 xkb::MapPart::from(0u16),
                 xkb::MapPart::from(0u16),
-                &xkb::SelectEventsAux::new(),
+                &xkb::SelectEventsAux::new().state_notify(state_notify),
             )
             .ok()?;
             let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok()?;

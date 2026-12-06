@@ -329,7 +329,8 @@ pub const RETRY_AFTER: Duration = Duration::from_millis(200);
 /// clean (private, changing), `Err(true)` when it failed to read (worth trying again), as opposed to
 /// `Ok(Reading::Text(None))` for a clean read of no text. An oversize text is dropped here, right
 /// after the read. A text whose key is `last` is returned without the second read, since the caller
-/// will not publish it again. The reading comes with its [`Key`], so the text is digested once.
+/// will not publish it again. The reading comes with its [`Key`], so this read digests the text once;
+/// [`ClipboardSync::local_changed`] digests it again, but only for a real change, not on every poll.
 async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<(Reading, Key), bool> {
     tokio::task::spawn_blocking(move || {
         // A read that failed at all makes the copy "failed", not "changing": with no change counter

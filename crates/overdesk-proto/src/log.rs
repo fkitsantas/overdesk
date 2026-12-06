@@ -193,10 +193,7 @@ pub fn flush() {
 /// Writes one line, unless it repeats the one before (see [`Collapse`]).
 fn line(level: &'static str, what: &str) {
     // Only the written part is kept for the repeat check: a 1 MiB peer-sent name must not stay in `LAST`.
-    let what = what
-        .char_indices()
-        .nth(MAX_LINE_CHARS)
-        .map_or(what, |(end, _)| &what[..end]);
+    let what = cut(what);
     let mut late = String::new();
     {
         let mut st = LAST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -204,6 +201,14 @@ fn line(level: &'static str, what: &str) {
         collapse.push(level, what, |l, w| late.extend(emit(sink, l, w)));
     }
     to_stderr(Some(late));
+}
+
+/// The first [`MAX_LINE_CHARS`] chars of `what`, cut on a char boundary. Made once, in [`line`],
+/// before anything is kept for the repeat check or written.
+fn cut(what: &str) -> &str {
+    what.char_indices()
+        .nth(MAX_LINE_CHARS)
+        .map_or(what, |(end, _)| &what[..end])
 }
 
 /// Writes `text` to stderr, after the `LAST` guard is dropped so a slow terminal never holds it.
@@ -234,7 +239,6 @@ pub fn now() -> u64 {
 fn format_line(secs: u64, level: &str, what: &str) -> String {
     let what: String = what
         .chars()
-        .take(MAX_LINE_CHARS)
         .map(|c| if crate::is_unsafe_char(c) { ' ' } else { c })
         .collect();
     format!("{} {level} {what}\n", utc(secs))

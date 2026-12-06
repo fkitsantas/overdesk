@@ -1049,6 +1049,18 @@ fn a_drag_along_the_edge_facing_us_keeps_its_other_component() {
 }
 
 #[test]
+fn a_lost_release_while_driving_stops_blocking_the_way_home_once_the_pointer_rests() {
+    let mut e = driving();
+    e.handle(btn(Button::Left, true), 1);
+    e.handle(mv(-5, 0, 0, 0), 2);
+    assert_eq!(e.mode(), Mode::Driving, "a drag in motion stays on the peer");
+    // Still for the stale time with the button "down": its release was lost.
+    let out = e.handle(mv(-5, 0, 0, 0), 2 + BUTTON_STALE_MS);
+    assert_eq!(e.mode(), Mode::Local);
+    assert_eq!(releases(&out), ["btn Left"], "the peer still hears the release");
+}
+
+#[test]
 fn a_zero_move_while_driving_sends_nothing_and_spends_no_sequence_number() {
     let mut e = driving();
     assert_eq!(e.handle(mv(0, 0, 0, 0), 5), vec![]);

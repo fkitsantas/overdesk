@@ -78,12 +78,14 @@ pub enum StoreWarning {
         .0.display().to_string().replace('\'', r"'\''")
     )]
     PinsOpenToOthers(PathBuf),
-    /// The store folder or `pins.txt` belongs to another user, so permissions cannot fix it: none
-    /// are loaded. The user needs a settings folder of their own.
+    /// The store folder or a file in it (`pins.txt`, the device identity) belongs to another user, so
+    /// a chmod cannot fix it: none are loaded. A run with sudo can leave a root-owned file behind, so
+    /// the text gives the folder back to the user.
     #[error(
-        "Overdesk's settings folder belongs to another user, so Overdesk won't trust it or its paired devices. Use your own settings folder."
+        "Overdesk's settings folder, or a file in it, belongs to another user, so Overdesk won't trust it or its paired devices. Make it yours again: sudo chown -R \"$USER\" '{}'",
+        .0.display().to_string().replace('\'', r"'\''")
     )]
-    PinsOwnedByOther,
+    PinsOwnedByOther(PathBuf),
     /// The store folder is outside the user's profile (Windows), so other accounts may be able to
     /// change it, pins included. Overdesk cannot check that itself.
     #[error(
@@ -112,7 +114,7 @@ fn shared_with_others(paths: &[PathBuf], me: u32) -> Option<StoreWarning> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metas: Vec<_> = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).collect();
     if metas.iter().any(|m| m.uid() != me) {
-        Some(StoreWarning::PinsOwnedByOther)
+        Some(StoreWarning::PinsOwnedByOther(paths[0].clone()))
     } else if metas.iter().any(|m| m.permissions().mode() & 0o022 != 0) {
         Some(StoreWarning::PinsOpenToOthers(paths[0].clone()))
     } else {

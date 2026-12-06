@@ -2,9 +2,10 @@ use super::*;
 
 #[test]
 fn one_huge_line_is_cut_on_a_char_boundary() {
-    let line = format_line(0, "INFO", &"é".repeat(10_000));
-    assert!(line.len() < 2 * MAX_LINE_CHARS + 40, "{}", line.len());
-    assert!(line.ends_with("é\n"));
+    let long = "é".repeat(10_000);
+    let what = cut(&long);
+    assert_eq!(what.chars().count(), MAX_LINE_CHARS);
+    assert_eq!(cut("short"), "short");
 }
 
 #[cfg(unix)]

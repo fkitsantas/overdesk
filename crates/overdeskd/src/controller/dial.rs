@@ -66,9 +66,10 @@ fn friendly(e: &NetError) -> &'static str {
 }
 
 /// What the notice reads on a device whose [`crate::Admit`] hook turned a peer away. Written here, never by
-/// the peer.
-fn turned_away(why: CloseReason) -> &'static str {
+/// the peer. `dialed` is true when this device made the call, so the peer did not try to connect.
+fn turned_away(why: CloseReason, dialed: bool) -> &'static str {
     match why {
+        CloseReason::NeedsPro if dialed => "That device needs Overdesk Pro to connect to this one.",
         CloseReason::NeedsPro => "A computer without Overdesk Pro tried to connect to this computer.",
         _ => "A device was turned away.",
     }
@@ -389,7 +390,15 @@ impl Dial {
             }
             // The embedder's hook turned the peer away: say why, whoever dialed.
             Err(DaemonError::Refused(why)) => {
-                self.set_noticing(Phase::Idle, turned_away(why).to_owned());
+                if self.auto.is_some() {
+                    // The hook may say yes later (a lease renewed), so back off instead of redialing every
+                    // few seconds. A notice still on screen is not posted twice.
+                    log::warn(format_args!("automatic dial turned away by this device: {why:?}"));
+                    shared.notify(turned_away(why, true).to_owned());
+                    self.fail(String::new(), RETRY_AFTER_UNEXPECTED);
+                } else {
+                    self.set_noticing(Phase::Idle, turned_away(why, false).to_owned());
+                }
                 return None;
             }
             // Not transient: leave the TV alone for a while instead of redialing every few seconds.

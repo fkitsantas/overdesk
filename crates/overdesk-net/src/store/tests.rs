@@ -438,6 +438,8 @@ fn a_linked_pins_file_is_not_blessed_by_tightening_the_folder() {
 fn the_chmod_hint_survives_a_quote_in_the_path() {
     let text = StoreWarning::PinsOpenToOthers(PathBuf::from("/a'b")).to_string();
     assert!(text.ends_with(r"chmod -R go-w '/a'\''b'"), "{text}");
+    let text = StoreWarning::PinsOwnedByOther(PathBuf::from("/a'b")).to_string();
+    assert!(text.ends_with(r#"sudo chown -R "$USER" '/a'\''b'"#), "{text}");
 }
 
 #[test]
@@ -590,7 +592,7 @@ fn pins_that_belong_to_another_user_are_refused_by_name() {
     assert!(s.pins_refusal_for(effective_uid()).is_none());
     assert!(matches!(
         s.pins_refusal_for(effective_uid().wrapping_add(1)),
-        Some(StoreWarning::PinsOwnedByOther)
+        Some(StoreWarning::PinsOwnedByOther(d)) if d == dir
     ));
     cleanup(dir);
 }

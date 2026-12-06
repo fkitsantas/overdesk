@@ -2,17 +2,15 @@
 //! Typing a piece of text on this computer: the rules every adapter shares, pure and tested on
 //! every OS. The adapters only send the keystrokes.
 
-/// Most characters one call types; the rest is dropped.
-pub(crate) const MAX_CHARS: usize = 64;
-
-/// The part of `text` one call types: its first [`MAX_CHARS`] characters. Empty when it holds a
-/// control character (`\n` and `\t` included): typing those would press keys and shortcuts, so the
-/// whole text is refused. Enter and Tab come as keys of their own.
+/// The part of `text` one call types: all of it when it is valid `KeyText`
+/// ([`overdesk_proto::key_text_is_valid`]), else nothing. The wire rule is the one rule, so a caller
+/// that skips the engine still cannot type control keys, shortcuts or hidden characters.
 pub(crate) fn typed(text: &str) -> &str {
-    if text.chars().any(char::is_control) {
-        return "";
+    if overdesk_proto::key_text_is_valid(text) {
+        text
+    } else {
+        ""
     }
-    text.char_indices().nth(MAX_CHARS).map_or(text, |(end, _)| &text[..end])
 }
 
 /// `text` as UTF-16 units in chunks of at most `max` (at least 2), never cutting a surrogate pair.

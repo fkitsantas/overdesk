@@ -66,8 +66,8 @@ fn every_refusal_has_its_own_sentence_and_none_echoes_the_peer() {
 
 #[test]
 fn a_turned_away_peer_is_named_only_when_the_reason_is_known() {
-    assert!(turned_away(CloseReason::NeedsPro).contains("without Overdesk Pro"));
-    assert_eq!(turned_away(CloseReason::Busy), "A device was turned away.");
+    assert!(turned_away(CloseReason::NeedsPro, false).contains("without Overdesk Pro"));
+    assert_eq!(turned_away(CloseReason::Busy, true), "A device was turned away.");
 }
 
 #[test]
@@ -882,12 +882,6 @@ async fn a_manual_dial_to_a_tv_is_an_error_and_a_peer_the_admit_hook_refuses_is_
     let (state, _) = attempt("tv-manual", Direction::Outbound, None, Peer::Hello(Os::Android)).await;
     assert_eq!(state.phase, Phase::Error(DaemonError::NeedsPro.to_string()));
     // The hook of an embedder says no: nothing on screen but why.
-    struct Refuse;
-    impl crate::Admit for Refuse {
-        fn admit<'a>(&'a self, _: &'a mut Link, _: &'a crate::PeerHello, _: &'a Fingerprint) -> crate::AdmitFuture<'a> {
-            Box::pin(async { Err(CloseReason::NeedsPro) })
-        }
-    }
     let (mut shared, rx, _) = shared_raw("refused");
     shared.admit = Some(Arc::new(Refuse));
     let shared = Arc::new(shared);
@@ -907,6 +901,49 @@ async fn a_manual_dial_to_a_tv_is_an_error_and_a_peer_the_admit_hook_refuses_is_
     assert_eq!(
         state.notice.as_deref(),
         Some("A computer without Overdesk Pro tried to connect to this computer.")
+    );
+}
+
+/// An embedder's hook that turns every peer away for want of Pro.
+struct Refuse;
+
+impl crate::Admit for Refuse {
+    fn admit<'a>(&'a self, _: &'a mut Link, _: &'a crate::PeerHello, _: &'a Fingerprint) -> crate::AdmitFuture<'a> {
+        Box::pin(async { Err(CloseReason::NeedsPro) })
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_dial_the_admit_hook_refuses_backs_off_and_says_this_side_dialed() {
+    let (mut shared, rx, _) = shared_raw("refused-auto");
+    shared.admit = Some(Arc::new(Refuse));
+    let shared = Arc::new(shared);
+    let (link, far) = linked().await;
+    let their_fp = link.peer_fingerprint();
+    shared.book.pin_blocking(their_fp, None).await.unwrap();
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
+    let lost = Phase::Lost { peer: "x".into() };
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto(lost.clone()));
+    tokio::join!(
+        dial.run(Ok(link), Side::Right, Direction::Outbound, Some(peer_id(&their_fp))),
+        far_end(far, Peer::Hello(Os::Windows))
+    );
+    let state = rx.borrow().clone();
+    assert_eq!(state.phase, lost, "the screen it had before the automatic dial");
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("That device needs Overdesk Pro to connect to this one.")
+    );
+    assert!(
+        shared.retry_after.relock().contains_key(&PeerId([5; 16])),
+        "held off for a while"
+    );
+    assert!(
+        !shared.left.relock().contains(&PeerId([5; 16])),
+        "a lease renewed later lets it connect again"
     );
 }
 

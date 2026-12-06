@@ -670,8 +670,8 @@ impl App {
         // A frame changes no words; every other message may.
         let frame = matches!(message, Message::Frame(_));
         // Confirming Forget moves the focus, and that task ends in its own snapshot: a second one beside it could
-        // say "Forgot {name}" before the focus lands.
-        let sequenced = matches!(message, Message::ConfirmForget);
+        // say "Forgot {name}" before the focus lands. A page change that moves the focus does the same.
+        let mut sequenced = matches!(message, Message::ConfirmForget);
         let mut task = Task::none();
         if let Message::Focus(f) = message {
             a11y::set_focused(f);
@@ -679,9 +679,16 @@ impl App {
                 task = a11y::reattach();
             }
         }
-        let task = Task::batch([task, self.apply(message)]);
-        if self.screen_key() != self.key {
-            (self.key, self.changed) = (self.screen_key(), Some(Instant::now()));
+        let mut task = Task::batch([task, self.apply(message)]);
+        let key = self.screen_key();
+        if key != self.key {
+            // Back to idle from a connecting, connected, lost or error page: the button that ended it (Disconnect,
+            // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
+            if key == 3 && matches!(self.key, 4 | 6 | 7 | 8) && self.focused {
+                task = Task::batch([task, focus::to(view::ADDRESS_TOGGLE)]);
+                sequenced = true; // the focus move ends in its own snapshot
+            }
+            (self.key, self.changed) = (key, Some(Instant::now()));
             self.forget.clear_said(); // said on the idle page it was set for; later it would hide "Ready to pair"
             self.sync_tray(); // a failed or restarting controller must not leave "Connected" in the menu
         }
