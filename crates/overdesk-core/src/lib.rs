@@ -283,20 +283,36 @@ impl Switcher {
         if cur.iter().any(|m| m.contains(target)) {
             return self.settle(target, false);
         }
-        let edge = nearest(cur, target).unwrap_or(target);
-        // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
-        let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
-        // Probe the pixel just past the edge, one axis at a time: a monitor that meets ours only
-        // at a corner is no neighbour (as in `neighbours`), so the diagonal pixel is never tried.
-        for (px, py) in [(sx, 0), (0, sy)] {
-            if (px, py) == (0, 0) {
-                continue;
+        // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
+        // the target: a fast flick must not reach the peer past a wall a slow push stops at.
+        let here = (i64::from(self.pos.0), i64::from(self.pos.1));
+        let mut edge = cur
+            .iter()
+            .find(|m| m.contains(here))
+            .map(|m| m.clamp(target))
+            .or_else(|| nearest(cur, target))
+            .unwrap_or(target);
+        // Each hop crosses onto another monitor of this computer; a layout has at most this many.
+        'hop: for _ in 0..MAX_MONITORS {
+            // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
+            let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
+            // Probe the pixel just past the edge, one axis at a time: a monitor that meets ours only
+            // at a corner is no neighbour (as in `neighbours`), so the diagonal pixel is never tried.
+            for (px, py) in [(sx, 0), (0, sy)] {
+                if (px, py) == (0, 0) {
+                    continue;
+                }
+                let probe = (edge.0 + px, edge.1 + py);
+                if let Some(next) = cur.iter().find(|m| m.contains(probe)) {
+                    edge = next.clamp(target);
+                    continue 'hop;
+                }
+                if let Some(across) = other.iter().find(|m| m.contains(probe)) {
+                    let landing = across.clamp(target);
+                    return self.settle(landing, true);
+                }
             }
-            let probe = (edge.0 + px, edge.1 + py);
-            if let Some(across) = other.iter().find(|m| m.contains(probe)) {
-                let landing = across.clamp(target);
-                return self.settle(landing, true);
-            }
+            break;
         }
         self.settle(edge, false)
     }

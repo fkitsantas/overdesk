@@ -41,12 +41,15 @@ impl Live {
                 affect_state: read,
                 state_details: read,
             };
+            // Map changes must name their parts, or the server sends neither an XKB map notify nor
+            // the core MappingNotify, and an xmodmap remap would leave the cached keysyms stale.
+            let keys = xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS;
             conn.xkb_select_events(
                 xkb::ID::USE_CORE_KBD.into(),
                 xkb::EventType::from(0u16),
                 xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
-                xkb::MapPart::from(0u16),
-                xkb::MapPart::from(0u16),
+                keys,
+                keys,
                 &xkb::SelectEventsAux::new().state_notify(state_notify),
             )
             .ok()?;

@@ -89,6 +89,16 @@ fn a_line_any_host_can_cause_is_written_once_per_quiet_period() {
     assert!(sparse_due(&mut last, t0 + SPARSE));
 }
 
+#[test]
+fn a_stranger_line_never_silences_another_kind_of_line() {
+    let stranger = Location::caller();
+    let peer = Location::caller();
+    let now = Instant::now();
+    assert!(site_due(stranger, now));
+    assert!(!site_due(stranger, now), "the same site stays quiet");
+    assert!(site_due(peer, now), "another site has its own window");
+}
+
 #[tokio::test]
 async fn disconnecting_means_leave_me_alone_only_for_a_live_attempt() {
     for (phase, ends) in [

@@ -10,6 +10,7 @@ mod shared;
 pub mod trust;
 
 use std::net::SocketAddrV4;
+use std::panic::Location;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -531,14 +532,28 @@ fn sparse_due(last: &mut Option<Instant>, now: Instant) -> bool {
     due
 }
 
-/// Logs the line from `line` at most once every [`SPARSE`], whoever caused it: a stranger who changes
-/// address on every attempt must not fill the log. The rest are dropped, not counted.
+/// Logs the line from `line` at most once every [`SPARSE`] per call site, whoever caused it: a
+/// stranger who changes address on every attempt must not fill the log. The rest are dropped, not
+/// counted.
 #[doc(hidden)]
+#[track_caller]
 pub fn log_sparse(line: impl FnOnce() -> String) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if sparse_due(&mut LAST.relock(), Instant::now()) {
+    if site_due(Location::caller(), Instant::now()) {
         log::info(line());
     }
+}
+
+/// [`sparse_due`] for the line written at `at`: each call site has its own window, so lines any
+/// host can cause never use up the window of a paired peer's lines.
+fn site_due(at: &'static Location<'static>, now: Instant) -> bool {
+    // A handful of call sites, so a list beats a map.
+    static LAST: Mutex<Vec<(&'static Location<'static>, Option<Instant>)>> = Mutex::new(Vec::new());
+    let mut sites = LAST.relock();
+    let i = sites.iter().position(|(l, _)| *l == at).unwrap_or_else(|| {
+        sites.push((at, None));
+        sites.len() - 1
+    });
+    sparse_due(&mut sites[i].1, now)
 }
 
 /// Whether forgetting `peer` ends what `phase` shows: its session, or an attempt that may be aimed

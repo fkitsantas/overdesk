@@ -226,10 +226,26 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
     }
 }
 
+/// Runs a Keychain helper child, or builds the runtime and serves.
+fn main() -> ExitCode {
+    // First, before the runtime opens anything: a Keychain helper child does one call and exits
+    // here, and any other run lets go of every socket open now, which is only inherited ones.
+    overdesk_net::store::keychain_helper_main();
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(e) => {
+            eprintln!("Couldn't start: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Parses arguments and serves on the chosen platform.
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> ExitCode {
-    overdesk_net::store::keychain_helper_main(); // first: a Keychain helper child does one call and exits
+async fn run() -> ExitCode {
     let dir = match try_store_dir() {
         Ok(dir) => dir,
         Err(e) => {

@@ -92,3 +92,21 @@ fn names_compare_by_every_byte_and_their_length() {
 fn the_name_is_pinned() {
     assert_eq!(dial_name(&KEY, &ME, AT, 5), "te3202a85fdc413ccd8d6aaa5aeb7a6cb");
 }
+
+#[test]
+fn a_decoy_is_kept_for_a_day_and_address_and_made_again_on_another_network() {
+    let real = Identity::generate().and_then(|id| id.resolver()).unwrap();
+    let gated = Gated::new(real, Arc::default());
+    let here = gated.decoy(5, AT.ip()).unwrap();
+    let mapped: IpAddr = "::ffff:192.168.1.7".parse().unwrap();
+    assert!(
+        Arc::ptr_eq(&here, &gated.decoy(5, mapped).unwrap()),
+        "same day, same address"
+    );
+    let elsewhere = gated.decoy(5, "10.0.0.7".parse().unwrap()).unwrap();
+    assert!(!Arc::ptr_eq(&here, &elsewhere), "another network");
+    assert!(
+        !Arc::ptr_eq(&elsewhere, &gated.decoy(6, "10.0.0.7".parse().unwrap()).unwrap()),
+        "another day"
+    );
+}

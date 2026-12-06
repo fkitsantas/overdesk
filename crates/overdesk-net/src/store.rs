@@ -397,10 +397,11 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Tls`] if generation fails or the stored key is corrupt, and
-    /// [`NetError::Io`] if the certificate or key store cannot be read, the certificate
-    /// exists without a key, the new identity cannot be saved, or (Unix) the store folder
-    /// belongs to or can be written by another user.
+    /// Returns [`NetError::Tls`] if generation fails or the stored key is corrupt,
+    /// [`NetError::KeyStore`] if the key store cannot read or keep the key or the certificate
+    /// exists without a key, and [`NetError::Io`] if the folder cannot be locked, the certificate
+    /// cannot be read or written, or (Unix) the store folder belongs to or can be written by
+    /// another user.
     pub fn identity(&self) -> Result<Identity, NetError> {
         let _dir = self.lock_dir()?;
         // Warnings are collected apart and merged after: the mutex is not held across a Keychain
@@ -434,7 +435,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(io(e)),
         };
-        let key = keystore::load(&self.dir, None, w)?;
+        let key = keystore::load(&self.dir, None, w).map_err(key_store)?;
         match (cert, key) {
             (Some(cert), Some(key)) => {
                 if !key_matches_cert(&cert, &key)? {
@@ -442,7 +443,7 @@ impl Store {
                 }
                 Ok(Identity::from_der(cert, key))
             }
-            (Some(_), None) => Err(io(format!(
+            (Some(_), None) => Err(NetError::KeyStore(format!(
                 "cert.der exists but its private key was not found (keyring locked or unreachable, or the \
                  entry was removed); not regenerating, as that would orphan every pairing{}",
                 if cfg!(target_os = "macos") {
@@ -459,7 +460,7 @@ impl Store {
                 let (cert, key) = id.to_der();
                 // Key first: a crash between the writes then leaves no certificate, so the
                 // next run regenerates instead of loading a certificate without its key.
-                keystore::save(&self.dir, None, &key, w)?;
+                keystore::save(&self.dir, None, &key, w).map_err(key_store)?;
                 write_private(&cert_path, &cert)?;
                 Ok(id)
             }
@@ -653,6 +654,15 @@ impl Store {
         pins.remove(&fp);
         self.write_pins(&pins)?;
         Ok(true)
+    }
+}
+
+/// Marks a key store I/O failure as the key store's, so a caller can tell it from a folder fault
+/// without reading its text; any other error (a corrupt key) is kept as it is.
+fn key_store(e: NetError) -> NetError {
+    match e {
+        NetError::Io(m) => NetError::KeyStore(m),
+        e => e,
     }
 }
 

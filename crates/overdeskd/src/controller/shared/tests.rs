@@ -163,12 +163,18 @@ fn a_forget_that_cannot_be_written_tells_the_user_to_try_again() {
     let (shared, rx, dir, store) = fresh("forget-fails");
     let fp = [3; 32];
     store.pin(fp).unwrap();
+    shared.learn_peer(&fp, peer_id(&fp), ("Desk", Os::Linux), vec![]);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     shared.forget_files(peer_id(&fp));
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         rx.borrow().notice.as_deref(),
         Some("Couldn't forget that computer. Try again.")
+    );
+    assert_eq!(
+        shared.peers.relock()[&peer_id(&fp)].name,
+        "Desk",
+        "still paired, so its details stay"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -710,13 +710,19 @@ impl Shared {
         tokio::task::spawn_blocking(move || this.forget_files(peer))
     }
 
-    /// The blocking half of [`unpair`](Self::unpair): the pin, the peers file, then the lists.
+    /// The blocking half of [`unpair`](Self::unpair): the pin, the peers file, then the lists. A pin
+    /// that could not be removed keeps the peer paired, so its name, placement and monitors stay too.
     fn forget_files(&self, peer: PeerId) {
         let _files = self.files.relock();
+        let mut failed = false;
         self.book.unpin_peer(peer, |e| {
+            failed = true;
             log::warn(format_args!("could not forget a computer: {e}"));
             self.notify("Couldn't forget that computer. Try again.".into());
         });
+        if failed {
+            return self.refresh_nearby();
+        }
         let mut peers = self.peers.relock().clone();
         if peers.remove(&peer).is_some() {
             // Forgotten in memory even if the file could not be written.

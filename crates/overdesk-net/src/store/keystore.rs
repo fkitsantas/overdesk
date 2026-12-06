@@ -505,7 +505,8 @@ mod imp {
         /// (same pid, still the helper's parent) holding the helper's socket on any descriptor,
         /// and have another process answer the challenge: one write of ours on that socket (a log
         /// line on stderr, or one through a planted `/dev/fd/N` link) would make us the last sender
-        /// and the request pass [`is_our_code`]. This runs before anything of ours is open, so a
+        /// and the request pass [`is_our_code`]. This runs before anything of ours is open (each
+        /// `main` calls [`crate::store::keychain_helper_main`] before it builds a runtime), so a
         /// socket here is always inherited. Listing descriptors and asking their type sends
         /// nothing, so it changes no last sender. Pipes, files and terminals are left alone, so
         /// terminal and launchd runs keep their output. A list or swap that fails ends the process

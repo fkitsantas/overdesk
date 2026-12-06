@@ -352,6 +352,22 @@ fn a_hole_has_nothing_across_it() {
 }
 
 #[test]
+fn a_fast_flick_stops_at_the_same_wall_as_a_slow_push() {
+    // A's right edge faces a hole; only B, below and to the right, touches the peer.
+    let mut s = Switcher::new(
+        vec![r(0, 0, 100, 100), r(100, 100, 100, 100)],
+        vec![r(200, 0, 100, 300)],
+    )
+    .unwrap();
+    s.set_mine(99, 10);
+    assert_eq!(s.move_by(200, 0), within(99, 10));
+    // Across a seam between two of this computer's monitors, a flick carries on to the peer.
+    let mut s = Switcher::new(vec![r(0, 0, 100, 100), r(100, 0, 100, 100)], vec![r(200, 0, 100, 100)]).unwrap();
+    s.set_mine(50, 50);
+    assert_eq!(s.move_by(300, 0), switched(99, 50));
+}
+
+#[test]
 fn a_two_monitor_peer_is_entered_by_whichever_monitor_is_across() {
     // This laptop 1000x600; the peer's monitors: 800x300 high at y 0 and 800x300 low at y 300,
     // plus a third monitor beyond the peer's span.

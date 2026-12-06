@@ -98,9 +98,10 @@ pub(super) struct Gated {
     pub(super) real: Arc<SingleCertAndKey>,
     /// Who gets it.
     pub(super) gate: Arc<Gate>,
-    /// A certificate of no device for everybody else, and the UTC day it is for: made again each day,
-    /// like the discovery ids, so a stranger cannot link a device's days by its stand-in.
-    decoy: Mutex<Option<(u32, Arc<SingleCertAndKey>)>>,
+    /// A certificate of no device for everybody else, and the UTC day and local address it is for:
+    /// made again each day, like the discovery ids, and on each network, so a stranger cannot link
+    /// a device's days or networks by its stand-in.
+    decoy: Mutex<Option<(u32, IpAddr, Arc<SingleCertAndKey>)>>,
 }
 
 impl Gated {
@@ -110,6 +111,21 @@ impl Gated {
             real,
             gate,
             decoy: Mutex::new(None),
+        }
+    }
+
+    /// The decoy for a dialer that reached this device at `ip` on UTC `day`: one key per day and
+    /// address, not per connection, so a stranger's handshake costs no key generation.
+    fn decoy(&self, day: u32, ip: IpAddr) -> Option<Arc<SingleCertAndKey>> {
+        let ip = ip.to_canonical();
+        let mut decoy = self.decoy.relock();
+        match decoy.as_ref() {
+            Some((d, at, key)) if *d == day && *at == ip => Some(key.clone()),
+            _ => {
+                let key = Identity::generate().and_then(|id| id.resolver()).ok()?;
+                *decoy = Some((day, ip, key.clone()));
+                Some(key)
+            }
         }
     }
 }
@@ -126,17 +142,7 @@ impl ResolvesServerCert for Dest {
         if this.gate.allows(hello.server_name().unwrap_or(""), *to) {
             return this.real.resolve(hello);
         }
-        let day = today();
-        let mut decoy = this.decoy.relock();
-        let key = match decoy.as_ref() {
-            Some((d, key)) if *d == day => key.clone(),
-            _ => {
-                let key = Identity::generate().and_then(|id| id.resolver()).ok()?;
-                *decoy = Some((day, key.clone()));
-                key
-            }
-        };
-        key.resolve(hello)
+        this.decoy(today(), to.ip())?.resolve(hello)
     }
 }
 

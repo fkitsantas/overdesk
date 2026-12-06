@@ -37,6 +37,11 @@ pub enum NetError {
     /// or touching the on-disk store.
     #[error("io: {0}")]
     Io(String),
+    /// The operating system's key store (the macOS Keychain, the Secret Service, DPAPI) could not
+    /// read or keep this device's key, or the certificate is there without its key: the one identity
+    /// failure a locked or denied key store can cause, apart from a plain [`NetError::Io`] on the folder.
+    #[error("key store: {0}")]
+    KeyStore(String),
     /// Control or motion on a link whose peer is not pinned.
     #[error("peer is not trusted")]
     Untrusted,
