@@ -376,6 +376,13 @@ fn admit(msg: &Msg, free: usize) -> bool {
     matches!(msg, Msg::Key(_, false) | Msg::Keysym(_, false) | Msg::Button(_, false)) || free > RESERVE
 }
 
+/// Whether a piece of `chars` characters (a press and a release each) fits with `free` slots left
+/// without touching the reserve. A piece that does not fit is refused whole, so a word is never
+/// typed with holes in it.
+fn text_fits(chars: usize, free: usize) -> bool {
+    free >= RESERVE + 2 * chars
+}
+
 /// Injects input through the RemoteDesktop portal.
 pub struct Injector {
     /// Requests to the injection task; closing it ends the task and its session.
@@ -441,10 +448,10 @@ impl Injector {
             .is_some_and(|tx| admit(&msg, tx.capacity()) && tx.try_send(msg).is_ok())
     }
 
-    /// Logs the first key or button the queue dropped.
+    /// Logs the first key, button or piece of text the queue dropped.
     fn dropped(&mut self) {
         self.drop_logged
-            .warn_once("Wayland: the input queue is full; a key or button was dropped");
+            .warn_once("Wayland: the input queue is full; a key, button or piece of text was dropped");
     }
 
     /// Where the pointer is according to what this adapter has done; `(0, 0)` if unknown.
@@ -500,9 +507,17 @@ impl Injector {
 
     /// Types `text` (see `typing::typed`): each character as a keysym the compositor maps itself.
     /// A compositor may type a keysym only when its active layout has it and drop others without an
-    /// error, so an emoji or a character from another script may be lost unseen. The text is never logged.
+    /// error, so an emoji or a character from another script may be lost unseen. A piece the queue has no
+    /// room for is dropped whole ([`text_fits`]). The text is never logged.
     pub fn text(&mut self, text: &str) {
-        for c in typed(text).chars() {
+        let text = typed(text);
+        // Only this thread posts and the portal task only drains, so room seen here stays.
+        let free = self.tx.as_ref().map_or(0, MsgTx::capacity);
+        if !text_fits(text.chars().count(), free) {
+            self.dropped();
+            return;
+        }
+        for c in text.chars() {
             let sym = i32::try_from(xkeysym::Keysym::from_char(c).raw()).unwrap_or(0);
             // A press the full queue refused has no release to send.
             if Self::post(&self.tx, Msg::Keysym(sym, true)) {

@@ -48,6 +48,19 @@ fn a_full_queue_drops_everything_but_releases() {
 }
 
 #[test]
+fn a_piece_of_text_is_queued_whole_or_not_at_all() {
+    let piece = crate::typing::MAX_CHARS;
+    assert!(text_fits(piece, QUEUE), "an empty queue takes a full piece");
+    assert!(text_fits(piece, RESERVE + 2 * piece));
+    assert!(
+        !text_fits(piece, RESERVE + 2 * piece - 1),
+        "it would eat into the reserve"
+    );
+    assert!(!text_fits(1, RESERVE));
+    assert!(text_fits(0, 0), "nothing to type always fits");
+}
+
+#[test]
 fn a_swallow_switch_keeps_only_the_latest_and_reports_a_dead_task() {
     let (tx, mut rx) = watch::channel(false);
     tx.send(true).unwrap();

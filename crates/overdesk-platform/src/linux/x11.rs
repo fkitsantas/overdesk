@@ -423,12 +423,13 @@ impl Thread {
             let proceed = match event {
                 Event::ClientMessage(_) => self.drain() && self.sync_raw(),
                 Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
-                    // A burst of motions costs one pointer query, not one each.
-                    let (mut dx, mut dy) = self.feed(&e);
+                    // A burst of motions costs one pointer query and one layout read, not one each.
+                    let layout = layout_now();
+                    let (mut dx, mut dy) = self.feed(&e, layout.dpi);
                     while let Ok(Some(next)) = self.conn.poll_for_event() {
                         match next {
                             Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
-                                let (mx, my) = self.feed(&e);
+                                let (mx, my) = self.feed(&e, layout.dpi);
                                 (dx, dy) = (dx + mx, dy + my);
                             }
                             other => {
@@ -437,7 +438,7 @@ impl Thread {
                             }
                         }
                     }
-                    self.moved(dx, dy)
+                    self.moved(dx, dy, &layout)
                 }
                 // A device came or went: rebuild the tables (a stale one sums a tablet as deltas).
                 Event::XinputHierarchy(_) => {
@@ -614,22 +615,31 @@ impl Thread {
             .map_or((0, 0), |p| (p.root_x, p.root_y))
     }
 
-    /// The whole logical units due after raw motion `e`, keeping the fractional rest.
-    fn feed(&mut self, e: &xinput::RawMotionEvent) -> (i32, i32) {
-        self.raw.set_dpi(layout_now().dpi);
+    /// The whole logical units due after raw motion `e` at `dpi`, keeping the fractional rest.
+    fn feed(&mut self, e: &xinput::RawMotionEvent, dpi: u32) -> (i32, i32) {
+        self.raw.set_dpi(dpi);
         self.raw.feed(e.sourceid, &e.valuator_mask, &e.axisvalues)
     }
 
     /// Reports raw motion of `dx`, `dy` whole logical units. While swallowing the cursor is warped back to its held spot
     /// (a core warp makes no raw event), so it never reaches a screen edge and stalls; the
-    /// raw deltas keep flowing regardless.
-    fn moved(&mut self, dx: i32, dy: i32) -> bool {
+    /// raw deltas keep flowing regardless. `layout` is the desktop read for this burst.
+    fn moved(&mut self, dx: i32, dy: i32, layout: &Layout) -> bool {
         let (conn, root) = (&self.conn, self.root);
+        // Borrowed, not copied: most bursts are skipped before the map is read.
+        let empty;
+        let map = match &layout.map {
+            Some(map) => map,
+            None => {
+                empty = Map::empty();
+                &empty
+            }
+        };
         let report = move_report(
             &self.tx,
             self.frozen,
             (dx, dy),
-            &map_now(),
+            map,
             |x, y| {
                 let _ = conn.warp_pointer(NONE, root, 0, 0, 0, 0, x, y);
                 let _ = conn.flush();

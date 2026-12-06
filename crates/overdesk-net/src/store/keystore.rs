@@ -215,7 +215,8 @@ mod fake {
 /// Keychain call makes the Security framework read the whole login keychain file into memory
 /// and keep it, so the calls run in a child of the same executable whose memory dies with it.
 ///
-/// Request (socket): `op u8, service u16+bytes, account u16+bytes, secret u32+bytes`.
+/// Challenge (helper to parent): [`NONCE`] random bytes, sent once the parent has passed the first check.
+/// Request (socket): the challenge echoed, then `op u8, service u16+bytes, account u16+bytes, secret u32+bytes`.
 /// Reply (same socket): `status u8, payload u32+bytes`. Integers are big-endian.
 #[cfg(any(target_os = "macos", test))]
 mod helper {
@@ -225,6 +226,9 @@ mod helper {
 
     /// Most bytes of a secret or reply payload; a PKCS#8 key is about 140.
     pub(super) const MAX: usize = 16 * 1024;
+    /// Bytes of the helper's challenge.
+    #[cfg(target_os = "macos")]
+    pub(super) const NONCE: usize = 16;
 
     /// The reply status of a success.
     pub(super) const OK: u8 = 0;
@@ -351,11 +355,15 @@ static HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// call, so the app runs its Keychain calls in a short-lived child of its own executable. The
 /// child is started with `OVERDESK_KEYCHAIN_HELPER` set and a Unix socket (from the parent's
 /// `socketpair`) as stdin and stdout. Here it checks that the process at the socket's other end
-/// (on Darwin the last one to write on it, not necessarily its creator) is its own parent and runs
-/// this very code (by its audit token and the code signature), before reading the request and
-/// again after it, right before acting on it. It does the one operation requested, replies on the
-/// socket and exits. Any other peer gets no reply and exit code 1. In any other process this only
-/// marks the executable as able to be the helper. On other platforms it does nothing.
+/// (on Darwin the last one to send on it, as it is now) is its own parent and runs this very code
+/// (by its audit token and the code signature). Only then does it send a random challenge, which
+/// the request must echo, so the request was written after the parent was already our code. It
+/// checks the peer again after the request, right before acting on it, does the one operation
+/// requested, replies on the socket and exits. Any other peer gets no reply and exit code 1. In
+/// any other process this points any stdin, stdout or stderr that is a socket at `/dev/null`, so
+/// this code never sends on a socket it inherited and cannot become the last sender after someone
+/// else answered the challenge; if that fails, the process exits at once. Then it marks the
+/// executable as able to be the helper. On other platforms it does nothing.
 #[doc(hidden)]
 pub fn keychain_helper_main() {
     #[cfg(target_os = "macos")]
@@ -364,7 +372,27 @@ pub fn keychain_helper_main() {
             // Anyone can set the variable: only a peer that is this very code gets a reply.
             std::process::exit(if imp::serve() { 0 } else { 1 });
         }
+        imp::detach_inherited_sockets();
         HELPER_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tests only: sends this executable's helper child a request it refuses before any Keychain call
+/// (its account is no absolute path), so a test can run the whole exchange, challenge included,
+/// without the Keychain. Returns the helper's answer text, or why there was none.
+#[cfg(all(target_os = "macos", feature = "test-keystore"))]
+#[doc(hidden)]
+pub fn helper_probe() -> Result<String, String> {
+    let req = helper::Request {
+        op: helper::Op::Load,
+        service: SERVICE.into(),
+        account: "not-absolute".into(),
+        secret: Zeroizing::new(Vec::new()),
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    match imp::via_child(&exe, &req, imp::TIMEOUT) {
+        Ok((_, text)) => Ok(String::from_utf8_lossy(&text).into_owned()),
+        Err(imp::ChildError::Unavailable(m) | imp::ChildError::Failed(m)) => Err(m),
     }
 }
 
@@ -420,6 +448,9 @@ mod imp {
         }
     }
 
+    use peer::challenge;
+    pub(super) use peer::detach_inherited_sockets;
+
     /// Checks of the process on the other end of a socket, by its audit token and code signature.
     #[allow(unsafe_code)] // hand-declared Security/CoreFoundation calls; every reference is released
     mod peer {
@@ -435,6 +466,10 @@ mod imp {
         const SOL_LOCAL: i32 = 0;
         /// See [`SOL_LOCAL`].
         const LOCAL_PEERTOKEN: i32 = 6;
+        /// `PROC_PIDLISTFDS` (libproc): the open descriptors, as `proc_fdinfo` records of 8 bytes.
+        const PROC_PIDLISTFDS: i32 = 1;
+        /// `PROX_FDTYPE_SOCKET` (libproc): a `proc_fdinfo` type.
+        const PROX_FDTYPE_SOCKET: i32 = 2;
         /// `sizeof(audit_token_t)`: eight `u32`.
         const TOKEN_LEN: usize = 32;
 
@@ -458,6 +493,68 @@ mod imp {
             fn SecCodeCopyGuestWithAttributes(host: Ref, attrs: Ref, flags: u32, out: *mut Ref) -> i32;
             fn SecCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
             fn getsockopt(fd: i32, level: i32, name: i32, val: *mut c_void, len: *mut u32) -> i32;
+            fn dup2(from: i32, to: i32) -> i32;
+            fn close(fd: i32) -> i32;
+            fn getpid() -> i32;
+            fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+            fn getentropy(buf: *mut c_void, len: usize) -> i32;
+        }
+
+        /// Lets go of every socket this process was started with: 0, 1 and 2 are pointed at
+        /// `/dev/null`, any other is closed. A process could start a helper, exec into Overdesk
+        /// (same pid, still the helper's parent) holding the helper's socket on any descriptor,
+        /// and have another process answer the challenge: one write of ours on that socket (a log
+        /// line on stderr, or one through a planted `/dev/fd/N` link) would make us the last sender
+        /// and the request pass [`is_our_code`]. This runs before anything of ours is open, so a
+        /// socket here is always inherited. Listing descriptors and asking their type sends
+        /// nothing, so it changes no last sender. Pipes, files and terminals are left alone, so
+        /// terminal and launchd runs keep their output. A list or swap that fails ends the process
+        /// silently: it must not write to a socket it could not let go of.
+        pub(in super::super) fn detach_inherited_sockets() {
+            // SAFETY: a null buffer asks proc_pidinfo only for the size the list needs.
+            let need = unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+            let Ok(need) = usize::try_from(need) else {
+                std::process::exit(1)
+            };
+            // Room for more than asked: nothing opens a descriptor in between, but a short list must never be trusted.
+            let mut fds = vec![[0i32; 2]; need / 8 + 16];
+            let size = i32::try_from(fds.len() * 8).unwrap_or(i32::MAX);
+            // SAFETY: `fds` is a writable buffer of `size` bytes of proc_fdinfo records (fd, type).
+            let got = unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) };
+            let Ok(got) = usize::try_from(got) else {
+                std::process::exit(1)
+            };
+            if got == 0 || got >= fds.len() * 8 {
+                std::process::exit(1); // no list, or one that may have been cut short
+            }
+            let mut null = None;
+            for &[fd, kind] in &fds[..got / 8] {
+                if kind != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                if fd > 2 {
+                    // SAFETY: `fd` is an inherited socket nothing in this process uses.
+                    if unsafe { close(fd) } != 0 {
+                        std::process::exit(1);
+                    }
+                    continue;
+                }
+                let open = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/null");
+                let Ok(null) = null.get_or_insert_with(open).as_ref() else {
+                    std::process::exit(1);
+                };
+                // SAFETY: both descriptors are open; dup2 swaps `fd` in one step and touches no memory.
+                if unsafe { dup2(null.as_raw_fd(), fd) } != fd {
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        /// A fresh random challenge, `None` if the system has no randomness to give.
+        pub(super) fn challenge() -> Option<[u8; super::helper::NONCE]> {
+            let mut nonce = [0u8; super::helper::NONCE];
+            // SAFETY: `nonce` is a writable buffer of the length given (at most 256, as getentropy allows).
+            (unsafe { getentropy(nonce.as_mut_ptr().cast(), nonce.len()) } == 0).then_some(nonce)
         }
 
         /// An owned reference, released on drop.
@@ -478,14 +575,15 @@ mod imp {
 
         /// Whether the process at `sock`'s other end is `pid` and is running this process's code.
         ///
-        /// The peer is identified by its audit token (`LOCAL_PEERTOKEN`, which on Darwin is that of
-        /// the last process to write on the peer end, not necessarily the creator), which holds the
-        /// pid version, so a
-        /// process that has exec'd since it created the socket no longer resolves to any code.
-        /// That code is then checked against this process's own designated requirement (the
-        /// signature identity, or the code hash for an ad-hoc build). Any failure is "no".
-        /// The pid matters because the last writer need not be who wrote the request: another
-        /// process could queue a request, then hand the socket to a signed app that writes after it.
+        /// The peer is identified by its audit token (`LOCAL_PEERTOKEN`: on Darwin that of the
+        /// process that last sent on the peer end, as that pid is now, so a process that has
+        /// exec'd since resolves to its new code). That code is then checked against this
+        /// process's own designated requirement (the signature identity, or the code hash for an
+        /// ad-hoc build). Any failure is "no". The pid matters because the last sender need not be
+        /// who wrote the request: another process could queue a request, then hand the socket to a
+        /// signed app that sends after it. Neither check alone proves the request is ours: a
+        /// parent can queue one and then exec into Overdesk. [`super::serve_on`]'s challenge and
+        /// [`detach_inherited_sockets`] close that.
         pub(super) fn is_our_code(sock: &UnixStream, pid: i32) -> bool {
             check(sock, pid).unwrap_or(false)
         }
@@ -537,7 +635,7 @@ mod imp {
 
     /// The helper process: the socket is its stdin and stdout. The peer must be this process's
     /// parent (only [`via_child`] starts a helper on its own socket; a helper reparented to
-    /// launchd fails). It is checked before the request is read and again after it, with nothing
+    /// launchd fails). It is checked before the challenge is sent and again after the request, with nothing
     /// between that check and the Keychain call; a failed check ends it silently. Returns whether
     /// it answered. Nothing is logged.
     #[allow(unsafe_code)] // adopting descriptor 0, and one argument-less libc call
@@ -556,6 +654,15 @@ mod imp {
     /// [`serve`] on any socket, whose peer must be process `pid`.
     pub(super) fn serve_on(mut sock: UnixStream, pid: i32) -> bool {
         if !peer::is_our_code(&sock, pid) {
+            return false;
+        }
+        // The parent is our code now; a request that echoes a challenge sent only now was written
+        // since, so not by whatever ran under its pid before an exec.
+        let Some(nonce) = challenge() else {
+            return false;
+        };
+        let mut echo = [0u8; helper::NONCE];
+        if sock.write_all(&nonce).is_err() || sock.read_exact(&mut echo).is_err() || echo != nonce {
             return false;
         }
         let request = helper::decode_request(&mut sock);
@@ -600,7 +707,23 @@ mod imp {
             let _ = child.wait();
             e
         };
-        let frame = helper::encode_request(req.op, &req.service, &req.account, &req.secret);
+        // The challenge first: none at all means the helper refused (or is gone), and the caller may fall back.
+        let _ = mine.set_read_timeout(Some(timeout));
+        let mut nonce = Vec::with_capacity(helper::NONCE);
+        match (&mut mine).take(helper::NONCE as u64).read_to_end(&mut nonce) {
+            Ok(0) => return Err(end(&mut child, unavailable(&"refused (no reply)"))),
+            Ok(n) if n == helper::NONCE => {}
+            Ok(_) => {
+                return Err(end(
+                    &mut child,
+                    ChildError::Failed("keychain helper: short challenge".into()),
+                ));
+            }
+            Err(_) => return Err(end(&mut child, ChildError::Failed("keychain helper: timed out".into()))),
+        }
+        let _ = mine.set_read_timeout(None); // the reply has its own timeout below
+        let mut frame = Zeroizing::new(nonce);
+        frame.extend_from_slice(&helper::encode_request(req.op, &req.service, &req.account, &req.secret));
         let _ = mine.set_write_timeout(Some(timeout));
         if mine.write_all(&frame).is_err() {
             // A helper that refused has already gone, so the write fails.

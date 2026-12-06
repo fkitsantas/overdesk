@@ -149,13 +149,17 @@ fn me() -> i32 {
     std::process::id().cast_signed()
 }
 
-/// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code) and returns the reply.
+/// Asks [`imp::serve_on`] one request from a peer in this very process (so, our own code), echoing
+/// its challenge, and returns the reply.
 #[cfg(target_os = "macos")]
 fn ask(frame: &[u8]) -> (u8, Vec<u8>) {
     use std::io::{Read, Write};
     let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    mine.write_all(frame).unwrap();
     let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
+    let mut nonce = [0u8; super::helper::NONCE];
+    mine.read_exact(&mut nonce).unwrap();
+    mine.write_all(&nonce).unwrap();
+    mine.write_all(frame).unwrap();
     let mut reply = Vec::new();
     mine.read_to_end(&mut reply).unwrap();
     assert!(served.join().unwrap(), "it answered");
@@ -171,6 +175,19 @@ fn our_own_code_is_answered_only_when_it_is_the_expected_process() {
     // Another service is refused by the frame decoder, so the Keychain is never reached.
     let frame = encode_request(Op::Load, "not-ours", "/x", &[]);
     assert_eq!(ask(&frame).0, FAILED, "the expected process gets an answer");
+    // The same request without the challenge echoed (written before the challenge existed): no answer.
+    let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    mine.write_all(&[0; super::helper::NONCE]).unwrap();
+    mine.write_all(&frame).unwrap();
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
+    let mut reply = Vec::new();
+    mine.read_to_end(&mut reply).unwrap();
+    assert!(!served.join().unwrap(), "a stale request is refused");
+    assert_eq!(
+        reply.len(),
+        super::helper::NONCE,
+        "only the challenge was sent: {reply:?}"
+    );
     let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     mine.write_all(&frame).unwrap();
     let served = std::thread::spawn(move || super::imp::serve_on(theirs, me() + 1));

@@ -501,9 +501,9 @@ impl Engine {
             return; // nothing moved: no datagram, no sequence number
         }
         // Local cursor is frozen while swallowed: dead-reckon on the peer's screen.
-        // The local guard must agree: it forgets a release the hook lost once the pointer rests,
-        // so a lost release cannot keep the way home shut (leaving still sends the release).
-        if self.sent.buttons_down() && self.guard.buttons_down() {
+        // Only what the peer was sent counts, never the local guard's stale-time guess: a drag
+        // held still must not cross home and drop at the peer's edge. Escape undoes a lost release.
+        if self.sent.buttons_down() {
             // No screen changes mid-drag: a crossing axis is undone, the other one still moves.
             let step = |me: &mut Self, dx, dy| {
                 let before = me.switcher.spot();

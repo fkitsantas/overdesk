@@ -13,8 +13,10 @@ fn any_control_refuses_everything() {
 }
 
 #[test]
-fn the_wire_rule_refuses_long_and_hidden_text() {
-    assert_eq!(typed("abcdefghi"), "", "more than MAX_KEY_TEXT_CHARS");
+fn a_long_piece_is_typed_whole_up_to_the_cap() {
+    let full = "a".repeat(MAX_CHARS);
+    assert_eq!(typed(&full), full, "more than MAX_KEY_TEXT_CHARS but within MAX_CHARS");
+    assert_eq!(typed(&format!("{full}a")), "", "more than MAX_CHARS");
     assert_eq!(typed("a\u{202e}b"), "", "a hidden character");
 }
 

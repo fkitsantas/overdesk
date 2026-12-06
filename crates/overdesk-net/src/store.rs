@@ -14,6 +14,9 @@
 
 mod keystore;
 
+#[cfg(all(target_os = "macos", feature = "test-keystore"))]
+#[doc(hidden)]
+pub use keystore::helper_probe;
 #[doc(hidden)]
 pub use keystore::keychain_helper_main;
 #[cfg(feature = "test-keystore")]

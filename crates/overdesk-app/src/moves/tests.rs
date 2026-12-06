@@ -236,11 +236,18 @@ fn our_own_monitors_changing_is_not_said_as_a_move() {
     m.settle(Some(&before), Some(&after));
     assert_eq!(m.held(), Some(OTHER), "the pick-up goes on");
     assert!(!m.line(&after).contains("was moved"), "{}", m.line(&after));
-    // No placement on either side proves nothing: moved rectangles are still a move.
-    let (mut before, mut after) = (before, after);
-    before.other.as_mut().unwrap().placement = None;
-    after.other.as_mut().unwrap().placement = None;
+    // No placement from the controller on either side: the one worked out from the monitors is
+    // compared, so the same change is still no move...
+    let unplaced = |mut d: DeskView| {
+        d.other.as_mut().unwrap().placement = None;
+        d
+    };
+    let (before, after) = (unplaced(before), unplaced(after));
     m.settle(Some(&before), Some(&after));
+    assert_eq!(m.held(), Some(OTHER), "the pick-up goes on");
+    assert!(!m.line(&after).contains("was moved"), "{}", m.line(&after));
+    // ...while Studio really moving is.
+    m.settle(Some(&before), Some(&unplaced(desk(Some(other_at((4160, 200), true))))));
     assert_eq!(m.held(), None);
 }
 

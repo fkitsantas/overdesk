@@ -408,10 +408,8 @@ fn the_header_names_each_phase_the_screens_and_what_is_nearby_without_names() {
         ]
     );
     assert_eq!(f.peers, ["windows"], "the live connection supplies the OS");
-    assert_eq!(
-        f.names,
-        ["Ada's Mac", "Ada's PC", "Lab Linux", "Paired one", "Ada's PC"]
-    );
+    // Nearby names are anyone's announcement: one called "error" must not blank the log's errors.
+    assert_eq!(f.names, ["Ada's Mac", "Ada's PC", "Ada's PC"]);
     for (phase, word) in [
         (Phase::Idle, "idle"),
         (
@@ -423,7 +421,7 @@ fn the_header_names_each_phase_the_screens_and_what_is_nearby_without_names() {
     ] {
         let f = facts(Some(&AppState { phase, ..state.clone() }), report(&[]));
         assert_eq!(f.lines[0], format!("connection: {word}"));
-        assert_eq!(f.names.len(), 4, "only a live connection adds its peer's name again");
+        assert_eq!(f.names.len(), 2, "only a live connection adds its peer's name again");
     }
 }
 

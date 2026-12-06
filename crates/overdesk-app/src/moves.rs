@@ -211,8 +211,9 @@ impl Moves {
         }
         for (before, after) in old.others().iter().zip(new.others()) {
             // The same placement over moved rectangles is our own monitors changing, not a move.
-            if before.monitors == after.monitors || (before.placement.is_some() && before.placement == after.placement)
-            {
+            // Without a placement from the controller, the one the desk works out is compared.
+            let at = |s: &S, b: &BlockView| b.placement.or_else(|| s.placement(b.id));
+            if before.monitors == after.monitors || at(old, before).is_some_and(|p| at(new, after) == Some(p)) {
                 continue;
             }
             let ours = self

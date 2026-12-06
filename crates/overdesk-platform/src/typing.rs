@@ -2,11 +2,16 @@
 //! Typing a piece of text on this computer: the rules every adapter shares, pure and tested on
 //! every OS. The adapters only send the keystrokes.
 
-/// The part of `text` one call types: all of it when it is valid `KeyText`
-/// ([`overdesk_proto::key_text_is_valid`]), else nothing. The wire rule is the one rule, so a caller
-/// that skips the engine still cannot type control keys, shortcuts or hidden characters.
+/// Most characters one call types. A peer's `KeyText` carries far fewer (the engine checks
+/// its own cap), but other callers type longer pieces through the same injector.
+pub(crate) const MAX_CHARS: usize = 64;
+
+/// The part of `text` one call types: all of it when it has at most [`MAX_CHARS`] characters and
+/// each one passes the wire's `KeyText` rule ([`overdesk_proto::key_text_is_valid`]), else nothing.
+/// So no caller can type control keys, shortcuts or hidden characters.
 pub(crate) fn typed(text: &str) -> &str {
-    if overdesk_proto::key_text_is_valid(text) {
+    let ok = |c: char| overdesk_proto::key_text_is_valid(c.encode_utf8(&mut [0; 4]));
+    if text.chars().count() <= MAX_CHARS && text.chars().all(ok) {
         text
     } else {
         ""

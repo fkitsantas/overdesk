@@ -32,7 +32,8 @@ pub(crate) struct Facts {
     pub(crate) lines: Vec<String>,
     /// The OS ids of the paired peers whose OS is known, sorted, without repeats.
     pub(crate) peers: Vec<&'static str>,
-    /// This computer's name and the peers' (paired, nearby, connected): hidden in the log tail.
+    /// This computer's name and the peers' (paired, connected): hidden in the log tail. A nearby
+    /// stranger's name is not: it could name a word the log needs, like "error".
     pub(crate) names: Vec<String>,
 }
 
@@ -106,7 +107,6 @@ pub(crate) fn facts(state: Option<&AppState>, edition: EditionReport) -> Facts {
         .collect();
     let names = std::iter::once(&state.name)
         .chain(state.paired.iter().map(|p| &p.name))
-        .chain(state.nearby.iter().map(|n| &n.name))
         .chain(match &state.phase {
             Phase::Connected { peer, .. } => Some(&peer.name),
             _ => None,
