@@ -292,6 +292,7 @@ fn the_header_has_peers_by_short_id_and_os_and_never_a_code_a_pin_or_a_name() {
     for phase in [
         Phase::Connecting {
             host: "10.9.8.7".into(),
+            inbound: false,
         },
         Phase::Error("cannot reach 10.9.8.7 /home/ada/key".into()),
     ] {

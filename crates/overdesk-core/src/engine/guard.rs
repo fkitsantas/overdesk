@@ -77,7 +77,8 @@ pub struct LocalGuard {
     pub(super) refocus_cooldown_ms: u64,
     /// When this device's user last took control back from the peer, until a grab is accepted.
     retaken_ms: Option<u64>,
-    /// Local motion (|dx| + |dy|, summed) in the current [`TAKEOVER_WINDOW_MS`] window while driven.
+    /// Local motion (|dx| + |dy|, summed) in the current [`TAKEOVER_WINDOW_MS`] window; Local and
+    /// Driven never overlap, and [`Self::start_driven`] starts it over.
     moved: u64,
     /// `now_ms` when that window began.
     move_start_ms: u64,
@@ -121,9 +122,10 @@ impl LocalGuard {
 
     /// A local move arrived. A drag in motion is a live hold; a button that has been down with
     /// neither a button event nor motion for [`BUTTON_STALE_MS`] lost its release and is forgotten,
-    /// so moving again can cross to the peer. `at_mouse` (a real move while this device is `Local`)
-    /// counts as the user being there.
-    pub fn note_move(&mut self, now_ms: u64, at_mouse: bool) {
+    /// so moving again can cross to the peer. `local_move` (the delta of a move while this device
+    /// is `Local`) counts as the user being there once it adds up the way a takeover does, so
+    /// sensor jitter cannot refuse every hand-off from the peer.
+    pub fn note_move(&mut self, now_ms: u64, local_move: Option<(i32, i32)>) {
         if !self.local_buttons.is_empty() {
             if self.button_held(now_ms) {
                 self.last_button_ms = now_ms;
@@ -131,7 +133,7 @@ impl LocalGuard {
                 self.local_buttons.clear();
             }
         }
-        if at_mouse {
+        if local_move.is_some_and(|(dx, dy)| self.add_motion(now_ms, dx, dy)) {
             self.last_local_ms = Some(now_ms);
         }
     }
@@ -187,6 +189,12 @@ impl LocalGuard {
             self.start_driven(now_ms);
             return false;
         }
+        self.add_motion(now_ms, dx, dy)
+    }
+
+    /// Adds a local move to the current [`TAKEOVER_WINDOW_MS`] window; whether the window now
+    /// holds deliberate motion (at least [`TAKEOVER_MIN_MOVE`]) rather than sensor noise.
+    fn add_motion(&mut self, now_ms: u64, dx: i32, dy: i32) -> bool {
         if now_ms.saturating_sub(self.move_start_ms) >= TAKEOVER_WINDOW_MS {
             (self.moved, self.move_start_ms) = (0, now_ms);
         }

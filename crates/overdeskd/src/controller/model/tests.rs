@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn only_a_live_attempt_counts_as_leaving() {
     let host = "10.0.0.1".to_owned();
-    assert!(ends_attempt(&Phase::Connecting { host }));
+    assert!(ends_attempt(&Phase::Connecting { host, inbound: false }));
     assert!(ends_attempt(&Phase::Pairing {
         peer: "x".into(),
         code: 1

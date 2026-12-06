@@ -326,7 +326,13 @@ pub enum Control {
     /// An opaque statement for the official app (1 to [`MAX_LEASE_LEN`] bytes; this
     /// crate never looks inside). Only sent to a peer that announced [`FEATURE_LEASE`]; the
     /// open controller ignores it.
-    Lease(#[serde(deserialize_with = "lease_bytes", serialize_with = "check_lease_bytes")] Vec<u8>),
+    Lease(
+        #[serde(
+            deserialize_with = "bounded_bytes::<MAX_LEASE_LEN, _>",
+            serialize_with = "check_bytes::<MAX_LEASE_LEN, _>"
+        )]
+        Vec<u8>,
+    ),
     /// The sender's monitors, in its own box coordinates (the box's top-left is the origin).
     /// Only sent to a peer that announced [`FEATURE_ARRANGE`].
     Monitors {
@@ -340,45 +346,30 @@ pub enum Control {
     /// An opaque message for the official app (1 to [`MAX_PHONE_LEN`] bytes; this crate never
     /// looks inside). Only sent to a peer that announced [`FEATURE_PHONE`]; the open controller
     /// ignores it.
-    Phone(#[serde(deserialize_with = "phone_bytes", serialize_with = "check_phone_bytes")] Vec<u8>),
+    Phone(
+        #[serde(
+            deserialize_with = "bounded_bytes::<MAX_PHONE_LEN, _>",
+            serialize_with = "check_bytes::<MAX_PHONE_LEN, _>"
+        )]
+        Vec<u8>,
+    ),
 }
 
-/// Whether a lease has a legal size: 1 to [`MAX_LEASE_LEN`] bytes.
-fn lease_ok(b: &[u8]) -> bool {
-    (1..=MAX_LEASE_LEN).contains(&b.len())
-}
-
-/// Serde hook: refuses to write a lease over [`MAX_LEASE_LEN`] or empty.
-fn check_lease_bytes<S: serde::Serializer>(b: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
-    if !lease_ok(b) {
-        return Err(serde::ser::Error::custom("lease size out of range"));
+/// Serde hook for an opaque byte field ([`Control::Lease`], [`Control::Phone`]): refuses to
+/// write one that is empty or over `MAX` bytes.
+fn check_bytes<const MAX: usize, S: serde::Serializer>(b: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+    if !(1..=MAX).contains(&b.len()) {
+        return Err(serde::ser::Error::custom("size out of range"));
     }
     b.serialize(s)
 }
 
-/// Serde hook: reads the bytes and refuses an empty or over-long lease.
-fn lease_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+/// Serde hook: reads an opaque byte field and refuses one that is empty or over `MAX` bytes.
+fn bounded_bytes<'de, const MAX: usize, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
     // `capped` stops at byte MAX + 1, so a small frame cannot claim a big allocation first.
-    let b = capped::<_, u8, MAX_LEASE_LEN>(d)?;
+    let b = capped::<_, u8, MAX>(d)?;
     if b.is_empty() {
-        return Err(serde::de::Error::custom("lease size out of range"));
-    }
-    Ok(b)
-}
-
-/// Serde hook: refuses to write a phone payload over [`MAX_PHONE_LEN`] or empty.
-fn check_phone_bytes<S: serde::Serializer>(b: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
-    if !(1..=MAX_PHONE_LEN).contains(&b.len()) {
-        return Err(serde::ser::Error::custom("phone size out of range"));
-    }
-    b.serialize(s)
-}
-
-/// Serde hook: reads the bytes and refuses an empty or over-long phone payload.
-fn phone_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    let b = capped::<_, u8, MAX_PHONE_LEN>(d)?;
-    if b.is_empty() {
-        return Err(serde::de::Error::custom("phone size out of range"));
+        return Err(serde::de::Error::custom("size out of range"));
     }
     Ok(b)
 }
@@ -485,8 +476,9 @@ pub fn key_text_is_valid(text: &str) -> bool {
 /// and [`is_invisible`] so the two cannot drift: the soft hyphen, direction marks (U+200E,
 /// U+200F, U+061C), the zero-width space, line and paragraph separators and bidi
 /// embeddings/overrides (U+2028-202E), word joiner, invisible operators and bidi isolates
-/// (U+2060-206F), the BOM, interlinear annotation controls, tag characters
-/// (U+E0000-E007F), noncharacters, the Mongolian vowel separator and the default-ignorable
+/// (U+2060-206F), the BOM, the unassigned specials and interlinear annotation controls
+/// (U+FFF0-FFFB), shorthand format controls (U+1BCA0-1BCA3), musical format controls
+/// (U+1D173-1D17A), tag characters (U+E0000-E007F), noncharacters, the Mongolian vowel separator and the default-ignorable
 /// fillers (U+034F, U+115F, U+1160, U+17B4, U+17B5, U+3164, U+FFA0). It excludes the
 /// joiners ZWJ and ZWNJ, which emoji and many scripts need.
 fn is_hidden(c: char) -> bool {
@@ -510,7 +502,9 @@ fn is_hidden(c: char) -> bool {
             | 0xFDD0..=0xFDEF
             | 0xFEFF
             | 0xFFA0
-            | 0xFFF9..=0xFFFB
+            | 0xFFF0..=0xFFFB
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
             | 0xE0000..=0xE007F
     ) || u & 0xFFFE == 0xFFFE
 }

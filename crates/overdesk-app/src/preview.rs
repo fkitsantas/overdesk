@@ -68,7 +68,7 @@ pub fn state(which: &str) -> (AppState, Option<(bool, bool)>) {
     };
     let (phase, desk, perms) = match which {
         "permissions" => (Phase::Idle, None, Some((true, false))),
-        "connecting" => (Phase::Connecting { host: "192.168.1.50".into() }, None, None),
+        "connecting" => (Phase::Connecting { host: "192.168.1.50".into(), inbound: false }, None, None),
         "pairing" => (Phase::Pairing { peer: "192.168.1.50".into(), code: 382930 }, None, None),
         "local" => (connected(Mode::Local), Some(desk), None),
         "idle-three" => {

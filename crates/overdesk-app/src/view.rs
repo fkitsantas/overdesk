@@ -19,7 +19,8 @@ use super::{App, Extension, Message, Permission, Screen, backdrop, moves::Moves,
 use crate::ext::{Ctx, Msg, Slot};
 use crate::kit::{
     Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row,
-    forgot_line, keyed_column, live, muted, named, named_quiet, os_word, row_fx, small, subtitle, ticked, title, wide,
+    forgot_line, keyed_column, live, muted, named, named_quiet, nudges, os_word, row_fx, small, subtitle, ticked,
+    title, wide,
 };
 use crate::motion::Fx;
 use crate::rows::Listed;
@@ -168,8 +169,16 @@ impl App {
         }
         match &state.phase {
             Phase::Idle => self.idle_view(state),
-            Phase::Connecting { host } => status_page(
-                format!("Connecting to {}…", who(state, host)),
+            // Inbound by address only, for the reason Pairing gives below.
+            Phase::Connecting { host, inbound } => status_page(
+                format!(
+                    "Connecting to {}…",
+                    if *inbound {
+                        format!("the other computer ({host})")
+                    } else {
+                        who(state, host)
+                    }
+                ),
                 "Waiting for the other computer to answer.",
                 cancel(big("Cancel")),
             ),
@@ -751,16 +760,20 @@ impl App {
         .into()
     }
 
-    /// "Move {name}": picks the other computer up for the arrow keys, and drops it. Named by where it sits.
+    /// "Move {name}": picks the other computer up for the arrow keys and the step buttons under it, and drops it.
+    /// Named by where it sits.
     fn move_button<'a>(&self, desk: &DeskView, o: &BlockView) -> Element<'a, Message> {
         let held = self.moves.held() == Some(o.id);
         let movable = Moves::placement_of(desk, o).is_some();
-        small(ticked(&format!("Move {}", o.name), held))
+        let go = small(ticked(&format!("Move {}", o.name), held))
             .id(MOVE_BUTTON)
             .named(format!("Move {}", crate::arranger::sits(o, desk.me.monitors.len())))
             .switch(held)
             .style(style::segment(held))
-            .on_press_maybe(movable.then_some(Message::Move(o.id)))
+            .on_press_maybe(movable.then_some(Message::Move(o.id)));
+        column![go, nudges(&o.name, held).map(|m| m.0)]
+            .spacing(6)
+            .align_x(Alignment::Center)
             .into()
     }
 }

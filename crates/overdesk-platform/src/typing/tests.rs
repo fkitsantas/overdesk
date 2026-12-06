@@ -1,42 +1,23 @@
 use super::*;
 
 #[test]
-fn plain_text_is_one_run() {
-    assert_eq!(pieces("héllo €✓"), vec![Piece::Text("héllo €✓".into())]);
+fn plain_text_is_typed_whole() {
+    assert_eq!(typed("héllo €✓"), "héllo €✓");
 }
 
 #[test]
-fn newline_and_tab_become_keys() {
-    assert_eq!(
-        pieces("a\nb\tc\n"),
-        vec![
-            Piece::Text("a".into()),
-            Piece::Return,
-            Piece::Text("b".into()),
-            Piece::Tab,
-            Piece::Text("c".into()),
-            Piece::Return,
-        ]
-    );
-}
-
-#[test]
-fn any_other_control_refuses_everything() {
-    for bad in ["a\rb", "a\u{1b}b", "\u{0}", "ok\u{7f}", "x\u{85}"] {
-        assert!(pieces(bad).is_empty(), "{bad:?}");
+fn any_control_refuses_everything() {
+    for bad in ["a\nb", "a\tb", "a\rb", "a\u{1b}b", "\u{0}", "ok\u{7f}", "x\u{85}"] {
+        assert_eq!(typed(bad), "", "{bad:?}");
     }
 }
 
 #[test]
 fn a_call_is_capped() {
     let long = "é".repeat(MAX_CHARS + 10);
-    assert_eq!(pieces(&long), vec![Piece::Text("é".repeat(MAX_CHARS))]);
-    let edge = format!("{}\n", "a".repeat(MAX_CHARS));
-    assert_eq!(
-        pieces(&edge),
-        vec![Piece::Text("a".repeat(MAX_CHARS))],
-        "the newline is the 65th"
-    );
+    assert_eq!(typed(&long), "é".repeat(MAX_CHARS));
+    let edge = "a".repeat(MAX_CHARS);
+    assert_eq!(typed(&edge), edge, "exactly the cap is kept whole");
 }
 
 #[test]

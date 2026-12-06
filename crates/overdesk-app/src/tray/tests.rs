@@ -21,7 +21,8 @@ fn the_status_line_tells_each_phase_apart() {
     );
     assert_eq!(
         text(Phase::Connecting {
-            host: "10.0.0.1".into()
+            host: "10.0.0.1".into(),
+            inbound: false,
         }),
         "Connecting…"
     );
@@ -85,7 +86,10 @@ fn a_live_attempt_offers_disconnect_and_hides_connect_and_a_pairing_code_waits_f
     let nearby = vec![near(1, true)];
     let connecting = AppState {
         nearby: nearby.clone(),
-        ..state(Phase::Connecting { host: "h".into() })
+        ..state(Phase::Connecting {
+            host: "h".into(),
+            inbound: false,
+        })
     };
     let shown = shown_of(&connecting);
     assert_eq!((shown.1, shown.2, shown.3.len()), (true, None, 0));

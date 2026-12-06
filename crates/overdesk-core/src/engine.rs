@@ -26,8 +26,8 @@ pub const TAKEOVER_HOLD_MS: u64 = 300;
 pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
 /// Ceiling of the refocus cooldown once the peer keeps re-grabbing focus inside it.
 pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 5000;
-/// Local motion smaller than this (|dx| + |dy|) within [`TAKEOVER_WINDOW_MS`] while driven is
-/// jitter, not a takeover.
+/// Local motion smaller than this (|dx| + |dy|) within [`TAKEOVER_WINDOW_MS`] is jitter: not a
+/// takeover while driven, and not the user at the mouse while local.
 pub(crate) const TAKEOVER_MIN_MOVE: u64 = 3;
 /// Local motion is summed over windows this long, so sparse sensor noise never adds up.
 pub(crate) const TAKEOVER_WINDOW_MS: u64 = 500;
@@ -346,11 +346,11 @@ impl Engine {
         // while driven, which takes over, still holds the drag guard until it is released.
         match event {
             Event::Local(Local::Button { button, pressed }) => self.guard.note_button(button, pressed, now_ms),
-            // Motion in Local mode counts too (driven jitter has its own rules; driving is the user
-            // leaving), so a user at the mouse is never grabbed from within the cooldown.
+            // Motion in Local mode counts too, with the same jitter rule as a takeover (driving is
+            // the user leaving), so a user at the mouse is never grabbed from within the cooldown.
             Event::Local(Local::Move { dx, dy, .. }) => self
                 .guard
-                .note_move(now_ms, (dx, dy) != (0, 0) && self.mode == Mode::Local),
+                .note_move(now_ms, (self.mode == Mode::Local).then_some((dx, dy))),
             Event::Local(Local::Key { pressed: true, .. }) => self.guard.note_key(now_ms),
             // The failsafe chord is the way out of a stuck state, such as a release the hook lost.
             Event::Escape => self.guard.escape(),

@@ -393,6 +393,23 @@ fn our_own_addresses_are_never_dialed() {
 }
 
 #[test]
+fn our_own_tunnel_address_is_never_dialed_and_makes_nothing_near() {
+    // A tunnel arrives from own_subnets as its address alone (/32).
+    let tunnel = Ipv4Addr::new(100, 101, 2, 3);
+    let own = vec![lan()[0], (tunnel, 32)];
+    assert!(
+        on_our_lan(&[tunnel], &own).is_empty(),
+        "a forged announcement of our VPN address"
+    );
+    let (peer, other) = (Ipv4Addr::new(100, 101, 2, 4), Ipv4Addr::new(10, 9, 9, 9));
+    assert_eq!(
+        on_our_lan(&[tunnel, peer, other], &own),
+        vec![peer, other],
+        "only the local-range fallback"
+    );
+}
+
+#[test]
 fn a_public_address_off_our_subnets_is_never_dialed() {
     let public = Ipv4Addr::new(8, 8, 8, 8);
     assert!(on_our_lan(&[public], &lan()).is_empty());

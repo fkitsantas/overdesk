@@ -29,7 +29,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::events::x_button;
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
-use super::keysym::{KeyMap, locate, spare, spare_syms};
+use super::keysym::{Batch, KeyMap, batch, spare_syms, spares};
 use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
     xtest_devices,
@@ -39,7 +39,7 @@ use crate::input::{
     CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, cap_scroll, pinch_notches, tracked_injector, with_ctrl,
 };
 use crate::scale::{Map, xft_dpi};
-use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces};
+use crate::typing::typed;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 
 /// Command telling the capture thread to start grabbing local input.
@@ -123,6 +123,8 @@ fn with_query<R>(f: impl FnOnce(&RustConnection, xproto::Window) -> Option<R>) -
         *slot = connect().ok();
     }
     let (conn, root) = slot.as_ref()?;
+    // Nothing reads this connection's events, and every client gets each MappingNotify: drop them.
+    while let Ok(Some(_)) = conn.poll_for_event() {}
     let r = f(conn, *root);
     if r.is_none() {
         *slot = None;
@@ -130,14 +132,23 @@ fn with_query<R>(f: impl FnOnce(&RustConnection, xproto::Window) -> Option<R>) -
     r
 }
 
-/// The desktop, read on one connection and reused for [`LAYOUT_TTL`]. Shared, so the pointer path
-/// takes a reference count, not a copy of the monitor list.
+/// The desktop, read on one connection and reused for [`LAYOUT_TTL`].
 fn layout() -> Arc<Layout> {
+    layout_within(LAYOUT_TTL)
+}
+
+/// The last reading of the desktop, however old, read only when there is none yet: the input path
+/// never waits on the X server for it. The display watcher's regular [`monitors`] read keeps it fresh.
+fn layout_now() -> Arc<Layout> {
+    layout_within(std::time::Duration::MAX)
+}
+
+/// The desktop, read again when the last reading is `ttl` old. Shared, so the pointer path takes a
+/// reference count, not a copy of the monitor list.
+fn layout_within(ttl: std::time::Duration) -> Arc<Layout> {
     /// The last reading.
     static LAST: Mutex<crate::input::Stamped<Arc<Layout>>> = Mutex::new(crate::input::Stamped::new());
-    crate::input::Stamped::cached(&LAST, LAYOUT_TTL, || {
-        Arc::new(with_query(read_layout).unwrap_or_default())
-    })
+    crate::input::Stamped::cached(&LAST, ttl, || Arc::new(with_query(read_layout).unwrap_or_default()))
 }
 
 /// One reading of the desktop on the query connection `conn` (root window `root`).
@@ -192,6 +203,11 @@ pub fn monitors() -> Vec<Rect> {
 /// The conversion between root pixels and logical units now (the identity without a server).
 fn map() -> Map {
     layout().map.unwrap_or_else(Map::empty)
+}
+
+/// [`map`] from the last reading, however old (see [`layout_now`]), for the input path.
+fn map_now() -> Map {
+    layout_now().map.unwrap_or_else(Map::empty)
 }
 
 /// A running capture. Dropping it stops the capture thread and releases any grab.
@@ -599,7 +615,7 @@ impl Thread {
 
     /// The whole logical units due after raw motion `e`, keeping the fractional rest.
     fn feed(&mut self, e: &xinput::RawMotionEvent) -> (i32, i32) {
-        self.raw.set_dpi(layout().dpi);
+        self.raw.set_dpi(layout_now().dpi);
         self.raw.feed(e.sourceid, &e.valuator_mask, &e.axisvalues)
     }
 
@@ -612,7 +628,7 @@ impl Thread {
             &self.tx,
             self.frozen,
             (dx, dy),
-            &map(),
+            &map_now(),
             |x, y| {
                 let _ = conn.warp_pointer(NONE, root, 0, 0, 0, 0, x, y);
                 let _ = conn.flush();
@@ -723,7 +739,7 @@ impl Injector {
 
     /// Moves the pointer to a logical position (converted to root-window pixels).
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let (x, y) = map().physical_point((x.round() as i32, y.round() as i32));
+        let (x, y) = map_now().physical_point((x.round() as i32, y.round() as i32));
         let clamp = |v: i32| v.clamp(0, i32::from(i16::MAX)) as i16;
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, clamp(x), clamp(y));
     }
@@ -769,12 +785,12 @@ impl Injector {
         true
     }
 
-    /// Types `text` (see `typing::pieces`). A character the keymap has is typed with its key and
+    /// Types `text` (see `typing::typed`). A character the keymap has is typed with its key and
     /// Shift or AltGr; any other borrows a spare keycode for an instant. Characters that cannot be typed
     /// are skipped, and counted in the log. The text is never logged.
     pub fn text(&mut self, text: &str) {
-        let pieces = pieces(text);
-        if pieces.is_empty() {
+        let chars: Vec<char> = typed(text).chars().collect();
+        if chars.is_empty() {
             return;
         }
         let Some((map, group, caps)) = self.typing_state() else {
@@ -785,26 +801,17 @@ impl Injector {
         let alt_gr = code_to_keycode(0xE6)
             .and_then(|k| map.of(k))
             .is_some_and(|s| s.contains(&0xFE03));
-        let mut skipped = 0;
-        for piece in pieces {
-            match piece {
-                Piece::Return | Piece::Tab => {
-                    let code = if piece == Piece::Return { RETURN_KEY } else { TAB_KEY };
-                    self.key(code, true);
-                    self.key(code, false);
-                }
-                Piece::Text(t) => {
-                    for c in t.chars() {
-                        if !match locate(&map, group, c, caps, alt_gr) {
-                            Some((keycode, shift, alt_gr)) => self.tap(keycode, shift, alt_gr),
-                            None => self.tap_borrowed(&map, c, caps),
-                        } {
-                            skipped += 1;
-                        }
-                    }
-                }
-            }
+        let spares = spares(&map);
+        let (mut rest, mut skipped) = (&chars[..], 0);
+        while !rest.is_empty() {
+            let b = batch(&map, group, rest, caps, alt_gr, spares);
+            rest = &rest[b.used..];
+            skipped += b.skipped;
+            self.type_batch(&map, &b, spares.map_or(0, |s| s.0), caps);
         }
+        // Nothing else reads this connection's events, and each mapping change sends every client a
+        // MappingNotify: drop them, or they pile up for the connection's life.
+        while let Ok(Some(_)) = self.conn.poll_for_event() {}
         if skipped > 0 {
             overdesk_proto::log::warn(format!("X11: {skipped} characters could not be typed"));
         }
@@ -833,7 +840,7 @@ impl Injector {
     }
 
     /// Presses and releases `keycode`, holding Shift and AltGr around it as asked.
-    fn tap(&mut self, keycode: u8, shift: bool, alt_gr: bool) -> bool {
+    fn tap(&mut self, keycode: u8, shift: bool, alt_gr: bool) {
         // shortcut: a Shift or AltGr the remote user already holds is let go by this release.
         let held: Vec<u32> = [(shift, 0xE1), (alt_gr, 0xE6)]
             .into_iter()
@@ -847,28 +854,37 @@ impl Injector {
         for &code in held.iter().rev() {
             self.key(code, false);
         }
-        true
     }
 
-    /// Types `c` through a spare keycode that is mapped to it only while the key goes down and up (the
-    /// xdotool way); `false` when there is no spare keycode. The mapping is always put back. With
-    /// `caps` (Caps Lock on) a letter is mapped so that it keeps its case (see `spare_syms`).
-    fn tap_borrowed(&mut self, map: &KeyMap, c: char, caps: bool) -> bool {
-        let Some(spare) = spare(map) else { return false };
-        let per = map.per;
-        let (mut syms, shift) = spare_syms(c, per, caps);
+    /// Taps the keys of `b`. Its borrowed characters are first mapped on the spare keycodes from `first`
+    /// (the xdotool way) and put back after, in one request each, with one wait for apps for the whole
+    /// batch rather than one per character. With `caps` (Caps Lock on) a letter is mapped so that it
+    /// keeps its case (see `spare_syms`).
+    fn type_batch(&mut self, map: &KeyMap, b: &Batch, first: u8, caps: bool) {
+        let mut syms: Vec<u32> = b
+            .borrowed
+            .iter()
+            .flat_map(|&c| spare_syms(c, map.per, caps).0)
+            .collect();
         let set = |this: &Self, syms: &[u32]| {
-            this.check(this.conn.change_keyboard_mapping(1, spare, per as u8, syms));
+            // At most one spare run of keycodes, so the count fits a u8.
+            let count = b.borrowed.len() as u8;
+            this.check(this.conn.change_keyboard_mapping(count, first, map.per as u8, syms));
             // The round trip makes the server apply it before the key events that follow.
             this.check(this.conn.get_input_focus().map(|c| c.reply()));
         };
-        set(self, &syms);
-        self.tap(spare, shift, false);
-        // Apps read the new mapping when they get the change; give them a moment before it reverts.
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        syms.fill(0);
-        set(self, &syms);
-        true
+        if !syms.is_empty() {
+            set(self, &syms);
+        }
+        for &(keycode, shift, alt_gr) in &b.taps {
+            self.tap(keycode, shift, alt_gr);
+        }
+        if !syms.is_empty() {
+            // Apps read the new mapping when they get the change; give them a moment before it reverts.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            syms.fill(0);
+            set(self, &syms);
+        }
     }
 
     /// Scrolls by `dx`, `dy` in `unit`s as wheel clicks (buttons 4/5 vertical, 6/7

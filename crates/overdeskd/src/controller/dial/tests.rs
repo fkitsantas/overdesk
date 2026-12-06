@@ -213,7 +213,10 @@ async fn attempt_on(
     let (link, far) = linked().await;
     let their_fp = link.peer_fingerprint();
     shared.book.pin_blocking(their_fp, None).await.unwrap();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let expect = auto.as_ref().map(|_| peer_id(&their_fp));
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto);
     let (_, (heard, _kept)) = tokio::join!(dial.run(Ok(link), Side::Right, direction, expect), far_end(far, peer));
@@ -266,7 +269,10 @@ async fn a_peer_on_another_protocol_version_is_told_to_update() {
     let (link, mut far) = linked().await;
     let their_fp = link.peer_fingerprint();
     shared.book.pin_blocking(their_fp, None).await.unwrap();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
     let message = hello(&far);
     tokio::join!(dial.run(Ok(link), Side::Right, Direction::Outbound, None), async {
@@ -314,7 +320,10 @@ async fn an_automatic_dial_that_reaches_the_wrong_device_forgets_that_address_an
         },
     );
     shared.refresh_nearby();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto(Phase::Idle));
     dial.run(Ok(link), Side::Right, Direction::Outbound, Some(target)).await;
     assert_eq!(rx.borrow().phase, Phase::Idle, "no error screen for an automatic dial");
@@ -360,7 +369,10 @@ async fn a_forget_during_setup_stops_the_connection_before_it_starts() {
     let (link, far) = linked().await;
     let their_fp = link.peer_fingerprint();
     shared.book.pin_blocking(their_fp, None).await.unwrap();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
     shared.book.revoke(peer_id(&their_fp)); // the user forgets the peer while the link is being set up
     tokio::join!(
@@ -515,7 +527,10 @@ async fn held_session_as(
     let far_name = far_name.to_owned();
     let (link, far) = linked().await;
     shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
     let ended = async move {
         let mut run = std::pin::pin!(dial.run(Ok(link), Side::Right, Direction::Outbound, None));
@@ -676,7 +691,10 @@ async fn connected_dials(name: &str) -> Connected {
     b.set_pairing(Some(Instant::now() + super::super::model::PAIRING_WINDOW));
     let (a_link, b_link) = linked().await;
     let start = |s: &Arc<Shared>| {
-        let generation = s.begin(Phase::Connecting { host: "x".into() });
+        let generation = s.begin(Phase::Connecting {
+            host: "x".into(),
+            inbound: false,
+        });
         Dial::new(s.clone(), generation, s.book.generation(), None)
     };
     let a_task = tokio::spawn(start(&a).run(Ok(a_link), Side::Right, Direction::Outbound, None));
@@ -811,7 +829,10 @@ async fn pairing_turned_down_here_is_idle_and_turned_down_by_the_peer_is_an_erro
     b.set_pairing(Some(Instant::now() + super::super::model::PAIRING_WINDOW));
     let (a_link, b_link) = linked().await;
     let start = |s: &Arc<Shared>| {
-        let generation = s.begin(Phase::Connecting { host: "x".into() });
+        let generation = s.begin(Phase::Connecting {
+            host: "x".into(),
+            inbound: false,
+        });
         Dial::new(s.clone(), generation, s.book.generation(), None)
     };
     drop(tokio::spawn(start(&a).run(
@@ -846,7 +867,10 @@ async fn a_manual_dial_that_reaches_a_device_it_did_not_expect_says_so() {
     let (shared, rx, _) = shared("unexpected", Silent);
     let (link, _far) = linked().await;
     shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
     dial.run(Ok(link), Side::Right, Direction::Outbound, Some(PeerId([9; 16])))
         .await;
@@ -869,7 +893,10 @@ async fn a_manual_dial_to_a_tv_is_an_error_and_a_peer_the_admit_hook_refuses_is_
     let shared = Arc::new(shared);
     let (link, far) = linked().await;
     shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
-    let generation = shared.begin(Phase::Connecting { host: "x".into() });
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
     let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
     tokio::join!(
         dial.run(Ok(link), Side::Right, Direction::Outbound, None),

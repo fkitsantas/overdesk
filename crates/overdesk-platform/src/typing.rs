@@ -5,48 +5,14 @@
 /// Most characters one call types; the rest is dropped.
 pub(crate) const MAX_CHARS: usize = 64;
 
-/// Overdesk code of Enter.
-pub(crate) const RETURN_KEY: u32 = 0x28;
-/// Overdesk code of Tab.
-pub(crate) const TAB_KEY: u32 = 0x2B;
-
-/// One step of typing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Piece {
-    /// Characters typed as they are.
-    Text(String),
-    /// The Enter key, for `\n`.
-    Return,
-    /// The Tab key, for `\t`.
-    Tab,
-}
-
-/// The steps that type `text`, at most [`MAX_CHARS`] characters of it. Empty when it holds a control
-/// character other than `\n` and `\t`: typing those would press shortcuts, so the whole text is refused.
-pub(crate) fn pieces(text: &str) -> Vec<Piece> {
-    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return Vec::new();
+/// The part of `text` one call types: its first [`MAX_CHARS`] characters. Empty when it holds a
+/// control character (`\n` and `\t` included): typing those would press keys and shortcuts, so the
+/// whole text is refused. Enter and Tab come as keys of their own.
+pub(crate) fn typed(text: &str) -> &str {
+    if text.chars().any(char::is_control) {
+        return "";
     }
-    let mut out = Vec::new();
-    let mut run = String::new();
-    for c in text.chars().take(MAX_CHARS) {
-        let key = match c {
-            '\n' => Piece::Return,
-            '\t' => Piece::Tab,
-            _ => {
-                run.push(c);
-                continue;
-            }
-        };
-        if !run.is_empty() {
-            out.push(Piece::Text(std::mem::take(&mut run)));
-        }
-        out.push(key);
-    }
-    if !run.is_empty() {
-        out.push(Piece::Text(run));
-    }
-    out
+    text.char_indices().nth(MAX_CHARS).map_or(text, |(end, _)| &text[..end])
 }
 
 /// `text` as UTF-16 units in chunks of at most `max` (at least 2), never cutting a surrogate pair.

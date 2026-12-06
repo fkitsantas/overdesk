@@ -272,7 +272,10 @@ fn each_screen_and_phase_has_its_own_key() {
     let (mut app, _rx) = running("keys");
     let phases = [
         Phase::Idle,
-        Phase::Connecting { host: "h".into() },
+        Phase::Connecting {
+            host: "h".into(),
+            inbound: false,
+        },
         Phase::Pairing {
             peer: "p".into(),
             code: 1,
@@ -357,7 +360,10 @@ fn pairing_opens_with_the_focus_on_an_idle_app_and_closes_with_it() {
     let _ = app.update(Message::KeepPairingOpen);
     assert_eq!(sent(&mut rx), [Command::AllowPairing(true)]);
     let busy = AppState {
-        phase: Phase::Connecting { host: "h".into() },
+        phase: Phase::Connecting {
+            host: "h".into(),
+            inbound: false,
+        },
         ..state_of(&app).clone()
     };
     let _ = app.update(Message::State(busy));
@@ -1223,7 +1229,10 @@ fn the_forgot_line_ends_when_the_screen_changes_or_the_window_loses_focus() {
     let Screen::Running { state, .. } = &mut app.screen else {
         unreachable!()
     };
-    state.phase = Phase::Connecting { host: "h".into() };
+    state.phase = Phase::Connecting {
+        host: "h".into(),
+        inbound: false,
+    };
     let _ = app.update(Message::DismissNotice);
     assert_eq!(app.forget.said(), None, "the screen changed");
     app.forget = kit::Forget::Said("Ada's PC".into());

@@ -483,6 +483,7 @@ fn connecting_names_a_paired_device_and_only_addresses_a_stranger() {
     let app = running(
         Phase::Connecting {
             host: "192.168.1.5".into(),
+            inbound: false,
         },
         |_| {},
     );
@@ -496,10 +497,26 @@ fn connecting_names_a_paired_device_and_only_addresses_a_stranger() {
     let known = running(
         Phase::Connecting {
             host: "192.168.1.5".into(),
+            inbound: false,
         },
         |s| s.nearby = vec![device("Ada's PC", Os::Windows, 5, true)],
     );
     assert!(has(&mut page(&known), "Connecting to Ada's PC…"));
+}
+
+#[test]
+fn an_inbound_link_never_borrows_a_nearby_name() {
+    // A stranger can announce a paired device's id from its own address before it dials in.
+    let inbound = running(
+        Phase::Connecting {
+            host: "192.168.1.5".into(),
+            inbound: true,
+        },
+        |s| s.nearby = vec![device("Ada's PC", Os::Windows, 5, true)],
+    );
+    let mut ui = page(&inbound);
+    assert!(has(&mut ui, "Connecting to the other computer (192.168.1.5)…"));
+    assert!(!has(&mut ui, "Connecting to Ada's PC…"));
 }
 
 #[test]
@@ -959,6 +976,7 @@ fn the_outcome_of_connect_is_a_status_line_a_reader_says() {
             running(
                 Phase::Connecting {
                     host: "192.168.1.9".into(),
+                    inbound: false,
                 },
                 |_| {},
             ),
@@ -1178,7 +1196,13 @@ fn every_page_has_one_heading_for_a_reader_to_find() {
         ),
         (running(Phase::Error("no".into()), |_| {}), "That didn't work"),
         (
-            running(Phase::Connecting { host: "h".into() }, |_| {}),
+            running(
+                Phase::Connecting {
+                    host: "h".into(),
+                    inbound: false,
+                },
+                |_| {},
+            ),
             "Connecting to the other computer (h)…",
         ),
     ];
@@ -1398,6 +1422,43 @@ fn pressing_move_sends_the_move_message_and_a_held_computer_reads_as_on_with_its
 }
 
 #[test]
+fn a_held_computer_has_four_named_step_buttons_that_nudge_it_and_none_show_otherwise() {
+    use crate::a11y::Kind;
+    use overdeskd::Side;
+    let steps = |app: &App| -> Vec<String> {
+        reading_of(app)
+            .into_iter()
+            .filter(|i| i.kind == Kind::Button && i.label.starts_with("Move Studio "))
+            .map(|i| i.label)
+            .collect()
+    };
+    let mut app = with_studio(Some(true));
+    assert!(steps(&app).is_empty(), "nothing to step until it is picked up");
+    let _ = app.apply(Message::Move(Id([2; 16])));
+    assert_eq!(
+        steps(&app),
+        [
+            "Move Studio left",
+            "Move Studio up",
+            "Move Studio down",
+            "Move Studio right"
+        ]
+    );
+    for (label, side) in [
+        ("Left", Side::Left),
+        ("Up", Side::Above),
+        ("Down", Side::Below),
+        ("Right", Side::Right),
+    ] {
+        let sent = press(app.view(), label);
+        assert!(
+            matches!(sent.as_slice(), [Message::Nudge(s, false)] if *s == side),
+            "{label}: {sent:?}"
+        );
+    }
+}
+
+#[test]
 fn the_move_button_is_reachable_by_tab_and_keeps_one_id_whether_or_not_it_is_held() {
     use crate::motion::tests::focus_ids;
     let mut app = with_studio(Some(true));
@@ -1405,7 +1466,10 @@ fn the_move_button_is_reachable_by_tab_and_keeps_one_id_whether_or_not_it_is_hel
     let id = Some(iced::advanced::widget::Id::new(MOVE_BUTTON));
     assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "{ids:?}");
     let _ = app.apply(Message::Move(Id([2; 16])));
-    assert_eq!(focus_ids(app.view()), ids, "picking it up keeps the focus where it is");
+    // The four step buttons come right after Move, so nothing before them moves in the Tab order.
+    let mut held = ids.clone();
+    held.splice(1..1, std::iter::repeat_n(None, 4));
+    assert_eq!(focus_ids(app.view()), held, "picking it up keeps the focus where it is");
     // Tab from the top reaches it: a Move button is among the controls the walk visits.
     let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 3000.0));
     let mut reached = None;

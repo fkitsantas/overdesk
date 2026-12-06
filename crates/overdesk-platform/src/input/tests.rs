@@ -548,6 +548,19 @@ fn an_empty_cache_is_the_default_and_reads_fresh() {
 }
 
 #[test]
+fn an_endless_ttl_keeps_a_stale_reading_without_reading() {
+    // The X11 input path reads the desktop this way, so it never waits on the X server.
+    let now = std::time::Instant::now();
+    let cache = Mutex::new(Stamped::new());
+    cache.lock().unwrap().set(
+        7u8,
+        now.checked_sub(std::time::Duration::from_secs(3600)).unwrap_or(now),
+    );
+    let read = || -> u8 { panic!("a stale reading was read again") };
+    assert_eq!(Stamped::cached(&cache, std::time::Duration::MAX, read), 7);
+}
+
+#[test]
 fn a_huge_or_infinite_delta_cannot_overflow_the_remainder() {
     let mut sub = Subpixel::default();
     for d in [f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN, f64::NAN] {

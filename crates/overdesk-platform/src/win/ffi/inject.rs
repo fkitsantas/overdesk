@@ -19,7 +19,7 @@ use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
 use crate::input::{
     CTRL_KEY, Notches, Pressed, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
 };
-use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces};
+use crate::typing::typed;
 use crate::win::events::absolute;
 use crate::win::keymap::code_to_scan;
 
@@ -215,25 +215,15 @@ impl Injector {
         true
     }
 
-    /// Types `text` (see `typing::pieces`): characters as Unicode key events, so the layout does not
-    /// matter, Enter and Tab as their keys. The text is never logged.
+    /// Types `text` (see `typing::typed`) as Unicode key events, so the layout does not matter. The
+    /// text is never logged.
     pub fn text(&mut self, text: &str) {
-        for piece in pieces(text) {
-            match piece {
-                Piece::Return | Piece::Tab => {
-                    let code = if piece == Piece::Return { RETURN_KEY } else { TAB_KEY };
-                    for pressed in [true, false] {
-                        self.key(code, pressed);
-                    }
-                }
-                Piece::Text(t) => {
-                    let inputs: Vec<INPUT> = t
-                        .encode_utf16()
-                        .flat_map(|u| [unicode_input(u, true), unicode_input(u, false)])
-                        .collect();
-                    let _ = send_inputs(&inputs);
-                }
-            }
+        let inputs: Vec<INPUT> = typed(text)
+            .encode_utf16()
+            .flat_map(|u| [unicode_input(u, true), unicode_input(u, false)])
+            .collect();
+        if !inputs.is_empty() {
+            let _ = send_inputs(&inputs);
         }
     }
 

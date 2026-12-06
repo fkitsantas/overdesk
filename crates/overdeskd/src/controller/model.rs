@@ -40,6 +40,9 @@ pub enum Phase {
     Connecting {
         /// The host being dialed, as text for the screen.
         host: String,
+        /// The other device dialed us. Its identity is unknown until the handshake, so the screen
+        /// must not borrow a name from discovery for `host`.
+        inbound: bool,
     },
     /// Show `code`; the user answers with [`Command::Answer`].
     Pairing {

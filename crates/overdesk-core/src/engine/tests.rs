@@ -502,9 +502,19 @@ fn a_peer_cannot_refocus_right_after_a_local_press_or_takeover() {
 fn local_mouse_movement_blocks_a_refocus_inside_the_cooldown() {
     let mut e = engine(PC);
     // Plain motion in Local mode (inside the screen, no edge push) is local activity.
-    e.handle(mv(1, 0, 100, 100), 5000);
+    e.handle(mv(3, 0, 100, 100), 5000);
     assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), 5000 + REFOCUS_COOLDOWN_MS - 1)).is_some());
     assert_eq!(e.mode(), Mode::Local);
+}
+
+#[test]
+fn local_sensor_jitter_never_refuses_a_refocus() {
+    let mut e = engine(PC);
+    for i in 1..20u64 {
+        e.handle(mv(1, 0, 100, 100), 5000 + i * 300); // one pixel every 300 ms
+    }
+    e.handle(focus(PC, 0, 450, 1), 5000 + 19 * 300 + 1);
+    assert_eq!(e.mode(), Mode::Driven, "jitter is not the user at the mouse");
 }
 
 #[test]

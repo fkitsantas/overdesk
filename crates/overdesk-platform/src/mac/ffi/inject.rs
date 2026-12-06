@@ -16,7 +16,7 @@ use super::{INJECTED_TAG, MacError, permissions};
 use crate::input::{Notches, Pressed, Rect, cap_scroll, tracked_injector};
 use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
-use crate::typing::{Piece, RETURN_KEY, TAB_KEY, pieces, utf16_chunks};
+use crate::typing::{typed, utf16_chunks};
 
 /// Most UTF-16 units one keyboard event may carry.
 const UNICODE_UNITS: usize = 20;
@@ -294,32 +294,18 @@ impl Injector {
         }
     }
 
-    /// Types `text` (see `typing::pieces`): characters as Unicode keyboard events, so the layout does
-    /// not matter, Enter and Tab as their keys. Modifiers are left as they are. The text is never logged.
+    /// Types `text` (see `typing::typed`) as Unicode keyboard events, so the layout does not matter.
+    /// Modifiers are left as they are. The text is never logged.
     pub fn text(&mut self, text: &str) {
-        for piece in pieces(text) {
-            match piece {
-                Piece::Return | Piece::Tab => {
-                    let code = if piece == Piece::Return { RETURN_KEY } else { TAB_KEY };
-                    for pressed in [true, false] {
-                        self.key(code, pressed);
-                    }
-                }
-                Piece::Text(t) => {
-                    for chunk in utf16_chunks(&t, UNICODE_UNITS) {
-                        for pressed in [true, false] {
-                            let Some(ev) = CGEvent::new_keyboard_event(Some(&self.source), 0, pressed) else {
-                                continue;
-                            };
-                            // SAFETY: `chunk` is a live slice of `chunk.len()` (at most 20) units,
-                            // and the call copies it.
-                            unsafe {
-                                CGEvent::keyboard_set_unicode_string(Some(&ev), chunk.len() as _, chunk.as_ptr())
-                            };
-                            self.post(&ev);
-                        }
-                    }
-                }
+        for chunk in utf16_chunks(typed(text), UNICODE_UNITS) {
+            for pressed in [true, false] {
+                let Some(ev) = CGEvent::new_keyboard_event(Some(&self.source), 0, pressed) else {
+                    continue;
+                };
+                // SAFETY: `chunk` is a live slice of `chunk.len()` (at most 20) units,
+                // and the call copies it.
+                unsafe { CGEvent::keyboard_set_unicode_string(Some(&ev), chunk.len() as _, chunk.as_ptr()) };
+                self.post(&ev);
             }
         }
     }

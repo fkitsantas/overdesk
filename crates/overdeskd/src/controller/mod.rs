@@ -403,6 +403,7 @@ impl Supervisor {
         log::info(format_args!("incoming connection from {}", link.remote_address().ip()));
         let generation = self.shared.begin(Phase::Connecting {
             host: link.remote_address().ip().to_string(),
+            inbound: true,
         });
         let (task_shared, trust) = (self.shared.clone(), self.shared.book.generation());
         // The listener's side is decided by the dialer's Desk.
@@ -599,7 +600,10 @@ fn dial(
     // the window.
     let generation = shared.begin(match &auto {
         Some(a) => a.restore.clone(),
-        None => Phase::Connecting { host: host.clone() },
+        None => Phase::Connecting {
+            host: host.clone(),
+            inbound: false,
+        },
     });
     // Before connecting: a Forget during the connect must make this attempt stale.
     let trust = shared.book.generation();
@@ -617,7 +621,7 @@ fn dial(
             None => typed(&node, &task_shared, address).await,
         };
         if auto.is_some() && link.is_ok() {
-            task_shared.set(generation, Phase::Connecting { host }, None);
+            task_shared.set(generation, Phase::Connecting { host, inbound: false }, None);
         }
         Dial::new(task_shared, generation, trust, auto)
             .run(link, place, Direction::Outbound, expect)

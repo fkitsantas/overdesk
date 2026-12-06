@@ -26,6 +26,7 @@ fn connected_to(id: PeerId) -> Phase {
 fn connecting() -> Phase {
     Phase::Connecting {
         host: "127.0.0.1".into(),
+        inbound: false,
     }
 }
 
@@ -214,7 +215,7 @@ async fn crossed_dials_end_with_the_higher_ids_link_and_the_lower_ones_dial_abor
     assert!(old.is_finished(), "the old dial is aborted");
     assert_eq!(sup.aimed, None);
     assert!(!sup.stranger && sup.busy(), "a pinned peer's link is now the attempt");
-    assert!(matches!(rx.borrow().phase, Phase::Connecting { .. }));
+    assert!(matches!(rx.borrow().phase, Phase::Connecting { inbound: true, .. }));
 }
 
 #[tokio::test]
@@ -346,6 +347,7 @@ async fn only_a_first_contact_attempt_can_be_displaced() {
         &sup,
         Phase::Connecting {
             host: "10.0.0.9".into(),
+            inbound: false,
         },
     );
     assert!(!sup.displaceable(), "the user's own attempt stays");
@@ -656,7 +658,7 @@ async fn an_automatic_dial_shows_nothing_until_it_reaches_the_computer() {
     let mut rx = rx;
     tokio::time::timeout(
         Duration::from_secs(10),
-        rx.wait_for(|s| matches!(s.phase, Phase::Connecting { .. })),
+        rx.wait_for(|s| matches!(s.phase, Phase::Connecting { inbound: false, .. })),
     )
     .await
     .expect("shown once the computer answered")

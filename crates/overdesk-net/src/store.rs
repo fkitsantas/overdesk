@@ -332,7 +332,9 @@ impl Store {
         if !["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
             .iter()
             .filter_map(std::env::var_os)
-            .any(|root| dir.starts_with(std::fs::canonicalize(root).unwrap_or_default()))
+            // A root that cannot be resolved proves nothing (an empty path prefixes every path).
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .any(|root| dir.starts_with(root))
         {
             warnings.push(StoreWarning::OutsideProfile(dir.clone()));
         }

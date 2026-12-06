@@ -302,14 +302,15 @@ const SUBNET_TTL: Duration = Duration::from_secs(5);
 /// An address and prefix length of one of our own LAN interfaces.
 type Subnet = (Ipv4Addr, u8);
 
-/// Our own non-tunnel IPv4 interface subnets right now; empty when they cannot be read.
+/// Our own IPv4 interface subnets right now; empty when they cannot be read. A VPN tunnel is
+/// kept as its address alone (/32), so [`on_our_lan`] never dials it yet nothing counts as near it.
 fn own_subnets() -> Vec<Subnet> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .iter()
-        .filter(|i| i.is_oper_up() && !i.is_loopback() && !is_tunnel(i))
+        .filter(|i| i.is_oper_up() && !i.is_loopback())
         .filter_map(|i| match &i.addr {
-            if_addrs::IfAddr::V4(a) => Some((a.ip, a.prefixlen)),
+            if_addrs::IfAddr::V4(a) => Some((a.ip, if is_tunnel(i) { 32 } else { a.prefixlen })),
             if_addrs::IfAddr::V6(_) => None,
         })
         .collect()
