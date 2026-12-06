@@ -74,14 +74,14 @@ pub enum StoreWarning {
     /// The store folder or `pins.txt` can be written by other users, so nobody there can be trusted
     /// to have left the pins alone: none are loaded. Remove their write permission to pair again.
     #[error(
-        "Other users on this computer can change Overdesk's settings folder, so paired devices aren't trusted. Run: chmod -R go-w '{}'",
+        "Other users on this computer can change Overdesk's settings folder, so Overdesk won't trust it or its paired devices. Run: chmod -R go-w '{}'",
         .0.display().to_string().replace('\'', r"'\''")
     )]
     PinsOpenToOthers(PathBuf),
     /// The store folder or `pins.txt` belongs to another user, so permissions cannot fix it: none
     /// are loaded. The user needs a settings folder of their own.
     #[error(
-        "Overdesk's settings folder belongs to another user, so paired devices aren't trusted. Use your own settings folder."
+        "Overdesk's settings folder belongs to another user, so Overdesk won't trust it or its paired devices. Use your own settings folder."
     )]
     PinsOwnedByOther,
     /// The store folder is outside the user's profile (Windows), so other accounts may be able to
@@ -394,7 +394,8 @@ impl Store {
     ///
     /// Returns [`NetError::Tls`] if generation fails or the stored key is corrupt, and
     /// [`NetError::Io`] if the certificate or key store cannot be read, the certificate
-    /// exists without a key, or the new identity cannot be saved.
+    /// exists without a key, the new identity cannot be saved, or (Unix) the store folder
+    /// belongs to or can be written by another user.
     pub fn identity(&self) -> Result<Identity, NetError> {
         let _dir = self.lock_dir()?;
         // Warnings are collected apart and merged after: the mutex is not held across a Keychain
@@ -414,6 +415,11 @@ impl Store {
 
     /// The body of [`Store::identity`], with the directory lock held by the caller.
     fn identity_locked(&self, w: &mut Vec<StoreWarning>) -> Result<Identity, NetError> {
+        // Refused like the pins: another user who can write the folder could plant, delete or swap the key files.
+        #[cfg(unix)]
+        if let Some(warning) = shared_with_others(std::slice::from_ref(&self.dir), effective_uid()) {
+            return Err(io(warning.to_string()));
+        }
         let cert_path = self.dir.join("cert.der");
         let cert = match std::fs::read(&cert_path) {
             Ok(c) => Some(c),

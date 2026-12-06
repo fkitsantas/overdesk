@@ -690,7 +690,7 @@ pub struct Injector {
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
     /// Spare keycodes still holding borrowed characters, each with the keysyms last written to it: put
-    /// back once typing has been quiet for `SETTLE`, so no late key event finds them empty.
+    /// back when a later text needs them or by `release_all` and drop, once their taps have settled.
     lent: Vec<(u8, Vec<u32>)>,
     /// When `text` last tapped keys.
     typed_at: Instant,
@@ -803,20 +803,18 @@ impl Injector {
     }
 
     /// Types `text` (see `typing::typed`). A character the keymap has is typed with its key and
-    /// Shift or AltGr; any other borrows a spare keycode, which keeps it until typing has been quiet
-    /// for `SETTLE`. Characters that cannot be typed are skipped, and counted in the log. The text is
-    /// never logged.
+    /// Shift or AltGr; any other borrows a spare keycode, which keeps it until a later text needs the
+    /// spare or `release_all` runs. Characters that cannot be typed are skipped, and counted in the
+    /// log. The text is never logged.
     pub fn text(&mut self, text: &str) {
         let chars: Vec<char> = typed(text).chars().collect();
         if chars.is_empty() {
             return;
         }
-        // Spares still lent count as taken below, so a quick next call borrows other keycodes.
-        if self.typed_at.elapsed() >= SETTLE {
-            self.restore_spares();
-        }
+        // Spares still lent count as taken below, and a character already on one is typed with it.
         let Some((mut map, group, caps)) = self.typing_state() else {
-            overdesk_proto::log::warn("X11: the keyboard layout could not be read; text was not typed");
+            // No answer to a core request: the connection is gone, so let the daemon build a new injector.
+            self.check(Err::<(), ()>(()));
             return;
         };
         // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt. A lent

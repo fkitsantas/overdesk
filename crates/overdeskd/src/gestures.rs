@@ -139,9 +139,17 @@ impl Settings {
         text
     }
 
-    /// The saved settings; the defaults if there are none.
+    /// The saved settings; the defaults if there are none, or if the file is unreadable, not
+    /// UTF-8 or over 64 KiB (it holds a few short lines, so a bigger one is damaged).
     pub fn load(dir: &Path) -> Self {
-        Self::parse(&std::fs::read_to_string(dir.join(GESTURES_FILE)).unwrap_or_default())
+        let bytes = overdesk_net::store::read_capped(&dir.join(GESTURES_FILE), 64 * 1024);
+        Self::parse(
+            &bytes
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default(),
+        )
     }
 
     /// Saves them, atomically. The caller makes them live with [`set_live`] first, so a slow disk never delays a choice.

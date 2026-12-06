@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, Rect, TreeUpdate};
 use iced::futures::SinkExt;
 use overdesk_net::sync::Relock;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -82,7 +82,7 @@ impl ActionHandler for Actions {
 }
 
 /// What the adapter was last given, so an unchanged screen sends nothing.
-type Sent = (Vec<Item>, f32, bool);
+type Sent = (Vec<Item>, f32, bool, Option<Rect>);
 
 thread_local! {
     /// The adapter, on the main thread it must stay on.
@@ -122,24 +122,25 @@ pub(super) fn detach(_: &dyn iced::window::Window) {
     SENT.with_borrow_mut(|s| *s = None);
 }
 
-/// Gives the adapter the screen as it is now, if it changed (see [`Sent`]), and tells the reader.
-/// Only called once a reader has asked for the tree, so the adapter takes the first one in full.
-pub(super) fn publish(_: &dyn iced::window::Window, items: Vec<Item>, scale: f32) {
+/// Gives the adapter the screen and where the window is (see `window_bounds`) as they are now, if they
+/// changed (see [`Sent`]), and tells the reader. Only called once a reader has asked for the tree, so the
+/// adapter takes the first one in full.
+pub(super) fn publish(_: &dyn iced::window::Window, items: Vec<Item>, scale: f32, bounds: Option<Rect>) {
     let focused = FOCUSED.load(Ordering::Relaxed);
     if FRESH.swap(false, Ordering::Relaxed) {
         SENT.with_borrow_mut(|s| *s = None);
     }
     let same = SENT.with_borrow(|s| {
         s.as_ref()
-            .is_some_and(|s| s.0 == items && s.1 == scale && s.2 == focused)
+            .is_some_and(|s| s.0 == items && s.1 == scale && s.2 == focused && s.3 == bounds)
     });
     if same {
         return;
     }
     // The events are raised after the borrow ends: the reader may ask the adapter back while they are.
-    let raise = ADAPTER.with_borrow_mut(|a| a.as_mut().map(|a| a.update(focused, &items, scale)));
+    let raise = ADAPTER.with_borrow_mut(|a| a.as_mut().map(|a| a.update(focused, &items, scale, bounds)));
     if let Some(raise) = raise {
-        SENT.with_borrow_mut(|s| *s = Some((items, scale, focused)));
+        SENT.with_borrow_mut(|s| *s = Some((items, scale, focused, bounds)));
         raise();
     }
 }

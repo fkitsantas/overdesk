@@ -24,7 +24,14 @@ impl Native {
     }
 
     /// Gives the adapter the screen; the returned call tells VoiceOver, and must run once no borrow is held.
-    pub(super) fn update(&mut self, focused: bool, items: &[Item], scale: f32) -> Box<dyn FnOnce()> {
+    /// The adapter reads where the window is from the view itself.
+    pub(super) fn update(
+        &mut self,
+        focused: bool,
+        items: &[Item],
+        scale: f32,
+        _: Option<accesskit::Rect>,
+    ) -> Box<dyn FnOnce()> {
         let moved = self.0.update_view_focus_state(focused);
         let updated = self.0.update_if_active(|| tree(items, scale));
         Box::new(move || moved.into_iter().chain(updated).for_each(QueuedEvents::raise))

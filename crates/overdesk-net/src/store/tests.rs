@@ -376,6 +376,28 @@ fn a_store_others_can_write_stays_refused_and_untouched() {
 
 #[cfg(unix)]
 #[test]
+fn the_identity_in_a_folder_others_can_write_is_refused_and_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("openidentity");
+    let s = Store::open(&dir).unwrap();
+    let fp = s.identity().unwrap().fingerprint();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let Err(e) = s.identity() else {
+        panic!("never a key that someone else may have planted");
+    };
+    assert!(e.to_string().contains("chmod -R go-w '"), "{e}");
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o777);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        s.identity().unwrap().fingerprint(),
+        fp,
+        "the same identity once private again"
+    );
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn an_open_folder_without_a_certificate_is_not_the_stores_to_chmod() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("nocert");

@@ -24,7 +24,14 @@ impl Native {
     }
 
     /// Gives the adapter the screen; the returned call tells the reader, and must run once no borrow is held.
-    pub(super) fn update(&mut self, _focused: bool, items: &[Item], scale: f32) -> Box<dyn FnOnce()> {
+    /// The adapter reads where the window is from the window itself.
+    pub(super) fn update(
+        &mut self,
+        _focused: bool,
+        items: &[Item],
+        scale: f32,
+        _: Option<accesskit::Rect>,
+    ) -> Box<dyn FnOnce()> {
         let events = self.0.update_if_active(|| tree(items, scale));
         Box::new(move || events.into_iter().for_each(accesskit_windows::QueuedEvents::raise))
     }

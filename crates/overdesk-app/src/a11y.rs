@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use accesskit::{Action, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
 use iced::advanced::widget::operation::Outcome;
 use iced::advanced::widget::{Id, Operation, operate};
-use iced::{Rectangle, Task, Vector};
+use iced::{Point, Rectangle, Size, Task, Vector};
 
 use crate::{Message, focus};
 
@@ -121,7 +121,7 @@ pub enum Ask {
     Press(u64),
     /// Put the keyboard focus on the button with this node id.
     Focus(u64),
-    /// A reader just woke: send it the tree.
+    /// A reader just woke, or the window moved or was resized: send it the tree (and where the window is).
     Refresh,
 }
 
@@ -558,10 +558,31 @@ fn listening(on: bool) -> Task<Message> {
     iced::window::oldest()
         .and_then(|id| {
             iced::window::scale_factor(id).then(move |scale| {
-                walk(None).then(move |items| iced::window::run(id, move |w| os::publish(w, items, scale)))
+                iced::window::position(id).then(move |at| {
+                    iced::window::size(id).then(move |size| {
+                        let bounds = window_bounds(at, size, scale);
+                        walk(None)
+                            .then(move |items| iced::window::run(id, move |w| os::publish(w, items, scale, bounds)))
+                    })
+                })
             })
         })
         .discard()
+}
+
+/// Where the window is on the screen, in physical pixels like the tree: AT-SPI adds it to every
+/// extent a reader or magnifier asks for in screen coordinates. `None` where the system keeps the
+/// position to itself (Wayland). `at` is the outer position and `size` the inner size, both logical.
+/// shortcut: iced gives only the outer position, so under a title bar the window manager draws, the
+/// tree sits that bar's height too high; upgrade when iced gives the inner position.
+fn window_bounds(at: Option<Point>, size: Size, scale: f32) -> Option<Rect> {
+    let (x, y) = at.map(|p| (f64::from(p.x * scale), f64::from(p.y * scale)))?;
+    Some(Rect::new(
+        x,
+        y,
+        x + f64::from(size.width * scale),
+        y + f64::from(size.height * scale),
+    ))
 }
 
 /// `task`, then a fresh snapshot of the screen it left: for the short focus tasks, whose result the snapshot must see.

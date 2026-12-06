@@ -583,3 +583,18 @@ fn a_headings_level_reaches_the_reader() {
     let update = tree(&[sub], 1.0);
     assert_eq!(update.nodes[0].1.level(), Some(2));
 }
+
+#[test]
+fn the_window_is_placed_in_physical_pixels_or_not_at_all() {
+    let size = Size::new(400.0, 300.0);
+    assert_eq!(
+        window_bounds(Some(iced::Point::new(10.0, 20.0)), size, 2.0),
+        Some(Rect::new(20.0, 40.0, 820.0, 640.0)),
+        "logical times the scale, as the tree"
+    );
+    assert_eq!(
+        window_bounds(None, size, 2.0),
+        None,
+        "Wayland keeps the position to itself"
+    );
+}

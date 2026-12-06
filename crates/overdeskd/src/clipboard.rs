@@ -79,8 +79,8 @@ pub fn read_checked<P: Clipboard + ?Sized, T: PartialEq>(p: &P, read: impl Fn(&P
 /// no re-read: a copy that can never be sent needs no change check, and reading a huge text
 /// twice per poll would spike memory. Likewise a first reading for which `unchanged` holds (it
 /// equals the last trusted one) is returned at once: nothing new can be sent, so an idle poll
-/// skips the stability read and the second privacy check.
-fn read_checked_unless<P: Clipboard + ?Sized, T: PartialEq>(
+/// skips the stability read and the second privacy check. Public for the Pro hub's poll.
+pub fn read_checked_unless<P: Clipboard + ?Sized, T: PartialEq>(
     p: &P,
     read: impl Fn(&P) -> T,
     unsendable: impl Fn(&T) -> bool,

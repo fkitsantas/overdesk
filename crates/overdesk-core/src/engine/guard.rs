@@ -73,7 +73,8 @@ pub struct LocalGuard {
     last_local_ms: Option<u64>,
     /// How long after local activity a peer's `Focus` is refused now; starts at
     /// [`REFOCUS_COOLDOWN_MS`], doubles (up to [`REFOCUS_COOLDOWN_MAX_MS`]) each time the peer
-    /// re-grabs inside it after the user took control back, and resets once a grab is accepted.
+    /// re-grabs inside it after the user took control back, and resets once a grab is accepted
+    /// or once that long has passed since the user last took control back.
     pub(super) refocus_cooldown_ms: u64,
     /// When this device's user last took control back from the peer, until a grab is accepted.
     retaken_ms: Option<u64>,
@@ -152,9 +153,13 @@ impl LocalGuard {
     /// within the cooldown. A peer that re-grabs inside the cooldown after the user retook
     /// control meets a longer one.
     pub fn refocus_refused(&mut self, now_ms: u64) -> bool {
-        let cooldown = self.refocus_cooldown_ms;
         // Saturating: a clock that steps backwards must not underflow.
         let since = |t: u64| now_ms.saturating_sub(t);
+        // A fight that went quiet for its whole cooldown is over, so a later grab meets the normal one.
+        if self.retaken_ms.is_none_or(|t| since(t) >= self.refocus_cooldown_ms) {
+            self.refocus_cooldown_ms = REFOCUS_COOLDOWN_MS;
+        }
+        let cooldown = self.refocus_cooldown_ms;
         if !(self.button_held(now_ms) || self.last_local_ms.is_some_and(|t| since(t) < cooldown)) {
             return false;
         }

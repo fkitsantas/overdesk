@@ -20,7 +20,7 @@ use overdeskd::{Block, Placement, Side};
 
 use crate::desk::{Fit, Ribbon, draw_light, draw_ribbon, fit, ribbon_between, screen_chrome};
 use crate::motion::{self, Shift};
-use crate::style::{INDIGO, TEAL, alpha, ink, is_dark, muted};
+use crate::style::{INDIGO, TEAL, alpha, ink, is_dark, muted, teal_text};
 
 /// The space kept between neighbouring monitors on the canvas, in pixels.
 const GAP: f32 = 12.0;
@@ -573,7 +573,8 @@ impl<M> Program<M> for Arranger<'_, M> {
             for r in &d.ghost_rects {
                 let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
                 frame.fill(&face, alpha(TEAL, 0.2));
-                outline(frame, *r, TEAL, 2.0);
+                // The outline is the only drop mark while dragging: brand teal is under 3:1 on the light panel.
+                outline(frame, *r, teal_text(theme), 2.0);
             }
         });
         let mut frame = Frame::new(renderer, size);

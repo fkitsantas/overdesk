@@ -1342,11 +1342,13 @@ impl Operation<bool> for OnPickUp {
     }
 }
 
-/// The window gaining or losing the focus; any other window event says nothing the app needs.
+/// The window gaining or losing the focus, or moving or resizing (a screen reader is told where it
+/// is now); any other window event says nothing the app needs.
 fn focus_change(event: &iced::window::Event) -> Option<Message> {
     match event {
         iced::window::Event::Focused => Some(Message::Focus(true)),
         iced::window::Event::Unfocused => Some(Message::Focus(false)),
+        iced::window::Event::Moved(_) | iced::window::Event::Resized(_) => Some(Message::A11y(a11y::Ask::Refresh)),
         _ => None,
     }
 }

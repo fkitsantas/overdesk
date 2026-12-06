@@ -619,15 +619,6 @@ impl NativePlatform {
             overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
         }
     }
-
-    /// Runs the clipboard read `f` unless the copy is private; `None` for that and for a failure.
-    #[cfg(feature = "pro-clipboard")]
-    fn read<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Option<T> {
-        if overdesk_platform::clipboard_is_private() {
-            return None;
-        }
-        self.board(f).ok()
-    }
 }
 
 impl Clipboard for NativePlatform {
@@ -644,9 +635,10 @@ impl Clipboard for NativePlatform {
         self.put(|c| c.set_text(text));
     }
 
+    // Callers bracket privacy (`read_checked`), and the writer's readback only records a hash.
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.read(|c| c.get_image())?;
+        let img = self.board(|c| c.get_image()).ok()?;
         Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
     }
 
@@ -661,9 +653,10 @@ impl Clipboard for NativePlatform {
         });
     }
 
+    // Privacy is bracketed by the caller, as for the image.
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_files(&self) -> Option<Vec<PathBuf>> {
-        self.read(|c| c.get().file_list())
+        self.board(|c| c.get().file_list()).ok()
     }
 
     #[cfg(feature = "pro-clipboard")]

@@ -174,7 +174,7 @@ pub fn monitors() -> Vec<Rect> {
 }
 
 /// The system cursor in global pixels.
-fn cursor_pixels() -> (i32, i32) {
+pub(super) fn cursor_pixels() -> (i32, i32) {
     // The last position GetCursorPos reported; it fails on the secure desktop, and (0, 0) there
     // would read as a corner of the screen and could trigger a handoff.
     static LAST: Mutex<POINT> = Mutex::new(POINT { x: 0, y: 0 });

@@ -29,6 +29,10 @@ fn settings_save_to_the_store() {
     let want = s.map.get(Trigger::SwipeRight, desktop()).chord(desktop());
     assert_eq!(chord_for(Gesture::TwoFingerSwipe { right: true }), want);
     assert_eq!(Settings::load(&dir.join("missing")), Settings::default());
+    // A file grown past the cap is damaged: the defaults, even with real choices at its start.
+    let huge = s.render() + &"x\n".repeat(32 * 1024 + 1);
+    std::fs::write(dir.join(GESTURES_FILE), huge).unwrap();
+    assert_eq!(Settings::load(&dir), Settings::default());
     set_live(GestureMap::default());
     std::fs::remove_dir_all(dir).unwrap();
 }

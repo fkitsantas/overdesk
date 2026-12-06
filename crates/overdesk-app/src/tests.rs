@@ -896,6 +896,15 @@ fn tab_moves_the_focus_unless_a_field_took_the_key() {
         focus_change(&iced::window::Event::Unfocused),
         Some(Message::Focus(false))
     ));
+    for moved in [
+        iced::window::Event::Moved(iced::Point::ORIGIN),
+        iced::window::Event::Resized(iced::Size::ZERO),
+    ] {
+        assert!(
+            matches!(focus_change(&moved), Some(Message::A11y(a11y::Ask::Refresh))),
+            "{moved:?}: the reader is told where the window is now"
+        );
+    }
     assert!(focus_change(&iced::window::Event::CloseRequested).is_none());
 }
 

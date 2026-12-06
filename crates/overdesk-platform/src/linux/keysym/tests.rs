@@ -313,3 +313,14 @@ fn a_lent_keycode_a_reload_has_rebound_is_left_alone() {
         "outside the map"
     );
 }
+
+#[test]
+fn a_spare_still_lent_is_reused_only_while_caps_lock_keeps_its_case() {
+    let mut m = typing_map();
+    m.syms[18..24].fill(0xE9); // 13: é, lent with Caps Lock off
+    assert_eq!(locate(&m, 0, 'é', false, true), Some((13, false, false)));
+    assert_eq!(locate(&m, 0, 'é', true, true), None, "Caps Lock would make it É");
+    m.syms[18..24].copy_from_slice(&[0xE9, 0xC9].repeat(3)); // 13: é É, lent with Caps Lock on
+    assert_eq!(locate(&m, 0, 'é', true, true), Some((13, true, false)));
+    assert_eq!(locate(&m, 0, 'é', false, true), Some((13, false, false)));
+}

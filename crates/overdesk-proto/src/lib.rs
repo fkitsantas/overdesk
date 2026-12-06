@@ -26,8 +26,8 @@ pub const PROTOCOL_VERSION: u16 = 2;
 /// [`Control::Hello`] feature bit: the peer types [`Control::KeyText`] (an Android TV).
 /// A sender must not send `KeyText` to a peer that did not announce it.
 pub const FEATURE_KEY_TEXT: u64 = 1;
-/// [`Control::Hello`] feature bit: the peer takes [`Control::Lease`] (an opaque signed statement
-/// the official app exchanges). A sender must not send `Lease` to a peer that did not announce it.
+/// [`Control::Hello`] feature bit: the peer takes [`Control::Lease`] (an opaque statement for the
+/// official app). A sender must not send `Lease` to a peer that did not announce it.
 pub const FEATURE_LEASE: u64 = 2;
 /// [`Control::Hello`] feature bit: the peer maps [`Gesture::TwoFingerDoubleTap`] and
 /// [`Gesture::TwoFingerSwipe`] to actions of its own (a Windows PC). A sender must not send them to a

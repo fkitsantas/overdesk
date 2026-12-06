@@ -546,6 +546,23 @@ fn a_peer_that_keeps_regrabbing_inside_the_cooldown_meets_a_longer_one_up_to_the
 }
 
 #[test]
+fn a_lengthened_cooldown_returns_to_normal_once_the_fight_is_over() {
+    let mut e = engine(PC);
+    e.handle(mv(9, 0, 5, 5), 0); // local activity
+    e.handle(focus(PC, 0, 450, 1), REFOCUS_COOLDOWN_MS);
+    e.handle(mv(9, 0, 5, 5), 10_000); // the user takes control back
+    for seq in 2..12 {
+        e.handle(focus(PC, 0, 450, seq), 10_000 + u64::from(seq) * 100);
+    }
+    assert_eq!(e.guard.refocus_cooldown_ms, REFOCUS_COOLDOWN_MAX_MS);
+    // The peer gave up; long after, the user types, and a grab past the normal cooldown is taken.
+    let key = Event::Local(Local::Key { code: 4, pressed: true });
+    e.handle(key, 3_600_000);
+    e.handle(focus(PC, 0, 450, 20), 3_600_000 + 2 * REFOCUS_COOLDOWN_MS);
+    assert_eq!(e.mode(), Mode::Driven);
+}
+
+#[test]
 fn alternating_crossings_with_local_activity_never_lengthen_the_cooldown() {
     let mut e = engine(PC);
     let mut now = 10_000;

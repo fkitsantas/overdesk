@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use super::display::{cursor_local, ensure_dpi_aware, primary_screen, screens, virtual_screen};
+use super::display::{cursor_local, cursor_pixels, ensure_dpi_aware, primary_screen, screens, virtual_screen};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{
@@ -572,12 +572,14 @@ fn send_motion(ctx: &mut HookCtx, dx: i32, dy: i32, absolute: bool, now: Instant
     if ctx.tx.skips_move(dx, dy, swallowing) {
         return;
     }
+    // One read of the cached map serves both the cursor and the delta: this runs per mouse report.
+    let map = screens().map;
     let (x, y) = match ctx.pinned {
         Some(at) if swallowing => at,
-        _ => cursor_local(),
+        _ => map.logical_point(cursor_pixels()),
     };
     // Pixels to logical units by the monitor the cursor is on, whose remainder rolls over.
-    let (fx, fy) = screens().map.delta((x, y), dx, dy);
+    let (fx, fy) = map.delta((x, y), dx, dy);
     let (dx, dy) = ctx.carry.feed(fx, fy);
     if (dx, dy) == (0, 0) {
         return;
