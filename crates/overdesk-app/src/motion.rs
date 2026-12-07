@@ -19,7 +19,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, keyboard, mouse, touch, window,
 };
 
-use crate::a11y::{Flag, Probe};
+use crate::a11y::{Flag, Probe, Typed};
 use crate::backdrop;
 use crate::style::{accent, ink};
 
@@ -149,6 +149,8 @@ struct State {
     focused: bool,
     /// Whether a screen reader pressed it: the next event sends what Enter would.
     pressed: bool,
+    /// What a screen reader put in the field: the next event sends what typing it would.
+    typed: Option<Typed>,
 }
 
 impl Focusable for State {
@@ -195,6 +197,8 @@ pub struct Fx<'a, M> {
     named: Option<String>,
     /// For a screen reader: what the content is, when it is not plain text (one kind per layer; nest two for more).
     flag: Option<Flag>,
+    /// For a screen reader: what the field sends when its text is set.
+    on_input: Option<Box<dyn Fn(String) -> M + 'a>>,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -212,6 +216,7 @@ impl<'a, M> Fx<'a, M> {
             says: None,
             named: None,
             flag: None,
+            on_input: None,
         }
     }
 
@@ -235,9 +240,10 @@ impl<'a, M> Fx<'a, M> {
 
     /// Tells a screen reader the content is a text field: one with nothing typed (`blank`) reads as
     /// empty (iced reports the placeholder as the text of an empty field), and one that masks what
-    /// is typed (`secret`) is a password field.
-    pub fn field(mut self, blank: bool, secret: bool) -> Self {
+    /// is typed (`secret`) is a password field. `on_input` is what the field sends when the reader sets its text.
+    pub fn field(mut self, blank: bool, secret: bool, on_input: impl Fn(String) -> M + 'a) -> Self {
         self.flag = Some(Flag::Field { blank, secret });
+        self.on_input = Some(Box::new(on_input));
         self
     }
 
@@ -307,6 +313,7 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             down: false,
             focused: false,
             pressed: false,
+            typed: None,
         })
     }
 
@@ -336,6 +343,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
                 .as_widget_mut()
                 .operate(&mut tree.children[0], layout, renderer, op);
             op.custom(None, layout.bounds(), &mut (flag, false));
+            if self.on_input.is_some() {
+                op.custom(None, layout.bounds(), &mut tree.state.downcast_mut::<State>().typed);
+            }
             return;
         }
         if self.activate.is_some() {
@@ -375,6 +385,10 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        // A field would type the key of a zoom shortcut: it is kept from it, so the app gets it.
+        if self.on_input.is_some() && crate::zoom_key(event).is_some() {
+            return;
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -403,6 +417,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
             && let Some(message) = &self.activate
         {
             shell.publish(message());
+        }
+        if let (Some(Typed(text)), Some(on_input)) = (st.typed.take(), &self.on_input) {
+            shell.publish(on_input(text));
         }
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed {

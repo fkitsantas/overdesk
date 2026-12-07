@@ -13,7 +13,7 @@ fn luminance(c: Color) -> f32 {
 }
 
 /// WCAG contrast ratio of `fg` over `bg`.
-fn contrast(fg: Color, bg: Color) -> f32 {
+pub(crate) fn contrast(fg: Color, bg: Color) -> f32 {
     let (a, b) = (luminance(fg), luminance(bg));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

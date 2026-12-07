@@ -406,16 +406,20 @@ fn the_round_trip_returns_to_the_same_pixel() {
             (499, 100, 1, 0),
         ] {
             s.set_mine(x, y);
-            let before = s.spot();
+            let before = (s.on_peer, s.pos);
             let Move::Switched { .. } = s.move_by(dx, dy) else {
                 continue;
             };
-            assert_ne!(s.spot().0, before.0);
+            assert_ne!(s.on_peer, before.0);
             assert!(
                 matches!(s.move_by(-dx, -dy), Move::Switched { .. }),
                 "{mine:?} {theirs:?}"
             );
-            assert_eq!(s.spot(), before, "A to B to A: {mine:?} {theirs:?} from ({x},{y})");
+            assert_eq!(
+                (s.on_peer, s.pos),
+                before,
+                "A to B to A: {mine:?} {theirs:?} from ({x},{y})"
+            );
         }
     }
 }

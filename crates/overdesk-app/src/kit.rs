@@ -202,9 +202,9 @@ pub fn os_word(os: Os) -> &'static str {
 }
 
 /// A device's name with its OS mark before it. The OS is also named in a tooltip, so the mark is
-/// never the only carrier; with no OS known the mark's space stays, so names line up.
-pub fn named<'a, M: 'a>(os: Option<Os>, name: text::Text<'a>) -> Element<'a, M> {
-    marked(Icon::of(os), os.map_or("", os_word), name)
+/// never the only carrier; with no OS known the mark's space stays, so names line up. `name` may be wrapped text (a heading).
+pub fn named<'a, M: 'a>(os: Option<Os>, name: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    mark_row(Icon::of(os), os.map_or("", os_word), name, true)
 }
 
 /// [`named`] for a row that also writes the OS in words beside it: a screen reader reads those, not the mark.
@@ -223,7 +223,12 @@ pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>
 }
 
 /// [`marked`], and whether a screen reader is told `what`.
-fn mark_row<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>, says: bool) -> Element<'a, M> {
+fn mark_row<'a, M: 'a>(
+    icon: Option<Icon>,
+    what: &'a str,
+    name: impl Into<Element<'a, M>>,
+    says: bool,
+) -> Element<'a, M> {
     let mark: Element<'a, M> = match icon {
         Some(icon) => tooltip(
             canvas(Logo(icon)).width(MARK).height(MARK),
@@ -241,7 +246,7 @@ fn mark_row<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>, 
     } else {
         Fx::new(mark).says(what).into()
     };
-    row![mark, name].spacing(6).align_y(Alignment::Center).into()
+    row![mark, name.into()].spacing(6).align_y(Alignment::Center).into()
 }
 
 /// What the connected page says about the cursor: the status line and the hint under it, for
@@ -518,16 +523,29 @@ pub fn dot<'a, M: 'a>() -> Element<'a, M> {
     Fx::new(text("●").size(11).style(style::teal)).decorative().into()
 }
 
-/// The text field `input`, which holds `typed`: a screen reader reads an empty field as empty (its
-/// placeholder is a hint, not a value). Wrap every field in it.
-pub fn field<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Element<'a, M> {
-    Fx::new(input).field(typed.is_empty(), false).into()
+/// The text field `input`, which holds `typed` and sends `on_input` as it changes, whether the user types or a
+/// screen reader sets it. A reader reads an empty field as empty (its placeholder is a hint, not a value).
+/// Make every field with it, and leave the input's own `on_input` to it.
+pub fn field<'a, M: Clone + 'a>(
+    input: widget::TextInput<'a, M>,
+    typed: &str,
+    on_input: impl Fn(String) -> M + Clone + 'a,
+) -> Element<'a, M> {
+    Fx::new(input.on_input(on_input.clone()))
+        .field(typed.is_empty(), false, on_input)
+        .into()
 }
 
 /// [`field`] for a `.secure(true)` input: a screen reader calls it a password field, not a plain one
 /// (iced does not tell the walk the input is secure).
-pub fn secret<'a, M: 'a>(input: impl Into<Element<'a, M>>, typed: &str) -> Element<'a, M> {
-    Fx::new(input).field(typed.is_empty(), true).into()
+pub fn secret<'a, M: Clone + 'a>(
+    input: widget::TextInput<'a, M>,
+    typed: &str,
+    on_input: impl Fn(String) -> M + Clone + 'a,
+) -> Element<'a, M> {
+    Fx::new(input.on_input(on_input.clone()))
+        .field(typed.is_empty(), true, on_input)
+        .into()
 }
 
 /// A dismissible notice strip above the current screen; `dismiss` is what pressing Dismiss sends.

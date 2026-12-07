@@ -171,6 +171,30 @@ fn a_screens_face_warms_from_grey_to_teal_with_its_glow_and_the_halo_only_with_g
 }
 
 #[test]
+fn a_screens_edge_stands_out_from_the_page_lit_or_not() {
+    use crate::style::tests::contrast;
+    for theme in [brand_dark(), brand_light()] {
+        for glow in [0.0, 1.0] {
+            let mut rig = Rig::<()>::new(
+                iced::widget::container(
+                    iced::widget::canvas(Chrome(glow))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .style(|t: &Theme| iced::widget::container::background(t.palette().background)),
+                Size::new(160.0, 120.0),
+            );
+            let p = rig.pixels(&theme);
+            let colour = |[r, g, b]: [u8; 3]| Color::from_rgb8(r, g, b);
+            let bg = colour(p.at(2, 2));
+            // The outline is drawn on a pixel boundary, 4 px outside the face: the pixels either side of it.
+            let best = (23..29).map(|x| contrast(colour(p.at(x, 60)), bg)).fold(0.0, f32::max);
+            assert!(best >= 3.0, "glow {glow}: {best}");
+        }
+    }
+}
+
+#[test]
 fn fitting_remembers_and_forgets_without_changing_the_answer() {
     let font = iced::Font::with_name("Inter");
     let first = fit("fedora-laptop-with-a-long-name", 80.0, 14.0, font);

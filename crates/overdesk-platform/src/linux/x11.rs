@@ -32,8 +32,8 @@ use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
 use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares, still_lent};
 use super::x11_core::{
-    Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, key_report, move_report,
-    xtest_devices,
+    Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, grab_events, is_repeat, key_report,
+    move_report, raw_events, xtest_devices,
 };
 use crate::input::EscapeChord;
 use crate::input::{
@@ -49,6 +49,10 @@ const CMD_GRAB: u32 = 1;
 const CMD_UNGRAB: u32 = 2;
 /// Command telling the capture thread to exit.
 const CMD_QUIT: u32 = 3;
+
+/// The virtual core pointer and keyboard, which every real device feeds. The X server creates them
+/// first, so they always have these ids, and never lets a client remove them.
+const MASTERS: [xinput::DeviceId; 2] = [2, 3];
 
 /// Wraps any X11 error as [`LinuxError::X11`].
 fn x11(e: impl std::fmt::Display) -> LinuxError {
@@ -236,7 +240,9 @@ impl Capture {
     pub fn start_with(tx: Sink) -> Result<Self, LinuxError> {
         let (conn, root) = connect()?;
         let conn = Arc::new(conn);
-        conn.xinput_xi_query_version(2, 0).map_err(x11)?.reply().map_err(x11)?;
+        // At least 2.1: a 2.0 client gets no raw events while another client grabs the device, and an
+        // ordinary click in an app is such a grab, so its button release would never arrive.
+        conn.xinput_xi_query_version(2, 2).map_err(x11)?.reply().map_err(x11)?;
         let keep_xtest = cfg!(any(test, debug_assertions))
             && capture_xtest(std::env::var_os("OVERDESK_X11_CAPTURE_XTEST").as_deref());
         let (ignore, absolute) = device_tables(&conn, keep_xtest)?;
@@ -262,6 +268,7 @@ impl Capture {
             ignore,
             raw: RawMotion::new(absolute, screen),
             chord: EscapeChord::default(),
+            held: Pressed::default(),
             frozen: None,
             warned: false,
             quitting: false,
@@ -330,19 +337,11 @@ fn wake_thread(conn: &RustConnection, wake: xproto::Window, cmd: u32) {
 }
 
 /// Selects the raw events on `root`: motion, buttons and keys when `listen`, none otherwise, so
-/// with no session no input of the system reaches this program. Raw events go to every client that
-/// selects them, grab or not, so the escape chord keeps working while input is swallowed.
+/// with no session no input of the system reaches this program. They arrive whoever else grabs a
+/// device; while we grab it ourselves they come through the grab instead (see [`grab_events`]).
 /// Hierarchy changes (a tablet plugged in later) refresh the device tables.
 fn select_raw(conn: &RustConnection, root: xproto::Window, listen: bool) -> Result<(), LinuxError> {
-    let mask = if listen {
-        XIEventMask::RAW_MOTION
-            | XIEventMask::RAW_BUTTON_PRESS
-            | XIEventMask::RAW_BUTTON_RELEASE
-            | XIEventMask::RAW_KEY_PRESS
-            | XIEventMask::RAW_KEY_RELEASE
-    } else {
-        XIEventMask::from(0u32)
-    };
+    let mask = if listen { raw_events() } else { XIEventMask::from(0u32) };
     let select = [
         xinput::EventMask {
             deviceid: xinput::Device::ALL_MASTER.into(),
@@ -403,6 +402,8 @@ struct Thread {
     raw: RawMotion,
     /// Failsafe detector for the escape chord.
     chord: EscapeChord,
+    /// X keycodes of the real (not ignored) keys down now, whose auto-repeat is forwarded.
+    held: Pressed<u32>,
     /// While swallowing: where the cursor is held. `None` while input is local.
     frozen: Option<(i16, i16)>,
     /// Whether a refused grab was already reported as a warning.
@@ -459,6 +460,10 @@ impl Thread {
                 Event::XinputRawButtonRelease(e) if !self.ignore.contains(&e.sourceid) => self.button(e.detail, false),
                 Event::XinputRawKeyPress(e) => self.key_from(e.sourceid, e.detail, true),
                 Event::XinputRawKeyRelease(e) => self.key_from(e.sourceid, e.detail, false),
+                // From the keyboard grab only: auto-repeat, which makes no raw event.
+                Event::XinputKeyPress(e) if self.frozen.is_some() && is_repeat(&self.held, e.detail, e.flags) => {
+                    self.key(e.detail, true, true)
+                }
                 _ => true,
             };
             // The engine is gone: stop swallowing, or local input would be lost for good.
@@ -474,6 +479,7 @@ impl Thread {
     /// feed the escape chord alone: otherwise the failsafe would be dead for those keys.
     fn key_from(&mut self, source: u16, keycode: u32, pressed: bool) -> bool {
         if !self.ignore.contains(&source) {
+            self.held.set(keycode, pressed);
             self.key(keycode, pressed, true)
         } else if self.frozen.is_some() {
             self.key(keycode, pressed, false)
@@ -510,12 +516,13 @@ impl Thread {
     }
 
     /// Selects (`listen`) or deselects the raw events; on success what the thread remembered of
-    /// input it did not see (the chord's held keys, tablet positions) is forgotten. False if refused.
+    /// input it did not see (the held keys, tablet positions) is forgotten. False if refused.
     fn select(&mut self, listen: bool) -> bool {
         let ok = select_raw(&self.conn, self.root, listen).is_ok();
         if ok {
             self.listen = listen;
             self.chord = EscapeChord::default();
+            self.held.clear();
             self.raw.forget_positions();
         }
         ok
@@ -549,36 +556,8 @@ impl Thread {
         if !self.listen && !self.select(true) {
             return self.send(Captured::Escape);
         }
-        let ok = |status: Result<GrabStatus, ()>| status == Ok(GrabStatus::SUCCESS);
-        let pointer = ok(self
-            .conn
-            .grab_pointer(
-                false,
-                self.root,
-                EventMask::NO_EVENT,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                NONE,
-                NONE,
-                CURRENT_TIME,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.status)
-            .ok_or(()));
-        let keyboard = pointer
-            && ok(self
-                .conn
-                .grab_keyboard(false, self.root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.status)
-                .ok_or(()));
-        if !(pointer && keyboard) {
-            if pointer {
-                let _ = self.conn.ungrab_pointer(CURRENT_TIME);
-                let _ = self.conn.flush();
-            }
+        if !MASTERS.iter().all(|&device| self.grab_device(device)) {
+            self.ungrab();
             if !self.warned {
                 self.warned = true;
                 self.tx.warnings().raise(Warning::GrabRefused);
@@ -592,17 +571,43 @@ impl Thread {
         true
     }
 
+    /// Grabs one master device with [`grab_events`]; false if refused. An XInput2 grab, not a core one:
+    /// a core grab cannot carry raw events. On the root, so the server does not also send each raw
+    /// event through the selection there.
+    fn grab_device(&self, device: xinput::DeviceId) -> bool {
+        self.conn
+            .xinput_xi_grab_device(
+                self.root,
+                CURRENT_TIME,
+                NONE,
+                device,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                xinput::GrabOwner::NO_OWNER,
+                &[grab_events().into()],
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == GrabStatus::SUCCESS)
+    }
+
+    /// Ends whichever grabs we hold; the server ignores the request for a device we do not.
+    fn ungrab(&self) {
+        for device in MASTERS {
+            let _ = self.conn.xinput_xi_ungrab_device(CURRENT_TIME, device);
+        }
+        let _ = self.conn.flush();
+    }
+
     /// Ends the grabs and shows the cursor again. Safe to call when nothing is grabbed.
     ///
     /// Known gap: an active grab broken from outside (the server ends it, or a client ungrabs
     /// with a later time) is not noticed; the thread keeps `frozen` and swallows nothing until the
-    /// escape chord (read from raw events, which a grab does not hide) or the engine ends it.
+    /// escape chord (its raw events then come through the selection on the root) or the engine ends it.
     fn release(&mut self) {
         if self.frozen.take().is_some() {
-            let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
-            let _ = self.conn.ungrab_pointer(CURRENT_TIME);
             let _ = self.conn.xfixes_show_cursor(self.root);
-            let _ = self.conn.flush();
+            self.ungrab();
         }
     }
 

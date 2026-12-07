@@ -14,6 +14,8 @@ fn modifiers_keep_their_side() {
     assert_eq!(scan_to_code(0xE05B), Some(0xE3)); // left Windows
     assert_eq!(scan_to_code(0xE038), Some(0xE6)); // right Alt / AltGr
     assert_eq!(scan_to_code(0x0036), Some(0xE5)); // right Shift
+    assert_eq!(scan_to_code(0xE036), Some(0xE5)); // right Shift, marked extended
+    assert_eq!(code_to_scan(0xE5), Some(0x0036), "injected as the plain key it is");
 }
 
 #[test]

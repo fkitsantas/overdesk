@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Injection: `SendInput` for pointer, buttons, keys and scroll.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use windows_sys::Win32::Foundation::GetLastError;
@@ -13,6 +13,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
+#[cfg(not(test))]
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
 use super::display::{Screens, cursor_local, screens};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
@@ -20,7 +22,7 @@ use crate::input::{
     CTRL_KEY, Notches, Pressed, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
 };
 use crate::typing::typed;
-use crate::win::events::absolute;
+use crate::win::events::{absolute, swap_buttons};
 use crate::win::keymap::code_to_scan;
 
 /// Posts input that apps cannot tell apart from a real keyboard and mouse.
@@ -124,10 +126,24 @@ fn raw_send(inputs: &[INPUT]) -> u32 {
 #[cfg(test)]
 use tests::keep as raw_send;
 
+/// Whether the user made the right mouse button the primary one. `SendInput` and Raw Input deal in
+/// physical buttons; windows and hooks see what they mean. Tests swap in their own.
+#[cfg(not(test))]
+pub(super) fn buttons_swapped() -> bool {
+    // SAFETY: a plain query.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+#[cfg(test)]
+pub(super) use tests::buttons_swapped;
+
 /// Injects `inputs` in one `SendInput` call, so Windows keeps them together and in
 /// order. True only when every record was injected; a blocked injection (for example into an
 /// elevated window, under UIPI) returns 0, so callers keep a failed release tracked.
 fn send_inputs(inputs: &[INPUT]) -> bool {
+    // Before the call: the report can reach the capture thread while it still runs.
+    if inputs.iter().any(|i| i.r#type == INPUT_MOUSE) {
+        INJECTED.store(true, Ordering::Relaxed);
+    }
     let sent = raw_send(inputs);
     let ok = sent as usize == inputs.len();
     // Log on the first failure only; a success re-arms it.
@@ -147,6 +163,9 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
 /// The absolute report (`x << 16 | y`, 0..=65535 each) of the app's own last warp in `pointer`,
 /// or `u64::MAX`; an absolute device that echoes it back is not the user moving (see `hooks`).
 pub(super) static LAST_WARP: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether mouse input was ever injected; see [`is_touchpad_report`](crate::win::events::is_touchpad_report).
+pub(super) static INJECTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the last `SendInput` fell short, so a blocked target logs once.
 static FAILING: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
@@ -186,7 +205,9 @@ impl Injector {
     /// Presses or releases `button` at the current cursor position, tracking it so
     /// [`Injector::release_all`] can release it later.
     pub fn button(&mut self, button: Button, pressed: bool) {
-        let (flags, data) = match (button, pressed) {
+        // Windows swaps injected buttons like physical ones: undo that first, or a left-handed PC
+        // would answer the peer's left click with a right one.
+        let (flags, data) = match (swap_buttons(button, buttons_swapped()), pressed) {
             (Button::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (Button::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
             (Button::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
@@ -261,4 +282,4 @@ impl Injector {
 tracked_injector!(Injector, drop);
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

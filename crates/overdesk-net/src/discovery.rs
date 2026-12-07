@@ -705,6 +705,14 @@ impl Holds {
         due
     }
 
+    /// Notes that the browse is being started over at `now`, after its stream closed with events lost:
+    /// the answers may have been among them, so everything held gets its full grace again, and the new
+    /// browse is the query due.
+    fn restarted(&mut self, now: Instant) {
+        self.held.values_mut().for_each(|at| *at = now + GOODBYE_GRACE);
+        (self.asked, self.ask_at) = (Some(now), None);
+    }
+
     /// When something next needs doing (a goodbye falls due, or a query is to go out); `None` with
     /// nothing held.
     fn next(&self) -> Option<Instant> {
@@ -730,13 +738,17 @@ impl BrowseGate {
         self.stop.clone()
     }
 
-    /// Browses for [`SERVICE`] again, unless the browser dropped (or the daemon refuses).
-    fn rebrowse(&self, daemon: &ServiceDaemon) -> Option<mdns_sd::Receiver<ServiceEvent>> {
+    /// Browses for [`SERVICE`] again; `None` once the browser dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`mdns_sd::Error`] if the daemon is too busy to take the browse, or has shut down.
+    fn rebrowse(&self, daemon: &ServiceDaemon) -> Result<Option<mdns_sd::Receiver<ServiceEvent>>, mdns_sd::Error> {
         let _held = self.lock.relock();
         if self.stop.load(SeqCst) {
-            None
+            Ok(None)
         } else {
-            daemon.browse(SERVICE).ok()
+            daemon.browse(SERVICE).map(Some)
         }
     }
 
@@ -795,14 +807,25 @@ fn next_event<T>(
     }
 }
 
+/// The id in the name of an announced instance, which an honest device names by the hex of its TXT `id`.
+/// Only the first 32 characters count: after a name conflict mdns-sd renames one to `<hex> (2)`.
+fn instance_id(fullname: &str) -> Option<PeerId> {
+    fullname.get(..32).and_then(PeerId::from_hex)
+}
+
 /// Runs the thread that turns the browse `events` into changes on `tx`, shared with the Pro browser.
 /// `map` turns an event other than a removal into a change (a full queue drops it);
 /// `is_own` says which ids are this process's own announcements; `lost` makes the change for a gone
-/// device. A goodbye is unsigned and the id public, so any host could forge one: every goodbye is held
+/// device. An announcement whose TXT `id` is not its instance's ([`instance_id`]) is dropped: a goodbye
+/// names only the instance, so that device could never be reported gone.
+///
+/// A goodbye is unsigned and the id public, so any host could forge one: every goodbye is held
 /// for [`GOODBYE_GRACE`] while the daemon browses again (the record is already dropped, and a present
 /// device answers), and reported only if the device did not announce meanwhile. At most
 /// [`MAX_HELD`] are held; more are ignored. `gate` is the browser's, to end it safely. The thread ends
-/// when the stream closes or the receiver drops, and sleeps without wakeups while nothing is held.
+/// when the browser drops, the daemon shuts down or the receiver drops, and sleeps without wakeups while
+/// nothing is held. mdns-sd also closes a stream that falls too far behind (a flood of announcements);
+/// the browse is then started over after [`ASK_GAP`].
 fn forward_browse<T: Send + 'static>(
     daemon: ServiceDaemon,
     gate: Arc<BrowseGate>,
@@ -827,46 +850,56 @@ fn forward_browse<T: Send + 'static>(
             // waits), so no stream is dropped with events still in it.
             if stale.is_none() && holds.ask(now) {
                 match gate.rebrowse(&daemon) {
-                    Some(next) => stale = Some(std::mem::replace(&mut events, next)),
-                    None => holds.ask_at = Some(now + ASK_GAP), // no query went out: asked again well before the goodbyes fall due
+                    Ok(Some(next)) => stale = Some(std::mem::replace(&mut events, next)),
+                    _ => holds.ask_at = Some(now + ASK_GAP), // no query went out: asked again well before the goodbyes fall due
                 }
             }
             let event = match next_event(&mut stale, &events, holds.next(), &mut later) {
                 Ok(Some(event)) => event,
                 Ok(None) => continue,
-                Err(()) => break,
+                Err(()) if gate.stop.load(SeqCst) => break,
+                Err(()) => {
+                    // The wait comes first: the new browse replays the daemon's cache, which may overflow again.
+                    std::thread::sleep(ASK_GAP);
+                    holds.restarted(Instant::now());
+                    match gate.rebrowse(&daemon) {
+                        Ok(Some(next)) => {
+                            static OVERFLOWED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
+                            OVERFLOWED.warn_once(
+                                "too many announcements on this network at once; looking for nearby devices again",
+                            );
+                            events = next;
+                        }
+                        Ok(None) | Err(mdns_sd::Error::DaemonShutdown) => break,
+                        Err(_) => {} // busy: the closed stream leads back here
+                    }
+                    continue;
+                }
             };
             let change = match event {
-                // The instance name is the hex id, so removal needs no cached state.
+                // The instance name holds the id (checked below when it was announced), so removal needs no cached state.
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    if let Some(id) = fullname
-                        .split('.')
-                        .next()
-                        .and_then(PeerId::from_hex)
-                        .filter(|id| !is_own(id))
-                    {
+                    if let Some(id) = instance_id(&fullname).filter(|id| !is_own(id)) {
                         holds.hold(id, Instant::now());
                     }
                     None
                 }
-                event => {
-                    let heard = match &event {
-                        ServiceEvent::ServiceResolved(svc) => svc
-                            .txt_properties
-                            .iter()
-                            .find(|p| p.key() == "id")
-                            .and_then(|p| PeerId::from_hex(p.val_str())),
-                        _ => None,
-                    };
-                    match heard {
-                        Some(id) if is_own(&id) => None, // dropped before any further work
+                ServiceEvent::ServiceResolved(ref svc) => {
+                    let announced = svc
+                        .txt_properties
+                        .iter()
+                        .find(|p| p.key() == "id")
+                        .and_then(|p| PeerId::from_hex(p.val_str()));
+                    // Our own and mismatched announcements are dropped before any further work.
+                    match announced.filter(|id| instance_id(&svc.fullname) == Some(*id) && !is_own(id)) {
                         Some(id) => {
                             holds.present(&id);
                             map(event)
                         }
-                        None => map(event),
+                        None => None,
                     }
                 }
+                event => map(event),
             };
             if change.is_some_and(|c| !forward_with(&tx, c, true)) {
                 break; // receiver dropped

@@ -256,13 +256,21 @@ fn open_at_login_known_at_start_is_shown() {
 
 #[test]
 fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
-    let (mut app, _rx) = running("host-close");
+    let (mut app, mut rx) = running("host-close");
     let id = iced::window::Id::unique();
     app.visible = true;
     app.focused = true;
+    let started = std::time::Instant::now();
+    let ran = run_with(|| host(&mut app, HostMsg::CloseRequested(id)));
+    assert!(ran.exited, "no way back: quit");
+    assert_eq!(
+        sent(&mut rx),
+        [Command::Disconnect],
+        "the session ends first, as from the tray"
+    );
     assert!(
-        run(host(&mut app, HostMsg::CloseRequested(id))).exited,
-        "no way back: quit"
+        started.elapsed() >= crate::SHUTDOWN_GRACE,
+        "and gets its moment to release input"
     );
     assert!(app.visible && app.focused);
     let hide = app.hide(id);

@@ -206,10 +206,11 @@ impl ClipboardSync {
             return None;
         }
         self.seen = now;
-        // Only the peer's own text is an echo; a different reading must not forget it.
+        // Only the peer's own text is an echo; a different reading must not forget it. Peers' texts are written in
+        // the order they came, so those before this one were overwritten unread: no echo of them will come either.
         let echo = now
             .and_then(|d| self.remote.iter().position(|r| *r == d))
-            .is_some_and(|i| self.remote.remove(i).is_some());
+            .is_some_and(|i| self.remote.drain(..=i).next().is_some());
         let sendable = text.filter(|t| !echo && !t.is_empty());
         self.too_large = sendable.as_ref().is_some_and(|t| !fits_frame(t));
         sendable.filter(|t| fits_frame(t))

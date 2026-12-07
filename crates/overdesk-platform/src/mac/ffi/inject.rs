@@ -14,7 +14,7 @@ use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use super::display::desktop_bounds;
 use super::{INJECTED_TAG, MacError, permissions};
 use crate::input::{Notches, Pressed, Rect, cap_scroll, tracked_injector};
-use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, move_kind, phase_to_cg};
+use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, key_flags, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
 use crate::typing::{typed, utf16_chunks};
 
@@ -178,12 +178,13 @@ impl Injector {
         }
     }
 
-    /// Tags `ev` as ours, gives it the flags of the held modifiers (keeping the system's
-    /// Caps Lock state) and posts it at the HID level, where real hardware events enter.
-    fn post(&self, ev: &CGEvent) {
+    /// Tags `ev` as ours, gives it the flags of the held modifiers and `own` (keeping the system's
+    /// Caps Lock state) and posts it at the HID level, where real hardware events enter. Of the flags
+    /// the event was made with only Caps Lock is kept: they also hold whatever the last events left down.
+    fn post(&self, ev: &CGEvent, own: u64) {
         CGEvent::set_integer_value_field(Some(ev), CGEventField::EventSourceUserData, INJECTED_TAG);
         let caps = CGEvent::flags(Some(ev)).0 & FLAG_CAPS;
-        CGEvent::set_flags(Some(ev), CGEventFlags(flags_for(self.keys.as_slice()) | caps));
+        CGEvent::set_flags(Some(ev), CGEventFlags(flags_for(self.keys.as_slice()) | own | caps));
         deliver(ev);
     }
 
@@ -219,7 +220,7 @@ impl Injector {
             CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaX, dx);
             CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaY, dy);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventButtonNumber, button.0 as i64);
-            self.post(&ev);
+            self.post(&ev, 0);
         }
     }
 
@@ -273,7 +274,7 @@ impl Injector {
             self.buttons.set(button, pressed);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, self.last_click_count);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventButtonNumber, number);
-            self.post(&ev);
+            self.post(&ev, 0);
         }
     }
 
@@ -287,7 +288,7 @@ impl Injector {
             Some(ev) => {
                 self.keys.set(code, pressed);
                 CGEvent::set_integer_value_field(Some(&ev), CGEventField::KeyboardEventAutorepeat, repeat as i64);
-                self.post(&ev);
+                self.post(&ev, key_flags(code));
                 true
             }
             None => false,
@@ -305,7 +306,7 @@ impl Injector {
                 // SAFETY: `chunk` is a live slice of `chunk.len()` (at most 20) units,
                 // and the call copies it.
                 unsafe { CGEvent::keyboard_set_unicode_string(Some(&ev), chunk.len() as _, chunk.as_ptr()) };
-                self.post(&ev);
+                self.post(&ev, 0);
             }
         }
     }
@@ -320,7 +321,7 @@ impl Injector {
             _ => {}
         }
         if let Some(ev) = private_gesture_event(&self.source, gesture, phase) {
-            self.post(&ev);
+            self.post(&ev, 0);
         }
     }
 
@@ -349,7 +350,7 @@ impl Injector {
         if unit == ScrollUnit::Pixel {
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventIsContinuous, 1);
         }
-        self.post(&ev);
+        self.post(&ev, 0);
     }
 }
 

@@ -353,6 +353,28 @@ fn a_step_across_moves_on_to_our_next_monitor() {
 }
 
 #[test]
+fn a_step_across_past_a_covered_spot_goes_to_the_far_side_of_all_of_ours() {
+    // Right of the middle monitor, the other computer would overlap the last one by a row.
+    let mine = Block::new(vec![
+        r(0, 0, 1440, 2560),
+        r(1440, 0, 1920, 1080),
+        r(3360, 0, 1920, 1080),
+    ])
+    .unwrap();
+    let theirs = whole(1920, 1080);
+    let p = Placement {
+        mine: 0,
+        side: Side::Right,
+        theirs: 0,
+        offset: 1300,
+    };
+    let q = p.step(&mine, &theirs, Side::Right, false);
+    assert_eq!((q.side, q.mine), (Side::Right, 2));
+    assert_eq!(q.origin(&mine, &theirs), Ok((5280, 0)));
+    assert_eq!(q.step(&mine, &theirs, Side::Right, false), q, "nothing further right");
+}
+
+#[test]
 fn a_step_blocked_by_our_other_monitor_stops_flush_with_it() {
     // An L: their monitor sits right of the lower one, just below the upper one's corner.
     let mine = Block::new(vec![r(0, 0, 100, 100), r(0, 100, 50, 100)]).unwrap();

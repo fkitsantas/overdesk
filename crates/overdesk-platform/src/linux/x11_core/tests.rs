@@ -66,10 +66,13 @@ fn a_valuator_is_read_by_counting_only_the_axes_that_are_present() {
     let values = [fixed(10, 0), fixed(20, 0)];
     // Axes 0 and 2 present: the second value belongs to axis 2.
     let mask = [0b101];
-    assert_eq!((valuator(&mask, &values, 0), valuator(&mask, &values, 2)), (10.0, 20.0));
-    assert_eq!(valuator(&mask, &values, 1), 0.0, "absent axis");
-    assert_eq!(valuator(&mask, &values, 40), 0.0, "beyond the mask");
-    assert_eq!(valuator(&[0b1], &[], 0), 0.0, "present but no value sent");
+    assert_eq!(
+        (valuator(&mask, &values, 0), valuator(&mask, &values, 2)),
+        (Some(10.0), Some(20.0))
+    );
+    assert_eq!(valuator(&mask, &values, 1), None, "absent axis");
+    assert_eq!(valuator(&mask, &values, 40), None, "beyond the mask");
+    assert_eq!(valuator(&[0b1], &[], 0), None, "present but no value sent");
 }
 
 #[test]
@@ -145,6 +148,49 @@ fn a_tablet_reports_the_change_since_its_last_position_and_a_mouse_its_delta() {
     assert_eq!(m.feed(7, mask, &v), (0, 0), "after a forget it starts over");
     let (mask, v) = at(3, -2);
     assert_eq!(m.feed(9, mask, &v), (3, -2), "a mouse's raw values are deltas");
+}
+
+#[test]
+fn a_wheel_tick_or_a_single_axis_of_a_tablet_never_reads_as_a_jump_to_the_corner() {
+    let tablet = [(0.0, 100.0), (0.0, 100.0)];
+    let mut m = RawMotion::new([(7, tablet)].into(), (100.0, 100.0));
+    let one = |v| [fixed(v, 0)];
+    assert_eq!(m.feed(7, &[0b01], &one(50)), (0, 0), "half a position is none");
+    assert_eq!(
+        m.feed(7, &[0b11], &[fixed(60, 0), fixed(80, 0)]),
+        (0, 0),
+        "the first position"
+    );
+    assert_eq!(m.feed(7, &[0b1000], &one(15)), (0, 0), "a wheel tick moves nothing");
+    assert_eq!(m.feed(7, &[0b01], &one(65)), (5, 0), "X alone");
+    assert_eq!(m.feed(7, &[0b10], &one(70)), (0, -10), "Y alone");
+    assert_eq!(
+        m.feed(9, &[0b10], &one(3)),
+        (0, 3),
+        "a mouse's absent axis did not move"
+    );
+}
+
+#[test]
+fn a_grab_asks_for_every_raw_event_so_the_escape_chord_is_heard_through_it() {
+    assert!(grab_events().contains(raw_events()));
+    assert!(raw_events().contains(XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE));
+    assert!(grab_events().contains(XIEventMask::KEY_PRESS), "auto-repeat");
+}
+
+#[test]
+fn only_the_auto_repeat_of_a_real_held_key_is_forwarded() {
+    let mut held = Pressed::default();
+    held.set(22, true);
+    let repeat = KeyEventFlags::KEY_REPEAT;
+    assert!(is_repeat(&held, 22, repeat));
+    assert!(
+        !is_repeat(&held, 22, KeyEventFlags::from(0u32)),
+        "the press itself came as a raw event"
+    );
+    assert!(!is_repeat(&held, 38, repeat), "a key only XTest holds");
+    held.set(22, false);
+    assert!(!is_repeat(&held, 22, repeat), "released");
 }
 
 #[test]

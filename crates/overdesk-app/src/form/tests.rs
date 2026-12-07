@@ -58,12 +58,20 @@ fn starting_activation_waits_with_the_code_and_says_when_the_browser_would_not_o
         } => {
             assert_eq!(code, "AB12-CD34");
             assert_eq!(unopened.as_deref(), Some("http://activate.invalid/x"));
-            assert!(!copied);
+            assert!(copied.is_none());
         }
         _ => panic!("expected to be waiting"),
     }
-    form.copied();
-    assert!(matches!(form, Activation::Waiting { copied: true, .. }));
+    for (text, said) in [
+        ("AB12-CD34", "Code copied"),
+        ("http://activate.invalid/x", "Link copied"),
+    ] {
+        form.copied(text);
+        assert!(
+            matches!(form, Activation::Waiting { copied: Some(s), .. } if s == said),
+            "{text}"
+        );
+    }
     form.cancel();
     assert!(matches!(form, Activation::Idle), "cancelling a wait goes back to idle");
 }

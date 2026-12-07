@@ -8,6 +8,13 @@ thread_local! {
     static SENT: RefCell<Vec<Vec<INPUT>>> = const { RefCell::new(Vec::new()) };
     /// Whether the next calls are refused, as Windows does for an elevated window.
     static BLOCKED: Cell<bool> = const { Cell::new(false) };
+    /// Whether this test's PC has the right button as the primary one.
+    pub(in crate::win::ffi) static SWAPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The setting [`SWAPPED`] stands for, whatever the machine that runs the tests is set to.
+pub(in crate::win::ffi) fn buttons_swapped() -> bool {
+    SWAPPED.get()
 }
 
 /// What `SendInput` would be given: remembers the records and says how many were injected.
@@ -109,6 +116,18 @@ fn every_button_has_its_own_down_and_up_flags() {
         let m = mouse(&only());
         assert_eq!((m.dwFlags, m.mouseData), (up, data), "{button:?} up");
     }
+}
+
+#[test]
+fn a_left_handed_pc_gets_the_other_button_and_the_meant_one_stays_tracked() {
+    SWAPPED.set(true);
+    let mut inj = Injector::new().unwrap();
+    inj.button(Button::Left, true);
+    assert_eq!(mouse(&only()).dwFlags, MOUSEEVENTF_RIGHTDOWN);
+    assert!(inj.buttons.contains(&Button::Left));
+    inj.release_all();
+    assert_eq!(mouse(&only()).dwFlags, MOUSEEVENTF_RIGHTUP);
+    SWAPPED.set(false);
 }
 
 #[test]

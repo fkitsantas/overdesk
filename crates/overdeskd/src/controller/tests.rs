@@ -695,6 +695,34 @@ async fn an_automatic_dial_shows_nothing_until_it_reaches_the_computer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn another_computer_is_dialed_as_soon_as_the_attempt_before_it_ends() {
+    let (sup, _state) = backing_off("loop-next", Phase::Idle);
+    let third = PeerId([3; 16]);
+    sup.shared.state.send_modify(|s| {
+        // Port 0 cannot be dialed, so this attempt fails at once.
+        s.nearby[0].address = "127.0.0.1:0".parse().unwrap();
+        s.nearby.push(NearbyDevice {
+            id: third,
+            address: "127.0.0.1:10".parse().unwrap(),
+            ..s.nearby[0].clone()
+        });
+    });
+    sup.shared.retry_after.relock().clear();
+    let (commands, rx) = mpsc::unbounded_channel();
+    let shared = sup.shared.clone();
+    let start = Instant::now();
+    let task = tokio::spawn(control(sup.node.clone(), shared.clone(), rx, ME));
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(Instant::now(), start, "no timer woke the loop");
+    assert!(shared.retry_after.relock().contains_key(&OTHER), "the first was tried");
+    assert!(shared.retry_after.relock().contains_key(&third), "and then the other");
+    drop(commands);
+    task.await.expect("the loop ends when the UI is gone");
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_loop_sleeps_until_a_backoff_ends_and_then_redials() {
     let (sup, _rx) = backing_off("loop-wake", Phase::Idle);
     let (commands, rx) = mpsc::unbounded_channel();

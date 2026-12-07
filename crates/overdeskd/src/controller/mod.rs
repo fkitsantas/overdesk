@@ -433,8 +433,8 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
     // a stranger flooding the port must not queue links without limit.
     let (claims_tx, mut claims) = mpsc::channel::<Link>(CLAIMS_QUEUED);
     // Nothing polls: the loop looks for a device to redial each time it wakes (a state change, which
-    // covers every announcement, session end and command; a network change) and sleeps until the
-    // next backoff ends. With nobody paired in view it does not wake at all.
+    // covers every announcement and command; the end of a session's task; a network change) and
+    // sleeps until the next backoff ends. With nobody paired in view it does not wake at all.
     let mut phase = ctl.shared.state.subscribe();
     loop {
         let connected = matches!(phase.borrow_and_update().phase, Phase::Connected { .. });
@@ -480,6 +480,13 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
             Ok(()) = phase.changed() => {}
             () = ctl.shared.network.notified() => ctl.network_changed(my_id),
             () = ctl.shared.backoff_set.notified() => {}
+            // A session publishes its end before its task is over, so the wake above can still find it busy and
+            // pass over another computer: look again once the task is gone. Cleared, as a handle is read once.
+            () = async {
+                if let Some(task) = &mut ctl.active {
+                    let _ = (&mut task.0).await;
+                }
+            }, if ctl.active.is_some() => ctl.active = None,
             cmd = commands.recv() => match cmd {
                 None => break,
                 Some(cmd) => ctl.command(cmd),

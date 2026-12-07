@@ -18,8 +18,9 @@ pub use inject::Injector;
 
 pub use crate::input::Captured;
 
-/// Put in `dwExtraInfo` of everything we inject, so our own hooks skip it. Every peer
-/// both captures and injects; without this, input would loop forever.
+/// Put in `dwExtraInfo` of everything we inject, so our own hooks and Raw Input skip it. Every peer
+/// both captures and injects; without this, input would loop forever. It fits the 32 bits of Raw Input's
+/// `ulExtraInformation`.
 const INJECTED_TAG: usize = 0x4F56_4552; // "OVER"
 /// `XBUTTON1` in `mouseData`: the first extra button, "Back" in browsers.
 const XBUTTON1: u32 = 1;

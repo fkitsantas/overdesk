@@ -6,7 +6,7 @@
 use iced::widget::canvas::{self, Frame, Path, Stroke, Text, gradient::Linear};
 use iced::{Color, Point, Rectangle, Size, Theme, alignment};
 
-use crate::style::{INDIGO, TEAL, VIOLET, alpha, hairline, ink, is_dark, mix, muted};
+use crate::style::{INDIGO, TEAL, VIOLET, alpha, field_edge, hairline, ink, is_dark, mix, muted, teal_text};
 
 /// The space between neighbouring screens, in pixels.
 const GAP: f32 = 24.0;
@@ -26,7 +26,8 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) 
         16.0.into(),
     );
     frame.fill(&bezel, alpha(ink(theme), if is_dark(theme) { 0.1 } else { 0.05 }));
-    frame.stroke(&bezel, Stroke::default().with_color(hairline(theme)).with_width(1.0));
+    // The edge the user drags and lines up, so it is not a hairline. Two wide, as a line of one between two pixels is drawn at half its strength.
+    frame.stroke(&bezel, Stroke::default().with_color(field_edge(theme)).with_width(2.0));
     if glow > 0.0 {
         // The glow: strokes that grow outward while fading, around the teal outline.
         for i in 1..=6 {
@@ -59,7 +60,12 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) 
         );
     }
     if glow > 0.0 {
-        frame.stroke(&bezel, Stroke::default().with_color(alpha(TEAL, glow)).with_width(2.0));
+        frame.stroke(
+            &bezel,
+            Stroke::default()
+                .with_color(alpha(teal_text(theme), glow))
+                .with_width(2.0),
+        );
     }
 }
 

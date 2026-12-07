@@ -618,6 +618,40 @@ fn free_only_says_gestures_need_pro_and_the_section_is_empty_without_a_mac() {
 }
 
 #[test]
+fn the_gesture_choices_are_under_a_heading_of_their_own() {
+    let app = idle(|_| {});
+    let items = crate::a11y::reading(app.gestures_section(Some("Studio Mac")), iced::Size::new(600.0, 400.0));
+    let heads: Vec<_> = items
+        .iter()
+        .filter(|i| i.kind == crate::a11y::Kind::Heading)
+        .map(|i| (i.label.as_str(), i.level))
+        .collect();
+    assert_eq!(heads, [("Gestures from Studio Mac", 2)], "and not the mark's macOS");
+}
+
+#[test]
+fn a_computer_that_appears_nearby_is_said_in_a_live_line() {
+    let said = |app: &App| {
+        crate::a11y::reading(app.view(), iced::Size::new(900.0, 3000.0))
+            .into_iter()
+            .filter(|i| i.live && i.label.contains("found"))
+            .map(|i| i.label)
+            .collect::<Vec<_>>()
+    };
+    assert!(said(&idle(|_| {})).is_empty());
+    let mut app = idle(|s| s.nearby = vec![device("PC", Os::Windows, 1, false)]);
+    assert_eq!(said(&app), ["1 device found"]);
+    let two = AppState {
+        nearby: vec![device("PC", Os::Windows, 1, false), device("Box", Os::Linux, 2, true)],
+        ..AppState::new("Studio".into(), Os::MacOs)
+    };
+    let _ = app.on_state(two);
+    assert_eq!(said(&app), ["2 devices found"]);
+    app.shown[0].leaving = true;
+    assert_eq!(said(&app), ["1 device found"], "one fading out has gone");
+}
+
+#[test]
 fn pro_lists_each_gesture_and_opening_one_lists_its_choices_with_the_current_one_ticked() {
     let mut app = idle(|_| {});
     app.pro = true;
@@ -1292,17 +1326,18 @@ fn a_copy_is_confirmed_in_a_live_line_and_the_code_is_said_digit_by_digit() {
         crate::a11y::tests::walked(&mut rig, None)
     };
     let before = walk(&app);
-    assert!(!before.iter().any(|i| i.label.contains("Copied")));
+    assert!(!before.iter().any(|i| i.label.contains("copied")));
     assert!(
         before.iter().any(|i| i.live && i.label.contains("A B 1, 2 - C, D 3 4")),
         "{before:?}"
     );
-    app.licence.copied();
-    assert!(
-        walk(&app)
-            .iter()
-            .any(|i| i.live && i.label == "Copied to the clipboard")
-    );
+    for (text, said) in [
+        ("AB12-CD34", "Code copied"),
+        ("http://activate.invalid/x", "Link copied"),
+    ] {
+        app.licence.copied(text);
+        assert!(walk(&app).iter().any(|i| i.live && i.label == said), "{said}");
+    }
 }
 
 #[test]

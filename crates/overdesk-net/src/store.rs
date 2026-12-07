@@ -353,8 +353,13 @@ impl Store {
 
     /// Deletes what a crash left of [`write_private`]: `<file>.<pid>.<n>.tmp`, which can hold a
     /// plaintext key on file backends. Only with the folder lock free (never waits for it) and only
-    /// files untouched for a minute, so a writer in another process is not cut off.
+    /// files untouched for a minute, so a writer in another process is not cut off. A folder others can
+    /// write is left alone, as [`Store::lock_dir`] refuses it.
     fn sweep_temp_files(&self) {
+        #[cfg(unix)]
+        if shared_with_others(std::slice::from_ref(&self.dir), effective_uid()).is_some() {
+            return;
+        }
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         let stale = |name: &str| {
             let mut parts = name.strip_suffix(".tmp").unwrap_or("").rsplitn(3, '.');
@@ -477,7 +482,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`NetError::Io`] if `name` is not allowed or the secret cannot be protected or written.
+    /// [`NetError::Io`] if `name` is not allowed, the secret cannot be protected or written,
+    /// or (Unix) the store folder belongs to or can be written by another user.
     pub fn save_secret(&self, name: &str, secret: &[u8]) -> Result<(), NetError> {
         check_secret_name(name)?;
         // The two processes share the store: a load moving a file copy into the keyring must not
@@ -491,7 +497,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`NetError::Io`] if `name` is not allowed or the store cannot be read.
+    /// [`NetError::Io`] if `name` is not allowed, the store cannot be read,
+    /// or (Unix) the store folder belongs to or can be written by another user.
     pub fn load_secret(&self, name: &str) -> Result<Option<Vec<u8>>, NetError> {
         check_secret_name(name)?;
         let _dir = self.lock_dir()?;
@@ -504,7 +511,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`NetError::Io`] if `name` is not allowed or the store refuses the removal.
+    /// [`NetError::Io`] if `name` is not allowed, the store refuses the removal,
+    /// or (Unix) the store folder belongs to or can be written by another user.
     pub fn delete_secret(&self, name: &str) -> Result<(), NetError> {
         check_secret_name(name)?;
         let _dir = self.lock_dir()?;
@@ -586,8 +594,13 @@ impl Store {
 
     /// Takes an exclusive lock on `<dir>/.lock`, held until the returned file drops, so that two
     /// processes sharing this directory cannot generate mismatched keys, lose a pin or bring back an
-    /// older secret.
+    /// older secret. A folder another user owns or can write is refused before anything in it is
+    /// opened: they could swap `.lock` for a FIFO and hang the open.
     fn lock_dir(&self) -> Result<std::fs::File, NetError> {
+        #[cfg(unix)]
+        if let Some(warning) = shared_with_others(std::slice::from_ref(&self.dir), effective_uid()) {
+            return Err(io(warning.to_string()));
+        }
         let f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)

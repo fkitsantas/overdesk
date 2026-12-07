@@ -105,7 +105,7 @@ impl App {
                 if self.tray.is_some() {
                     self.hide(id)
                 } else {
-                    iced::exit()
+                    self.quit()
                 }
             }
             HostMsg::Tray(tray::Action::Show) => {
@@ -173,20 +173,22 @@ impl App {
                     None => Task::none(),
                 }
             }
-            HostMsg::Tray(tray::Action::Quit) => {
-                self.send(Command::Disconnect);
-                // Give the controller a moment to release input before the process ends.
-                Task::perform(tokio::time::sleep(SHUTDOWN_GRACE), |()| ())
-                    .discard()
-                    .chain(iced::exit())
-            }
+            HostMsg::Tray(tray::Action::Quit) => self.quit(),
         }
+    }
+
+    /// Ends the session, then the app: the controller gets a moment to say goodbye and release input before the process ends.
+    fn quit(&self) -> Task<Message> {
+        self.send(Command::Disconnect);
+        Task::perform(tokio::time::sleep(SHUTDOWN_GRACE), |()| ())
+            .discard()
+            .chain(iced::exit())
     }
 
     /// Opens the window, focused, and attaches the screen reader to it. The state it shows is the app's, so a window
     /// reopened after [`hide`](Self::hide) comes back as it was left; only the widgets' own focus and scroll start fresh.
     pub(super) fn open_window(&mut self) -> Task<Message> {
-        let (id, opened) = iced::window::open(super::window_settings());
+        let (id, opened) = iced::window::open(super::window_settings(self.gestures.scale()));
         self.window = Some(id);
         opened.then(|_| a11y::attach()).chain(iced::window::gain_focus(id))
     }

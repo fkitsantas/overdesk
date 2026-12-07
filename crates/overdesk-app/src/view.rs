@@ -311,7 +311,7 @@ impl App {
         // The picker exists only for a Mac's gestures, so the mark is Apple's.
         let title = named(
             Some(Os::MacOs),
-            text(format!("Gestures from {mac}")).size(14).font(bold()),
+            Motion::new(text(format!("Gestures from {mac}")).size(14).font(bold())).heading(2),
         );
         if !self.pro {
             return column![title, aside("Gestures need Overdesk Pro.")].spacing(2).into();
@@ -373,7 +373,12 @@ impl App {
             self.desk_view(state, Mode::Local, 180, true),
             Space::new().height(6),
             column![
-                Motion::new(text("Nearby devices").font(bold())).heading(2),
+                row![
+                    Motion::new(text("Nearby devices").font(bold())).heading(2),
+                    self.found_line()
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 self.nearby_view(state)
             ]
             .spacing(8)
@@ -439,6 +444,16 @@ impl App {
             page = page.push(self.licence_view(ext));
         }
         page.into()
+    }
+
+    /// How many devices are nearby, as a live line beside the heading: a screen reader says when the computer the user
+    /// is waiting for appears. Nothing (but the same slot) while there is none.
+    fn found_line<'a>(&self) -> Element<'a, Message> {
+        match self.shown.iter().filter(|l| !l.leaving).count() {
+            0 => Space::new().into(),
+            1 => live(aside("1 device found")),
+            n => live(aside(format!("{n} devices found"))),
+        }
     }
 
     /// The computers heard on the network, one row each, or a waiting message.
@@ -544,11 +559,11 @@ impl App {
                 row![
                     field(
                         text_input("192.168.1.50", &self.form.address)
-                            .on_input(Message::Address)
                             .on_submit(Message::Connect)
                             .padding(10)
                             .style(style::field),
-                        &self.form.address
+                        &self.form.address,
+                        Message::Address
                     ),
                     connect
                 ]
@@ -631,8 +646,8 @@ impl App {
             Activation::Waiting {
                 code, unopened, copied, ..
             } => (Some(code), None, unopened.as_deref(), *copied),
-            Activation::Failed(e) => (None, Some(e.as_str()), None, false),
-            Activation::Idle => (None, None, None, false),
+            Activation::Failed(e) => (None, Some(e.as_str()), None, None),
+            Activation::Idle => (None, None, None, None),
         };
         let main: Element<'a, Message> = match (waiting, ext.licensed_to()) {
             (Some(code), _) => row![
@@ -685,7 +700,7 @@ impl App {
                 .align_y(Alignment::Center)
                 .into()
             }),
-            copied.then(|| live(aside("Copied to the clipboard"))),
+            copied.map(|said| live(aside(said))),
         ]
         .into_iter()
         .flatten()

@@ -80,23 +80,6 @@ pub fn check_rect(r: &Rect) -> Result<(), LayoutError> {
     }
 }
 
-/// Moves a cursor by (`dx`, `dy`) without letting it change screens: `step` applies a delta and
-/// returns the new position, or undoes itself and returns `None` when it would cross. When the
-/// whole delta crosses, each axis is tried alone, so a drag along an edge keeps its other
-/// component. `None` if nothing could move.
-#[doc(hidden)]
-pub fn slide<T>(dx: i32, dy: i32, mut step: impl FnMut(i32, i32) -> Option<T>) -> Option<T> {
-    step(dx, dy).or_else(|| {
-        // `step` moves the cursor as a side effect, so the order is fixed: the vertical move is
-        // applied first (always), then the horizontal one on top of it; the later call's result,
-        // taken from the cursor after both, is the one returned. A zero axis would only report
-        // the unmoved cursor.
-        let vertical = if dy != 0 { step(0, dy) } else { None };
-        let horizontal = if dx != 0 { step(dx, 0) } else { None };
-        horizontal.or(vertical)
-    })
-}
-
 /// The pixel of any of `rects` nearest to `p`: `p` itself when it is on one. `None` without a
 /// rectangle that has a size.
 fn nearest(rects: &[Rect], p: (i64, i64)) -> Option<(i64, i64)> {
@@ -151,6 +134,58 @@ pub fn exit_push(monitors: &[Rect], pos: (i32, i32), delta: (i32, i32)) -> (i32,
     (along(true), along(false))
 }
 
+/// Where a cursor at `pos`, on one of a computer's monitors `cur`, ends when moved by `delta`, and what
+/// it crossed onto, if anything. `across` says whose monitor holds a pixel that none of `cur` does, and
+/// which one: the cursor lands on it at the same global coordinate. `None` is a wall, which clamps
+/// the cursor.
+#[doc(hidden)]
+pub fn walk<T>(
+    cur: &[Rect],
+    pos: (i32, i32),
+    delta: (i32, i32),
+    across: impl Fn((i64, i64)) -> Option<(T, Rect)>,
+) -> ((i32, i32), Option<T>) {
+    // A monitor's far edges fit `i32` (see `check_rect`), so every point on one does.
+    let at = |p: (i64, i64)| (p.0 as i32, p.1 as i32);
+    let here = (i64::from(pos.0), i64::from(pos.1));
+    let target = (here.0 + i64::from(delta.0), here.1 + i64::from(delta.1));
+    if cur.iter().any(|m| m.contains(target)) {
+        return (at(target), None);
+    }
+    // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
+    // the target: a fast flick must not reach another computer past a wall a slow push stops at.
+    let Some(mut edge) = cur
+        .iter()
+        .find(|m| m.contains(here))
+        .map(|m| m.clamp(target))
+        .or_else(|| nearest(cur, target))
+    else {
+        return (pos, None);
+    };
+    // Each hop crosses onto another monitor of this computer; a layout has at most this many.
+    'hop: for _ in 0..MAX_MONITORS {
+        // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
+        let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
+        // Probe the pixel just past the edge, one axis at a time: a monitor that meets ours only
+        // at a corner is no neighbour (as in the engines' `neighbours`), so the diagonal pixel is never tried.
+        for (px, py) in [(sx, 0), (0, sy)] {
+            if (px, py) == (0, 0) {
+                continue;
+            }
+            let probe = (edge.0 + px, edge.1 + py);
+            if let Some(next) = cur.iter().find(|m| m.contains(probe)) {
+                edge = next.clamp(target);
+                continue 'hop;
+            }
+            if let Some((to, m)) = across(probe) {
+                return (at(m.clamp(target)), Some(to));
+            }
+        }
+        break;
+    }
+    (at(edge), None)
+}
+
 /// Result of a relative cursor move. Coordinates are local to the screen that now holds the cursor.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Move {
@@ -169,9 +204,6 @@ pub(crate) enum Move {
         y: i32,
     },
 }
-
-/// Where a [`Switcher`]'s cursor is: which computer's screen and the global position.
-pub(crate) type Spot = (bool, (i32, i32));
 
 /// Tracks which of the two computers holds the cursor, driven by relative mouse deltas. Each
 /// computer is a set of monitors on the shared Desk plane, and the cursor crosses only where a
@@ -239,16 +271,6 @@ impl Switcher {
         self.mine_box
     }
 
-    /// Where the cursor is, to put it back with [`Switcher::back_to`].
-    pub fn spot(&self) -> Spot {
-        (self.on_peer, self.pos)
-    }
-
-    /// Puts the cursor back where [`Switcher::spot`] found it.
-    pub fn back_to(&mut self, (on_peer, pos): Spot) {
-        (self.on_peer, self.pos) = (on_peer, pos);
-    }
-
     /// Re-syncs to where the OS says the cursor is (`x`, `y` local to this computer's screen),
     /// moved onto the nearest monitor.
     pub fn set_mine(&mut self, x: i32, y: i32) {
@@ -271,62 +293,34 @@ impl Switcher {
     /// the other computer directly across the edge switches to it, at the same global coordinate;
     /// an edge with nothing across it clamps the cursor.
     pub fn move_by(&mut self, dx: i32, dy: i32) -> Move {
-        let (cur, other) = if self.on_peer {
-            (&self.theirs, &self.mine)
-        } else {
-            (&self.mine, &self.theirs)
-        };
-        let target = (
-            i64::from(self.pos.0) + i64::from(dx),
-            i64::from(self.pos.1) + i64::from(dy),
-        );
-        if cur.iter().any(|m| m.contains(target)) {
-            return self.settle(target, false);
-        }
-        // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
-        // the target: a fast flick must not reach the peer past a wall a slow push stops at.
-        let here = (i64::from(self.pos.0), i64::from(self.pos.1));
-        let mut edge = cur
-            .iter()
-            .find(|m| m.contains(here))
-            .map(|m| m.clamp(target))
-            .or_else(|| nearest(cur, target))
-            .unwrap_or(target);
-        // Each hop crosses onto another monitor of this computer; a layout has at most this many.
-        'hop: for _ in 0..MAX_MONITORS {
-            // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
-            let (sx, sy) = ((target.0 - edge.0).signum(), (target.1 - edge.1).signum());
-            // Probe the pixel just past the edge, one axis at a time: a monitor that meets ours only
-            // at a corner is no neighbour (as in `neighbours`), so the diagonal pixel is never tried.
-            for (px, py) in [(sx, 0), (0, sy)] {
-                if (px, py) == (0, 0) {
-                    continue;
-                }
-                let probe = (edge.0 + px, edge.1 + py);
-                if let Some(next) = cur.iter().find(|m| m.contains(probe)) {
-                    edge = next.clamp(target);
-                    continue 'hop;
-                }
-                if let Some(across) = other.iter().find(|m| m.contains(probe)) {
-                    let landing = across.clamp(target);
-                    return self.settle(landing, true);
-                }
-            }
-            break;
-        }
-        self.settle(edge, false)
-    }
-
-    /// Stores `p` (inside the screen the cursor ends on) and reports it in local coordinates;
-    /// `switch` moves the cursor to the other screen first.
-    fn settle(&mut self, p: (i64, i64), switch: bool) -> Move {
-        self.on_peer ^= switch;
-        self.pos = (p.0 as i32, p.1 as i32);
+        let (cur, other) = self.sides();
+        let (p, crossed) = walk(cur, self.pos, (dx, dy), |p| {
+            other.iter().find(|m| m.contains(p)).map(|m| ((), *m))
+        });
+        self.pos = p;
+        self.on_peer ^= crossed.is_some();
         let (x, y) = self.local();
-        if switch {
+        if crossed.is_some() {
             Move::Switched { x, y }
         } else {
             Move::Within { x, y }
+        }
+    }
+
+    /// [`Switcher::move_by`] with a button held: every edge clamps the cursor, the ones facing the
+    /// other computer too, so a drag reaches the edge and never crosses. Returns the new
+    /// [`Switcher::local`] position.
+    pub fn drag_by(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        self.pos = walk(self.sides().0, self.pos, (dx, dy), |_| None::<((), Rect)>).0;
+        self.local()
+    }
+
+    /// The monitors of the computer that holds the cursor, then the other's.
+    fn sides(&self) -> (&[Rect], &[Rect]) {
+        if self.on_peer {
+            (&self.theirs, &self.mine)
+        } else {
+            (&self.mine, &self.theirs)
         }
     }
 }

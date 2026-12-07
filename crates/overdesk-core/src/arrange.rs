@@ -317,7 +317,7 @@ impl Placement {
     /// against another of our monitors in the way, and at the end of the edge goes round the corner
     /// onto the next side. Across the edge, away from us it moves to our next monitor that way,
     /// and towards us it flips to the other side of the same monitor. When another of our monitors
-    /// is in the way of a flip or a turn round the corner, it goes to the far side of all of ours.
+    /// is in the way of a flip, a move outwards or a turn round the corner, it goes to the far side of all of ours.
     pub fn step(self, mine: &Block, theirs: &Block, dir: Side, fine: bool) -> Placement {
         let valid = |p: Placement| p.origin(mine, theirs).is_ok().then_some(p);
         // With more than one monitor of ours, the same monitor's other side can be covered by another.
@@ -354,7 +354,7 @@ impl Placement {
             let next = (0..mine.0.len())
                 .filter(|&j| reach(&mine.0[j], dir) > reach(m, dir))
                 .min_by_key(|&j| reach(&mine.0[j], dir));
-            next.and_then(|j| {
+            let onto = |j: usize| {
                 let (js, jl) = along(&mine.0[j], dir);
                 let offset = to_i32((i64::from(self.offset) + ms - js).clamp(1 - tl, jl - 1)).ok()?;
                 valid(Placement {
@@ -362,7 +362,8 @@ impl Placement {
                     offset,
                     ..self
                 })
-            })
+            };
+            next.and_then(|j| or_block(onto(j)))
         };
         moved.unwrap_or(self)
     }

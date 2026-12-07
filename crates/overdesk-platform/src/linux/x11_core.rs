@@ -7,15 +7,39 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use overdesk_proto::{Phase, ScrollUnit};
-use x11rb::protocol::xinput::{self, Fp3232};
+use x11rb::protocol::xinput::{self, Fp3232, KeyEventFlags, XIEventMask};
 
 use super::events::{button_from_x, wheel_from_x};
 use super::keymap::x11_keycode_to_code as keycode_to_code;
-use crate::input::{Captured, EscapeChord, Sink, Subpixel};
+use crate::input::{Captured, EscapeChord, Pressed, Sink, Subpixel};
 use crate::scale::Map;
 
 /// Absolute devices by id with their X and Y valuator ranges.
 pub(super) type Absolute = HashMap<u16, [(f64, f64); 2]>;
+
+/// The raw events capture reads: motion, buttons and keys.
+pub(super) fn raw_events() -> XIEventMask {
+    XIEventMask::RAW_MOTION
+        | XIEventMask::RAW_BUTTON_PRESS
+        | XIEventMask::RAW_BUTTON_RELEASE
+        | XIEventMask::RAW_KEY_PRESS
+        | XIEventMask::RAW_KEY_RELEASE
+}
+
+/// What each grab asks for. While we grab a device on the root, the server sends us its raw events
+/// through the grab only, not through the selection on the root, so a grab without them would leave
+/// the user with no input and no escape chord. The key press is for auto-repeat, which the server
+/// makes itself and never reports as a raw event (see [`is_repeat`]).
+pub(super) fn grab_events() -> XIEventMask {
+    raw_events() | XIEventMask::KEY_PRESS
+}
+
+/// Whether a key press from the grab is the auto-repeat of a key in `held`, the real keys down now.
+/// Any other press already came as a raw event. A repeat carries the id of the master keyboard, so
+/// only `held` tells a real key's repeat from one of a key held by XTest.
+pub(super) fn is_repeat(held: &Pressed<u32>, keycode: u32, flags: KeyEventFlags) -> bool {
+    flags.contains(KeyEventFlags::KEY_REPEAT) && held.contains(&keycode)
+}
 
 /// Device ids of the XTest virtual pointer and keyboard: the source of every injected event.
 pub(super) fn xtest_devices(infos: &[xinput::XIDeviceInfo]) -> HashSet<u16> {
@@ -58,14 +82,14 @@ pub(super) fn fp(v: &Fp3232) -> f64 {
 }
 
 /// Reads `axis` (valuator number) out of a raw event's packed valuators: `mask` says which
-/// axes are present and `values` holds those only, in axis order.
-pub(super) fn valuator(mask: &[u32], values: &[Fp3232], axis: usize) -> f64 {
+/// axes are present and `values` holds those only, in axis order. `None` for an absent axis.
+pub(super) fn valuator(mask: &[u32], values: &[Fp3232], axis: usize) -> Option<f64> {
     let present = |i: usize| mask.get(i / 32).is_some_and(|w| w >> (i % 32) & 1 == 1);
     if !present(axis) {
-        return 0.0;
+        return None;
     }
     let index = (0..axis).filter(|&i| present(i)).count();
-    values.get(index).map_or(0.0, fp)
+    values.get(index).map(fp)
 }
 
 /// Whether `OVERDESK_X11_CAPTURE_XTEST` asks to capture XTest input: only the value `1`
@@ -141,16 +165,22 @@ impl RawMotion {
     /// The whole logical units due after a raw motion of source device `source` carrying `values` for the
     /// axes `mask` marks, keeping the fractional rest.
     pub(super) fn feed(&mut self, source: u16, mask: &[u32], values: &[Fp3232]) -> (i32, i32) {
-        let (mut x, mut y) = (valuator(mask, values, 0), valuator(mask, values, 1));
-        if let Some(r) = self.absolute.get(&source) {
+        let (x, y) = (valuator(mask, values, 0), valuator(mask, values, 1));
+        let (dx, dy) = if let Some(r) = self.absolute.get(&source) {
             // Raw values of a tablet are positions: the delta is the change since its last event
-            // (none on the first, which only says where the device is).
-            let now = (scaled(x, r[0], self.screen.0), scaled(y, r[1], self.screen.1));
-            let last = self.last_abs.insert(source, now).unwrap_or(now);
-            (x, y) = (now.0 - last.0, now.1 - last.1);
-        }
+            // (none on the first, which only says where the device is). An absent axis did not move:
+            // a wheel tick is a motion event with neither X nor Y.
+            let last = self.last_abs.get(&source).copied();
+            let x = x.map(|x| scaled(x, r[0], self.screen.0)).or(last.map(|l| l.0));
+            let y = y.map(|y| scaled(y, r[1], self.screen.1)).or(last.map(|l| l.1));
+            let (Some(x), Some(y)) = (x, y) else { return (0, 0) };
+            self.last_abs.insert(source, (x, y));
+            last.map_or((0.0, 0.0), |l| (x - l.0, y - l.1))
+        } else {
+            (x.unwrap_or(0.0), y.unwrap_or(0.0))
+        };
         let k = 96.0 / f64::from(self.dpi);
-        self.motion.feed(x * k, y * k)
+        self.motion.feed(dx * k, dy * k)
     }
 }
 

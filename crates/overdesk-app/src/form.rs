@@ -57,8 +57,8 @@ pub(super) enum Activation {
         code: String,
         /// The page's address when the browser would not open (shown, with a way to copy it); the wait goes on.
         unopened: Option<String>,
-        /// Whether the code or the link was copied, so a live line can say so.
-        copied: bool,
+        /// What a live line says of the last copy, the code or the link: each in its own words, so the second is said too.
+        copied: Option<&'static str>,
         /// Aborts the wait when dropped.
         _wait: iced::task::Handle,
     },
@@ -77,16 +77,16 @@ impl Activation {
         *self = Self::Waiting {
             code: started.code,
             unopened,
-            copied: false,
+            copied: None,
             _wait: handle.abort_on_drop(),
         };
         task
     }
 
-    /// Notes that the code or the link was copied.
-    pub(super) fn copied(&mut self) {
-        if let Self::Waiting { copied, .. } = self {
-            *copied = true;
+    /// Notes that `text`, the code or the link, was copied.
+    pub(super) fn copied(&mut self, text: &str) {
+        if let Self::Waiting { code, copied, .. } = self {
+            *copied = Some(if text == code { "Code copied" } else { "Link copied" });
         }
     }
 

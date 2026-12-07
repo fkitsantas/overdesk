@@ -64,6 +64,7 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
         .title(|_: &App, _| "Overdesk".to_owned())
         .subscription(App::subscription)
         .theme(|app: &App, _| app.theme())
+        .scale_factor(|app: &App, _| app.gestures.scale())
         .font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .default_font(INTER)

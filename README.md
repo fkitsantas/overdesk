@@ -99,7 +99,8 @@ Nearby devices appear by name, each with its operating system's logo (Apple, Win
 they find each other and reconnect on their own. Uneven screens line up, even laptops
 beside taller monitors, and you arrange them on your desk: drag the other computer's screens to any edge of yours, or move them with the keyboard. A paired
 device that is switched off still appears under **Paired devices**, where you can forget it;
-the other computer is told, so it forgets you too.
+the other computer is told, so it forgets you too. Need bigger text? Ctrl (Cmd on a Mac) with
+plus, minus or 0 zooms the window.
 
 </td>
 <td valign="top">

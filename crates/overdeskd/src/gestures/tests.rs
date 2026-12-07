@@ -6,7 +6,15 @@ fn settings_round_trip_and_unknown_lines_keep_their_defaults() {
     s.map.set(Trigger::DoubleTap, GestureAction::ShowDesktop);
     s.map.set(Trigger::SmartZoom, GestureAction::Back);
     s.seen = Some("MacBook".into());
+    s.zoom = 2;
     assert_eq!(Settings::parse(&s.render()), s);
+    assert_eq!(s.scale(), 1.5);
+    assert_eq!(
+        Settings::parse("zoom=200\n").zoom,
+        ZOOM_MAX,
+        "never past twice the size"
+    );
+    assert_eq!(Settings::parse("zoom=-1\n"), Settings::default());
     let odd = Settings::parse("double-tap=launch-missiles\nswipe-left=back\nnonsense\nfuture=1\nseen=\n=x\n");
     assert_eq!(
         odd.map.get(Trigger::DoubleTap, Desktop::Windows),

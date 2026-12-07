@@ -126,6 +126,14 @@ fn extended_keys_use_the_e0_scan_code() {
             pressed: true
         }]
     );
+    assert_eq!(key(ACTION, 0x36, LLKHF_EXTENDED, 0), pass()); // right Shift, which is no extended key
+    assert_eq!(
+        sent(&rx),
+        [Captured::Key {
+            code: 0xE5,
+            pressed: true
+        }]
+    );
 }
 
 #[test]
@@ -281,10 +289,10 @@ fn logical(at: (i32, i32), (dx, dy): (i32, i32)) -> (i32, i32) {
 fn a_relative_move_is_forwarded_at_the_spot_the_cursor_is_held() {
     let (_swallow, rx) = install(true);
     CTX.with_borrow_mut(|c| c.as_mut().unwrap().pinned = Some((40, 50)));
-    mouse_report(relative(7, -3), Instant::now());
+    mouse_report(relative(7, -3), false, Instant::now());
     let (dx, dy) = logical((40, 50), (7, -3));
     assert_eq!(sent(&rx), [Captured::Moved { dx, dy, x: 40, y: 50 }]);
-    mouse_report(relative(0, 0), Instant::now());
+    mouse_report(relative(0, 0), false, Instant::now());
     assert!(sent(&rx).is_empty(), "no movement, nothing to say");
 }
 
@@ -297,8 +305,8 @@ fn an_absolute_device_reports_the_change_since_its_last_position() {
         m.usFlags = MOUSE_MOVE_ABSOLUTE;
         m
     };
-    mouse_report(at(0), Instant::now());
-    mouse_report(at(65535), Instant::now());
+    mouse_report(at(0), false, Instant::now());
+    mouse_report(at(65535), false, Instant::now());
     let screen = primary_screen();
     let moved = scale_abs(65535, screen.x, screen.w) - scale_abs(0, screen.x, screen.w);
     assert_eq!(
@@ -317,16 +325,58 @@ fn button_edges_come_from_raw_input_while_the_mouse_hook_is_away() {
     let (_swallow, rx) = install(false);
     let mut m = relative(0, 0);
     m.Anonymous.Anonymous.usButtonFlags = 0x1 | 0x2; // left down, left up
-    mouse_report(m, Instant::now());
+    mouse_report(m, false, Instant::now());
     let b = |pressed| Captured::Button {
         button: Button::Left,
         pressed,
     };
     assert_eq!(sent(&rx), [b(true), b(false)]);
     MOUSE_HOOK_ON.set(true);
-    mouse_report(m, Instant::now());
+    mouse_report(m, false, Instant::now());
     MOUSE_HOOK_ON.set(false);
     assert!(sent(&rx).is_empty(), "the hook reports them while it is installed");
+}
+
+#[test]
+fn raw_buttons_mean_what_the_hook_says_on_a_left_handed_pc() {
+    use super::super::inject::tests::SWAPPED;
+    let (_swallow, rx) = install(false);
+    let mut m = relative(0, 0);
+    m.Anonymous.Anonymous.usButtonFlags = 0x1; // left down
+    SWAPPED.set(true);
+    mouse_report(m, false, Instant::now());
+    mouse_report(m, true, Instant::now());
+    SWAPPED.set(false);
+    let b = |button| Captured::Button { button, pressed: true };
+    assert_eq!(
+        sent(&rx),
+        [b(Button::Right), b(Button::Left)],
+        "a mouse's is swapped, a touchpad's already was"
+    );
+}
+
+#[test]
+fn a_report_without_a_device_is_taken_only_from_a_touchpad() {
+    let report = |kind, device: usize, extra: usize, flags| {
+        // SAFETY: RAWINPUT is plain data for which all-zero bytes are valid.
+        let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
+        raw.header.dwType = kind;
+        raw.header.hDevice = device as _;
+        if kind == RIM_TYPEMOUSE {
+            raw.data.mouse = relative(1, 0);
+            raw.data.mouse.ulExtraInformation = extra as u32;
+            raw.data.mouse.usFlags = flags;
+        }
+        is_physical(&raw)
+    };
+    assert!(report(RIM_TYPEKEYBOARD, 1, 0, 0) && report(RIM_TYPEMOUSE, 1, 0, MOUSE_MOVE_ABSOLUTE));
+    assert!(!report(RIM_TYPEKEYBOARD, 0, 0, 0), "an injected key");
+    assert!(!report(RIM_TYPEMOUSE, 0, INJECTED_TAG, 0), "our own");
+    assert!(
+        report(RIM_TYPEMOUSE, 0, 0, 0),
+        "a touchpad, now that the tag is known to arrive"
+    );
+    assert!(!report(RIM_TYPEMOUSE, 0, 0, MOUSE_MOVE_ABSOLUTE), "an injected move");
 }
 
 #[test]

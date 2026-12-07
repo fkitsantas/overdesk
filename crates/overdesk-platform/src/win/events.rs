@@ -27,6 +27,26 @@ pub fn raw_button_edges(flags: u16) -> impl Iterator<Item = (overdesk_proto::But
         .filter_map(|(b, set, down)| set.then_some((b, down)))
 }
 
+/// `button` with left and right exchanged when `swapped` (Windows' "primary mouse button" setting is
+/// on the right). Turns a physical button into the one it means, and back.
+pub fn swap_buttons(button: overdesk_proto::Button, swapped: bool) -> overdesk_proto::Button {
+    use overdesk_proto::Button::{Left, Right};
+    match (swapped, button) {
+        (true, Left) => Right,
+        (true, Right) => Left,
+        _ => button,
+    }
+}
+
+/// Whether a Raw Input mouse report with no device handle is the user's. Precision touchpads may
+/// send those, but so does `SendInput`, and our own input taken for the user's would take control
+/// back from the peer on every move and click. Ours is `tagged` and its moves are `absolute`, unlike a
+/// touchpad's. Microsoft does not promise that the tag reaches Raw Input, so once we have `injected`
+/// anything, an untagged report counts as the user's only if the tag has been seen to arrive (`tag_seen`).
+pub fn is_touchpad_report(tagged: bool, absolute: bool, injected: bool, tag_seen: bool) -> bool {
+    !tagged && !absolute && (!injected || tag_seen)
+}
+
 /// Follows the Caps Lock toggle from the keys that actually reached the OS, because the OS
 /// cannot be asked from a thread without a message queue: `GetKeyState` there is a stale
 /// snapshot. Seed it from a live read on the capture thread, then feed every Caps Lock edge.

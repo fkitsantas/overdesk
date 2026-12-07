@@ -22,6 +22,32 @@ fn raw_report_flags_become_button_edges_in_bit_order() {
 }
 
 #[test]
+fn only_left_and_right_trade_places_and_only_when_swapped() {
+    use overdesk_proto::Button::{Back, Forward, Left, Middle, Right};
+    let all = [Left, Right, Middle, Back, Forward];
+    assert_eq!(all.map(|b| swap_buttons(b, true)), [Right, Left, Middle, Back, Forward]);
+    assert_eq!(all.map(|b| swap_buttons(b, false)), all);
+}
+
+#[test]
+fn a_report_without_a_device_is_a_touchpad_only_if_it_cannot_be_our_own() {
+    // (tagged, absolute, injected, tag_seen)
+    assert!(is_touchpad_report(false, false, false, false), "nothing injected yet");
+    assert!(is_touchpad_report(false, false, true, true), "ours would carry the tag");
+    assert!(
+        !is_touchpad_report(false, false, true, false),
+        "ours may have lost the tag"
+    );
+    for tag_seen in [false, true] {
+        assert!(!is_touchpad_report(true, false, true, tag_seen), "our click");
+        assert!(
+            !is_touchpad_report(false, true, true, tag_seen),
+            "a move shaped like ours"
+        );
+    }
+}
+
+#[test]
 fn hook_dead_only_when_raw_input_outruns_it() {
     use std::time::{Duration, Instant};
     let t = Instant::now();

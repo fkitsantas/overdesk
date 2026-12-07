@@ -60,7 +60,7 @@ pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
 }
 
 /// [`run`] with a window open: it answers the oldest-window query, says `minimized` when asked
-/// whether it is minimised, and `Ran::window` lists what the task asked of it.
+/// whether it is minimised, is 507x480 points when asked its size, and `Ran::window` lists what the task asked of it.
 pub(crate) fn run_in_window(task: Task<Message>, minimized: Option<bool>) -> Ran {
     drive(|| task, Some(minimized))
 }
@@ -103,6 +103,9 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> 
                     W::Run(..) => ran.window.push("run".into()), // the screen reader's attach, which needs a real window
                     W::Minimize(_, on) => ran.window.push(format!("minimize {on}")),
                     W::GainFocus(_) => ran.window.push("focus".into()),
+                    W::GetSize(_, reply) => drop(reply.send(iced::Size::new(507.0, 480.0))),
+                    W::SetMinSize(_, Some(s)) => ran.window.push(format!("min {}x{}", s.width, s.height)),
+                    W::Resize(_, s) => ran.window.push(format!("resize {}x{}", s.width, s.height)),
                     _ => {}
                 },
                 _ => {}

@@ -16,13 +16,14 @@
 //! grows above it, and the reader keeps its place; only a button with no `Id` falls back to its name
 //! and how many earlier items share it. The reader's
 //! actions come back as [`Ask`]s: Press sends the message a click sends (the button's own
-//! `activate`), Focus puts the keyboard focus on it.
+//! `activate`), Focus puts the keyboard focus on it, Set sends what typing the text would (the field's own
+//! `on_input`). iced does not tell where a field's caret is, so a reader reads a field whole and hears no caret moves.
 
 use std::any::Any;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use accesskit::{Action, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
+use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
 use iced::advanced::widget::operation::Outcome;
 use iced::advanced::widget::{Id, Operation, operate};
 use iced::{Point, Rectangle, Size, Task, Vector};
@@ -36,6 +37,14 @@ pub use os::events;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the window has the keyboard focus, for the adapter.
 static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// How many times its normal size the window is drawn, as an `f32`'s bits: iced's scale factor is the display's alone.
+static ZOOM: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Records how many times its normal size the window is drawn.
+pub fn set_zoom(by: f32) {
+    ZOOM.store(by.to_bits(), Ordering::Relaxed);
+}
 
 /// Whether a screen reader is listening: until it is, nothing is walked or built.
 pub fn active() -> bool {
@@ -114,13 +123,25 @@ impl Item {
     }
 }
 
+/// Text a reader put in a field. It may be a password, so it is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Typed(pub String);
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Typed")
+    }
+}
+
 /// What a reader asks of the app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
     /// Press the button with this node id, as a click would.
     Press(u64),
     /// Put the keyboard focus on the button with this node id.
     Focus(u64),
+    /// Make this the text of the field with this node id.
+    Set(u64, Typed),
     /// A reader just woke, or the window moved or was resized: send it the tree (and where the window is).
     Refresh,
 }
@@ -133,6 +154,14 @@ pub fn ask_of(request: &ActionRequest) -> Option<Ask> {
     match request.action {
         Action::Click => Some(Ask::Press(request.target_node.0)),
         Action::Focus => Some(Ask::Focus(request.target_node.0)),
+        Action::SetValue => match &request.data {
+            // As iced takes a paste: a field is one line.
+            Some(ActionData::Value(text)) => {
+                let text = text.chars().filter(|c| !c.is_control()).collect();
+                Some(Ask::Set(request.target_node.0, Typed(text)))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -192,12 +221,23 @@ pub(crate) fn key_of(id: &Id) -> u64 {
 }
 
 /// What a walk does besides listing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Do {
     /// Focus the button with this id and no other.
     Focus(u64),
     /// Press the button with this id, and focus it.
     Press(u64),
+    /// Make this the text of the field with this id; the focus stays where it is.
+    Set(u64, Typed),
+}
+
+impl Do {
+    /// The id of what it is done to.
+    fn target(&self) -> u64 {
+        match self {
+            Self::Focus(id) | Self::Press(id) | Self::Set(id, _) => *id,
+        }
+    }
 }
 
 /// The operation that lists the screen. See the module docs.
@@ -292,9 +332,8 @@ impl Operation<Vec<Item>> for Walk {
         if last.kind != Kind::Field || last.bounds != placed {
             return;
         }
-        if let Some(act) = self.act {
-            let (Do::Focus(target) | Do::Press(target)) = act;
-            if node_id(before, last).0 == target {
+        if let Some(Do::Focus(target) | Do::Press(target)) = &self.act {
+            if node_id(before, last).0 == *target {
                 state.focus();
             } else {
                 state.unfocus();
@@ -311,6 +350,15 @@ impl Operation<Vec<Item>> for Walk {
                 Flag::Live => self.live = on,
                 Flag::Heading(level) => self.heading = if on { level } else { 0 },
                 Flag::Field { blank, secret } => (self.blank, self.secret) = (blank && on, secret && on),
+            }
+            return;
+        }
+        // A field's wrapper asks, right after the field, for the text a reader set.
+        if let Some(slot) = state.downcast_mut::<Option<Typed>>() {
+            if let (Some(Do::Set(target, text)), Some((field, before))) = (&self.act, self.items.split_last())
+                && node_id(before, field).0 == *target
+            {
+                *slot = Some(text.clone());
             }
             return;
         }
@@ -339,9 +387,8 @@ impl Operation<Vec<Item>> for Walk {
             key: probe.key,
             ..Item::new(Kind::Button, label, bounds)
         };
-        if let Some(act) = self.act {
-            let (Do::Focus(target) | Do::Press(target)) = act;
-            let hit = node_id(&self.items, &item).0 == target;
+        if let Some(act @ (Do::Focus(target) | Do::Press(target))) = &self.act {
+            let hit = node_id(&self.items, &item).0 == *target;
             probe.focused = hit && probe.enabled;
             probe.press = hit && probe.enabled && matches!(act, Do::Press(_));
             item.focused = probe.focused;
@@ -393,7 +440,7 @@ fn node_id(before: &[Item], item: &Item) -> NodeId {
 /// What a walk should do for `act`, if there is a button to do it to: a reader asking for a button
 /// that is gone, or does nothing, must not take the keyboard focus off the one that has it.
 fn acting(items: &[Item], act: Do) -> Option<Do> {
-    let (Do::Focus(target) | Do::Press(target)) = act;
+    let target = act.target();
     items
         .iter()
         .enumerate()
@@ -461,6 +508,7 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
         }
         if item.kind == Kind::Field {
             node.add_action(Action::Focus);
+            node.add_action(Action::SetValue);
         }
         if item.kind == Kind::Button {
             if item.enabled {
@@ -542,7 +590,7 @@ fn walk(act: Option<Do>) -> Task<Vec<Item>> {
 
 /// [`walk`] doing `act`, but only if the screen has a button for it (see [`acting`]).
 fn walk_to(act: Do) -> Task<Vec<Item>> {
-    walk(None).then(move |items| acting(&items, act).map_or_else(Task::none, |a| walk(Some(a))))
+    walk(None).then(move |items| acting(&items, act.clone()).map_or_else(Task::none, |a| walk(Some(a))))
 }
 
 /// Tells the reader what the screen says now: nothing, unless a reader is listening.
@@ -560,7 +608,9 @@ fn listening(on: bool) -> Task<Message> {
             iced::window::scale_factor(id).then(move |scale| {
                 iced::window::position(id).then(move |at| {
                     iced::window::size(id).then(move |size| {
-                        let bounds = window_bounds(at, size, scale);
+                        let zoom = f32::from_bits(ZOOM.load(Ordering::Relaxed));
+                        let bounds = window_bounds(at, size, scale, zoom);
+                        let scale = scale * zoom;
                         walk(None)
                             .then(move |items| iced::window::run(id, move |w| os::publish(w, items, scale, bounds)))
                     })
@@ -572,16 +622,17 @@ fn listening(on: bool) -> Task<Message> {
 
 /// Where the window is on the screen, in physical pixels like the tree: AT-SPI adds it to every
 /// extent a reader or magnifier asks for in screen coordinates. `None` where the system keeps the
-/// position to itself (Wayland). `at` is the outer position and `size` the inner size, both logical.
+/// position to itself (Wayland). `at` is the outer position and `size` the inner size, both logical: the position in
+/// points of the display's `scale` alone, the size also in the window's `zoom`.
 /// shortcut: iced gives only the outer position, so under a title bar the window manager draws, the
 /// tree sits that bar's height too high; upgrade when iced gives the inner position.
-fn window_bounds(at: Option<Point>, size: Size, scale: f32) -> Option<Rect> {
+fn window_bounds(at: Option<Point>, size: Size, scale: f32, zoom: f32) -> Option<Rect> {
     let (x, y) = at.map(|p| (f64::from(p.x * scale), f64::from(p.y * scale)))?;
     Some(Rect::new(
         x,
         y,
-        x + f64::from(size.width * scale),
-        y + f64::from(size.height * scale),
+        x + f64::from(size.width * scale * zoom),
+        y + f64::from(size.height * scale * zoom),
     ))
 }
 
@@ -646,6 +697,8 @@ pub fn answer(ask: Ask) -> Task<Message> {
         Ask::Focus(id) => after(walk_to(Do::Focus(id)).discard().chain(focus::reveal())),
         // The press waits in the button until an event reaches it; the message makes that event.
         Ask::Press(id) => walk_to(Do::Press(id)).map(|_| Message::A11y(Ask::Refresh)),
+        // So does the text, in the field's wrapper.
+        Ask::Set(id, text) => walk_to(Do::Set(id, text)).map(|_| Message::A11y(Ask::Refresh)),
     }
 }
 

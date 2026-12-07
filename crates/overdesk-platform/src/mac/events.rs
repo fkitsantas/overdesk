@@ -19,8 +19,10 @@ pub(crate) const FLAG_CONTROL: u64 = 0x0004_0000;
 pub(crate) const FLAG_OPTION: u64 = 0x0008_0000;
 /// `kCGEventFlagMaskCommand`: set while either Command key is down.
 pub(crate) const FLAG_COMMAND: u64 = 0x0010_0000;
-/// `kCGEventFlagMaskSecondaryFn`: set while the Fn/Globe key is down.
-const FLAG_FN: u64 = 0x0080_0000;
+/// `kCGEventFlagMaskNumericPad`: the key is on the keypad, or an arrow.
+pub(crate) const FLAG_KEYPAD: u64 = 0x0020_0000;
+/// `kCGEventFlagMaskSecondaryFn`: set while the Fn/Globe key is down, and on every function and navigation key.
+pub(crate) const FLAG_FN: u64 = 0x0080_0000;
 // Device-dependent bits (NX_DEVICE*KEYMASK): tell left from right.
 /// `NX_DEVICELCTLKEYMASK`: the left Control key is down.
 const DEV_LCTL: u64 = 0x0001;
@@ -116,6 +118,21 @@ pub fn flags_for(held: &[u32]) -> u64 {
         .iter()
         .filter(|m| held.contains(&m.0))
         .fold(0, |f, m| f | m.1 | m.2)
+}
+
+/// Flags the key `code` itself carries, whatever else is held: the ones macOS gives a keyboard event
+/// made for it (none for F20). The Mac's own shortcuts for Mission Control, Spaces and Show Desktop are
+/// registered with them.
+pub fn key_flags(code: u32) -> u64 {
+    match code {
+        // The arrows.
+        0x4F..=0x52 => FLAG_FN | FLAG_KEYPAD,
+        // F1 to F12, Help to Page Down, keypad Clear, F13 to F19.
+        0x3A..=0x45 | 0x49..=0x4E | 0x53 | 0x68..=0x6E => FLAG_FN,
+        // The rest of the keypad.
+        0x54..=0x63 | 0x67 => FLAG_KEYPAD,
+        _ => 0,
+    }
 }
 
 /// `kCGScrollWheelEventScrollPhase` + `kCGScrollWheelEventMomentumPhase` -> `Phase`.

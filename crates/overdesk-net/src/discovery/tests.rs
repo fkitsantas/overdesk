@@ -640,12 +640,101 @@ fn a_browser_that_dropped_never_browses_again() {
     let _one = ENGINE.relock();
     let mdns = Mdns::start().expect("engine");
     let gate = BrowseGate::default();
-    assert!(gate.rebrowse(mdns.daemon()).is_some(), "a live browser may ask again");
+    assert!(
+        matches!(gate.rebrowse(mdns.daemon()), Ok(Some(_))),
+        "a live browser may ask again"
+    );
     gate.close(mdns.daemon());
     // The old thread cannot take the querier from whoever browses next: it is refused after the close,
     // and close and browse never interleave (one lock), so there is no window between them.
-    assert!(gate.rebrowse(mdns.daemon()).is_none());
+    assert!(matches!(gate.rebrowse(mdns.daemon()), Ok(None)));
     assert!(gate.flag().load(SeqCst));
+}
+
+/// Runs [`forward_browse`] on `events` with `mdns`'s daemon; every event `map` turns into a text is passed on,
+/// and a device reported gone as its hex id.
+fn forwarded(
+    mdns: &Mdns,
+    events: mdns_sd::Receiver<ServiceEvent>,
+    map: fn(ServiceEvent) -> Option<String>,
+) -> (Arc<BrowseGate>, mpsc::Receiver<String>) {
+    let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
+    let gate = Arc::new(BrowseGate::default());
+    let daemon = mdns.daemon().clone();
+    forward_browse(daemon, gate.clone(), events, tx, |_| false, |id| id.to_hex(), map);
+    (gate, rx)
+}
+
+#[test]
+fn a_stream_the_daemon_closed_is_browsed_again_until_the_browser_drops_or_the_daemon_ends() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    let started = |e| matches!(e, ServiceEvent::SearchStarted(_)).then(|| "started".to_owned());
+    let wait = Duration::from_secs(10);
+    let ended = Err(mpsc::RecvTimeoutError::Disconnected);
+    // A stream whose sender is gone, as mdns-sd leaves one that overflowed.
+    let (gate, rx) = forwarded(&mdns, flume::bounded(1).1, started);
+    assert_eq!(rx.recv_timeout(wait).as_deref(), Ok("started"), "browsing again");
+    gate.close(mdns.daemon());
+    while rx.recv_timeout(wait).is_ok() {}
+    assert_eq!(rx.recv_timeout(wait), ended, "the browser dropped, so the thread ended");
+    // A daemon that is gone is not asked for ever.
+    let gone = mdns.daemon().shutdown().unwrap();
+    gone.recv_timeout(wait).unwrap();
+    let (_gate, rx) = forwarded(&mdns, flume::bounded(1).1, started);
+    assert_eq!(rx.recv_timeout(wait), ended);
+}
+
+#[test]
+fn a_browse_started_over_gives_every_held_goodbye_its_full_grace_again() {
+    let (a, now) = (id(1), Instant::now());
+    let mut holds = Holds::default();
+    holds.hold(a, now);
+    let later = now + GOODBYE_GRACE - Duration::from_millis(1);
+    holds.restarted(later);
+    assert!(!holds.ask(later), "the new browse was the query");
+    assert!(
+        holds.due(now + GOODBYE_GRACE).is_empty(),
+        "its answer may have been lost"
+    );
+    assert_eq!(holds.due(later + GOODBYE_GRACE), [a]);
+}
+
+#[test]
+fn a_device_is_found_and_lost_by_one_id_or_not_at_all() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    let (tx, events) = flume::unbounded();
+    let resolved = |e| match e {
+        ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
+        _ => None,
+    };
+    let (gate, rx) = forwarded(&mdns, events, resolved);
+    let (honest, renamed) = (id(1).to_hex(), format!("{} (2)", id(2).to_hex()));
+    let announce = |instance: &str, txt_id: PeerId| {
+        let hex = txt_id.to_hex();
+        let txt = [("id", hex.as_str())];
+        let info = ServiceInfo::new(SERVICE, instance, "pc.local.", "192.0.2.1", 4433, &txt[..]).unwrap();
+        let svc = Box::new(info.as_resolved_service());
+        tx.send(ServiceEvent::ServiceResolved(svc)).unwrap();
+    };
+    // Names nobody, then names someone else: neither could ever be reported gone.
+    announce("x", id(3));
+    announce(&id(4).to_hex(), id(5));
+    announce(&honest, id(1));
+    announce(&renamed, id(2));
+    let wait = Duration::from_secs(10);
+    for instance in [&honest, &renamed] {
+        assert_eq!(rx.recv_timeout(wait), Ok(format!("{instance}.{SERVICE}")));
+    }
+    let full = format!("{renamed}.{SERVICE}");
+    tx.send(ServiceEvent::ServiceRemoved(SERVICE.into(), full)).unwrap();
+    assert_eq!(
+        rx.recv_timeout(wait),
+        Ok(id(2).to_hex()),
+        "gone under the id it was found by"
+    );
+    gate.close(mdns.daemon());
 }
 
 /// An unsigned goodbye (a TTL-0 PTR) for `hex`, as any host on the LAN could send it.

@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use objc2_app_kit::{NSEventPhase, NSEventType};
 
 use super::*;
-use crate::mac::events::{FLAG_COMMAND, FLAG_SHIFT};
+use crate::mac::events::{FLAG_COMMAND, FLAG_CONTROL, FLAG_FN, FLAG_KEYPAD, FLAG_SHIFT};
 
 /// Keeps a copy of `ev` instead of posting it.
 pub(super) fn deliver(ev: &CGEvent) {
@@ -211,6 +211,30 @@ fn held_modifiers_set_the_flags_of_the_events_that_follow() {
     let f = flags(&one());
     assert_eq!(f & FLAG_SHIFT, 0, "Shift is up again");
     assert_eq!(f & FLAG_COMMAND, FLAG_COMMAND);
+}
+
+#[test]
+fn every_key_carries_the_flags_the_system_gives_it() {
+    let own = FLAG_FN | FLAG_KEYPAD;
+    // A private source knows no held keys, so what it stamps on an event belongs to the key alone.
+    let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+    let _flag = crate::mac::keymap::tests::ansi();
+    for code in 0x04..=0x91 {
+        let Some(vk) = code_to_vk(code) else { continue };
+        for pressed in [true, false] {
+            let real = CGEvent::new_keyboard_event(Some(&source), vk, pressed).unwrap();
+            let mut inj = injector();
+            inj.key(code, pressed);
+            assert_eq!(flags(&one()) & own, flags(&real) & own, "{code:#x} {pressed}");
+            inj.release_all();
+            posted();
+        }
+    }
+    let mut inj = injector();
+    inj.chord(&[0xE0, 0x52]); // Ctrl+Up, the Mission Control shortcut
+    assert_eq!(flags(&posted()[1]) & (own | FLAG_CONTROL), own | FLAG_CONTROL);
+    inj.key(0x04, true);
+    assert_eq!(flags(&one()) & own, 0, "a letter after it has none");
 }
 
 #[test]

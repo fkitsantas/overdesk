@@ -194,7 +194,7 @@ fn texts_from_several_peers_close_together_are_all_recognised_as_echoes() {
     for t in ["a", "b", "c"] {
         c.received(t);
     }
-    for t in ["a", "c", "b"] {
+    for t in ["a", "b", "c"] {
         assert_eq!(c.local_changed(some(t)), None, "{t}");
     }
     for t in ["1", "2", "3", "4", "5"] {
@@ -206,6 +206,21 @@ fn texts_from_several_peers_close_together_are_all_recognised_as_echoes() {
         "only the newest few are remembered"
     );
     assert_eq!(c.local_changed(some("5")), None);
+}
+
+#[test]
+fn a_peer_text_overwritten_before_it_was_read_is_not_an_echo_later() {
+    let mut c = ClipboardSync::new(None);
+    for t in ["a", "b", "c"] {
+        c.received(t);
+    }
+    assert_eq!(
+        c.local_changed(some("b")),
+        None,
+        "a was written and replaced between two readings"
+    );
+    assert_eq!(c.local_changed(some("a")), some("a"), "the user's own copy");
+    assert_eq!(c.local_changed(some("c")), None, "a later text is still on its way");
 }
 
 #[test]

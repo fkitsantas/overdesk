@@ -104,8 +104,9 @@ fn thumb(theme: &Theme, strong: bool) -> Color {
     alpha(ink(theme), if strong { 0.7 } else { 0.5 })
 }
 
-/// A text field's edge at rest: the ink at half opacity, 3:1 against the page.
-fn field_edge(theme: &Theme) -> Color {
+/// The edge of a thing the user must find at rest (a text field, a screen on the Desk map): the ink at half
+/// opacity, 3:1 against the page.
+pub(crate) fn field_edge(theme: &Theme) -> Color {
     alpha(ink(theme), 0.5)
 }
 
@@ -266,4 +267,4 @@ pub(crate) fn is_light(c: Color) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

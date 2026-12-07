@@ -16,7 +16,7 @@ mod guard;
 #[doc(hidden)]
 pub use guard::{Held, LocalGuard};
 
-use crate::{LayoutError, Move, Rect, Switcher, desk_sides, exit_push, remap_key, slide, snap_to_monitors};
+use crate::{LayoutError, Move, Rect, Switcher, desk_sides, exit_push, remap_key, snap_to_monitors};
 
 /// After the source of input changes, it holds for this long, so two people bumping
 /// two mice don't fight over the cursor.
@@ -288,7 +288,7 @@ impl Engine {
         let Some(mut switcher) = self.pending.take() else {
             return;
         };
-        let here = (!self.switcher.spot().0).then(|| self.switcher.local());
+        let here = (!self.switcher.on_peer).then(|| self.switcher.local());
         if let Some((x, y)) = here {
             switcher.set_mine(x, y);
         }
@@ -502,20 +502,8 @@ impl Engine {
         // Only what the peer was sent counts: a drag held still must not cross home and drop at
         // the peer's edge. Escape undoes a lost release.
         if self.sent.buttons_down() {
-            // No screen changes mid-drag: a crossing axis is undone, the other one still moves.
-            let step = |me: &mut Self, dx, dy| {
-                let before = me.switcher.spot();
-                match me.switcher.move_by(dx, dy) {
-                    Move::Within { x, y } => Some((x, y)),
-                    Move::Switched { .. } => {
-                        me.switcher.back_to(before);
-                        None
-                    }
-                }
-            };
-            if let Some((x, y)) = slide(dx, dy, |dx, dy| step(self, dx, dy)) {
-                self.send_motion(x, y, out);
-            }
+            let (x, y) = self.switcher.drag_by(dx, dy);
+            self.send_motion(x, y, out);
             return;
         }
         match self.switcher.move_by(dx, dy) {

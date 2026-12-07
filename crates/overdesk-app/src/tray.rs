@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The menu-bar (macOS), system-tray (Windows) and notification-area (Linux) icon: a status line, a way back to the
 //! window, Connect for each paired device nearby, Disconnect and Quit. It is a native menu, so screen readers
-//! read it and the keyboard drives it: the app's own window offers neither of them to a screen reader. Closing the window only hides it, so this icon is how
-//! the app is reopened and ended.
+//! read it and the keyboard drives it. Closing the window only hides it, so this icon is how the app is reopened and ended.
 //!
 //! On Linux the icon is a StatusNotifierItem served over D-Bus from tray-icon's own worker
 //! thread (its `ksni` backend), so no GTK main loop is needed next to iced. A desktop with

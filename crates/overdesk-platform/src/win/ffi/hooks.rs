@@ -36,7 +36,9 @@ use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{
     CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, Subpixel, abs_delta_unless_own, passes_unforwarded, scale_abs,
 };
-use crate::win::events::{Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, raw_button_edges};
+use crate::win::events::{
+    Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, is_touchpad_report, raw_button_edges, swap_buttons,
+};
 use crate::win::keymap::scan_to_code;
 
 mod thread;
@@ -465,7 +467,7 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 KB_CLOCK.with(|c| c.raw.set(Some(now)));
             } else if raw.header.dwType == RIM_TYPEMOUSE {
                 // SAFETY: dwType is RIM_TYPEMOUSE, so the mouse arm of the union is active.
-                mouse_report(unsafe { raw.data.mouse }, now);
+                mouse_report(unsafe { raw.data.mouse }, raw.header.hDevice.is_null(), now);
             }
         }
     }
@@ -473,8 +475,35 @@ unsafe fn raw_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Whether [`INJECTED_TAG`] has been seen in Raw Input; see [`is_touchpad_report`]. For the whole process:
+/// a new capture thread need not learn it again.
+static TAG_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether `raw` is the user's input, not injected. A device handle says so; without one a key is
+/// injected (`SendInput`), and a mouse report may still be a precision touchpad's.
+fn is_physical(raw: &RAWINPUT) -> bool {
+    if !raw.header.hDevice.is_null() {
+        return true;
+    }
+    if raw.header.dwType != RIM_TYPEMOUSE {
+        return false;
+    }
+    // SAFETY: dwType is RIM_TYPEMOUSE, so the mouse arm of the union is active.
+    let mouse = unsafe { raw.data.mouse };
+    let tagged = mouse.ulExtraInformation as usize == INJECTED_TAG;
+    if tagged {
+        TAG_SEEN.store(true, Ordering::Relaxed);
+    }
+    is_touchpad_report(
+        tagged,
+        mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0,
+        super::inject::INJECTED.load(Ordering::Relaxed),
+        TAG_SEEN.load(Ordering::Relaxed),
+    )
+}
+
 /// The Raw Input report `lparam` (the `HRAWINPUT` of a `WM_INPUT`) names, unless it is unreadable
-/// or injected (device handle 0 means `SendInput`: never ours to capture).
+/// or injected (see [`is_physical`]).
 ///
 /// # Safety
 ///
@@ -493,11 +522,12 @@ unsafe fn physical_report(lparam: LPARAM) -> Option<RAWINPUT> {
             std::mem::size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    (got != u32::MAX && !raw.header.hDevice.is_null()).then_some(raw)
+    (got != u32::MAX && is_physical(&raw)).then_some(raw)
 }
 
 /// Handles one physical mouse report: button edges while the mouse hook is away, then motion.
-fn mouse_report(mouse: RAWMOUSE, now: Instant) {
+/// `touchpad`: it came without a device handle.
+fn mouse_report(mouse: RAWMOUSE, touchpad: bool, now: Instant) {
     let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
     // SAFETY: the button arm of the union is the one Raw Input fills in.
     let button_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
@@ -509,9 +539,12 @@ fn mouse_report(mouse: RAWMOUSE, now: Instant) {
     // While swallowing the low-level hook reports the buttons; before it is installed (and after
     // it is removed) they come from here, or a drag could cross an edge.
     if button_flags & 0x3FF != 0 && !MOUSE_HOOK_ON.get() {
+        // The hook reports what a button means, so the same here; a touchpad's are swapped already.
+        let swapped = !touchpad && super::inject::buttons_swapped();
         CTX.with_borrow_mut(|c| {
             if let Some(ctx) = c {
                 for (button, pressed) in raw_button_edges(button_flags) {
+                    let button = swap_buttons(button, swapped);
                     send(ctx, Captured::Button { button, pressed });
                     // Reaches local apps, as the hook's `edge` would record it.
                     ctx.local.deliver_locally(Held::Button(button), pressed, false);

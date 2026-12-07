@@ -372,6 +372,18 @@ fn the_readers_actions_become_the_apps_and_the_rest_are_ignored() {
     assert_eq!(ask_of(&req(Action::Focus, 9)), Some(Ask::Focus(9)));
     assert_eq!(ask_of(&req(Action::Click, 0)), None, "the window itself");
     assert_eq!(ask_of(&req(Action::ScrollDown, 9)), None);
+    let set = |data| {
+        ask_of(&ActionRequest {
+            data,
+            ..req(Action::SetValue, 9)
+        })
+    };
+    assert_eq!(
+        set(Some(ActionData::Value("10.0.0.2\n".into()))),
+        Some(Ask::Set(9, Typed("10.0.0.2".into()))),
+        "one line, as a paste is"
+    );
+    assert_eq!(set(Some(ActionData::NumericValue(1.0))), None, "a field holds text");
 }
 
 #[test]
@@ -483,11 +495,54 @@ fn focusing_a_field_from_a_reader_moves_the_keyboard_there_and_off_the_button() 
     assert_eq!(on, ["Proxy address"], "it stays");
 }
 
+#[test]
+fn a_reader_sets_a_fields_text_as_typing_it_would_and_the_focus_stays() {
+    let mut rig = typed("Password", "hunter2", true);
+    let items = walked(&mut rig, None);
+    let node = &tree(&items, 1.0).nodes[0].1;
+    assert!(node.supports_action(Action::SetValue), "offered");
+    let text = Typed("secret".into());
+    assert!(!format!("{text:?}").contains("secret"), "never printed");
+    let set = Do::Set(id_of(&items, "Password"), text.clone());
+    assert_eq!(acting(&items, set.clone()), Some(set.clone()));
+    assert!(walked(&mut rig, Some(Do::Set(7, text))).iter().all(|i| !i.focused));
+    rig.frame(Instant::now());
+    assert!(rig.msgs.is_empty(), "another field's text");
+    assert!(walked(&mut rig, Some(set)).iter().all(|i| !i.focused));
+    rig.frame(Instant::now());
+    assert_eq!(rig.msgs, [6], "the field's own message, with the six letters");
+    rig.frame(Instant::now());
+    assert_eq!(rig.msgs, [6], "once");
+}
+
+#[test]
+fn a_zoom_shortcut_in_a_focused_field_types_nothing() {
+    use iced::keyboard::{Event as Key, Location, Modifiers, key};
+    let press = |modifiers| {
+        Event::Keyboard(Key::KeyPressed {
+            key: key::Key::Character("0".into()),
+            modified_key: key::Key::Character("0".into()),
+            physical_key: key::Physical::Code(key::Code::Digit0),
+            location: Location::Standard,
+            modifiers,
+            text: Some("0".into()),
+            repeat: false,
+        })
+    };
+    let mut rig = typed("Address", "10", false);
+    let id = id_of(&walked(&mut rig, None), "Address");
+    walked(&mut rig, Some(Do::Focus(id)));
+    assert!(!rig.send(press(Modifiers::COMMAND)).1, "left for the app");
+    assert!(rig.msgs.is_empty());
+    assert!(rig.send(press(Modifiers::empty())).1);
+    assert_eq!(rig.msgs, [3], "a plain 0 is typed");
+}
+
 /// A field that holds `typed` (or nothing), with `above` printed above it, wrapped as the app wraps its fields.
 fn typed<'a>(above: &'a str, typed: &str, secure: bool) -> Rig<'a, u8> {
-    let input = iced::widget::text_input("hint", typed).secure(secure).on_input(|_| 1);
+    let input = iced::widget::text_input("hint", typed).secure(secure);
     let wrap = if secure { kit::secret } else { kit::field };
-    let page: Element<'a, u8> = column![text(above), wrap(input, typed)].into();
+    let page: Element<'a, u8> = column![text(above), wrap(input, typed, |t: String| t.len() as u8)].into();
     Rig::new(page, Size::new(300.0, 400.0))
 }
 
@@ -525,8 +580,8 @@ fn an_empty_field_reads_as_empty_with_its_hint_and_a_typed_one_reads_what_was_ty
     let items = walked(&mut typed("Password", "", true), None);
     assert_eq!(role(&items), Some(Role::PasswordInput), "empty too");
     assert_eq!(items[0].placeholder.as_deref(), Some("hint"));
-    let input = |v| iced::widget::text_input("hint", v).on_input(|_| 1);
-    let page: Element<'_, u8> = column![kit::secret(input("x").secure(true), "x"), input("y")].into();
+    let input = |v| iced::widget::text_input("hint", v);
+    let page: Element<'_, u8> = column![kit::secret(input("x").secure(true), "x", |_| 1), input("y")].into();
     let items = walked(&mut Rig::new(page, Size::new(300.0, 400.0)), None);
     assert_eq!(
         items.iter().map(|i| i.secret).collect::<Vec<_>>(),
@@ -588,12 +643,17 @@ fn a_headings_level_reaches_the_reader() {
 fn the_window_is_placed_in_physical_pixels_or_not_at_all() {
     let size = Size::new(400.0, 300.0);
     assert_eq!(
-        window_bounds(Some(iced::Point::new(10.0, 20.0)), size, 2.0),
+        window_bounds(Some(iced::Point::new(10.0, 20.0)), size, 2.0, 1.0),
         Some(Rect::new(20.0, 40.0, 820.0, 640.0)),
         "logical times the scale, as the tree"
     );
     assert_eq!(
-        window_bounds(None, size, 2.0),
+        window_bounds(Some(iced::Point::new(10.0, 20.0)), size, 2.0, 1.5),
+        Some(Rect::new(20.0, 40.0, 1220.0, 940.0)),
+        "an enlarged page has larger points, but the window stays where it is"
+    );
+    assert_eq!(
+        window_bounds(None, size, 2.0, 1.0),
         None,
         "Wayland keeps the position to itself"
     );

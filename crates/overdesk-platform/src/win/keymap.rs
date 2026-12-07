@@ -148,8 +148,9 @@ const KEYS: &[(u16, u32)] = &[
 
 /// Translates a Set 1 scan code (with `0xE0` in the high byte for extended keys, as
 /// reported by the `WH_KEYBOARD_LL` hook) to its Overdesk code, or `None` for keys
-/// Overdesk does not map.
+/// Overdesk does not map. Right Shift is a plain key, but Windows may mark it extended, so both forms are it.
 pub fn scan_to_code(scan: u16) -> Option<u32> {
+    let scan = if scan == 0xE036 { 0x0036 } else { scan };
     KEYS.iter().find(|k| k.0 == scan).map(|k| k.1)
 }
 

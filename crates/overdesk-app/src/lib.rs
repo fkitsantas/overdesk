@@ -232,13 +232,33 @@ impl iced::Executor for Executor {
     }
 }
 
+/// The smallest the window gets at its normal size. Narrower, the buttons at the end of a row have no room left, so
+/// the page is never narrower than this in its own points, however far it is enlarged.
+const MIN: iced::Size = iced::Size::new(640.0, 480.0);
+
+/// Keeps the open window `id` wide enough for its page, now drawn at `zoom` times its normal size (see [`MIN`]).
+fn fit_window(id: iced::window::Id, zoom: f32) -> Task<Message> {
+    let min = iced::Size::new(MIN.width, MIN.height / zoom);
+    iced::window::set_min_size(id, Some(min)).chain(iced::window::size(id).then(move |now| {
+        // Not every system enlarges a window that is below its new smallest size.
+        if now.width < min.width {
+            iced::window::resize(id, iced::Size::new(min.width, now.height))
+        } else {
+            Task::none()
+        }
+    }))
+}
+
 /// The window: 760x720 (never below 640x480), with a transparent title bar merged into the
 /// content on macOS so the backdrop runs to the top edge. Closing it only asks (the app hides it, or quits with no tray).
-fn window_settings() -> iced::window::Settings {
+/// With `zoom` it is only as much wider as the page needs: iced would enlarge both ways, past the screen's bottom,
+/// where the page can scroll instead.
+fn window_settings(zoom: f32) -> iced::window::Settings {
     iced::window::Settings {
         exit_on_close_request: false,
-        size: iced::Size::new(760.0, 720.0),
-        min_size: Some(iced::Size::new(640.0, 480.0)),
+        // iced enlarges the opening size by the zoom, but not the smallest one.
+        size: iced::Size::new((760.0 / zoom).max(MIN.width), 720.0 / zoom),
+        min_size: Some(iced::Size::new(MIN.width * zoom, MIN.height)),
         #[cfg(target_os = "macos")]
         platform_specific: iced::window::settings::PlatformSpecific {
             title_hidden: true,
@@ -367,7 +387,7 @@ struct App {
     licence: Activation,
     /// A notice from the app itself (not the controller), shown until dismissed.
     notice: Option<String>,
-    /// What each gesture a Mac reports does on this computer, and the Mac that made the choices appear.
+    /// What each gesture a Mac reports does on this computer, the Mac that made the choices appear, and the window's zoom.
     gestures: overdeskd::gestures::Settings,
     /// Counts the gesture saves, so the newest one wins when they finish out of order.
     save_seq: u64,
@@ -397,6 +417,8 @@ enum Message {
     Tab(bool),
     /// The page was scrolled to this offset.
     Scrolled(f32),
+    /// A shortcut asked for a larger page, a smaller one or the normal size.
+    Zoom(Zoom),
     /// A key asked the page to scroll by this many pixels (negative is up).
     Page(f32),
     /// The controller started, or failed to.
@@ -483,6 +505,8 @@ impl App {
     /// An app showing `screen` in `theme`, with nothing typed, expanded or pending.
     fn new(screen: Screen, theme: ThemeMode) -> Self {
         let store = store_dir();
+        let gestures = overdeskd::gestures::Settings::load(&store);
+        a11y::set_zoom(gestures.scale());
         Self {
             screen,
             theme,
@@ -513,7 +537,7 @@ impl App {
             login_error: None,
             licence: Activation::default(),
             notice: None,
-            gestures: overdeskd::gestures::Settings::load(&store),
+            gestures,
             save_seq: 0,
             shown: Vec::new(),
             key: 0,
@@ -682,9 +706,9 @@ impl App {
         let mut task = Task::batch([task, self.apply(message)]);
         let key = self.screen_key();
         if key != self.key {
-            // Back to idle from a connecting, connected, lost or error page: the button that ended it (Disconnect,
+            // Back to idle from a connecting, pairing, connected, lost or error page: the button that ended it (Disconnect,
             // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
-            if key == 3 && matches!(self.key, 4 | 6 | 7 | 8) && self.focused {
+            if key == 3 && matches!(self.key, 4..=8) && self.focused {
                 task = Task::batch([task, focus::to(view::ADDRESS_TOGGLE)]);
                 sequenced = true; // the focus move ends in its own snapshot
             }
@@ -792,6 +816,22 @@ impl App {
             }
             Message::TabbedOut => self.cancel_moves(),
             Message::Page(by) => return focus::page(by),
+            Message::Zoom(z) => {
+                let now = self.gestures.zoom;
+                let next = match z {
+                    Zoom::In => (now + 1).min(overdeskd::gestures::ZOOM_MAX),
+                    Zoom::Out => now.saturating_sub(1),
+                    Zoom::Reset => 0,
+                };
+                if next != now {
+                    self.gestures.zoom = next;
+                    let zoom = self.gestures.scale();
+                    a11y::set_zoom(zoom);
+                    let fit = self.window.map_or_else(Task::none, |id| fit_window(id, zoom));
+                    // The page is laid out anew: what the keyboard is on must still show.
+                    return Task::batch([self.save_gestures(), fit.chain(focus::reveal())]);
+                }
+            }
             Message::Scrolled(y) => self.scroll = y,
             Message::Gesture(trigger, action) => {
                 self.picking = None;
@@ -857,7 +897,7 @@ impl App {
                 }
             }
             Message::CopyCode(text) => {
-                self.licence.copied();
+                self.licence.copied(&text);
                 return iced::clipboard::write(text);
             }
             Message::CancelActivate => {
@@ -1055,7 +1095,7 @@ impl App {
         Task::none()
     }
 
-    /// Saves the gesture choices on the blocking pool (the write is synced to disk); they already
+    /// Saves the gesture choices and the zoom on the blocking pool (the write is synced to disk); they already
     /// apply, and a failure only costs them at the next start. [`Message::GesturesSaved`] says how it went.
     fn save_gestures(&mut self) -> Task<Message> {
         let settings = self.gestures.clone();
@@ -1163,7 +1203,8 @@ impl App {
             iced::system::theme_changes().map(Message::Theme),
             // Tab and Shift+Tab walk the controls; a field that wants the key has already taken it.
             iced::event::listen_with(tab_key),
-            iced::window::events().filter_map(|(_, e)| focus_change(&e)),
+            iced::event::listen_with(|event, _, _| zoom_key(&event).map(Message::Zoom)),
+            iced::window::events().filter_map(|(_, e)| focus_change(&e, a11y::active())),
         ];
         // Arrows move the computer picked up, Escape puts it back: only while one is held, so they
         // are free for everything else the rest of the time.
@@ -1279,6 +1320,41 @@ fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id)
     }
 }
 
+/// What a zoom shortcut asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zoom {
+    /// A step larger.
+    In,
+    /// A step smaller, never below the normal size.
+    Out,
+    /// The normal size.
+    Reset,
+}
+
+/// The zoom shortcut `event` is, as in a browser: Ctrl (Cmd on a Mac) with plus, minus or 0. The key as it is without
+/// Shift comes first; with Shift is for layouts that have the plus or the 0 there. Plus shares its key with `=` on many.
+fn zoom_key(event: &iced::Event) -> Option<Zoom> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        modifiers,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    // AltGr is Ctrl+Alt on Windows, and types a character.
+    if !modifiers.command() || modifiers.alt() {
+        return None;
+    }
+    [key, modified_key].into_iter().find_map(|k| match k.as_ref() {
+        iced::keyboard::Key::Character("+" | "=") => Some(Zoom::In),
+        iced::keyboard::Key::Character("-") => Some(Zoom::Out),
+        iced::keyboard::Key::Character("0") => Some(Zoom::Reset),
+        _ => None,
+    })
+}
+
 /// A key pressed while a computer is picked up (see [`moves`]): an arrow moves it a step, with Shift a small one,
 /// and Escape puts it back. Keys with Ctrl, Alt or Logo held, and keys a control took, are left alone.
 fn move_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
@@ -1349,13 +1425,15 @@ impl Operation<bool> for OnPickUp {
     }
 }
 
-/// The window gaining or losing the focus, or moving or resizing (a screen reader is told where it
-/// is now); any other window event says nothing the app needs.
-fn focus_change(event: &iced::window::Event) -> Option<Message> {
+/// The window gaining or losing the focus, or, with a `reader` listening, moving or resizing (it is told where the
+/// window is now; with none, a message would rebuild the page for nothing). Any other window event says nothing the app needs.
+fn focus_change(event: &iced::window::Event, reader: bool) -> Option<Message> {
     match event {
         iced::window::Event::Focused => Some(Message::Focus(true)),
         iced::window::Event::Unfocused => Some(Message::Focus(false)),
-        iced::window::Event::Moved(_) | iced::window::Event::Resized(_) => Some(Message::A11y(a11y::Ask::Refresh)),
+        iced::window::Event::Moved(_) | iced::window::Event::Resized(_) if reader => {
+            Some(Message::A11y(a11y::Ask::Refresh))
+        }
         _ => None,
     }
 }

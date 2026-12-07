@@ -8,7 +8,7 @@ use overdesk_net::discovery::rid::{Rids, today};
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::store::PinMap;
-use overdesk_proto::log::{self, short_id};
+use overdesk_proto::log::short_id;
 use overdesk_proto::{Os, PeerId};
 use tokio::time::Instant;
 
@@ -74,7 +74,7 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
         }
         Change::Lost(id) => {
             if found.remove(&id).is_some() {
-                log::info(format_args!("nearby lost: {}", short_id(&id)));
+                super::log_sparse(|| format!("nearby lost: {}", short_id(&id)));
             }
             None
         }

@@ -221,7 +221,14 @@ fn the_open_edition_reports_itself_as_free_at_this_version() {
 
 #[test]
 fn the_window_opens_at_the_designed_size_and_asks_before_it_closes() {
-    let w = window_settings();
+    let large = window_settings(2.0);
+    let (size, min) = (large.size, large.min_size.unwrap());
+    assert_eq!(
+        (size.width, size.height, min.width, min.height),
+        (640.0, 360.0, 1280.0, 480.0),
+        "iced doubles the first two: no taller than normal, and wide enough for every button"
+    );
+    let w = window_settings(1.0);
     assert_eq!((w.size.width, w.size.height), (760.0, 720.0));
     let min = w.min_size.unwrap();
     assert_eq!((min.width, min.height), (640.0, 480.0));
@@ -671,6 +678,19 @@ fn ending_a_session_hands_the_focus_to_the_address_toggle() {
         [view::ADDRESS_TOGGLE],
         "OK is gone with the page: the address toggle takes the focus"
     );
+    let pairing = AppState {
+        phase: Phase::Pairing {
+            peer: "10.0.0.2".into(),
+            code: 7,
+        },
+        ..idle.clone()
+    };
+    let _ = app.update_for(Message::State(pairing), false);
+    assert_eq!(
+        run(app.update_for(Message::State(idle.clone()), false)).focused,
+        [view::ADDRESS_TOGGLE],
+        "so does Cancel on the code page"
+    );
     app.focused = false;
     let _ = app.update_for(Message::State(lost), false);
     assert!(
@@ -795,8 +815,8 @@ fn what_the_app_follows_depends_on_the_screen() {
     let base = app.subscription().units();
     assert_eq!(
         base,
-        6 + usize::from(cfg!(target_os = "macos")),
-        "close, tray, second launch, theme, Tab, focus and (on a Mac) the screen reader"
+        7 + usize::from(cfg!(target_os = "macos")),
+        "close, tray, second launch, theme, Tab, zoom, focus and (on a Mac) the screen reader"
     );
     app.screen = Screen::Permissions {
         input_monitoring: false,
@@ -912,11 +932,11 @@ fn tab_moves_the_focus_unless_a_field_took_the_key() {
         .is_none()
     );
     assert!(matches!(
-        focus_change(&iced::window::Event::Focused),
+        focus_change(&iced::window::Event::Focused, false),
         Some(Message::Focus(true))
     ));
     assert!(matches!(
-        focus_change(&iced::window::Event::Unfocused),
+        focus_change(&iced::window::Event::Unfocused, false),
         Some(Message::Focus(false))
     ));
     for moved in [
@@ -924,11 +944,75 @@ fn tab_moves_the_focus_unless_a_field_took_the_key() {
         iced::window::Event::Resized(iced::Size::ZERO),
     ] {
         assert!(
-            matches!(focus_change(&moved), Some(Message::A11y(a11y::Ask::Refresh))),
+            matches!(focus_change(&moved, true), Some(Message::A11y(a11y::Ask::Refresh))),
             "{moved:?}: the reader is told where the window is now"
         );
+        assert!(
+            focus_change(&moved, false).is_none(),
+            "{moved:?}: with no reader the page is not rebuilt"
+        );
     }
-    assert!(focus_change(&iced::window::Event::CloseRequested).is_none());
+    assert!(focus_change(&iced::window::Event::CloseRequested, true).is_none());
+}
+
+#[test]
+fn the_zoom_shortcuts_are_a_browsers_on_any_layout() {
+    use iced::keyboard::{Event, Key, Modifiers, key};
+    let press = |key: &str, modified: &str, modifiers| {
+        zoom_key(&iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Character(key.into()),
+            modified_key: Key::Character(modified.into()),
+            physical_key: key::Physical::Code(key::Code::Digit0),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        }))
+    };
+    let cmd = Modifiers::COMMAND;
+    for (key, modified, want) in [
+        ("=", "=", Some(Zoom::In)),
+        ("=", "+", Some(Zoom::In)),
+        ("+", "+", Some(Zoom::In)),
+        ("-", "-", Some(Zoom::Out)),
+        ("0", "0", Some(Zoom::Reset)),
+        ("0", "=", Some(Zoom::Reset)),      // Shift+0 on a German keyboard
+        ("\u{e0}", "0", Some(Zoom::Reset)), // Shift+à on a French one
+        ("c", "c", None),
+    ] {
+        assert_eq!(press(key, modified, cmd), want, "{key} {modified}");
+    }
+    assert_eq!(press("0", "0", Modifiers::empty()), None, "typed, not a shortcut");
+    assert_eq!(press("0", "0", cmd | Modifiers::ALT), None, "AltGr types a character");
+}
+
+#[test]
+fn zooming_goes_up_to_twice_the_size_and_is_saved_with_the_other_choices() {
+    let mut app = app("zoom");
+    assert_eq!(
+        app.apply(Message::Zoom(Zoom::Out)).units(),
+        0,
+        "never below the normal size"
+    );
+    for _ in 0..5 {
+        let _ = app.apply(Message::Zoom(Zoom::In));
+    }
+    assert_eq!(app.gestures.scale(), 2.0);
+    let _ = run(app.apply(Message::Zoom(Zoom::Out)));
+    assert_eq!(
+        overdeskd::gestures::Settings::load(&app.store).scale(),
+        1.75,
+        "kept for the next start"
+    );
+    let _ = app.apply(Message::Zoom(Zoom::Reset));
+    assert_eq!(app.gestures.scale(), 1.0);
+    app.window = Some(iced::window::Id::unique());
+    app.gestures.zoom = 1;
+    assert_eq!(
+        run_in_window(app.apply(Message::Zoom(Zoom::In)), None).window,
+        ["min 640x320", "resize 640x480"],
+        "the window grows until every button has its room"
+    );
 }
 
 #[test]
@@ -1017,7 +1101,7 @@ fn the_extension_sees_the_first_state_and_adds_its_requests_to_what_the_app_foll
     assert_eq!(app.subscription().units(), base + 1, "the controller's state");
     app.inbox = Some(Inbox(Arc::new(tokio::sync::Mutex::new(Host::channel().1))));
     assert_eq!(app.subscription().units(), base + 2, "and the extension's requests");
-    assert_eq!(base, 6 + usize::from(cfg!(target_os = "macos")));
+    assert_eq!(base, 7 + usize::from(cfg!(target_os = "macos")));
 }
 
 #[test]
@@ -1091,7 +1175,7 @@ fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition(
     );
     assert!(matches!(app.licence, form::Activation::Waiting { .. }));
     assert_eq!(app.apply(Message::CopyCode("1".into())).units(), 1);
-    assert!(matches!(app.licence, form::Activation::Waiting { copied: true, .. }));
+    assert!(matches!(app.licence, form::Activation::Waiting { copied: Some(_), .. }));
     app.refresh_pro();
     assert!(app.pro);
 }

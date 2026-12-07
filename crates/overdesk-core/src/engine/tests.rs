@@ -1038,18 +1038,22 @@ fn a_long_drag_with_motion_refuses_a_refocus_throughout() {
 }
 
 #[test]
-fn a_drag_along_the_edge_facing_us_keeps_its_other_component() {
+fn a_drag_along_the_edge_facing_us_stops_at_it_and_keeps_its_other_component() {
     let mut e = driving();
     e.handle(btn(Button::Left, true), 1);
-    // Pushing back onto our screen is held off, but the vertical part of the drag still goes.
+    // Entered at x = 4: a push past the edge reaches its last pixel, as at any wall, and the vertical part goes too.
     let out = e.handle(mv(-5, 10, 0, 0), 2);
     assert_eq!(e.mode(), Mode::Driving);
     assert!(
-        matches!(out.as_slice(), [Action::SendMotion(Motion { x: 4, y: 460, .. })]),
+        matches!(out.as_slice(), [Action::SendMotion(Motion { x: 0, y: 460, .. })]),
         "{out:?}"
     );
-    // Only the crossing axis: nothing moves, nothing is sent.
-    assert!(e.handle(mv(-5, 0, 0, 0), 3).is_empty());
+    let out = e.handle(mv(-5000, 0, 0, 0), 3);
+    assert_eq!(e.mode(), Mode::Driving, "however hard the push");
+    assert!(
+        matches!(out.as_slice(), [Action::SendMotion(Motion { x: 0, y: 460, .. })]),
+        "{out:?}"
+    );
 }
 
 #[test]

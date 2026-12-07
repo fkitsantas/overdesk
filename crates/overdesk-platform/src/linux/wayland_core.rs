@@ -276,7 +276,8 @@ pub enum Input {
     Motion(f64, f64),
     /// A button edge from EIS (evdev code).
     Button(u32, bool),
-    /// A key edge from EIS (evdev code).
+    /// A key edge from EIS (evdev code). GNOME and KDE send auto-repeat as further presses of the held
+    /// key, so no repeat timer is needed here.
     Key(u32, bool),
     /// Smooth scroll from EIS, positive down and right.
     ScrollSmooth(f64, f64),

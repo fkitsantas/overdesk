@@ -9,8 +9,11 @@ use overdesk_net::transport::NetError;
 pub use overdesk_platform::input::{Desktop, GestureAction};
 use overdesk_proto::{FEATURE_MAGIC_MOUSE, FEATURE_TRACKPAD, Gesture, Os};
 
-/// The settings file in the store folder: `trigger=action` lines, and `seen=<Mac name>`.
+/// The settings file in the store folder: `trigger=action` lines, `seen=<Mac name>` and `zoom=<steps>`.
 const GESTURES_FILE: &str = "gestures.txt";
+
+/// The most steps the window is enlarged: four quarters, twice the size.
+pub const ZOOM_MAX: u8 = 4;
 
 /// What the fingers did, as the settings list them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +102,7 @@ impl GestureMap {
     }
 }
 
-/// What is saved: the choices, and the Mac that made the section appear.
+/// What is saved: the choices, the Mac that made the section appear, and how far the window is enlarged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
     /// The action per gesture.
@@ -107,6 +110,8 @@ pub struct Settings {
     /// The name of a Mac with a Magic Mouse or trackpad that was connected before, so the
     /// section stays after it leaves.
     pub seen: Option<String>,
+    /// How many quarters larger than its normal size the window is drawn, up to [`ZOOM_MAX`].
+    pub zoom: u8,
 }
 
 impl Settings {
@@ -117,6 +122,8 @@ impl Settings {
             if key == "seen" {
                 let name = overdesk_net::text::sanitize_name(value).trim().to_owned();
                 s.seen = (!name.is_empty()).then_some(name);
+            } else if key == "zoom" {
+                s.zoom = value.parse().unwrap_or(0).min(ZOOM_MAX);
             } else if let (Some(t), Some(a)) = (
                 Trigger::ALL.into_iter().find(|t| t.id() == key),
                 GestureAction::from_id(value),
@@ -136,7 +143,15 @@ impl Settings {
         if let Some(name) = &self.seen {
             text += &format!("seen={name}\n");
         }
+        if self.zoom > 0 {
+            text += &format!("zoom={}\n", self.zoom);
+        }
         text
+    }
+
+    /// How many times its normal size the window is drawn.
+    pub fn scale(&self) -> f32 {
+        1.0 + f32::from(self.zoom) * 0.25
     }
 
     /// The saved settings; the defaults if there are none, or if the file is unreadable, not
