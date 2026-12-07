@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use overdesk_core::arrange::{Block, Placement};
-use overdesk_proto::{MAX_MONITORS, Os, PeerId, Rect, log};
+use overdesk_proto::{MAX_MONITORS, Os, PeerId, Rect};
 
 use overdesk_net::store::{read_capped, write_private};
 use overdesk_net::text::sanitize_name;
@@ -168,15 +168,6 @@ pub(super) fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError
     Ok(parse_peers(&String::from_utf8_lossy(&bytes)))
 }
 
-/// [`load_peers`] for a reader that only shows what is saved: empty, with a line in the log, if the
-/// file is unreadable.
-fn load_or_empty(dir: &Path) -> BTreeMap<PeerId, Known> {
-    load_peers(dir).unwrap_or_else(|e| {
-        log::warn(format_args!("could not read the saved computers: {e}"));
-        BTreeMap::new()
-    })
-}
-
 /// Saves `peers` in one atomic write.
 ///
 /// # Errors
@@ -186,23 +177,22 @@ pub(super) fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result
     write_private(&dir.join(PEERS_FILE), render_peers(peers).as_bytes())
 }
 
-/// The saved names, empty if nothing is saved or the file is unreadable. For Overdesk Pro.
+/// The saved names and OSes, from one read of the file; empty if nothing is saved. For Overdesk Pro.
+///
+/// # Errors
+///
+/// As [`load_peers`]: a caller that goes on without them must not save over the file.
 #[doc(hidden)]
-pub fn load_names(dir: &Path) -> BTreeMap<PeerId, String> {
-    load_or_empty(dir)
+#[expect(clippy::type_complexity, reason = "the two maps `write_names_oses` takes")]
+pub fn load_names_oses(dir: &Path) -> Result<(BTreeMap<PeerId, String>, BTreeMap<PeerId, Os>), NetError> {
+    let peers = load_peers(dir)?;
+    let oses = peers.iter().filter_map(|(id, k)| Some((*id, k.os?))).collect();
+    let names = peers
         .into_iter()
         .filter(|(_, k)| !k.name.is_empty())
         .map(|(id, k)| (id, k.name))
-        .collect()
-}
-
-/// The saved OSes, empty if nothing is saved or the file is unreadable. For Overdesk Pro.
-#[doc(hidden)]
-pub fn load_oses(dir: &Path) -> BTreeMap<PeerId, Os> {
-    load_or_empty(dir)
-        .into_iter()
-        .filter_map(|(id, k)| Some((id, k.os?)))
-        .collect()
+        .collect();
+    Ok((names, oses))
 }
 
 /// Saves `names` and `oses` as the whole of what is known of each computer, keeping the rest

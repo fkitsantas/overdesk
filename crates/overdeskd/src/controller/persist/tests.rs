@@ -52,8 +52,8 @@ fn one_write_round_trips() {
     write_peers(&dir, &peers).unwrap();
     assert_eq!(load_peers(&dir).unwrap(), peers);
     assert_eq!(
-        (load_names(&dir)[&a].as_str(), load_oses(&dir)[&a]),
-        ("Desk", Os::Linux)
+        load_names_oses(&dir).unwrap(),
+        (BTreeMap::from([(a, "Desk".into())]), BTreeMap::from([(a, Os::Linux)]))
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -94,7 +94,7 @@ fn a_missing_file_is_empty_but_an_unreadable_one_is_an_error_and_is_never_writte
     // A directory where the file should be: reading it fails, as a locked or too-large file does.
     std::fs::create_dir(dir.join(PEERS_FILE)).unwrap();
     assert!(load_peers(&dir).is_err());
-    assert!(load_names(&dir).is_empty(), "a viewer shows nothing");
+    assert!(load_names_oses(&dir).is_err());
     let named = BTreeMap::from([(PeerId([1; 16]), "Desk".to_owned())]);
     assert!(write_names_oses(&dir, &named, &BTreeMap::new()).is_err());
     std::fs::remove_dir(dir.join(PEERS_FILE)).unwrap();
