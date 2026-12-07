@@ -38,6 +38,17 @@ pub fn swap_buttons(button: overdesk_proto::Button, swapped: bool) -> overdesk_p
     }
 }
 
+/// The mouse buttons held now, by what they mean: `down` says whether a virtual key is
+/// (`GetAsyncKeyState`, which reads the physical buttons), `swapped` is as in [`swap_buttons`].
+pub fn held_buttons(down: impl Fn(i32) -> bool, swapped: bool) -> impl Iterator<Item = overdesk_proto::Button> {
+    use overdesk_proto::Button::{Back, Forward, Left, Middle, Right};
+    // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1 and VK_XBUTTON2; 3 is Ctrl+Break.
+    [(1, Left), (2, Right), (4, Middle), (5, Back), (6, Forward)]
+        .into_iter()
+        .filter(move |&(vk, _)| down(vk))
+        .map(move |(_, button)| swap_buttons(button, swapped))
+}
+
 /// Whether a Raw Input mouse report with no device handle is the user's. Precision touchpads may
 /// send those, but so does `SendInput`, and our own input taken for the user's would take control
 /// back from the peer on every move and click. Ours is `tagged` and its moves are `absolute`, unlike a

@@ -132,6 +132,24 @@ async fn a_listener_refuses_a_first_message_that_is_no_commitment_and_a_reveal_t
     });
     // Anything but a reveal once the code is out is charged like silence, or a relay could grind codes.
     assert!(matches!(r, Err(SessionError::Pairing(PairError::Dangling))), "{r:?}");
+    // So is a frame that is no pairing message at all: one that does not decode, and one too long to read.
+    for junk in [
+        Control::Key { code: 4, pressed: true },
+        Control::Clipboard { text: "x".repeat(200) },
+    ] {
+        let (mut d, mut l) = links().await;
+        d.trust(|_| true).unwrap(); // only so that it may send a control message
+        let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
+            d.send_pairing(&Pairing::Commit { digest: [7; 32] }).await.unwrap();
+            assert!(matches!(d.recv_pairing().await, Ok(Pairing::Nonce { .. })));
+            d.send_control(&junk).await.unwrap();
+            let _ = d.recv_pairing().await;
+        });
+        assert!(
+            matches!(r, Err(SessionError::Pairing(PairError::Dangling))),
+            "{junk:?}: {r:?}"
+        );
+    }
 }
 
 #[tokio::test]

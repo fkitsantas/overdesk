@@ -40,13 +40,14 @@ pub enum Ended {
 }
 
 /// Leaves the platform safe when a session ends however it ends: a normal return, a panic
-/// or the future being dropped by an abort. Not swallowing, nothing held.
+/// or the future being dropped by an abort. Not swallowing, no edge guarded, nothing held.
 struct Cleanup(DynPlatform);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         self.0.set_move_filter(None);
         self.0.swallow(false);
+        self.0.set_neighbours(None);
         self.0.inject(Inject::ReleaseAll);
     }
 }

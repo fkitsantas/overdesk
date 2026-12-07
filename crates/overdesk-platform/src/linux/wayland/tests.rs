@@ -302,6 +302,16 @@ fn the_pointer_moves_by_relative_steps_and_the_adapter_dies_with_its_queue() {
 }
 
 #[test]
+fn after_release_all_the_next_move_homes_first() {
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
+    with_pointer(|p| p.set((300.0, 40.0)));
+    inj.release_all();
+    inj.pointer(0.0, 40.0);
+    let first = queued(&mut rx).into_iter().next();
+    assert!(matches!(first, Some(Msg::Motion(x, y)) if x.abs() == HOME && y.abs() == HOME));
+}
+
+#[test]
 fn dropping_an_injector_releases_what_it_holds_without_waiting() {
     let (_turn, mut inj, mut rx) = injector(QUEUE);
     inj.key(0x04, true);

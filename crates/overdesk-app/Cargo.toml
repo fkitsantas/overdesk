@@ -94,5 +94,3 @@ assets = [
 "libXi.so.6()(64bit)" = "*"
 "libwayland-client.so.0()(64bit)" = "*"
 "libwayland-cursor.so.0()(64bit)" = "*"
-"libwayland-egl.so.1()(64bit)" = "*"
-"libEGL.so.1()(64bit)" = "*"

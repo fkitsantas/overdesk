@@ -367,6 +367,24 @@ fn a_fast_flick_stops_at_the_same_wall_as_a_slow_push() {
     let mut s = Switcher::new(vec![r(0, 0, 100, 100), r(100, 0, 100, 100)], vec![r(200, 0, 100, 100)]).unwrap();
     s.set_mine(50, 50);
     assert_eq!(s.move_by(300, 0), switched(99, 50));
+    // The peer between two of this computer's monitors is not jumped over, except by a drag, which never crosses.
+    let mut s = Switcher::new(vec![r(0, 0, 100, 100), r(200, 0, 100, 100)], vec![r(100, 0, 100, 100)]).unwrap();
+    s.set_mine(99, 50);
+    assert_eq!(s.drag_by(150, 0), (249, 50));
+    s.set_mine(99, 50);
+    assert_eq!(s.move_by(150, 0), switched(99, 50));
+}
+
+#[test]
+fn a_diagonal_move_round_a_notch_stays_on_this_computer() {
+    // The peer sits in the notch of an L; the move passes below it, from the top monitor to the far one.
+    let mut s = Switcher::new(
+        vec![r(0, 0, 100, 100), r(0, 100, 100, 100), r(100, 100, 100, 100)],
+        vec![r(100, 0, 100, 100)],
+    )
+    .unwrap();
+    s.set_mine(95, 95);
+    assert_eq!(s.move_by(10, 30), within(105, 125));
 }
 
 #[test]

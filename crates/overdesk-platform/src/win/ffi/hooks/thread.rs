@@ -253,7 +253,7 @@ fn sync_listeners(kb: &mut Option<HookGuard>, window: HWND, want: bool) {
     if want {
         if kb.is_none() {
             forget_held(); // the hook was off or its install failed: keys went unseen meanwhile
-            seed_down_keys(); // keys already down must still release locally
+            seed_held(); // keys and buttons already down must still release locally
             seed_caps(); // and so may Caps Lock; no hook runs yet, so nothing changes it before this
         }
         if !RAW_ON.get() {

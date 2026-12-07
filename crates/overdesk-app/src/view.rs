@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use crate::host::HostMsg;
 use iced::theme::Mode as ThemeMode;
 use iced::widget::{Space, canvas, column, container, image, row, scrollable, stack, text, text_input};
-use iced::{Alignment, Element, Fill, Length, Theme};
+use iced::{Alignment, Element, Fill, Length, Padding, Theme};
 use overdesk_proto::{Os, PeerId};
 use overdeskd::Mode;
 use overdeskd::controller::{AppState, BlockView, Command, DeskView, PeerView, Phase};
@@ -459,7 +459,7 @@ impl App {
         }
     }
 
-    /// The computers heard on the network, one row each, or a waiting message.
+    /// The computers heard on the network, one row each, or a waiting message; then the extension's row.
     fn nearby_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         // Keyed by device: iced matches focus state by position, so a device appearing or leaving above
         // would otherwise hand its focus ring to the next one. The extension's row has the `None` key.
@@ -469,17 +469,21 @@ impl App {
             .map(|l| (Some(l.dev.id), self.nearby_row(l, state)))
             .collect();
         rows.extend(self.ext_view(Slot::Nearby, state, None).map(|e| (None, e)));
-        if rows.is_empty() {
-            return column![
+        // The message keeps its place when it is empty: the rows below hold on to their focus by position.
+        let waiting: Element<'a, Message> = if self.shown.is_empty() {
+            column![
                 text("Looking for computers on your network…").font(bold()),
                 text("Open Overdesk on your other computer. It will appear here.").style(muted),
             ]
             .spacing(4)
+            .padding(Padding::ZERO.bottom(if rows.is_empty() { 0.0 } else { 10.0 }))
             .width(Fill)
             .align_x(Alignment::Center)
-            .into();
-        }
-        keyed_column(rows, 10.0)
+            .into()
+        } else {
+            Space::new().into()
+        };
+        column![waiting, keyed_column(rows, 10.0)].width(Fill).into()
     }
 
     /// One nearby device: its glyph, name, state, and Connect or Pair (and Forget when paired).

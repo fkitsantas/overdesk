@@ -97,7 +97,7 @@ async fn mac_drives_pc_and_pc_cleans_up_when_mac_vanishes() {
     // The Mac disappears without a goodbye: the PC must let go of everything.
     mac_task.abort();
     wait_for("PC to release all", || {
-        pc_log.lock().unwrap().contains(&Inject::ReleaseAll)
+        pc_log.lock().unwrap().last() == Some(&Inject::ReleaseAll)
     })
     .await;
     tokio::time::timeout(Duration::from_secs(5), pc_task)

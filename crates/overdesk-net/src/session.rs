@@ -118,7 +118,7 @@ pub struct Paired {
 /// its verdict while ours is asked),
 /// [`SessionError::Pairing`] if the peer breaks the protocol (`Dangling` when a dialer saw the
 /// code and then went silent or answered with anything but a reveal: a timeout, a connection that
-/// ended without a close reason, or a message out of order),
+/// ended without a close reason, a message out of order, or a frame that cannot be read),
 /// `SessionError::TimedOut` after `PAIRING_TIMEOUT` overall or `EXCHANGE_TIMEOUT` for the
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
@@ -174,7 +174,7 @@ async fn pair_inner(
         Err(
             SessionError::TimedOut
             | SessionError::Pairing(PairError::Unexpected)
-            | SessionError::Net(NetError::Closed(_)),
+            | SessionError::Net(NetError::Closed(_) | NetError::Frame(_)),
         ) if sent_nonce.load(Relaxed) => {
             return Err(PairError::Dangling.into());
         }

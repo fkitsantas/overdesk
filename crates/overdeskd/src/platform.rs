@@ -88,8 +88,8 @@ pub trait Platform: Clipboard {
     fn set_move_filter(&self, _monitors: Option<&[Rect]>) {}
     /// Tells the capture side which edges of this device's screen (left, right, top, bottom) have a
     /// neighbouring screen on the Desk, so a platform that guards the edges (Wayland) leaves the
-    /// others free and bumping them never stalls the pointer. `None` (not known, and the default) guards
-    /// every edge. Called at the start of a session.
+    /// others free and bumping them never stalls the pointer. `None` (no session, and the default) guards
+    /// no edge. Called at the start of a session, when the Desk changes and, with `None`, when the session ends.
     fn set_neighbours(&self, _edges: Option<[bool; 4]>) {}
     /// Local input for the next session. Platforms without capture (tests, headless)
     /// return a stream that ends immediately.

@@ -674,7 +674,7 @@ impl Node {
 
     /// Like [`Node::bind`], and with `transfers` the peer may open one transfer stream
     /// at a time to this node ([`TransferRx::accept`](super::TransferRx::accept)). Off in [`Node::bind`]: such a
-    /// node resets every uni stream, which keeps Free limits exactly.
+    /// node grants no uni stream, so a peer's `open_transfer` stays pending, which keeps Free limits exactly.
     ///
     /// # Errors
     ///

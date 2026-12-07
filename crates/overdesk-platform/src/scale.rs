@@ -246,15 +246,28 @@ impl Map {
         )
     }
 
-    /// A logical point as OS pixels, by the piece that holds it (the nearest one when none does).
+    /// A logical point as OS pixels, by the piece that holds it (the nearest one when none does). The
+    /// last unit of a piece is its last pixel, not the first of the pixels it covers: some things
+    /// react only on the outermost pixel of a screen.
+    ///
+    /// shortcut: on X11 the one piece is the whole desktop, so this holds at the desktop's outer edges
+    /// only, not at a monitor's edge inside it.
     pub(crate) fn physical_point(&self, (x, y): (i32, i32)) -> (i32, i32) {
         let Some(p) = self.nearest(|p| p.logical, (x, y)) else {
             return (x, y);
         };
         let (l, ph) = (p.logical, p.phys);
         (
-            p.back(x, l.x, ph.x).clamp(ph.x, narrow(ph.right() - 1)),
-            p.back(y, l.y, ph.y).clamp(ph.y, narrow(ph.bottom() - 1)),
+            if i64::from(x) >= l.right() - 1 {
+                narrow(ph.right() - 1)
+            } else {
+                p.back(x, l.x, ph.x).clamp(ph.x, narrow(ph.right() - 1))
+            },
+            if i64::from(y) >= l.bottom() - 1 {
+                narrow(ph.bottom() - 1)
+            } else {
+                p.back(y, l.y, ph.y).clamp(ph.y, narrow(ph.bottom() - 1))
+            },
         )
     }
 

@@ -15,15 +15,9 @@ use crate::INTER;
 use crate::motion::Fx;
 
 pub use crate::arranger::{Arranger, Snap, Spot};
-/// A label shortened with an ellipsis to fit a width, remembered: the Desk map's own helper, public for the Pro Desk map.
-#[doc(hidden)]
-pub use crate::desk::fit;
-/// The Desk map's screen chrome and layout, public so the Pro Desk map can reuse them instead of copying.
-#[doc(hidden)]
-pub use crate::desk::{Ribbon, draw_labels, draw_light, draw_ribbon, fit_rects, ribbon_between, screen_chrome};
 pub use crate::icons::{Icon, Logo};
 pub use crate::keyed::keyed_column;
-pub use crate::motion::{Fade, Fx as Motion, Shift};
+pub use crate::motion::{Fade, Fx as Motion};
 pub use crate::style;
 use crate::style::{PANEL, PILL};
 /// The id Pro focuses: the always-present address toggle that takes focus when a row vanishes.
@@ -503,16 +497,12 @@ pub fn live<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     Fx::new(content).live().into()
 }
 
-/// The pairing code (or any digits) `code`, shown as `text_` and said by a screen reader digit by digit
-/// ("1 2 3, 4 5 6"): a speech engine would read "123 456" as two numbers, and "012" without its zero.
+/// The code `code`, shown as `text_` and said by a screen reader character by character, in the groups its spaces
+/// or hyphens make ("123 456" as "1 2 3, 4 5 6"): a speech engine would read two numbers, and "012" without its zero.
 pub fn digits<'a, M: 'a>(text_: text::Text<'a>, code: &str) -> Element<'a, M> {
     let said = code
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(String::from)
-        .collect::<Vec<_>>()
-        .chunks(3)
-        .map(|c| c.join(" "))
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .map(|group| group.chars().map(String::from).collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
         .join(", ");
     Fx::new(Fx::new(text_).decorative()).says(said).into()

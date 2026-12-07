@@ -30,27 +30,6 @@ fn app() -> (App, Arc<Fake>) {
 }
 
 #[test]
-fn the_tray_answers_only_a_code_its_menu_showed() {
-    let (mut app, _) = app();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let state = AppState::new("Me".into(), overdesk_proto::Os::MacOs);
-    app.screen = Screen::Running { commands: tx, state };
-    let answer = |app: &mut App| {
-        app.apply(Message::Host(HostMsg::Tray(tray::Action::Answer(true))))
-            .units()
-    };
-    assert_eq!(answer(&mut app), 0, "no code, no answer");
-    if let Screen::Running { state, .. } = &mut app.screen {
-        state.phase = Phase::Pairing {
-            peer: "p".into(),
-            code: 123_456,
-        };
-    }
-    // A code the menu never showed (no tray here) is never answered from it.
-    assert_eq!(answer(&mut app), 0);
-}
-
-#[test]
 fn a_menu_click_reaches_the_extension() {
     let (mut app, fake) = app();
     let _ = app.apply(Message::Host(HostMsg::Tray(tray::Action::Menu("x".into()))));
@@ -521,31 +500,34 @@ fn the_status_line_can_be_cleared_by_the_extension() {
 }
 
 #[test]
-fn a_tray_answers_the_code_its_menu_shows_and_not_a_code_it_never_showed() {
+fn a_tray_answers_the_code_that_was_picked_and_not_one_that_came_since() {
     let (mut app, _rx) = running("host-answer");
-    let (tray, _) = FakeTray::showing(Some(123_456));
-    app.tray = Some(tray);
-    let ran = run(host(&mut app, HostMsg::Tray(tray::Action::Answer(false))));
+    if let Screen::Running { state, .. } = &mut app.screen {
+        state.phase = Phase::Pairing {
+            peer: "p".into(),
+            code: 654_321,
+        };
+    }
+    let ran = run(host(
+        &mut app,
+        HostMsg::Tray(tray::Action::Answer {
+            code: 123_456,
+            matches: true,
+        }),
+    ));
     assert!(matches!(
         ran.messages[..],
         [Message::Send(Command::Answer {
             code: 123_456,
-            matches: false
+            matches: true
         })]
     ));
-    let (tray, _) = FakeTray::showing(None);
-    app.tray = Some(tray);
-    assert!(
-        run(host(&mut app, HostMsg::Tray(tray::Action::Answer(true))))
-            .messages
-            .is_empty()
-    );
 }
 
 #[test]
 fn the_login_setting_reaches_the_tray_when_it_is_read_and_again_when_it_changes() {
     let (mut app, _rx) = running("host-tray-login");
-    let (tray, calls) = FakeTray::showing(None);
+    let (tray, calls) = FakeTray::boxed();
     app.tray = Some(tray);
     let _ = host(&mut app, HostMsg::LoginKnown(true));
     assert!(app.login);
@@ -597,7 +579,7 @@ fn showing_opens_one_window_and_a_second_show_focuses_it_instead() {
 #[test]
 fn hiding_closes_the_window_and_the_next_show_opens_a_new_one_with_the_state_kept() {
     let (mut app, _rx) = running("host-hide");
-    let (tray, _) = FakeTray::showing(None);
+    let (tray, _) = FakeTray::boxed();
     app.tray = Some(tray);
     app.form.address = "10.0.0.7".into();
     let shown = |app: &mut App| windowed(app, HostMsg::Tray(tray::Action::Show));
@@ -617,6 +599,20 @@ fn hiding_closes_the_window_and_the_next_show_opens_a_new_one_with_the_state_kep
     assert!(matches!(app.screen, Screen::Running { .. }));
 }
 
+#[test]
+fn closing_to_the_tray_puts_a_held_computer_back_and_ends_the_said_line_as_looking_away_does() {
+    let (mut app, mut rx) = running("host-hide-held");
+    app.tray = Some(FakeTray::boxed().0);
+    let _ = app.on_state(crate::tests::desk_state(Some(true)));
+    let _ = app.apply(Message::Move(overdesk_proto::PeerId([2; 16])));
+    assert!(app.moves.held().is_some());
+    app.forget = crate::kit::Forget::Said("PC".into());
+    let _ = host(&mut app, HostMsg::CloseRequested(iced::window::Id::unique()));
+    assert_eq!(app.moves.held(), None);
+    assert!(app.forget.said().is_none());
+    assert!(sent(&mut rx).is_empty(), "put back, not dropped where it was");
+}
+
 /// Opens a tray that records its calls, or fails as a desktop without a tray does.
 fn open_fake(
     host: bool,
@@ -625,7 +621,7 @@ fn open_fake(
     _: &[crate::ext::MenuItemSpec],
 ) -> Result<Box<dyn tray::TrayMenu>, String> {
     if host {
-        Ok(FakeTray::showing(None).0)
+        Ok(FakeTray::boxed().0)
     } else {
         Err("no host".into())
     }
@@ -716,7 +712,7 @@ fn the_first_refused_tray_schedules_one_timed_retry_and_the_start_up_probe_block
 fn a_second_answer_does_not_build_a_second_tray() {
     let (mut app, _rx) = running("host-two");
     let _ = app.create_tray(true, open_fake);
-    let (first, _) = FakeTray::showing(Some(1));
+    let (first, calls) = FakeTray::boxed();
     app.tray = Some(first);
     let opened = |_: bool,
                   _: Option<&AppState>,
@@ -724,11 +720,8 @@ fn a_second_answer_does_not_build_a_second_tray() {
                   _: &[crate::ext::MenuItemSpec]|
      -> Result<Box<dyn tray::TrayMenu>, String> { panic!("opened a second tray") };
     let _ = app.create_tray(true, opened);
-    assert_eq!(
-        app.tray.as_ref().and_then(|t| t.shown_code()),
-        Some(1),
-        "the first tray stays"
-    );
+    app.tray.as_ref().unwrap().set_login(true);
+    assert_eq!(*calls.lock().unwrap(), ["login true"], "the first tray stays");
 }
 
 #[test]

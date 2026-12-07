@@ -138,7 +138,17 @@ pub fn walk<T>(
     let at = |p: (i64, i64)| (p.0 as i32, p.1 as i32);
     let here = (i64::from(pos.0), i64::from(pos.1));
     let target = (here.0 + i64::from(delta.0), here.1 + i64::from(delta.1));
-    if cur.iter().any(|m| m.contains(target)) {
+    let holding = |p| cur.iter().find(|m| m.contains(p));
+    // Corners count: a small diagonal move between monitors that touch never leaves this computer.
+    let touch = |a: &Rect, b: &Rect| {
+        i64::from(a.x) <= b.right()
+            && i64::from(b.x) <= a.right()
+            && i64::from(a.y) <= b.bottom()
+            && i64::from(b.y) <= a.bottom()
+    };
+    let landing = holding(target);
+    // Further away, another computer may sit in between, and a flick must not jump over it.
+    if landing.is_some_and(|to| holding(here).is_none_or(|from| touch(from, to))) {
         return (at(target), None);
     }
     // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
@@ -172,7 +182,8 @@ pub fn walk<T>(
         }
         break;
     }
-    (at(edge), None)
+    // No other computer on the way: a gap between two monitors of this one is crossed.
+    (at(if landing.is_some() { target } else { edge }), None)
 }
 
 /// Result of a relative cursor move. Coordinates are local to the screen that now holds the cursor.

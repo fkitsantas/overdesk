@@ -111,25 +111,28 @@ fn barriers_sit_on_the_outer_edges_of_the_union() {
         w: 1280,
         h: 1024,
     };
-    let b = plan_barriers(desk_bounds(&[Z, right]).unwrap(), &[Z, right], None);
+    let b = plan_barriers(desk_bounds(&[Z, right]).unwrap(), &[Z, right], Some([true; 4]));
     let find = |e: Edge| b.iter().filter(|b| b.edge == e).collect::<Vec<_>>();
-    // The shared edge is interior; the top runs of both zones merge into one barrier.
-    assert_eq!(find(Edge::Top).len(), 1);
-    let t = find(Edge::Top)[0];
-    assert_eq!((t.x1, t.y1, t.x2, t.y2), (0, 0, 3199, 0));
+    // The shared edge is interior; along the top each zone has its own barrier, as the portal wants.
+    let top: Vec<_> = find(Edge::Top).iter().map(|t| (t.x1, t.y1, t.x2, t.y2, t.id)).collect();
+    assert_eq!(top, [(0, 0, 1919, 0, 3), (1920, 0, 3199, 0, 7)]);
     let r = find(Edge::Right)[0];
     assert_eq!((r.x1, r.y1, r.x2, r.y2), (3200, 0, 3200, 1023));
     // The bottom box edge (1080) lies only on the left zone.
     let bt = find(Edge::Bottom)[0];
     assert_eq!((bt.x1, bt.y1, bt.x2, bt.y2), (0, 1080, 1919, 1080));
-    assert_eq!(plan_barriers(Z, &[Z], None).len(), 4);
+    assert_eq!(plan_barriers(Z, &[Z], Some([true; 4])).len(), 4);
     let only_right = plan_barriers(Z, &[Z], Some([false, true, false, false]));
     assert_eq!(only_right.iter().map(|b| b.edge).collect::<Vec<_>>(), [Edge::Right]);
     assert!(plan_barriers(Z, &[Z], Some([false; 4])).is_empty());
+    assert!(
+        plan_barriers(Z, &[Z], None).is_empty(),
+        "with no session every edge is left alone"
+    );
 }
 
 #[test]
-fn barriers_skip_box_edges_no_zone_touches_and_split_runs() {
+fn barriers_skip_box_edges_no_zone_touches_and_gaps_between_zones() {
     // Stacked right column of two zones with a gap, left zone shorter than the box.
     let left = Rect {
         x: 0,
@@ -150,9 +153,9 @@ fn barriers_skip_box_edges_no_zone_touches_and_split_runs() {
         h: 400,
     };
     let zones = [left, top_r, low_r];
-    let b = plan_barriers(desk_bounds(&zones).unwrap(), &zones, None);
+    let b = plan_barriers(desk_bounds(&zones).unwrap(), &zones, Some([true; 4]));
     let right: Vec<_> = b.iter().filter(|b| b.edge == Edge::Right).collect();
-    assert_eq!(right.len(), 2, "two runs on the right edge");
+    assert_eq!(right.len(), 2, "two zones on the right edge");
     assert_eq!((right[0].y1, right[0].y2, right[0].id), (0, 399, 2));
     assert_eq!((right[1].y1, right[1].y2, right[1].id), (600, 999, 6));
     assert_eq!(Edge::from_barrier_id(6), Some(Edge::Right));
@@ -196,12 +199,15 @@ fn crossing_and_motion_stay_on_real_zones_and_report_box_relative_positions() {
     // Box origin is -1000, so the entry (-1000, 799) is local (0, 799).
     assert_eq!(
         out,
-        vec![Out::Emit(Captured::Moved {
-            dx: -1,
-            dy: 0,
-            x: 0,
-            y: 799
-        })]
+        vec![
+            Out::Landing((1.0, 799.0)),
+            Out::Emit(Captured::Moved {
+                dx: -1,
+                dy: 0,
+                x: 0,
+                y: 799
+            })
+        ]
     );
     m.step(1, Input::Swallow(true));
     // Pushing down inside the left zone clamps at its bottom row, not the box's.
@@ -223,22 +229,28 @@ fn activation_reports_an_outward_push_at_the_edge() {
     let out = cross(&mut m, 10, Edge::Right, (1920.0, 400.4));
     assert_eq!(
         out,
-        vec![Out::Emit(Captured::Moved {
-            dx: 1,
-            dy: 0,
-            x: 1919,
-            y: 400
-        })]
+        vec![
+            Out::Landing((1918.0, f64::from(400.4_f32))),
+            Out::Emit(Captured::Moved {
+                dx: 1,
+                dy: 0,
+                x: 1919,
+                y: 400
+            })
+        ]
     );
     let out = cross(&mut armed(&[Z]), 0, Edge::Top, (300.0, 0.0));
     assert_eq!(
         out,
-        vec![Out::Emit(Captured::Moved {
-            dx: 0,
-            dy: -1,
-            x: 300,
-            y: 0
-        })]
+        vec![
+            Out::Landing((300.0, 1.0)),
+            Out::Emit(Captured::Moved {
+                dx: 0,
+                dy: -1,
+                x: 300,
+                y: 0
+            })
+        ]
     );
 }
 
@@ -255,12 +267,15 @@ fn unknown_barrier_falls_back_to_the_nearest_edge() {
     );
     assert_eq!(
         out,
-        vec![Out::Emit(Captured::Moved {
-            dx: -1,
-            dy: 0,
-            x: 0,
-            y: 500
-        })]
+        vec![
+            Out::Landing((1.0, 500.0)),
+            Out::Emit(Captured::Moved {
+                dx: -1,
+                dy: 0,
+                x: 0,
+                y: 500
+            })
+        ]
     );
 }
 
@@ -272,11 +287,14 @@ fn unclaimed_activation_is_released_after_the_arbitration_window() {
     let out = m.step(100 + ARBITRATION_MS, Input::Tick);
     assert_eq!(
         out,
-        vec![Out::Release {
-            id: 7,
-            at: (1918.0, 540.0),
-            local: (1918.0, 540.0)
-        }]
+        vec![
+            Out::Landing((1918.0, 540.0)),
+            Out::Release {
+                id: 7,
+                at: (1918.0, 540.0)
+            }
+        ],
+        "where the cursor is comes again: injected moves changed it meanwhile"
     );
     assert!(!m.is_active());
 }
@@ -322,7 +340,10 @@ fn swallow_claims_the_activation_and_forwards_input() {
         })]
     );
     let out = m.step(4, Input::Swallow(false));
-    assert!(matches!(out.as_slice(), [Out::Release { id: 7, .. }]));
+    assert!(
+        matches!(out.as_slice(), [Out::Release { id: 7, .. }]),
+        "no landing: the injector may be moving home already"
+    );
     assert!(m.step(5, Input::Motion(1.0, 1.0)).is_empty(), "idle input is dropped");
 }
 
@@ -556,15 +577,84 @@ fn homing_picks_a_corner_that_lies_on_a_zone() {
     let z = |x, y, w, h| Rect { x, y, w, h };
     // Laptop low-left beside a taller display: top-left is a hole.
     let l = [z(0, 180, 1440, 900), z(1440, 0, 1920, 1080)];
-    assert_eq!(home_corner(&l), (3359.0, 0.0));
+    assert_eq!(home_corner(&l, None), (3359.0, 0.0));
     let l = [z(0, 0, 1440, 900), z(1440, 0, 1920, 1080)];
-    assert_eq!(home_corner(&l), (0.0, 0.0));
+    assert_eq!(home_corner(&l, None), (0.0, 0.0));
     // Negative origin: corners are box-relative.
-    assert_eq!(home_corner(&[z(-100, -50, 100, 50), z(0, 0, 100, 100)]), (0.0, 0.0));
-    assert_eq!(home_corner(&[]), (0.0, 0.0));
+    assert_eq!(
+        home_corner(&[z(-100, -50, 100, 50), z(0, 0, 100, 100)], None),
+        (0.0, 0.0)
+    );
+    assert_eq!(home_corner(&[], None), (0.0, 0.0));
     let mut p = Pointer::default();
-    p.set_home((3359.0, 0.0));
+    p.set_desk(&[z(0, 180, 1440, 900), z(1440, 0, 1920, 1080)], None);
     assert_eq!(moves(&mut p, 3359.0, 10.0), vec![(HOME, -HOME), (0.0, 10.0)]);
+}
+
+#[test]
+fn homing_keeps_away_from_guarded_edges_when_it_can() {
+    // Guarded edges: left, right, top, bottom.
+    let home = |edges| home_corner(&[Z], Some(edges));
+    assert_eq!(home([false, true, false, false]), (0.0, 0.0));
+    assert_eq!(home([true, false, false, false]), (1919.0, 0.0));
+    assert_eq!(home([false, false, true, false]), (0.0, 1079.0));
+    assert_eq!(home([true, false, true, false]), (1919.0, 1079.0));
+    assert_eq!(
+        home([true, true, true, false]),
+        (0.0, 1079.0),
+        "one guarded edge, not two"
+    );
+    // Top-right is the only corner away from the left edge and it is a hole: a zone comes first.
+    let l = [
+        Rect { w: 1000, ..Z },
+        Rect {
+            x: 1000,
+            y: 100,
+            w: 500,
+            h: 500,
+        },
+    ];
+    assert_eq!(home_corner(&l, Some([true, false, false, false])), (0.0, 0.0));
+}
+
+#[test]
+fn injected_moves_stay_off_a_guarded_left_or_top_edge() {
+    let mut p = Pointer::default();
+    p.set_desk(&[Z], Some([true, false, false, true]));
+    assert_eq!(moves(&mut p, 0.0, 40.0), vec![(HOME, -HOME), (-1918.0, 40.0)]);
+    assert_eq!(p.get(), Some((1.0, 40.0)));
+    assert!(moves(&mut p, 0.0, 40.0).is_empty(), "already as far as it goes");
+    assert_eq!(moves(&mut p, 1919.0, 0.0), vec![(1918.0, -40.0)], "the top is free");
+    p.set_desk(&[Z], Some([false, false, true, false]));
+    assert_eq!(moves(&mut p, 0.0, 0.0), vec![(-1919.0, 1.0)], "now the left is");
+    p.set_desk(&[Z], None);
+    assert_eq!(moves(&mut p, 0.0, 0.0), vec![(0.0, -1.0)], "no session, no barrier");
+}
+
+#[test]
+fn new_edges_release_a_capture_before_the_barriers_are_set_again() {
+    let run = |on, edges_changed| {
+        let mut m = armed(&[Z]);
+        cross(&mut m, 0, Edge::Right, (1920.0, 540.0));
+        m.step(1, Input::Swallow(true));
+        let mut out = Vec::new();
+        for input in wishes(on, edges_changed) {
+            m.step_into(2, input, &mut out);
+        }
+        out
+    };
+    let release = || Out::Release {
+        id: 7,
+        at: (1918.0, 540.0),
+    };
+    assert_eq!(run(false, false), [release()]);
+    assert_eq!(run(true, false), []);
+    assert_eq!(run(false, true), [release(), Out::Rearm]);
+    assert_eq!(
+        run(true, true),
+        [release(), Out::Rearm, Out::Emit(Captured::Escape)],
+        "nothing is captured any more, and the engine must know"
+    );
 }
 
 #[test]

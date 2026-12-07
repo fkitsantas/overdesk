@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Wayland capture and injection through the desktop portals (design: `docs/WAYLAND.md`).
 //!
-//! Capture uses `InputCapture`: barriers on the outer edges of the union of all screens, and while the
-//! compositor has capture active, input arrives over EIS (`reis`, receiver side). Injection
-//! uses `RemoteDesktop` with the `Notify*` calls. One tokio thread owns every portal session;
-//! the adapters talk to it over channels. All decisions live in `wayland_core`.
+//! Capture uses `InputCapture`: barriers on the outer edges of the union of all screens that have a
+//! neighbouring screen, and while the compositor has capture active, input arrives over EIS (`reis`,
+//! receiver side). Injection uses `RemoteDesktop` with the `Notify*` calls. One tokio thread owns
+//! every portal session; the adapters talk to it over channels. All decisions live in `wayland_core`.
 //!
 //! shortcut: injection uses the portal's D-Bus `Notify*` methods, not `ConnectToEIS`: same
 //! consent and codes, no sender-side EIS device handshake. Move to EIS if per-event D-Bus
@@ -41,7 +41,7 @@ use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
 use super::wayland_core::{
     HOME, Input, Machine, Out, Pointer, QUEUE, RESERVE, ScrollOut, desk_bounds, drop_empty, evdev_from_button,
-    home_corner, plan_barriers, portal_unavailable, room_for_text, scroll_out,
+    plan_barriers, portal_unavailable, room_for_text, scroll_out, wishes,
 };
 use crate::input::{
     CTRL_KEY, Captured, Neighbours, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, cap_scroll,
@@ -73,7 +73,7 @@ async fn within<T>(call: impl Future<Output = T>) -> Result<T, String> {
 static PRIMARY: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 /// The portal zones relative to the desk box, as read when capture armed.
 static MONITORS: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
-/// Where the pointer is, shared so a capture release tells the injector where it landed.
+/// Where the pointer is, shared so a capture tells the injector where its release will put it.
 static POINTER: Mutex<Option<Pointer>> = Mutex::new(None);
 /// Job queue of the portal thread, created on first use.
 static RUNTIME: Mutex<Option<UnboundedSender<Job>>> = Mutex::new(None);
@@ -300,7 +300,7 @@ impl Capture {
 
     /// Tells which edges of the desk (left, right, top, bottom) have a neighbouring screen, so
     /// the others get no pointer barrier and bumping them never freezes the pointer. `None`
-    /// (the start) guards every edge. A change sets the barriers again.
+    /// (no session, and the start) guards no edge. A change sets the barriers again.
     pub fn set_neighbours(&self, edges: Neighbours) {
         if let Some(c) = &self.cmds {
             c.send_modify(|v| v.1 = edges);
@@ -447,7 +447,7 @@ impl Injector {
         with_pointer(|p| p.get()).unwrap_or((0.0, 0.0))
     }
 
-    /// Moves the pointer to desk-box pixel coordinates, as relative motion from where
+    /// Moves the pointer to a position in the desk box (logical units), as relative motion from where
     /// it was last known to be.
     pub fn pointer(&mut self, x: f64, y: f64) {
         with_pointer(|p| p.move_to(x, y, &mut self.moves));

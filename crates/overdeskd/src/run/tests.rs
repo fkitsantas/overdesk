@@ -40,6 +40,16 @@ fn swallow_and_inject_run_at_once_and_only_sends_queue_in_order() {
 }
 
 #[test]
+fn a_session_that_ends_gives_input_back_and_guards_no_edge() {
+    let spy = Arc::new(Spy::default());
+    drop(Cleanup(spy.clone()));
+    assert_eq!(
+        *spy.0.lock().unwrap(),
+        ["swallow false", "neighbours None", "ReleaseAll"]
+    );
+}
+
+#[test]
 fn a_desk_the_engine_cannot_lay_out_is_not_applied_and_not_announced() {
     use overdesk_core::arrange::{Block, Placement, Side, desk_for};
     let (me, peer) = (PeerId([1; 16]), PeerId([2; 16]));

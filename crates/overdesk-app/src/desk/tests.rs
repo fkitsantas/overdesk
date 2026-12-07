@@ -1,14 +1,6 @@
 use super::*;
 
 #[test]
-fn inset_keeps_neighbours_a_gap_apart_inside_the_padding() {
-    let r = fit_rects(&[(0, 0, 200, 100), (200, 0, 200, 100)], 400.0, 300.0).unwrap();
-    assert!((r[1].x - (r[0].x + r[0].width) - GAP).abs() < 0.01);
-    assert!(r[0].x >= PAD - 0.01 && r[1].x + r[1].width <= 400.0 - PAD + 0.01);
-    assert!(fit_rects(&[(0, 0, 0, 10), (0, 0, 0, 10)], 400.0, 300.0).is_none());
-}
-
-#[test]
 fn a_fit_maps_desk_pixels_to_the_canvas_by_one_scale_and_keeps_its_gap() {
     let fit = Fit::new([0.0, 0.0, 400.0, 200.0], 400.0, 200.0, 8.0).unwrap();
     let (a, b) = (fit.rect((0, 0, 200, 200)), fit.rect((200, 0, 200, 200)));
@@ -62,68 +54,6 @@ use iced::widget::canvas::{Geometry, Program};
 use iced::{Length, Theme};
 
 const BLACK: [u8; 3] = [0, 0, 0];
-
-/// A canvas that draws one screen's labels.
-struct Labels {
-    /// The screen.
-    at: Rectangle,
-    /// What `extra` was handed.
-    extra: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
-}
-
-impl Program<()> for Labels {
-    type State = ();
-
-    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        draw_labels(
-            &mut frame,
-            theme,
-            self.at,
-            ("Name", "Detail"),
-            Color::WHITE,
-            |_, pad, room| {
-                self.extra.set(Some((pad, room)));
-            },
-        );
-        vec![frame.into_geometry()]
-    }
-}
-
-/// How many pixels in rows `y` of a labelled window are not black.
-fn inked(at: Rectangle, y: std::ops::Range<u32>) -> (usize, Option<(f32, f32)>) {
-    let extra = std::rc::Rc::new(std::cell::Cell::new(None));
-    let labels = Labels {
-        at,
-        extra: extra.clone(),
-    };
-    let size = Size::new(300.0, 120.0);
-    let mut rig = Rig::<()>::new(
-        iced::widget::canvas(labels).width(Length::Fill).height(Length::Fill),
-        size,
-    );
-    let p = rig.pixels(&brand_dark());
-    let n = y
-        .flat_map(|y| (0..300).map(move |x| (x, y)))
-        .filter(|&(x, y)| p.at(x, y) != BLACK)
-        .count();
-    (n, extra.get())
-}
-
-#[test]
-fn labels_show_what_fits_and_hand_the_rest_of_the_corner_on() {
-    let at = |w: f32, h: f32| Rectangle::new(iced::Point::new(10.0, 10.0), Size::new(w, h));
-    let (name, extra) = inked(at(200.0, 100.0), 10..45);
-    assert!(name > 20, "the name is written: {name}");
-    assert_eq!(extra, Some((14.0, 172.0)), "padding and the room across");
-    assert!(inked(at(200.0, 100.0), 45..70).0 > 20, "and the detail line below it");
-    let (detail, _) = inked(at(200.0, 50.0), 45..70);
-    assert_eq!(detail, 0, "a screen under 58 high has no detail line");
-    assert!(inked(at(200.0, 50.0), 10..45).0 > 20, "but keeps its name");
-    let (small, extra) = inked(at(50.0, 20.0), 0..120);
-    assert_eq!(small, 0, "too short for even a name: nothing is drawn");
-    assert_eq!(extra, Some((6.0, 38.0)), "the corner hook still runs, at least 6 px in");
-}
 
 /// A canvas that draws one screen's chrome.
 struct Chrome(f32);

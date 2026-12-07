@@ -796,7 +796,7 @@ impl ProUi for Whole {
 }
 
 #[test]
-fn an_extension_adds_to_the_slots_of_the_idle_page_and_a_nearby_row_replaces_the_waiting_text() {
+fn an_extension_adds_to_the_slots_of_the_idle_page_and_its_nearby_row_keeps_the_waiting_text() {
     let mut app = idle(|_| {});
     app.ext = Some(Arc::new(Words));
     app.form.open = true;
@@ -804,7 +804,45 @@ fn an_extension_adds_to_the_slots_of_the_idle_page_and_a_nearby_row_replaces_the
     for word in ["ext banner", "ext nearby", "ext address", "ext settings", "ext desk"] {
         assert!(has(&mut ui, word), "{word}");
     }
-    assert!(!has(&mut ui, "Looking for computers on your network…"));
+    assert!(has(&mut ui, "Looking for computers on your network…"));
+    drop(ui);
+    let mut app = idle(|s| s.nearby = vec![device("PC", Os::Windows, 1, false)]);
+    app.ext = Some(Arc::new(Words));
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "ext nearby") && !has(&mut ui, "Looking for computers on your network…"));
+}
+
+/// An extension with a button among the nearby devices.
+struct Row;
+
+impl Extension for Row {
+    fn ui(&self) -> Option<&dyn ProUi> {
+        Some(self)
+    }
+}
+
+impl ProUi for Row {
+    fn view<'a>(&'a self, slot: crate::ext::Slot, _cx: &crate::ext::Ctx<'a>) -> Option<Element<'a, crate::ext::Msg>> {
+        (slot == Slot::Nearby).then(|| {
+            button(text("Open"))
+                .id("ext:open")
+                .on_press(Command::Disconnect.into())
+                .into()
+        })
+    }
+}
+
+#[test]
+fn the_focus_stays_on_the_extensions_row_when_the_first_computer_is_found_or_the_last_leaves() {
+    let page = |nearby: Vec<NearbyDevice>| {
+        let mut app = idle(|s| s.nearby = nearby);
+        app.ext = Some(Arc::new(Row));
+        app
+    };
+    let (none, one) = (page(vec![]), page(vec![device("PC", Os::Windows, 1, false)]));
+    for (before, after) in [(&none, &one), (&one, &none)] {
+        assert_eq!(focus_kept(before, after, "ext:open".into()), ["Open"]);
+    }
 }
 
 /// An extension with its own desk, which keeps what the app tells it of the keyboard.
@@ -1328,7 +1366,7 @@ fn a_copy_is_confirmed_in_a_live_line_and_the_code_is_said_digit_by_digit() {
     let before = walk(&app);
     assert!(!before.iter().any(|i| i.label.contains("copied")));
     assert!(
-        before.iter().any(|i| i.live && i.label.contains("A B 1, 2 - C, D 3 4")),
+        before.iter().any(|i| i.live && i.label.contains("A B 1 2, C D 3 4")),
         "{before:?}"
     );
     for (text, said) in [
@@ -1640,7 +1678,6 @@ fn tab_walks_from_the_held_move_button_through_its_four_step_buttons_and_out() {
 
 #[test]
 fn the_focus_stays_with_its_computer_when_one_above_it_leaves_the_paired_list() {
-    use crate::a11y::tests::walked;
     let away = |n: u8, online| PairedDevice {
         id: id_of(n),
         name: format!("PC{n}"),
@@ -1652,12 +1689,15 @@ fn the_focus_stays_with_its_computer_when_one_above_it_leaves_the_paired_list() 
         app.show_paired = true;
         app
     };
-    let (before, after) = (page(false), page(true));
+    let forget = crate::kit::forget_id(&id_of(2));
+    assert_eq!(focus_kept(&page(false), &page(true), forget.into()), ["Forget PC2"]);
+}
+
+/// What has the keyboard focus once the page shows `after`, when the control `id` had it on `before`.
+fn focus_kept(before: &App, after: &App, id: iced::widget::Id) -> Vec<String> {
     let size = iced::Size::new(900.0, 3000.0);
     let mut rig = crate::motion::tests::Rig::new(before.view(), size);
-    rig.run(iced::advanced::widget::operation::focusable::focus(
-        crate::kit::forget_id(&id_of(2)).into(),
-    ));
+    rig.run(iced::advanced::widget::operation::focusable::focus(id));
     rig.el = after.view();
     rig.tree.diff(&rig.el);
     rig.node = rig.el.as_widget_mut().layout(
@@ -1665,12 +1705,11 @@ fn the_focus_stays_with_its_computer_when_one_above_it_leaves_the_paired_list() 
         &rig.r,
         &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
     );
-    let focused: Vec<_> = walked(&mut rig, None)
+    crate::a11y::tests::walked(&mut rig, None)
         .into_iter()
         .filter(|i| i.focused)
         .map(|i| i.label)
-        .collect();
-    assert_eq!(focused, ["Forget PC2"]);
+        .collect()
 }
 
 #[test]

@@ -122,8 +122,13 @@ fn each_menu_item_asks_for_its_own_action() {
     assert_eq!(action_for(SHOW), Action::Show);
     assert_eq!(action_for(PAIR), Action::Show, "Pair a device opens the window too");
     assert_eq!(action_for(DISCONNECT), Action::Disconnect);
-    assert_eq!(action_for(CODES_MATCH), Action::Answer(true));
-    assert_eq!(action_for(CODES_CANCEL), Action::Answer(false));
+    let answer = |code, matches| Action::Answer { code, matches };
+    assert_eq!(action_for(&format!("{CODES_MATCH}123456")), answer(123_456, true));
+    assert_eq!(action_for(&format!("{CODES_CANCEL}42")), answer(42, false));
+    assert!(
+        !matches!(action_for(CODES_MATCH), Action::Answer { .. }),
+        "no code, no answer"
+    );
     assert_eq!(action_for(REPORT), Action::Report);
     assert_eq!(action_for(DIAGNOSTICS), Action::SaveDiagnostics);
     assert_eq!(action_for(LOGIN), Action::ToggleLogin);

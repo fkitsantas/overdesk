@@ -56,12 +56,15 @@ impl Daemon {
         }
     }
 
-    /// Waits until the daemon's log says it listens, so a dialer started next finds it.
-    fn listening(&self) {
+    /// Waits until the daemon's log says it listens, so a dialer started next finds it, and returns where.
+    fn listening(&self) -> String {
         for _ in 0..600 {
             let log = std::fs::read_to_string(self.home.path().join("logs/overdesk.log")).unwrap_or_default();
-            if log.contains("controller listening") {
-                return;
+            if let Some((addr, _)) = log
+                .split_once("controller listening on ")
+                .and_then(|(_, rest)| rest.split_once(';'))
+            {
+                return addr.into();
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -216,6 +219,25 @@ fn refusing_the_code_fails_the_dialer() {
     );
     listener.expect("--exit-after 12s reached");
     assert!(listener.child.wait().unwrap().success());
+}
+
+#[test]
+fn with_its_standard_input_closed_the_listener_declines_a_code_at_once() {
+    let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--exit-after", "90"]);
+    drop(listener.child.stdin.take());
+    let addr = listener.listening();
+    // Sooner than a pairing times out: a dialer left waiting would end here, and with success.
+    let mut dialer = Daemon::start(&["connect", &addr, "--pair", "--headless", "--exit-after", "30"]);
+    listener.expect("Pairing request from");
+    // Not `wait`, which would close the dialer's own standard input and so decline the code there.
+    for _ in 0..800 {
+        if let Some(status) = dialer.child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(1), "declined, not left waiting");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the dialer still waits");
 }
 
 #[test]

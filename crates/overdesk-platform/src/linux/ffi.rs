@@ -58,7 +58,7 @@ pub(super) fn session_is_x11() -> bool {
     kind() == SessionKind::X11
 }
 
-/// Size in pixels of the whole desk (every monitor's box); `(0, 0)` when none is reachable. On Wayland it is known
+/// Size in logical units of the whole desk (every monitor's box); `(0, 0)` when none is reachable. On Wayland it is known
 /// once [`Capture::start_with`] has read the portal zones.
 pub fn main_display_size() -> (u32, u32) {
     match kind() {
@@ -199,7 +199,7 @@ impl Injector {
         dispatch!(self, is_alive())
     }
 
-    /// Where the system cursor is now (pixels); `(0, 0)` if unknown.
+    /// Where the system cursor is now, in logical units of the desk; `(0, 0)` if unknown.
     pub fn cursor() -> (f64, f64) {
         match kind() {
             SessionKind::X11 => x11::Injector::cursor(),
@@ -207,7 +207,7 @@ impl Injector {
         }
     }
 
-    /// Moves the pointer to desk pixel coordinates.
+    /// Moves the pointer to a desk position in logical units.
     pub fn pointer(&mut self, x: f64, y: f64) {
         dispatch!(self, pointer(x, y))
     }

@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use overdesk_proto::{Button, Phase, ScrollUnit};
 
 use super::keymap::keycode_to_code;
-use crate::input::{Captured, EscapeChord, Notches, Rect, Subpixel};
+use crate::input::{Captured, EscapeChord, Neighbours, Notches, Rect, Subpixel};
 
 /// How long an activation may stay unclaimed. The engine answers an edge crossing with
 /// `set_swallow(true)` at once; no answer means it ignored the crossing (no neighbour on that
-/// edge, or a local button is held), so capture is handed back.
+/// stretch of the edge, or a local button is held), so capture is handed back.
 pub(crate) const ARBITRATION_MS: u64 = 400;
-/// Relative motion that surely reaches the homing corner (see [`home_corner`]), used to find the pointer when its
+/// Relative motion that surely reaches the homing corner (see `home_corner`), used to find the pointer when its
 /// position is unknown.
 pub const HOME: f64 = 32768.0;
 /// Requests the injection queue holds; past it input is dropped instead of piling up behind a
@@ -87,20 +87,31 @@ pub(crate) fn desk_bounds(zones: &[Rect]) -> Option<Rect> {
     Rect::bounding(zones)
 }
 
-/// A box corner pixel that lies on a zone, relative to the box: top-left when it does,
-/// else top-right, bottom-left, bottom-right; top-left if the zones touch none (a plus
-/// shape). Pointer homing runs into this corner, which an L-shaped layout may not have at
-/// its top-left.
-pub fn home_corner(zones: &[Rect]) -> (f64, f64) {
+/// A box corner pixel that lies on a zone (an L-shaped layout may have none at its top-left),
+/// relative to the box; top-left if the zones touch none (a plus shape). Pointer homing runs into
+/// this corner, and compositors count injected motion against our own barriers, so the corner with
+/// the fewest guarded edges (see [`plan_barriers`]) wins; of equals the first of top-left,
+/// top-right, bottom-left, bottom-right.
+///
+/// shortcut: with neighbours on two opposite edges every corner has a guarded edge, so homing can
+/// still start a capture, which ends after [`ARBITRATION_MS`].
+fn home_corner(zones: &[Rect], neighbours: Neighbours) -> (f64, f64) {
     let Some(b) = desk_bounds(zones) else { return (0.0, 0.0) };
     let (r, d) = (f64::from(b.w) - 1.0, f64::from(b.h) - 1.0);
-    [(0.0, 0.0), (r, 0.0), (0.0, d), (r, d)]
-        .into_iter()
-        .find(|&(x, y)| {
-            let p = (x + f64::from(b.x), y + f64::from(b.y));
-            zones.iter().any(|z| contains(z, p))
-        })
-        .unwrap_or((0.0, 0.0))
+    let [left, right, top, bottom] = neighbours.unwrap_or_default();
+    [
+        (0.0, 0.0, [left, top]),
+        (r, 0.0, [right, top]),
+        (0.0, d, [left, bottom]),
+        (r, d, [right, bottom]),
+    ]
+    .into_iter()
+    .filter(|&(x, y, _)| {
+        let p = (x + f64::from(b.x), y + f64::from(b.y));
+        zones.iter().any(|z| contains(z, p))
+    })
+    .min_by_key(|(.., guarded)| guarded.iter().filter(|g| **g).count())
+    .map_or((0.0, 0.0), |(x, y, _)| (x, y))
 }
 
 /// Nearest point of any zone to `p`: `p` itself when inside one.
@@ -157,7 +168,7 @@ impl Edge {
 pub struct Barrier {
     /// Edge it guards.
     pub edge: Edge,
-    /// Portal barrier id: [`Edge::barrier_id`] plus 4 per extra run on the same edge.
+    /// Portal barrier id: [`Edge::barrier_id`] plus 4 per further zone on the same edge.
     pub id: u32,
     /// Start x, inclusive.
     pub x1: i32,
@@ -170,21 +181,21 @@ pub struct Barrier {
 }
 
 /// Barriers on the outer edges of the bounding box `desk`, only where a zone's own edge lies
-/// on it (the portal denies barriers elsewhere). Zones touching the same box edge are merged
-/// into runs, one barrier per run. Edges between neighbouring zones are never on the box edge.
+/// on it (the portal denies barriers elsewhere). Each zone there gets a barrier of its own along its
+/// whole edge: the portal denies one that spans two zones. Edges between neighbouring zones are never on the box edge.
 /// `neighbours` says which box edges (left, right, top, bottom) have a neighbouring screen: a
 /// barrier on any other would only freeze the pointer while the engine ignores the crossing.
-/// `None` (not known) guards every edge.
-pub fn plan_barriers(desk: Rect, zones: &[Rect], neighbours: Option<[bool; 4]>) -> Vec<Barrier> {
+/// `None` (no session) guards none.
+pub fn plan_barriers(desk: Rect, zones: &[Rect], neighbours: Neighbours) -> Vec<Barrier> {
     let (x, y) = (i64::from(desk.x), i64::from(desk.y));
     let (r, b) = (desk.right(), desk.bottom());
     let mut out = Vec::new();
-    for (edge, wanted) in EDGES.into_iter().zip(neighbours.unwrap_or([true; 4])) {
+    for (edge, wanted) in EDGES.into_iter().zip(neighbours.unwrap_or_default()) {
         if !wanted {
             continue;
         }
         // (start, end) of each zone's span along this edge, for zones lying on it.
-        let mut runs: Vec<(i64, i64)> = zones
+        let mut spans: Vec<(i64, i64)> = zones
             .iter()
             .filter_map(|z| match edge {
                 Edge::Left => (i64::from(z.x) == x).then_some((i64::from(z.y), z.bottom())),
@@ -193,15 +204,8 @@ pub fn plan_barriers(desk: Rect, zones: &[Rect], neighbours: Option<[bool; 4]>) 
                 Edge::Bottom => (z.bottom() == b).then_some((i64::from(z.x), z.right())),
             })
             .collect();
-        runs.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = Vec::new();
-        for (s0, s1) in runs {
-            match merged.last_mut() {
-                Some(last) if s0 <= last.1 => last.1 = last.1.max(s1),
-                _ => merged.push((s0, s1)),
-            }
-        }
-        for (i, (s0, s1)) in merged.into_iter().enumerate() {
+        spans.sort_unstable();
+        for (i, (s0, s1)) in spans.into_iter().enumerate() {
             let (s0, s1) = (s0 as i32, (s1 - 1) as i32);
             // Right and bottom barriers sit on the line just past the box, as the portal docs show.
             let (x1, y1, x2, y2) = match edge {
@@ -273,7 +277,7 @@ pub enum Input {
     Deactivated(Option<u32>),
     /// The compositor disabled the session: barriers must be set again.
     Disabled,
-    /// The zones changed: barriers must be set again.
+    /// The zones or the edges to guard changed: barriers must be set again.
     ZonesChanged,
     /// The engine turned swallowing on or off.
     Swallow(bool),
@@ -299,17 +303,17 @@ pub enum Input {
 pub enum Out {
     /// Send this to the engine.
     Emit(Captured),
-    /// Release the activation with a cursor hint (compositor coordinates); `local` is the
-    /// same point relative to the desk box, for the injector.
+    /// Tell the injector where the cursor will be when the activation is released (relative to
+    /// the desk box): it only moves the pointer relatively.
+    Landing((f64, f64)),
+    /// Release the activation with a cursor hint.
     Release {
         /// Activation to end.
         id: u32,
         /// Hint in compositor coordinates.
         at: (f64, f64),
-        /// Hint relative to the desk box.
-        local: (f64, f64),
     },
-    /// Set barriers and enable capture again, then report [`Input::Armed`].
+    /// Disable capture, set barriers and enable it again, then report [`Input::Armed`].
     Rearm,
 }
 
@@ -346,6 +350,23 @@ impl Active {
             self.pending.push(c);
         }
     }
+}
+
+/// What the machine is given when the engine's wishes change: swallowing is now `on`, and the edges
+/// to guard did or did not change (`edges_changed`). New barriers end any capture, so it is released
+/// first, which puts the cursor back inside the edge; only then can the machine answer an `on` that
+/// nothing captures any more.
+pub fn wishes(on: bool, edges_changed: bool) -> impl Iterator<Item = Input> {
+    let all = if edges_changed {
+        [
+            Some(Input::Swallow(false)),
+            Some(Input::ZonesChanged),
+            on.then_some(Input::Swallow(true)),
+        ]
+    } else {
+        [Some(Input::Swallow(on)), None, None]
+    };
+    all.into_iter().flatten()
 }
 
 /// Where the capture is in its life.
@@ -387,7 +408,7 @@ impl Machine {
     /// Ends the activation (if any) and returns the release request.
     fn release(&mut self) -> Option<Out> {
         // Checked before leaving Active, so an unknown desk box never drops the activation unreleased.
-        let p = self.primary?;
+        self.primary?;
         if !self.is_active() {
             return None;
         }
@@ -400,8 +421,18 @@ impl Machine {
         Some(Out::Release {
             id: a.id,
             at: a.release_at,
-            local: (a.release_at.0 - f64::from(p.x), a.release_at.1 - f64::from(p.y)),
         })
+    }
+
+    /// Where the cursor will be when the running activation is released.
+    fn landing(&self) -> Option<Out> {
+        let (Some(z), State::Active(a)) = (self.primary, &self.state) else {
+            return None;
+        };
+        Some(Out::Landing((
+            a.release_at.0 - f64::from(z.x),
+            a.release_at.1 - f64::from(z.y),
+        )))
     }
 
     /// Position relative to the desk box, as the engine wants it.
@@ -469,6 +500,9 @@ impl Machine {
                     && !a.swallowing
                     && now_ms.saturating_sub(a.since_ms) >= ARBITRATION_MS
                 {
+                    // Again: a peer driving this computer went on moving the tracked position, but the
+                    // compositor kept the cursor still.
+                    out.extend(self.landing());
                     out.extend(self.release());
                 }
             }
@@ -519,6 +553,9 @@ impl Machine {
             since_ms: now_ms,
             pending: Vec::new(),
         });
+        // Before the engine hears of the crossing: its move home goes to the injector thread, and may
+        // overtake the release.
+        out.extend(self.landing());
         out.push(Out::Emit(Captured::Moved { dx: ox, dy: oy, x, y }));
     }
 
@@ -591,17 +628,23 @@ impl Machine {
 pub struct Pointer {
     /// Last known position relative to the desk box, `None` until learned.
     pos: Option<(f64, f64)>,
-    /// Box corner the pointer is driven into when its position is unknown; see [`home_corner`].
+    /// Box corner the pointer is driven into when its position is unknown; see `home_corner`.
     home: (f64, f64),
+    /// The smallest position moved to: 1 across a guarded left or top edge, else 0. Those barriers lie
+    /// on the first pixel itself, and GNOME starts a capture for a move that only ends on one.
+    min: (f64, f64),
 }
 
 impl Pointer {
-    /// Sets the corner (from [`home_corner`]) that homing runs into.
-    pub fn set_home(&mut self, corner: (f64, f64)) {
-        self.home = corner;
+    /// Takes the zones and guarded edges the barriers are planned from (see [`plan_barriers`]), so
+    /// that injected motion keeps off the barriers.
+    pub fn set_desk(&mut self, zones: &[Rect], neighbours: Neighbours) {
+        self.home = home_corner(zones, neighbours);
+        let [left, _, top, _] = neighbours.unwrap_or_default();
+        self.min = (f64::from(u8::from(left)), f64::from(u8::from(top)));
     }
 
-    /// Records a position learned elsewhere (a capture release hint).
+    /// Records a position learned elsewhere (see [`Out::Landing`]).
     pub fn set(&mut self, p: (f64, f64)) {
         self.pos = Some(p);
     }
@@ -617,10 +660,10 @@ impl Pointer {
     }
 
     /// Appends to `moves` the relative moves that bring the pointer to `(x, y)`. With no known position it first
-    /// homes to the corner set by [`Pointer::set_home`] (one that lies on a zone, see
-    /// [`home_corner`]; the compositor clamps there), then moves from there.
+    /// homes to the corner found by [`Pointer::set_desk`] (see `home_corner`; the compositor
+    /// clamps there), then moves from there.
     pub fn move_to(&mut self, x: f64, y: f64, moves: &mut Vec<(f64, f64)>) {
-        let (x, y) = (x.max(0.0), y.max(0.0));
+        let (x, y) = (x.max(self.min.0), y.max(self.min.1));
         let from = self.pos.unwrap_or_else(|| {
             let toward = |c: f64| if c > 0.0 { HOME } else { -HOME };
             moves.push((toward(self.home.0), toward(self.home.1)));

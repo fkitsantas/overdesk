@@ -109,6 +109,7 @@ pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<ClipboardGuard
 fn clipboard_dword(format: u32) -> Option<u32> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let _one = crate::clipboard_lock();
     // SAFETY: the clipboard is open between OpenClipboard and CloseClipboard, which keeps
     // the HGLOBAL from GetClipboardData valid; it is locked only while the DWORD is copied
     // out, and only after GlobalSize confirms at least four bytes.

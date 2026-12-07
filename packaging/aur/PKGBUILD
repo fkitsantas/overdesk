@@ -8,7 +8,7 @@ arch=('x86_64')
 url='https://overdesk.org'
 license=('AGPL-3.0-only')
 # The window-system libraries are dlopen()ed at run time, so they are real dependencies even though ldd does not list them.
-depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'wayland' 'libglvnd' 'vulkan-icd-loader')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'wayland')
 makedepends=('rust' 'cargo')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/fkitsantas/overdesk/archive/refs/tags/v$pkgver.tar.gz")

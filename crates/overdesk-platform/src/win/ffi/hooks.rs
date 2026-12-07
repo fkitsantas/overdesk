@@ -37,7 +37,8 @@ use crate::input::{
     CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, Subpixel, abs_delta_unless_own, passes_unforwarded, scale_abs,
 };
 use crate::win::events::{
-    Ballistics, CapsTracker, hook_is_dead, is_fake_modifier_scan, is_touchpad_report, raw_button_edges, swap_buttons,
+    Ballistics, CapsTracker, held_buttons, hook_is_dead, is_fake_modifier_scan, is_touchpad_report, raw_button_edges,
+    swap_buttons,
 };
 use crate::win::keymap::scan_to_code;
 
@@ -646,8 +647,8 @@ fn ballistics_from(speed: Option<i32>, accel: Option<[i32; 3]>, curve: Option<([
 
 /// Forgets what the hooks could not have seen while one was gone: key edges missed in that gap
 /// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
-/// harmless, while clearing it could leave a local key stuck down (keys down at install are
-/// added by [`seed_down_keys`]).
+/// harmless, while clearing it could leave a local key stuck down (what is down at install is
+/// added by [`seed_held`]).
 fn forget_held() {
     CTX.with_borrow_mut(|c| {
         if let Some(ctx) = c {
@@ -695,24 +696,26 @@ fn install_ctx(tx: Sink, swallow: Arc<AtomicBool>) {
     });
 }
 
-/// Records the keys physically down now as pressed locally: their presses predate the hook, and
-/// without this their release, arriving while swallowing, would be hidden and leave Ctrl or Shift
-/// down on this PC. Called while no keyboard hook is installed.
-fn seed_down_keys() {
+/// Records the keys and mouse buttons physically down now as pressed locally: their presses predate
+/// the hook, and without this their release, arriving while swallowing, would be hidden and leave
+/// Ctrl, Shift or a button down on this PC. Called while no keyboard hook is installed.
+fn seed_held() {
     /// `MAPVK_VK_TO_VSC_EX`: virtual key to scan code, `0xE0` in the high byte when extended.
     const MAPVK_VK_TO_VSC_EX: u32 = 4;
+    // SAFETY: a plain query by virtual-key code; no pointers involved.
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
     CTX.with_borrow_mut(|c| {
         let Some(ctx) = c else { return };
+        for button in held_buttons(down, super::inject::buttons_swapped()) {
+            ctx.local.seed(Held::Button(button));
+        }
         // 0x08..=0xFE less the generic Shift/Ctrl/Alt (0x10..=0x12): the left/right keys cover them.
         for vk in (0x08u32..=0xFE).filter(|vk| !(0x10..=0x12).contains(vk)) {
-            // SAFETY: plain queries by virtual-key code; no pointers involved.
-            let (down, scan) = unsafe {
-                (
-                    GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0,
-                    MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX),
-                )
-            };
-            if down && let Some(code) = u16::try_from(scan).ok().and_then(scan_to_code) {
+            // SAFETY: as above.
+            let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+            if down(vk as i32)
+                && let Some(code) = u16::try_from(scan).ok().and_then(scan_to_code)
+            {
                 ctx.local.seed(Held::Key(code));
             }
         }

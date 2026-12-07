@@ -437,8 +437,8 @@ impl Warnings {
     }
 }
 
-/// Which edges of the desk (left, right, top, bottom) have a neighbouring screen; `None` when not
-/// known, which a backend treats as all of them.
+/// Which edges of the desk (left, right, top, bottom) have a neighbouring screen; `None` while
+/// no session runs, which a backend treats as none of them.
 pub type Neighbours = Option<[bool; 4]>;
 
 /// Where a capture backend delivers events: called on the capture thread for every event, so

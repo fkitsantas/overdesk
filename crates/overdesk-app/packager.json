@@ -35,10 +35,7 @@
       "libxrandr2",
       "libxi6",
       "libwayland-client0",
-      "libwayland-cursor0",
-      "libwayland-egl1",
-      "libvulkan1 | libgl1",
-      "libegl1"
+      "libwayland-cursor0"
     ],
     "section": "utils"
   },
@@ -50,9 +47,7 @@
       "libxcursor",
       "libxrandr",
       "libxi",
-      "wayland",
-      "libglvnd",
-      "vulkan-icd-loader"
+      "wayland"
     ]
   },
   "appimage": {
@@ -65,8 +60,7 @@
       "'libXrandr.so*'",
       "'libXi.so*'",
       "'libwayland-client.so*'",
-      "'libwayland-cursor.so*'",
-      "'libwayland-egl.so*'"
+      "'libwayland-cursor.so*'"
     ]
   },
   "description": "Control your other computers from this one."

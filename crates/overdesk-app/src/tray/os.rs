@@ -22,7 +22,7 @@ use overdeskd::controller::AppState;
 struct Tray {
     /// The icon itself; dropping it removes it from the menu bar.
     icon: TrayIcon,
-    /// The menu, shared with the icon, to add and take away the Connect items.
+    /// The menu, shared with the icon, to add and take away the Connect items and the answers.
     menu: Menu,
     /// The Connect items now in the menu.
     connects: RefCell<Vec<MenuItem>>,
@@ -31,10 +31,10 @@ struct Tray {
     /// "Disconnect", enabled while connected or an attempt is live.
     disconnect: MenuItem,
     /// "Codes match" and "Cancel pairing", enabled while a pairing code waits for an answer.
-    answers: [MenuItem; 2],
+    answers: RefCell<[MenuItem; 2]>,
     /// The checkable "Open at login".
     login: CheckMenuItem,
-    /// The status line, Disconnect state and Connect items (key, label) last shown, so an unchanged state touches nothing.
+    /// What the menu last showed, so an unchanged state touches nothing; `None` before that, or when an item could not be added.
     shown: RefCell<Option<Shown>>,
 }
 
@@ -57,10 +57,7 @@ impl Tray {
         }
         let status = MenuItem::new("Not connected", false, None);
         let disconnect = MenuItem::with_id(DISCONNECT, "Disconnect", false, None);
-        let answers = [
-            MenuItem::with_id(CODES_MATCH, "Codes match", false, None),
-            MenuItem::with_id(CODES_CANCEL, "Cancel pairing", false, None),
-        ];
+        let answers = answer_items(None);
         let login = CheckMenuItem::with_id(LOGIN, "Open at login", true, login, None);
         let extra: Vec<MenuItem> = extra
             .iter()
@@ -106,7 +103,7 @@ impl Tray {
             connects: RefCell::new(Vec::new()),
             status,
             disconnect,
-            answers,
+            answers: RefCell::new(answers),
             login,
             shown: RefCell::new(None),
         };
@@ -122,12 +119,8 @@ impl TrayMenu for Tray {
         self.login.set_checked(on);
     }
 
-    fn shown_code(&self) -> Option<u32> {
-        self.shown.borrow().as_ref().and_then(|s| s.2)
-    }
-
     fn sync(&self, state: &AppState) {
-        let mut now = shown_of(state);
+        let now = shown_of(state);
         let mut shown = self.shown.borrow_mut();
         if shown.as_ref() == Some(&now) {
             return; // every menu call is an OS call: only make them when something changed
@@ -143,22 +136,36 @@ impl TrayMenu for Tray {
                 if self.menu.insert(&item, CONNECT_AT + at).is_ok() {
                     items.push(item);
                 } else {
-                    // Remembered as not shown, so the next sync tries the list again instead of trusting it.
                     failed = true;
                 }
             }
         }
+        if shown.as_ref().is_none_or(|s| s.2 != now.2) {
+            let mut items = self.answers.borrow_mut();
+            for old in items.iter() {
+                let _ = self.menu.remove(old);
+            }
+            *items = answer_items(now.2);
+            // After the Connect items and "Show Overdesk".
+            let first = CONNECT_AT + self.connects.borrow().len() + 1;
+            for (at, item) in items.iter().enumerate() {
+                failed |= self.menu.insert(item, first + at).is_err();
+            }
+        }
         self.status.set_text(escape(&now.0));
         self.disconnect.set_enabled(now.1);
-        for item in &self.answers {
-            item.set_enabled(now.2.is_some());
-        }
         let _ = self.icon.set_tooltip(Some(format!("Overdesk: {}", now.0)));
-        if failed {
-            now.3.clear();
-        }
-        *shown = Some(now);
+        // With an item missing nothing counts as shown, so the next sync tries again instead of trusting the menu.
+        *shown = (!failed).then_some(now);
     }
+}
+
+/// "Codes match" and "Cancel pairing" for `code`; disabled while there is none. An item's id never changes,
+/// so each code gets its own two.
+fn answer_items(code: Option<u32>) -> [MenuItem; 2] {
+    let id = code.map(|c| c.to_string()).unwrap_or_default();
+    [(CODES_MATCH, "Codes match"), (CODES_CANCEL, "Cancel pairing")]
+        .map(|(prefix, label)| MenuItem::with_id(format!("{prefix}{id}"), label, code.is_some(), None))
 }
 
 /// `text` for a menu label: muda reads `&` as a mnemonic marker (and drops it), so a device named

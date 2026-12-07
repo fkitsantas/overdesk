@@ -25,24 +25,26 @@ an edge pixel (`x >= w-1 && dx > 0`, and so on) and the delta pushes outward. So
 `set_edges` are needed:
 
 - An InputCapture `Activated` becomes one ordinary `Captured::Moved { dx, dy, x, y }`: a unit push outward across the
-  barrier's edge, with `x, y` on that edge of the primary screen (primary-local, like every other adapter).
-- Barriers go on every outer edge of the primary zone (ids fixed per edge: left 1, right 2, top 3, bottom 4). An edge
-  with no neighbour is harmless: `Switcher::move_by` clamps (`Move::Within`) and the engine stays `Local`. The engine
-  never says so, so the adapter gives an activation 400 ms (`ARBITRATION_MS`) to be claimed by `set_swallow(true)`;
-  otherwise it calls `Release`. The same path covers a local button being held (the engine ignores the crossing).
+  barrier's edge, with `x, y` on that edge of the desk box (the bounding box of all zones, in logical units).
+- Barriers go on the edges of the desk box that have a neighbouring screen, where a zone lies on them (ids per edge:
+  left 1, right 2, top 3, bottom 4; each further monitor on the same edge adds 4, because the portal denies a barrier
+  that spans two). The session says which edges those are (`set_neighbours`) and withdraws them when it ends; with no
+  session there is no barrier, so the pointer stops at an edge as usual. The engine may still ignore a crossing: the neighbour covers only part of the edge, or a local
+  button is held. It never says so, so the adapter gives an activation 400 ms (`ARBITRATION_MS`) to be claimed by
+  `set_swallow(true)`; otherwise it calls `Release`.
 - Once claimed, EIS motion is forwarded as `Moved` with relative `dx, dy` and a dead-reckoned `x, y` clamped to the
   zones (the engine dead-reckons by itself while driving and ignores `x, y`).
 - `set_swallow(false)` (return crossing, `Escape`, peer lost) maps to `Release(activation_id, position)`, with the
   position one pixel inside the entry edge. A `set_swallow(true)` with nothing captured, a compositor-side
   `Deactivated`/`Disabled`/`ZonesChanged` while claimed, and any portal or EIS failure all emit `Captured::Escape`.
   A drop guard also emits it when the capture task ends for any reason, so local input always comes back.
-- `Disabled` and `ZonesChanged` re-arm (zones, barriers, enable). On ZonesChanged the session is disabled first
-  (GNOME 46 needs that to change barriers).
+- `Disabled`, `ZonesChanged` and new neighbours re-arm (disable, zones, barriers, enable; GNOME 46 needs the disable to
+  change barriers). With new neighbours a running capture is released first, so the cursor comes back inside the edge.
 - The escape chord is read from EIS keys (evdev code to Overdesk code through `keymap.rs`), also before the engine
   has claimed the activation.
 
-Only the primary zone gets barriers: it is the engine's screen. Other monitors are not modelled; an edge another
-monitor touches is skipped (the portal denies it anyway).
+The engine's screen is the desk box, and it knows each zone as a monitor. An edge between two zones gets no barrier (the
+portal denies one there anyway).
 
 ## Injection
 
@@ -50,8 +52,19 @@ RemoteDesktop with `persist_mode = 2`; the `Notify*` D-Bus methods carry the inp
 sender is not used, to avoid the sender-side device handshake; revisit if latency shows). Keys use evdev codes
 (X11 keycode minus 8). Wheel notches go as discrete steps, trackpad pixels as smooth axis. The portal only moves
 the pointer relatively here (absolute needs a ScreenCast stream), so absolute targets from the engine become deltas
-from a tracked position. The capture release position seeds that tracker; with no known position the pointer is
-first homed to the top-left corner. Hand-test this on multi-monitor layouts.
+from a tracked position. The tracker learns the release position when a capture starts, before the engine can send a
+move home. `ReleaseAll` makes it forget, because local use of the mouse is not seen; with no known position the pointer
+is first homed into a corner of the desk box.
+
+Compositors count injected motion against our own barriers, so the injector keeps off them (read in the sources, not
+tried: Mutter's `meta-barrier-native.c` and `meta-input-capture-session.c`, KWin's `eisinputcapturemanager.cpp`):
+
+- The homing corner is one that lies on a zone, and of those the one with the fewest guarded edges. With neighbours on
+  two opposite edges every corner has a guarded one, so homing can start a capture there, which ends after 400 ms.
+- A left or top barrier lies on the first pixel itself, and Mutter starts a capture for a move that only ends on it. So
+  across a guarded left or top edge, injected moves stop one unit short of it.
+
+Hand-test this on multi-monitor layouts.
 
 ### Consent and restore token
 
@@ -87,7 +100,7 @@ windows).
   Sway and Hyprland only receive and share the clipboard. RemoteDesktop with EIS: GNOME and Plasma 6.0+.
 - The compositor, not Overdesk, decides when capture starts; the release position is only a hint.
 - Absolute pointer motion needs a ScreenCast stream; relative motion with a tracked position is used (see Injection).
-- Fractional scaling: zone coordinates differ from our pixels.
+- Fractional scaling: zones and motion are in logical units, like everything the engine sees, so nothing is converted.
 - The escape chord must be read from EIS keys while captured.
 - Clipboard: receiving works everywhere. Sending works on KDE (6.7+), Sway (1.11+) and Hyprland, which have a
   data-control protocol (`ext-data-control-v1`, else `wlr-data-control`): the offered MIME types are read, and a copy
@@ -100,7 +113,8 @@ windows).
 1. First run: consent dialogs appear (RemoteDesktop, InputCapture); second run: no RemoteDesktop dialog, and
    `wayland-restore-token` has mode 0600 and a new value each start. Note whether it still asks without a `.desktop` id.
 2. Push the pointer through each edge that has a peer neighbour: capture starts, local apps stop seeing input.
-3. Push through an edge with no neighbour: the pointer comes back within about half a second.
+3. Push against an edge with no neighbour, and against every edge with nothing connected: the pointer just stops there,
+   with no pause and no lost click.
 4. Return crossing from the peer: pointer appears one pixel inside the entry edge; check `Release` honours the position.
 5. Escape chord (Ctrl+Alt+Super+Esc) while captured: input returns at once.
 6. Keys, buttons, scroll direction (wheel and trackpad), and no stuck modifier after a disconnect.

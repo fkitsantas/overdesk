@@ -380,12 +380,15 @@ impl Engine {
     }
 
     /// Becomes driven by the peer, starting a new focus period at motion sequence `seq`,
-    /// and moves the local cursor to the entry point (`x`, `y`).
+    /// and moves the local cursor to the entry point (`x`, `y`). Nothing is held yet, so the
+    /// `ReleaseAll` only makes the platform forget where it last put the cursor: on Wayland the
+    /// user's own mouse moves it unseen, and injection there is relative to that place.
     fn enter_driven(&mut self, x: i32, y: i32, seq: u32, now_ms: u64, out: &mut Vec<Action>) {
         self.mode = Mode::Driven;
         self.mode_since_ms = now_ms;
         self.guard.start_driven(now_ms);
         self.gate.start_at(seq);
+        out.push(Action::Inject(Inject::ReleaseAll));
         out.push(self.place(x, y));
     }
 

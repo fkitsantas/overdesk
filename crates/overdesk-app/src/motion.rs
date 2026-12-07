@@ -3,7 +3,7 @@
 //! rest. Nothing here owns a timer or a subscription: a widget asks the shell for another frame only
 //! while its own change is under way ([`Fx`], [`Shift`]), so a still window is never redrawn.
 //! With the OS's "reduce motion" on ([`set_reduced`]) every change is instant. Private: screens of
-//! another build reach [`Shift`], [`Fade`] and [`Fx`] through the kit.
+//! another build reach [`Fade`] and [`Fx`] through the kit.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

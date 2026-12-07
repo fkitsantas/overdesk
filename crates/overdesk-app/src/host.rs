@@ -166,12 +166,9 @@ impl App {
                 self.send(Command::Disconnect);
                 Task::none()
             }
-            HostMsg::Tray(tray::Action::Answer(matches)) => {
-                // The code the menu showed: the controller ignores it if a newer pairing has replaced it.
-                match self.tray.as_ref().and_then(|t| t.shown_code()) {
-                    Some(code) => Task::done(Message::Send(Command::Answer { code, matches })),
-                    None => Task::none(),
-                }
+            // The controller ignores a code that a newer pairing has replaced.
+            HostMsg::Tray(tray::Action::Answer { code, matches }) => {
+                Task::done(Message::Send(Command::Answer { code, matches }))
             }
             HostMsg::Tray(tray::Action::Quit) => self.quit(),
         }
@@ -186,7 +183,7 @@ impl App {
     }
 
     /// Opens the window, focused, and attaches the screen reader to it. The state it shows is the app's, so a window
-    /// reopened after [`hide`](Self::hide) comes back as it was left; only the widgets' own focus and scroll start fresh.
+    /// reopened after [`hide`](Self::hide) comes back as that left it; only the widgets' own focus and scroll start fresh.
     pub(super) fn open_window(&mut self) -> Task<Message> {
         // This window may open on another monitor: the saved zoom first, whatever the last one had room for.
         self.drawn = self.gestures.zoom;
@@ -212,6 +209,9 @@ impl App {
         self.visible = false;
         self.focused = false;
         self.window = None;
+        // A closed window is never told it lost the focus, so what that ends is ended here.
+        self.cancel_moves();
+        self.forget.dismiss();
         a11y::detach(id).chain(iced::window::close(id))
     }
 

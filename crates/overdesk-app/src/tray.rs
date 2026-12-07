@@ -26,9 +26,6 @@ pub trait TrayMenu {
     fn sync(&self, state: &AppState);
     /// Ticks or clears "Open at login" to match the real setting.
     fn set_login(&self, on: bool);
-    /// The pairing code the menu shows now, if any: a "Codes match" pick answers this one, so a
-    /// pick made before a newer pairing reached the menu cannot confirm it.
-    fn shown_code(&self) -> Option<u32>;
 }
 
 /// The monochrome template glyph, 36x36 for Retina menu bars, rendered from
@@ -51,10 +48,11 @@ const CONNECT: &str = "connect:";
 const CONNECT_AT: usize = 3;
 /// The most Connect items shown; a longer list is for the window.
 const CONNECT_MAX: usize = 8;
-/// Menu item id of "Codes match", the pairing prompt's yes.
-const CODES_MATCH: &str = "codes-match";
-/// Menu item id of "Cancel pairing", the pairing prompt's no.
-const CODES_CANCEL: &str = "codes-cancel";
+/// Prefix of the id of "Codes match", the pairing prompt's yes; the rest is the code it answers, so a pick
+/// handled after a newer pairing reached the menu cannot confirm that one.
+const CODES_MATCH: &str = "codes-match:";
+/// Prefix of the id of "Cancel pairing", the pairing prompt's no; the rest is the code it answers.
+const CODES_CANCEL: &str = "codes-cancel:";
 /// The longest error shown in the menu, in characters; the window has the rest.
 const ERROR_MAX: usize = 80;
 /// Menu item id of "Disconnect".
@@ -85,8 +83,13 @@ pub enum Action {
     SaveDiagnostics,
     /// Flip "Open at login".
     ToggleLogin,
-    /// Answer the pairing prompt: `true` for "Codes match", `false` for "Cancel pairing".
-    Answer(bool),
+    /// Answer the pairing prompt.
+    Answer {
+        /// The code the menu showed when the user picked the item.
+        code: u32,
+        /// `true` for "Codes match", `false` for "Cancel pairing".
+        matches: bool,
+    },
     /// Disconnect if needed and exit.
     Quit,
 }
@@ -116,12 +119,15 @@ fn shown_of(state: &AppState) -> Shown {
 
 /// What picking the menu item with this `id` asks of the app.
 fn action_for(id: &str) -> Action {
+    for (prefix, matches) in [(CODES_MATCH, true), (CODES_CANCEL, false)] {
+        if let Some(Ok(code)) = id.strip_prefix(prefix).map(str::parse) {
+            return Action::Answer { code, matches };
+        }
+    }
     match id {
         SHOW | PAIR => Action::Show,
         other if other.starts_with(CONNECT) => Action::Connect(other[CONNECT.len()..].to_owned()),
         DISCONNECT => Action::Disconnect,
-        CODES_MATCH => Action::Answer(true),
-        CODES_CANCEL => Action::Answer(false),
         REPORT => Action::Report,
         DIAGNOSTICS => Action::SaveDiagnostics,
         LOGIN => Action::ToggleLogin,

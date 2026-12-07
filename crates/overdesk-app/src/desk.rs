@@ -1,23 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! What the Desk map draws with: a screen's chrome and labels, the brand ribbon and the light that flows
-//! along it, and the fit of a region of the Desk to a canvas. Public to the kit so the Pro Desk map draws
-//! the same way; the open map itself is [`Arranger`](crate::arranger::Arranger).
+//! What the Desk map, [`Arranger`](crate::arranger::Arranger), draws with: a screen's chrome, labels cut to
+//! fit, the brand ribbon and the light that flows along it, and the fit of a region of the Desk to a canvas.
 
-use iced::widget::canvas::{self, Frame, Path, Stroke, Text, gradient::Linear};
+use iced::widget::canvas::{self, Frame, Path, Stroke, gradient::Linear};
 use iced::{Color, Point, Rectangle, Size, Theme, alignment};
 
-use crate::style::{INDIGO, TEAL, VIOLET, alpha, field_edge, hairline, ink, is_dark, mix, muted, teal_text};
+use crate::style::{INDIGO, TEAL, VIOLET, alpha, field_edge, hairline, ink, is_dark, mix, teal_text};
 
-/// The space between neighbouring screens, in pixels.
-const GAP: f32 = 24.0;
 /// The margin around the drawn Desk, in pixels.
 const PAD: f32 = 20.0;
 
-/// A screen's depth, bezel, glow when it has the cursor, face and outline, without labels: public so
-/// the Pro Desk map draws its screens the same way. `glow` is how much the screen has the cursor, 0.0 to
-/// 1.0: between the two a screen is part way lit, as the glow glides from one screen to the other.
-#[doc(hidden)]
-pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) {
+/// A screen's depth, bezel, glow when it has the cursor, face and outline, without labels.
+/// `glow` is how much the screen has the cursor, 0.0 to 1.0: between the two a screen is part way lit,
+/// as the glow glides from one screen to the other.
+pub(crate) fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) {
     let face = Path::rounded_rectangle(r.position(), r.size(), 12.0.into());
     // Depth: the bezel behind the face (a stack of fake shadows cost four fills per screen on every repaint).
     let bezel = Path::rounded_rectangle(
@@ -69,65 +65,20 @@ pub fn screen_chrome(frame: &mut Frame, theme: &Theme, r: Rectangle, glow: f32) 
     }
 }
 
-/// A screen's labels: its `name` in `colour` and its `detail` line below. They shrink, shorten or
-/// drop so they always stay inside the screen. `extra` draws anything else in the screen's corner,
-/// given the padding and the room left across; public so the Pro Desk map labels its screens the same way.
-#[doc(hidden)]
-pub fn draw_labels(
-    frame: &mut Frame,
-    theme: &Theme,
-    r: Rectangle,
-    (name, detail): (&str, &str),
-    colour: iced::Color,
-    extra: impl FnOnce(&mut Frame, f32, f32),
-) {
-    let pad = (r.width * 0.08).clamp(6.0, 14.0);
-    let room = r.width - 2.0 * pad;
-    let name_size = if r.height >= 44.0 { 14.0 } else { 11.0 };
-    let name_font = iced::Font {
-        weight: iced::font::Weight::Semibold,
-        ..iced::Font::with_name("Inter")
-    };
-    if r.height >= name_size + 2.0 * 6.0 {
-        frame.fill_text(Text {
-            content: fit(name, room, name_size, name_font),
-            position: Point::new(r.x + pad, r.y + pad.min(14.0)),
-            color: colour,
-            size: name_size.into(),
-            font: name_font,
-            align_y: alignment::Vertical::Top,
-            ..Text::default()
-        });
-    }
-    extra(frame, pad, room);
-    if r.height >= 58.0 {
-        frame.fill_text(Text {
-            content: fit(detail, room, 12.0, iced::Font::with_name("Inter")),
-            position: Point::new(r.x + pad, r.y + pad.min(14.0) + 20.0),
-            color: muted(theme),
-            size: 12.0.into(),
-            align_y: alignment::Vertical::Top,
-            ..Text::default()
-        });
-    }
-}
-
 /// A ribbon across an edge two screens share.
-#[doc(hidden)]
-pub struct Ribbon {
+pub(crate) struct Ribbon {
     /// The curve from the first screen to the second.
-    pub path: Path,
+    pub(crate) path: Path,
     /// Where it starts.
-    pub start: Point,
+    pub(crate) start: Point,
     /// Where it ends.
-    pub end: Point,
+    pub(crate) end: Point,
 }
 
 /// The ribbon from screen `a` to its neighbour `b` (the right-hand or lower one), at their
 /// rectangles on the canvas; `horizontal` when they sit side by side. A stacked pair keeps to
 /// the left and right, away from any side-by-side ribbon.
-#[doc(hidden)]
-pub fn ribbon_between(a: Rectangle, b: Rectangle, horizontal: bool) -> Ribbon {
+pub(crate) fn ribbon_between(a: Rectangle, b: Rectangle, horizontal: bool) -> Ribbon {
     // Starts low in the first screen and ends low in the second, clear of the labels.
     let (sx, ex) = if horizontal { (0.5, 0.5) } else { (0.2, 0.8) };
     // Never above the name and size labels (they end 46 px down), never past the bottom edge.
@@ -148,8 +99,7 @@ pub fn ribbon_between(a: Rectangle, b: Rectangle, horizontal: bool) -> Ribbon {
 }
 
 /// Strokes `ribbon` in the brand gradient.
-#[doc(hidden)]
-pub fn draw_ribbon(frame: &mut Frame, ribbon: &Ribbon) {
+pub(crate) fn draw_ribbon(frame: &mut Frame, ribbon: &Ribbon) {
     frame.stroke(
         &ribbon.path,
         Stroke {
@@ -167,8 +117,7 @@ pub fn draw_ribbon(frame: &mut Frame, ribbon: &Ribbon) {
 }
 
 /// Strokes light flowing along `ribbon` toward its end (`dir` 1.0) or start (-1.0), `phase` in 0.0..1.0.
-#[doc(hidden)]
-pub fn draw_light(frame: &mut Frame, ribbon: &Ribbon, dir: f32, phase: f32) {
+pub(crate) fn draw_light(frame: &mut Frame, ribbon: &Ribbon, dir: f32, phase: f32) {
     frame.stroke(
         &ribbon.path,
         Stroke {
@@ -238,23 +187,6 @@ impl Fit {
     }
 }
 
-/// [`Fit`] for any number of `(x, y, w, h)` screens, in the order given: public so the Pro Desk
-/// map lays out its screens the same way. `None` when together they have no area.
-#[doc(hidden)]
-pub fn fit_rects(boxes: &[(i32, i32, u32, u32)], width: f32, height: f32) -> Option<Vec<Rectangle>> {
-    let edge = |f: fn(&(i32, i32, u32, u32)) -> f32, pick: fn(f32, f32) -> f32, from: f32| {
-        boxes.iter().map(f).fold(from, pick)
-    };
-    let region = [
-        edge(|b| b.0 as f32, f32::min, f32::INFINITY),
-        edge(|b| b.1 as f32, f32::min, f32::INFINITY),
-        edge(|b| b.0 as f32 + b.2 as f32, f32::max, f32::NEG_INFINITY),
-        edge(|b| b.1 as f32 + b.3 as f32, f32::max, f32::NEG_INFINITY),
-    ];
-    let fit = Fit::new(region, width, height, GAP)?;
-    Some(boxes.iter().map(|&b| fit.rect(b)).collect())
-}
-
 /// Width in pixels of `text` on one line in `font` at `size`, as the renderer will lay it out.
 fn measure(text: &str, size: f32, font: iced::Font) -> f32 {
     use iced::advanced::text::Paragraph as _;
@@ -281,7 +213,7 @@ thread_local! {
 }
 
 /// The label `text` shortened with an ellipsis to fit `width` pixels, remembered.
-pub fn fit(text: &str, width: f32, size: f32, font: iced::Font) -> String {
+pub(crate) fn fit(text: &str, width: f32, size: f32, font: iced::Font) -> String {
     let key = (text.to_owned(), width.to_bits(), size.to_bits(), font);
     if let Some(done) = FITTED.with_borrow(|m| m.get(&key).cloned()) {
         return done;

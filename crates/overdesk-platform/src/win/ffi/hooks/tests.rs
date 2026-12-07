@@ -454,7 +454,7 @@ fn forgetting_held_keys_starts_the_escape_chord_over() {
 fn seeding_reads_caps_lock_from_the_system_and_leaves_the_tracker_to_the_hook() {
     let _caps = CAPS_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_swallow, _rx) = install(false);
-    seed_down_keys();
+    seed_held();
     seed_caps();
     // SAFETY: a plain query on this thread.
     let on = unsafe { GetKeyState(0x14) } & 1 != 0;

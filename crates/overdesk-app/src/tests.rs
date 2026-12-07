@@ -1179,7 +1179,7 @@ fn a_controller_state_goes_nowhere_once_the_app_stopped_listening() {
 #[test]
 fn the_tray_menu_follows_the_controller_and_reads_idle_before_it_runs() {
     let (mut app, _rx) = running("tray-sync");
-    let (tray, calls) = FakeTray::showing(None);
+    let (tray, calls) = FakeTray::boxed();
     app.tray = Some(tray);
     app.sync_tray();
     let _ = app.on_state(AppState::new("Mac".into(), Os::MacOs));

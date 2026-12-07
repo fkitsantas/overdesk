@@ -15,7 +15,8 @@ pub(super) async fn register() {
     }
 }
 
-/// Reads the portal zones, sets barriers on the union's outer edges and enables capture.
+/// Reads the portal zones, sets barriers on the union's outer edges that have a neighbour (none
+/// without a session) and enables capture.
 pub(super) async fn arm(
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
@@ -53,12 +54,13 @@ pub(super) async fn arm(
     if !barriers.is_empty() && done.failed_barriers().len() >= barriers.len() {
         return Err("the compositor denied every pointer barrier".into());
     }
+    // Before the barriers work, so no injected move meets one it does not know of.
+    with_pointer(|p| p.set_desk(&list, neighbours));
     within(ic.enable(session, Default::default()))
         .await?
         .map_err(|e| e.to_string())?;
     *PRIMARY.lock().unwrap_or_else(PoisonError::into_inner) = Some((primary.w, primary.h));
     *MONITORS.lock().unwrap_or_else(PoisonError::into_inner) = box_relative(&list);
-    with_pointer(|p| p.set_home(home_corner(&list)));
     Ok(list)
 }
 
@@ -129,8 +131,8 @@ pub(super) async fn capture_session(
     loop {
         // Only an unclaimed activation times out; otherwise the loop sleeps until an event.
         let deadline = machine.next_deadline().map(|ms| start + Duration::from_millis(ms));
-        // A swallow asked in the same breath as new barriers, applied after them.
-        let mut then = None;
+        // What the engine asked for, when that is what woke the loop.
+        let mut asked = None;
         let input = tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(ev)) => convert(ev, &context),
@@ -146,23 +148,13 @@ pub(super) async fn capture_session(
             }),
             Some(d) = deactivated.next() => Some(Input::Deactivated(d.activation_id())),
             Some(_) = disabled.next() => Some(Input::Disabled),
-            Some(_) = zones_changed.next() => {
-                // GNOME needs the session disabled before barriers can change.
-                let _ = within(ic.disable(session, Default::default())).await?;
-                Some(Input::ZonesChanged)
-            }
+            Some(_) = zones_changed.next() => Some(Input::ZonesChanged),
             changed = cmds.changed() => match changed {
                 Ok(()) => {
                     let (on, edges) = *cmds.borrow_and_update();
-                    if edges == neighbours {
-                        Some(Input::Swallow(on))
-                    } else {
-                        // New barriers: set again like a zone change, then the swallow that came with them.
-                        neighbours = edges;
-                        let _ = within(ic.disable(session, Default::default())).await?;
-                        then = Some(Input::Swallow(on));
-                        Some(Input::ZonesChanged)
-                    }
+                    asked = Some(wishes(on, edges != neighbours));
+                    neighbours = edges;
+                    None
                 }
                 Err(_) => return Ok(()),
             },
@@ -173,7 +165,7 @@ pub(super) async fn capture_session(
                 }
             } => Some(Input::Tick),
         };
-        for input in [input, then].into_iter().flatten() {
+        for input in input.into_iter().chain(asked.into_iter().flatten()) {
             let failed = input == Input::Failed;
             let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             machine.step_into(now, input, &mut pending);
@@ -226,8 +218,8 @@ pub(super) async fn carry_out(
                     return Ok(false);
                 }
             }
-            Out::Release { id, at, local } => {
-                with_pointer(|p| p.set(local));
+            Out::Landing(at) => with_pointer(|p| p.set(at)),
+            Out::Release { id, at } => {
                 // The state machine is idle now, so a release that stays refused would leave the
                 // compositor redirecting input with the escape chord dead: retry once, then end the session.
                 let mut released = false;
@@ -243,6 +235,8 @@ pub(super) async fn carry_out(
                 }
             }
             Out::Rearm => {
+                // GNOME needs the session disabled before barriers can change. A refusal means it already is.
+                let _ = within(ic.disable(session, Default::default())).await?;
                 // Arming again produces no output, only the new zones.
                 machine.step_into(now, Input::Armed(arm(ic, session, neighbours).await?), &mut Vec::new());
             }

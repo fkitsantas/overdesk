@@ -17,7 +17,9 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Why it could not be kept.
     fn save(&self, name: &str, secret: &[u8]) -> Result<(), String>;
-    /// The secret under `name`, if there is one.
+    /// The secret under `name`, if there is one. On Linux and BSD a locked or unreachable keyring with
+    /// no file reads as `None`, as [`Store::load_secret`] says, so there `None` can also mean a secret that
+    /// could not be read.
     ///
     /// # Errors
     ///

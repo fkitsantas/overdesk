@@ -225,7 +225,13 @@ fn leaving_and_arriving_on_an_l_shaped_screen_use_the_real_monitors() {
     // A peer entering at the top-left hole lands on the laptop panel.
     let mut e = engine_on(MAC, vec![m(0, 100, 700, 800), m(700, 0, 740, 900)]);
     let a = e.handle(focus(MAC, 0, 0, 0), 3);
-    assert_eq!(a, vec![Action::Inject(Inject::Move { x: 0, y: 100 })]);
+    assert_eq!(
+        a,
+        [
+            Action::Inject(Inject::ReleaseAll),
+            Action::Inject(Inject::Move { x: 0, y: 100 })
+        ]
+    );
 }
 
 #[test]
@@ -306,7 +312,13 @@ fn key_text_while_local_types_nothing() {
 fn driven_device_injects_with_one_remap() {
     let mut e = engine(PC);
     let a = e.handle(focus(PC, 0, 450, 10), 0);
-    assert_eq!(a, vec![Action::Inject(Inject::Move { x: 0, y: 450 })]);
+    assert_eq!(
+        a,
+        [
+            Action::Inject(Inject::ReleaseAll),
+            Action::Inject(Inject::Move { x: 0, y: 450 })
+        ]
+    );
     let k = e.handle(
         Event::Peer(Control::Key {
             code: 0xE3,

@@ -186,7 +186,12 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
                             c / 1000,
                             c % 1000
                         );
-                        code = Some(*c);
+                        if stdin.is_some() {
+                            code = Some(*c);
+                        } else {
+                            // Nobody can answer: say no now, so the other computer does not wait for nothing.
+                            send(Command::Answer { code: *c, matches: false });
+                        }
                     }
                     Phase::Connected { peer, .. } => {
                         connected = true;

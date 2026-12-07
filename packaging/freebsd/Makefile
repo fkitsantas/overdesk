@@ -18,15 +18,14 @@ WWW=		https://overdesk.org
 LICENSE=	AGPLv3
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
-# The window-system libraries are dlopen()ed (winit, xkbcommon-dl, wgpu), so ldd never lists them:
+# The window-system libraries are dlopen()ed (winit, xkbcommon-dl, softbuffer), so ldd never lists them:
 # they are real run-time dependencies. libxkbcommon also provides libxkbcommon-x11.
 RUN_DEPENDS=	libxkbcommon>0:x11/libxkbcommon \
 		libX11>0:x11/libX11 \
 		libXcursor>0:x11/libXcursor \
 		libXrandr>0:x11/libXrandr \
 		libXi>0:x11/libXi \
-		wayland>0:graphics/wayland \
-		mesa-libs>0:graphics/mesa-libs
+		wayland>0:graphics/wayland
 
 USES=		cargo
 USE_GITHUB=	yes

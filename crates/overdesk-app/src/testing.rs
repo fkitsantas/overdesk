@@ -130,21 +130,13 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>, typ
 pub(crate) struct FakeTray {
     /// The calls so far: `sync <name>` (the controller state's computer name) and `login <on>`.
     pub(crate) calls: Arc<Mutex<Vec<String>>>,
-    /// The pairing code its menu shows.
-    pub(crate) code: Option<u32>,
 }
 
 impl FakeTray {
-    /// A tray showing `code`, and the list of what it is asked.
-    pub(crate) fn showing(code: Option<u32>) -> (Box<dyn tray::TrayMenu>, Arc<Mutex<Vec<String>>>) {
+    /// A tray, and the list of what it is asked.
+    pub(crate) fn boxed() -> (Box<dyn tray::TrayMenu>, Arc<Mutex<Vec<String>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        (
-            Box::new(Self {
-                calls: calls.clone(),
-                code,
-            }),
-            calls,
-        )
+        (Box::new(Self { calls: calls.clone() }), calls)
     }
 }
 
@@ -154,9 +146,6 @@ impl tray::TrayMenu for FakeTray {
     }
     fn set_login(&self, on: bool) {
         self.calls.lock().unwrap().push(format!("login {on}"));
-    }
-    fn shown_code(&self) -> Option<u32> {
-        self.code
     }
 }
 

@@ -222,6 +222,24 @@ fn one_scale_for_the_whole_desktop() {
 }
 
 #[test]
+fn the_last_unit_is_the_last_pixel_at_every_scale() {
+    for dpi in [96, 120, 144, 192, 288] {
+        let m = Map::single(r(0, 0, 3840, 2160), dpi);
+        let (w, h) = m.size();
+        let last = (w as i32 - 1, h as i32 - 1);
+        assert_eq!(m.physical_point(last), (3839, 2159), "{dpi}");
+        assert_eq!(m.logical_point((3839, 2159)), last, "{dpi}");
+    }
+    let m = Map::single(r(0, 0, 3840, 2160), 192);
+    assert_eq!(m.physical_point((1918, 1079)), (3836, 2159), "each axis by itself");
+    // Each monitor of a tiled desktop has its own last pixel.
+    let m = Map::tiled(&[(r(0, 0, 3840, 2160), 192), (r(3840, 0, 3840, 2160), 288)]);
+    assert_eq!(m.physical_point((1919, 0)), (3839, 0));
+    assert_eq!(m.physical_point((1920, 0)), (3840, 0));
+    assert_eq!(m.physical_point((1920 + 1279, 719)), (7679, 2159));
+}
+
+#[test]
 fn x11_monitors_stay_flush_after_scaling() {
     let m = Map::single(r(0, 0, 3840, 1080), 144);
     let (a, b) = (m.rect(r(0, 0, 1921, 1080)), m.rect(r(1921, 0, 1919, 1080)));

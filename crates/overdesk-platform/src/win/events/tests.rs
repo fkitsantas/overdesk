@@ -30,6 +30,16 @@ fn only_left_and_right_trade_places_and_only_when_swapped() {
 }
 
 #[test]
+fn the_buttons_held_now_are_read_by_virtual_key_and_named_by_what_they_mean() {
+    use overdesk_proto::Button::{Back, Forward, Left, Middle, Right};
+    let held = |keys: &'static [i32], swapped| held_buttons(|vk| keys.contains(&vk), swapped).collect::<Vec<_>>();
+    assert_eq!(held(&[], false), []);
+    assert_eq!(held(&[1, 2, 4, 5, 6], false), [Left, Right, Middle, Back, Forward]);
+    assert_eq!(held(&[1], true), [Right], "the left button is the secondary one");
+    assert_eq!(held(&[3, 7, 8], false), [], "not mouse buttons");
+}
+
+#[test]
 fn a_report_without_a_device_is_a_touchpad_only_if_it_cannot_be_our_own() {
     // (tagged, absolute, injected, tag_seen)
     assert!(is_touchpad_report(false, false, false, false), "nothing injected yet");
