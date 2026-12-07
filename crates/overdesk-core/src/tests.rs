@@ -194,11 +194,12 @@ fn snapping_moves_a_point_in_a_hole_onto_the_nearest_monitor() {
 /// Every `exit_push` behaviour, pinned before the 1:1 rewrite, with what 1:1 changed:
 /// (monitors, pos, push, result).
 ///
-/// Kept: a push off an edge with no monitor ahead leaves, inside the screen or at a seam it
-/// stays, and any monitor ahead on the row or column, even across a gap, blocks it.
+/// Kept: a push off an edge with no monitor directly across it leaves, and inside the screen or at
+/// a seam it stays.
 /// Changed: an exit facing a hole used to carry the cursor on to the box edge (the delta grew by
 /// the distance) so the box neighbour was picked; with 1:1 the cursor leaves from where it is,
-/// the delta is the raw push, and a hole has nothing across it. The no-monitors fallback to the
+/// the delta is the raw push, and a hole has nothing across it. A monitor further along, across a gap,
+/// used to block the push, but the peer may sit in that gap. The no-monitors fallback to the
 /// whole box and the carry saturation went with the box size: the engine always has monitors.
 #[test]
 fn exit_push_table() {
@@ -238,8 +239,9 @@ fn exit_push_table() {
         (&stacked, (10, 600), (0, -5), (0, 0)),
         (&stacked, (10, 0), (0, -5), (0, -5)),
         (&stacked, (10, 1199), (0, 5), (0, 5)),
-        // a monitor ahead in line blocks, even across a gap
-        (&gap, (99, 50), (5, 0), (0, 0)),
+        // a monitor further along, across a gap, does not block: the peer may be in the gap
+        (&gap, (99, 50), (5, 0), (5, 0)),
+        (&gap, (200, 50), (-5, 0), (-5, 0)),
     ];
     for (m, pos, push, want) in table {
         assert_eq!(exit_push(m, pos, push), want, "{m:?} {pos:?} {push:?}");

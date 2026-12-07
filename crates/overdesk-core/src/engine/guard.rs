@@ -67,7 +67,8 @@ impl Held {
 pub struct LocalGuard {
     /// Buttons held on this device's own hardware, in press order.
     local_buttons: Vec<Button>,
-    /// When the user last pressed a key or button, or took focus back; `None` before any.
+    /// When the user last pressed a key or button, moved the mouse deliberately or took focus back;
+    /// `None` before any.
     last_local_ms: Option<u64>,
     /// How long after local activity a peer's `Focus` is refused now; starts at
     /// [`REFOCUS_COOLDOWN_MS`], doubles (up to [`REFOCUS_COOLDOWN_MAX_MS`]) each time the peer

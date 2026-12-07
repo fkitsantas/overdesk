@@ -3,6 +3,8 @@
 //! (enabled, activated, released) and pointer/scroll translation. No D-Bus or libei here, so
 //! everything is tested on every OS; `wayland` does the I/O.
 
+use std::time::{Duration, Instant};
+
 use overdesk_proto::{Button, Phase, ScrollUnit};
 
 use super::keymap::keycode_to_code;
@@ -15,6 +17,11 @@ pub(crate) const ARBITRATION_MS: u64 = 400;
 /// Relative motion that surely reaches the homing corner (see [`home_corner`]), used to find the pointer when its
 /// position is unknown.
 pub const HOME: f64 = 32768.0;
+/// Requests the injection queue holds; past it input is dropped instead of piling up behind a
+/// slow portal. Only text waits for room (see [`room_for_text`]).
+pub const QUEUE: usize = 256;
+/// Queue slots only releases may use, so letting go of a key or button always finds room.
+pub const RESERVE: usize = 64;
 /// Barrier ids are fixed per edge (index + 1) so an activation maps back to its edge.
 const EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 
@@ -623,6 +630,29 @@ impl Pointer {
             moves.push((x - from.0, y - from.1));
         }
         self.pos = Some((x, y));
+    }
+}
+
+/// Whether a piece of `chars` characters (a press and a release each) fits with `free` slots left
+/// without touching the reserve. It is queued whole or not at all, so a word is never typed with
+/// holes in it.
+fn text_fits(chars: usize, free: usize) -> bool {
+    chars == 0 || free >= RESERVE + 2 * chars
+}
+
+/// Blocks until a piece of `chars` characters fits in the queue, at most `bound`; false when it
+/// never did. `free` gives the slots left, or `None` once the portal task has ended, which no wait
+/// can mend.
+pub fn room_for_text(chars: usize, bound: Duration, free: impl Fn() -> Option<usize>) -> bool {
+    /// About one portal call, after which there may be room.
+    const POLL: Duration = Duration::from_millis(2);
+    let start = Instant::now();
+    loop {
+        match free() {
+            n if text_fits(chars, n.unwrap_or(0)) => return true,
+            Some(_) if start.elapsed() < bound => std::thread::sleep(POLL),
+            _ => return false,
+        }
     }
 }
 

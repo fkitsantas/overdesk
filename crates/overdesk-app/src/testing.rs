@@ -49,25 +49,31 @@ impl iced::advanced::widget::operation::Focusable for Probe {
     }
 }
 
-/// Runs `task` to its end. Widget and window actions are dropped unanswered: a window query then
-/// simply ends without a message.
+/// Runs `task` to its end on a page where no control has the focus. Window actions are dropped unanswered: a window
+/// query then simply ends without a message.
 pub(crate) fn run(task: Task<Message>) -> Ran {
     run_with(|| task)
 }
 
 /// [`run`] for a task whose making needs the runtime (a timer): `make` is called inside it.
 pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
-    drive(make, None)
+    drive(make, None, false)
+}
+
+/// [`run`] while the user types in a field of the page.
+pub(crate) fn run_typing(task: Task<Message>) -> Ran {
+    drive(|| task, None, true)
 }
 
 /// [`run`] with a window open: it answers the oldest-window query, says `minimized` when asked
 /// whether it is minimised, is 507x480 points when asked its size, on a monitor 1000 points wide, and `Ran::window` lists what the task asked of it.
 pub(crate) fn run_in_window(task: Task<Message>, minimized: Option<bool>) -> Ran {
-    drive(|| task, Some(minimized))
+    drive(|| task, Some(minimized), false)
 }
 
-/// Runs the task `make` returns; with `window` set, answers window queries as [`run_in_window`] says.
-fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> Ran {
+/// Runs the task `make` returns; with `window` set, answers window queries as [`run_in_window`] says. With `typing` a
+/// field of the page has the focus.
+fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>, typing: bool) -> Ran {
     use iced_test::runtime::window::Action as W;
     let id = iced::window::Id::unique();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -92,6 +98,8 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> 
                             ran.focused.push(id);
                         }
                     }
+                    op.focusable(None, iced::Rectangle::default(), &mut Probe(typing));
+                    drop(op.finish()); // sends what it found to the task that asked
                 }
                 Action::Window(w) if window.is_some() => match w {
                     W::GetOldest(reply) => drop(reply.send(Some(id))),
@@ -198,6 +206,7 @@ pub(crate) fn app(name: &str) -> App {
     let mut app = App::new(Screen::Starting, ThemeMode::Light);
     app.store = crate::scratch(name);
     app.gestures = overdeskd::gestures::Settings::default();
+    app.drawn = 0;
     app
 }
 

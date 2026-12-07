@@ -27,6 +27,22 @@ fn every_wheel_button_is_one_notch_in_its_direction() {
 }
 
 #[test]
+fn a_swapped_pointer_map_is_applied_to_a_button_and_undone_for_an_injected_one() {
+    let left_handed = [3, 2, 1, 5, 4, 6, 7];
+    assert_eq!([1, 2, 3, 4, 5].map(|n| mapped_button(&left_handed, n)), [3, 2, 1, 5, 4]);
+    assert_eq!([0, 8, 300].map(|n| mapped_button(&left_handed, n)), [0, 8, 300]);
+    assert_eq!(mapped_button(&[0, 2, 3], 1), 0, "switched off");
+    // Not its own inverse, unlike a swap.
+    let turned = [2, 3, 1];
+    for n in 1..=4u8 {
+        assert_eq!(mapped_button(&turned, unmapped_button(&turned, n).into()), n.into());
+    }
+    assert_eq!(unmapped_button(&turned, 1), 3);
+    assert_eq!(unmapped_button(&[0, 2, 3], 1), 1, "nothing means 1");
+    assert_eq!(unmapped_button(&[], 8), 8, "the server did not answer");
+}
+
+#[test]
 fn overlapping_monitors_become_the_box_around_them_and_the_rest_stay() {
     let r = |x, y, w, h| Rect { x, y, w, h };
     let beside = r(1920, 0, 1280, 1024);

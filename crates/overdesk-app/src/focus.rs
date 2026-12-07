@@ -50,6 +50,28 @@ pub fn to(id: impl Into<Id>) -> Task<Message> {
     crate::a11y::after(focus(id.into()).chain(reveal()))
 }
 
+/// [`to`], unless a control has the focus: for a change that comes on its own, while the user may be typing somewhere else.
+pub fn to_if_lost(id: &'static str) -> Task<Message> {
+    operate(AnyFocused(false)).then(move |any| if any { Task::none() } else { to(id) })
+}
+
+/// Finds whether any control has the focus; unlike iced's `find_focused`, it answers when none does.
+struct AnyFocused(bool);
+
+impl Operation<bool> for AnyFocused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<bool>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        self.0 |= state.is_focused();
+    }
+
+    fn finish(&self) -> Outcome<bool> {
+        Outcome::Some(self.0)
+    }
+}
+
 /// Finds the focused control and works out where the page must scroll for it to show.
 struct Reveal {
     /// The page's bounds and how far it is scrolled, once met (it encloses every control).

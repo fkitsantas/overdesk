@@ -236,7 +236,12 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(run()),
+        Ok(runtime) => {
+            let code = runtime.block_on(run());
+            // Not a plain drop: that waits for the read of standard input, which at a terminal ends only at Enter.
+            runtime.shutdown_timeout(Duration::from_secs(1));
+            code
+        }
         Err(e) => {
             eprintln!("Couldn't start: {e}");
             ExitCode::FAILURE

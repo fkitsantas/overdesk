@@ -106,6 +106,21 @@ fn exit_after_says_goodbye_and_exits_cleanly() {
 }
 
 #[test]
+fn it_exits_while_standard_input_stays_open_as_at_a_terminal() {
+    let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--headless", "--exit-after", "1"]);
+    d.expect("--exit-after 1s reached; exiting.");
+    // Not `wait`, which closes the child's standard input first.
+    for _ in 0..400 {
+        if let Some(status) = d.child.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("still running with its standard input open");
+}
+
+#[test]
 fn without_headless_it_starts_the_real_input_adapter_or_says_why_it_cannot() {
     let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--exit-after", "1"]);
     let status = d.child.wait().unwrap();

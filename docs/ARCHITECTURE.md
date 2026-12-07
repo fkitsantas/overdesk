@@ -95,7 +95,8 @@ flowchart TB
     CORE -. trait .- NET["overdesk-net<br/>QUIC lanes · pairing · discovery"]
 ```
 
-- `core` and `proto` never touch the OS or the network. They are fully unit-tested.
+- `core` is pure logic and never touches the OS or the network. `proto` holds the wire types, plus two
+  small helpers every binary shares: the log file and the path of the executable. Both crates are unit-tested.
 - Platform and network code are adapters behind traits, each with a fake implementation for tests.
 
 ## 6. Lazy clipboard

@@ -23,6 +23,7 @@ use overdesk_proto::{PeerId, log};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use super::dial::dial_failed;
 use super::model::Phase;
 use super::sparse_due;
 
@@ -649,6 +650,9 @@ pub enum Unpaired {
     Failed(String),
 }
 
+/// What follows the advice for a computer that turned this one away, when this one has pairings.
+const CHECK_DATE: &str = " If the two computers are already paired, check that the date is right on both.";
+
 /// Pairs with the device on `link` after the user confirms the code. An [`Inbound`](Direction::Inbound) stranger may
 /// pair only while the window is open, and only one pairing runs at a time. `show` puts a phase on
 /// screen (the code); `on_paired` runs as soon as the pairing succeeded, before it is saved (the
@@ -714,6 +718,17 @@ pub async fn pair_with_user(
         }
         Err(SessionError::Declined | SessionError::PeerGone) => {
             Err(Unpaired::Failed("Pairing was cancelled on one of the devices.".into()))
+        }
+        // Turned away before any code: the sentence says what to do about it.
+        Err(SessionError::Net(
+            e @ NetError::Refused(reason @ (CloseReason::NotPaired | CloseReason::Busy | CloseReason::PairingPaused)),
+        )) if !inbound => {
+            let mut said = dial_failed(&e);
+            // A paired computer whose date is wrong does not know this one and answers as a new one would.
+            if reason == CloseReason::NotPaired && book.read().1.values().any(Option::is_some) {
+                said.push_str(CHECK_DATE);
+            }
+            Err(Unpaired::Failed(said))
         }
         Err(e) => {
             log::warn(format_args!("pairing failed: {e}"));

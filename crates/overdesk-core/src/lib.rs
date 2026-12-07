@@ -105,33 +105,22 @@ pub fn snap_to_monitors(monitors: &[Rect], x: i32, y: i32) -> (i32, i32) {
 /// How far a local cursor at `pos` pushed by `delta` leaves its monitors, as the delta to feed
 /// `Switcher::move_by`, per axis (0 = stays).
 ///
-/// Rule: the OS cursor stops at the edge of a monitor, so only a push off an edge with no monitor
-/// of this computer ahead of it on the cursor's row (or column) can carry the cursor onto the peer.
-/// The delta is then returned as it is, from where the cursor is: the neighbour is the peer's
-/// monitor directly across that edge, if there is one, and an edge facing a hole or a wall stays a
-/// wall. A monitor ahead, even across a gap, blocks the push.
+/// Rule: the OS cursor stops at the edge of a monitor, so a push can carry the cursor onto the peer
+/// only where the next pixel that way is on no monitor of this computer. The delta is then returned
+/// as it is, from where the cursor is: [`walk`] finds the peer's monitor directly across that edge, if
+/// there is one, and an edge facing a hole or a wall stays a wall. A monitor of ours further along
+/// does not matter: the peer may sit in the gap before it.
 ///
 /// No monitors means nothing is ahead, so every push passes; an engine always has at least its box.
 pub fn exit_push(monitors: &[Rect], pos: (i32, i32), delta: (i32, i32)) -> (i32, i32) {
-    let along = |horizontal: bool| {
-        let (d, a, c) = if horizontal {
-            (delta.0, pos.0, pos.1)
-        } else {
-            (delta.1, pos.1, pos.0)
-        };
-        let (a, c) = (i64::from(a), i64::from(c));
-        // A monitor's span (lo..hi) along the push and (clo..chi) across it.
-        let blocked = monitors.iter().any(|m| {
-            let ((lo, hi), (clo, chi)) = if horizontal {
-                ((i64::from(m.x), m.right()), (i64::from(m.y), m.bottom()))
-            } else {
-                ((i64::from(m.y), m.bottom()), (i64::from(m.x), m.right()))
-            };
-            (clo..chi).contains(&c) && if d > 0 { hi > a + 1 } else { lo < a }
-        });
-        if blocked { 0 } else { d }
+    let ours = |dx: i32, dy: i32| {
+        let next = (i64::from(pos.0) + i64::from(dx), i64::from(pos.1) + i64::from(dy));
+        monitors.iter().any(|m| m.contains(next))
     };
-    (along(true), along(false))
+    (
+        if ours(delta.0.signum(), 0) { 0 } else { delta.0 },
+        if ours(0, delta.1.signum()) { 0 } else { delta.1 },
+    )
 }
 
 /// Where a cursor at `pos`, on one of a computer's monitors `cur`, ends when moved by `delta`, and what

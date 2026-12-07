@@ -134,6 +134,18 @@ fn pushing_past_the_edge_starts_driving_the_neighbour() {
 }
 
 #[test]
+fn a_peer_between_two_of_our_monitors_is_reached_from_both() {
+    // Our third monitor is above the PC. This computer's box starts at (0, -900), so the PC's row 450 is our 1350.
+    let ours = vec![r(0, 0, 1440, 900), r(1440, -900, 1920, 900), r(3360, 0, 1440, 900)];
+    for (push, x, entry) in [(5, 1439, 4), (-5, 3360, 1915)] {
+        let mut e = engine_on(MAC, ours.clone());
+        let out = e.handle(mv(push, 0, x, 1350), 0);
+        assert_eq!(focus_of(&out), Some((PC, entry, 450)), "{push}");
+        assert_eq!(e.mode(), Mode::Driving);
+    }
+}
+
+#[test]
 fn never_switches_while_a_local_button_is_held() {
     let mut e = engine(MAC);
     e.handle(btn(Button::Left, true), 0);

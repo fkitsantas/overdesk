@@ -110,18 +110,9 @@ impl Seen {
     /// Reads `desk`; `None` unless it is this computer and `peer` with usable monitors.
     pub(crate) fn of(desk: &Desk, me: PeerId, peer: PeerId) -> Option<Self> {
         let (mine, theirs) = desk_sides(desk, me, peer).ok()?;
-        let origin = |rects: &[Rect]| {
-            rects
-                .iter()
-                .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)))
-        };
-        let (m, t) = (origin(&mine), origin(&theirs));
+        let ((mine, m), (theirs, t)) = (Block::boxed(mine).ok()?, Block::boxed(theirs).ok()?);
         let at = (t.0.checked_sub(m.0)?, t.1.checked_sub(m.1)?);
-        Some(Self {
-            mine: Block::new(mine).ok()?,
-            theirs: Block::new(theirs).ok()?,
-            at,
-        })
+        Some(Self { mine, theirs, at })
     }
 
     /// The canonical placement that explains where the peer sits.

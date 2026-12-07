@@ -336,6 +336,40 @@ fn text_already_on_the_clipboard_is_not_remembered_as_an_echo() {
 }
 
 #[test]
+fn a_peer_that_goes_back_to_the_text_already_here_gets_no_echo_of_it() {
+    let mut c = ClipboardSync::new(some("x"));
+    c.received("y");
+    c.received("x");
+    assert_eq!(c.local_changed(some("y")), None);
+    assert_eq!(
+        c.local_changed(some("x")),
+        None,
+        "written after y, so it is the peer's too"
+    );
+    assert_eq!(c.local_changed(some("mine")), some("mine"));
+    assert_eq!(c.local_changed(some("x")), some("x"));
+    // Replaced before it was written: what is left is what the clipboard holds, and no echo of that will come.
+    c.received("y");
+    c.received("x");
+    c.unreceive("y");
+    assert_eq!(c.local_changed(some("mine")), some("mine"));
+    assert_eq!(c.local_changed(some("x")), some("x"), "the user's own copy");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_text_that_never_came_back_is_forgotten_after_a_while() {
+    let mut c = ClipboardSync::new(some("x"));
+    // Both written between two readings: the clipboard reads "x" as before and nothing is fed.
+    c.received("y");
+    c.received("x");
+    tokio::time::advance(REMOTE_FOR - Duration::from_secs(1)).await;
+    c.received("z");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(c.local_changed(some("y")), some("y"), "the user's own copy");
+    assert_eq!(c.local_changed(some("z")), None, "a newer one is still awaited");
+}
+
+#[test]
 fn an_oversized_copy_is_reported_once() {
     let mut c = ClipboardSync::new(None);
     let max = overdesk_proto::MAX_FRAME_LEN - CLIPBOARD_FRAME_OVERHEAD;

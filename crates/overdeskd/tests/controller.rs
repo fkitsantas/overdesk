@@ -444,6 +444,46 @@ async fn a_forgotten_computer_dialing_in_is_refused() {
 }
 
 #[tokio::test]
+async fn a_typed_address_that_turns_this_computer_away_says_what_to_do() {
+    let (a_cmd, mut a) = spawn(config("date-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("date-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    a_cmd.send(Command::Disconnect).unwrap();
+    wait(&mut a, "A idle", |p| *p == Phase::Idle).await;
+    wait(&mut b, "B idle", |p| *p == Phase::Idle).await;
+    b_cmd.send(Command::AllowPairing(false)).unwrap();
+    // To A, a B that forgot it while they were apart looks as one whose clock is wrong: it answers as a stranger.
+    b_cmd.send(Command::Forget(id_of("date-a").await)).unwrap();
+    b.wait_for(|s| s.paired.is_empty()).await.unwrap();
+    a_cmd
+        .send(Command::Connect {
+            address: b.borrow().address.unwrap(),
+            side: None,
+            expect: None,
+        })
+        .unwrap();
+    let refused = wait(&mut a, "A refused", |p| matches!(p, Phase::Error(_))).await;
+    let front = "Bring Overdesk's window to the front on the other computer, then try again.";
+    assert_eq!(
+        refused.phase,
+        Phase::Error(format!(
+            "{front} If the two computers are already paired, check that the date is right on both."
+        ))
+    );
+    // With no pairing there is no date to check: the plain advice for a new computer.
+    let (c_cmd, mut c) = spawn(config("date-c", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    c_cmd
+        .send(Command::Connect {
+            address: b.borrow().address.unwrap(),
+            side: None,
+            expect: None,
+        })
+        .unwrap();
+    let refused = wait(&mut c, "C refused", |p| matches!(p, Phase::Error(_))).await;
+    assert_eq!(refused.phase, Phase::Error(front.into()));
+}
+
+#[tokio::test]
 async fn probes_and_half_open_dials_leave_the_target_idle() {
     let (_cmd, t) = spawn(config("probe-target", Os::Linux, 1280, 720), Silent)
         .await

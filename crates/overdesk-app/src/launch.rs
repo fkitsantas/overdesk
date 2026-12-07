@@ -5,7 +5,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::{App, Executor, Extension, Host, INTER, Inbox, Launch, Message, Spawn, free_report, log_panics, sys};
+use super::{
+    App, Executor, Extension, Host, INTER, Inbox, Launch, Message, Spawn, free_report, log_panics, scale, sys,
+};
 
 /// Takes this user's single-instance lock, `false` when another copy of Overdesk holds it. Taken
 /// once per process, so calling it again (as [`run_with`] does) returns the first answer. An
@@ -64,7 +66,7 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
         .title(|_: &App, _| "Overdesk".to_owned())
         .subscription(App::subscription)
         .theme(|app: &App, _| app.theme())
-        .scale_factor(|app: &App, _| app.gestures.scale())
+        .scale_factor(|app: &App, _| scale(app.drawn))
         .font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .default_font(INTER)

@@ -26,6 +26,27 @@ fn packaged_only_when_installed() {
         None
     ));
     assert!(!is_packaged(Path::new(r"C:\Tools\overdesk.exe"), Some(local), None));
+    // Gone by the next login: the opened disk image, and the copy macOS runs a downloaded app from.
+    for temporary in [
+        "/Volumes/Overdesk/Overdesk.app/Contents/MacOS/overdesk",
+        "/private/var/folders/ab/T/AppTranslocation/0F-1/d/Overdesk.app/Contents/MacOS/overdesk",
+    ] {
+        assert!(!is_packaged(Path::new(temporary), None, None), "{temporary}");
+    }
+}
+
+#[test]
+fn an_autostart_entry_the_desktop_switched_off_is_off() {
+    let ours = desktop_entry(Path::new("/usr/bin/overdesk")).unwrap();
+    assert!(starts(&ours));
+    for off in [
+        "Hidden=true",
+        "X-GNOME-Autostart-enabled=false",
+        "X-MATE-Autostart-enabled = false",
+    ] {
+        assert!(!starts(&format!("{ours}{off}\n")), "{off}");
+    }
+    assert!(starts(&format!("{ours}Hidden=false\nX-GNOME-Autostart-enabled=true\n")));
 }
 
 #[test]
@@ -45,9 +66,8 @@ fn the_autostart_entry_escapes_what_a_shell_would_expand_and_refuses_line_breaks
 }
 
 #[test]
-fn login_paths_are_safe_for_their_formats() {
+fn the_windows_run_value_is_quoted() {
     assert_eq!(quoted(r"C:\Users\Ana Maria\o.exe"), r#""C:\Users\Ana Maria\o.exe""#);
-    assert_eq!(xml_escaped("/A&B/<x>/o"), "/A&amp;B/&lt;x&gt;/o");
 }
 
 #[test]
@@ -80,30 +100,60 @@ fn the_first_packaged_run_turns_login_on_once_and_remembers_it() {
         calls.borrow_mut().push(on);
         Ok(())
     };
-    apply_default_with(&store, false, &mut set);
-    assert!(calls.borrow().is_empty(), "a development build never registers");
-    assert!(!store.join(MARKER).exists());
-    apply_default_with(&store, true, &mut set);
+    let here = Path::new("/Applications/Overdesk.app/Contents/MacOS/overdesk");
+    apply_default_with(&store, here, &|_| false, &mut set);
     assert_eq!(*calls.borrow(), [true]);
     assert!(
         store.join(MARKER).exists(),
         "the store is made and the default remembered"
     );
-    apply_default_with(&store, true, &mut set);
-    assert_eq!(calls.borrow().len(), 1, "turned off later, it stays off");
+    apply_default_with(&store, here, &|_| false, &mut set);
+    apply_default_with(&store, here, &|_| true, &mut set);
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "turned off later, it stays off; on, it is right as it is"
+    );
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+#[test]
+fn an_app_that_moved_is_registered_again_only_while_the_setting_is_on() {
+    let store = crate::scratch("login-moved");
+    std::fs::create_dir_all(&store).unwrap();
+    // Written by a version that did not note the path, which may have registered one that is gone.
+    std::fs::write(store.join(MARKER), b"").unwrap();
+    let calls = std::cell::RefCell::new(Vec::new());
+    let start = |at: &str, on: bool, works: bool| {
+        apply_default_with(&store, Path::new(at), &|_| on, &mut |to| {
+            calls.borrow_mut().push((at.to_owned(), to));
+            if works { Ok(()) } else { Err("denied".into()) }
+        });
+        std::mem::take(&mut *calls.borrow_mut())
+    };
+    assert_eq!(start("/a", false, true), [], "off stays off, wherever the app is");
+    assert_eq!(start("/b", false, true), []);
+    assert_eq!(start("/a", true, false), [("/a".to_owned(), true)]);
+    assert_eq!(
+        start("/a", true, true),
+        [("/a".to_owned(), true)],
+        "tried again after a failure"
+    );
+    assert_eq!(start("/a", true, true), [], "once");
+    let _ = std::fs::remove_dir_all(&store);
 }
 
 #[test]
 fn a_failed_registration_is_retried_on_the_next_start() {
     let store = crate::scratch("login-fail");
-    apply_default_with(&store, true, &mut |_| Err("denied".into()));
+    let here = Path::new("/Applications/Overdesk.app/Contents/MacOS/overdesk");
+    apply_default_with(&store, here, &|_| false, &mut |_| Err("denied".into()));
     assert!(!store.join(MARKER).exists());
     // A store that cannot be written costs only the marker: the item stays registered.
     let blocked = store.join("file");
     std::fs::write(&blocked, b"x").unwrap();
     let mut registered = false;
-    apply_default_with(&blocked.join("inner"), true, &mut |on| {
+    apply_default_with(&blocked.join("inner"), here, &|_| false, &mut |on| {
         registered = on;
         Ok(())
     });
@@ -121,24 +171,21 @@ fn the_login_item_starts_this_program_hidden_in_the_tray() {
     let exe = std::env::current_exe().unwrap();
     let shown = exe.to_string_lossy();
     #[cfg(target_os = "macos")]
-    assert_eq!(item.get_app_path(), xml_escaped(&shown));
+    assert_eq!(item.get_app_path(), shown); // the crate makes it XML text itself
     #[cfg(windows)]
     assert_eq!(item.get_app_path(), quoted(&shown));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn open_at_login_reads_whether_the_launch_agent_file_exists() {
+fn open_at_login_reads_the_launch_agent() {
     // The crate finds `~/Library/LaunchAgents` through `$HOME`, which cannot change under parallel
     // tests, so the test runs itself in a child process whose home is a scratch folder.
     const HOME: &str = "OVERDESK_LOGIN_TEST_HOME";
     let Some(home) = std::env::var_os(HOME) else {
         let home = crate::scratch("login-home");
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "login::tests::open_at_login_reads_whether_the_launch_agent_file_exists",
-            ])
+            .args(["--exact", "login::tests::open_at_login_reads_the_launch_agent"])
             .env(HOME, &home)
             .env("HOME", &home)
             .output()
@@ -152,9 +199,16 @@ fn open_at_login_reads_whether_the_launch_agent_file_exists() {
     let agents = PathBuf::from(home).join("Library/LaunchAgents");
     std::fs::create_dir_all(&agents).unwrap();
     let plist = agents.join(format!("{NAME}.plist"));
-    assert!(!is_enabled());
+    let here = Path::new("/Users/a & b/Overdesk.app/Contents/MacOS/overdesk");
+    assert!(!is_enabled() && !stale(here), "off: nothing to put right");
     std::fs::write(&plist, b"x").unwrap();
-    assert!(is_enabled());
+    assert!(is_enabled() && stale(here));
+    std::fs::write(
+        &plist,
+        "<array><string>/Users/a &amp; b/Overdesk.app/Contents/MacOS/overdesk</string><string>--background</string></array>",
+    )
+    .unwrap();
+    assert!(is_enabled() && !stale(here), "right as it is, so never written again");
     std::fs::remove_file(&plist).unwrap();
     assert!(!is_enabled());
 }

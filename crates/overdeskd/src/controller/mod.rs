@@ -215,7 +215,7 @@ struct Supervisor {
     shared: Arc<Shared>,
     /// The running attempt or session (one at a time); a finished handle counts as idle (it ended on its own).
     active: Option<AbortOnDrop>,
-    /// Set by a local Disconnect; only a manual Connect lifts it.
+    /// Set by a local Disconnect; a manual Connect or any session lifts it.
     suppressed: bool,
     /// The peer the running attempt is aimed at; `None` when unknown (an inbound claim, a first pairing).
     aimed: Option<PeerId>,
@@ -237,7 +237,7 @@ impl Supervisor {
     /// Whether the running task may be displaced by the user's Connect or an inbound link: an
     /// unpaired device's attempt (still connecting or pairing), so a stranger stalling at the code
     /// does not keep the one supervisor slot, or an automatic dial, which is invisible (the phase
-    /// stays Idle or Lost) and only this one can run then.
+    /// stays Idle, Lost or Error) and only this one can run then.
     fn displaceable(&self) -> bool {
         self.auto_dialing()
             || self.busy()
@@ -350,7 +350,11 @@ impl Supervisor {
             Command::Disconnect => {
                 log::info("disconnect requested by the user");
                 let was = self.suppressed;
-                let pairing = matches!(shared.state.borrow().phase, Phase::Pairing { .. });
+                let pairing = match shared.state.borrow().phase {
+                    Phase::Pairing { .. } => true,
+                    Phase::Connecting { .. } => self.stranger, // dialed in, its code not shown yet
+                    _ => false,
+                };
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
                 // Quit and Restart send this and end the process before a placement's timer runs out.
                 drop(tokio::spawn(shared.clone().flush_now()));
@@ -382,7 +386,7 @@ impl Supervisor {
         // Both dialed at once: the lower id gives up its own attempt for the higher one's, so one
         // session results instead of two refusals.
         let pinned = self.shared.pins().contains(&link.peer_fingerprint());
-        // An automatic dial shows no phase until it has connected, hence Idle and Lost count too.
+        // An automatic dial shows no phase until it has connected, hence Idle, Lost and Error count too.
         let crossed = my_id < peer
             && self.aimed == Some(peer)
             && !matches!(
@@ -656,8 +660,8 @@ fn dial(
 
 /// Dials an address with no device in mind (typed, or from the command line). A paired device only shows
 /// its certificate to a dial that carries its pairing's key, so every keyed pin is tried at once (a wrong
-/// one aborts at the first reply; a dead address costs one timeout, not one per pin); none answering means
-/// a new device, dialed plainly to pair.
+/// one aborts at the first reply). A device that answers to none of them is dialed plainly, to pair; one
+/// that does not answer at all costs one timeout.
 async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
     let (_, keyed) = shared.pins_and_keys();
     let keyed = keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?)));
@@ -665,16 +669,24 @@ async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Resu
         let node = node.clone();
         async move { node.connect_paired(address, peer, Some(key)).await }
     });
-    match paired.await {
+    match paired.await? {
         Some(link) => Ok(link),
         None => node.connect(address).await,
     }
 }
 
 /// The first of `connect(peer, key)` over every keyed pin to succeed, all running at once so a dead
-/// address costs one timeout; `None` when none does. Dropping the set aborts the dials still running.
+/// address costs one timeout. `None` when there are no keyed pins, or when a device answered that is none
+/// of them: worth a plain dial. Dropping the set aborts the dials still running.
 /// The free daemon's typed dial and the Pro one both use it.
-pub async fn first_keyed<F, Fut>(keyed: impl IntoIterator<Item = (Fingerprint, PairKey)>, connect: F) -> Option<Link>
+///
+/// # Errors
+///
+/// The last dial's error when nothing answered as another device: a plain dial would only fail again.
+pub async fn first_keyed<F, Fut>(
+    keyed: impl IntoIterator<Item = (Fingerprint, PairKey)>,
+    connect: F,
+) -> Result<Option<Link>, NetError>
 where
     F: Fn(Fingerprint, PairKey) -> Fut,
     Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
@@ -683,12 +695,19 @@ where
     for (peer, key) in keyed {
         tries.spawn(connect(peer, key));
     }
+    let (mut answered, mut failed) = (false, None);
     while let Some(tried) = tries.join_next().await {
-        if let Ok(Ok(link)) = tried {
-            return Some(link);
+        match tried {
+            Ok(Ok(link)) => return Ok(Some(link)),
+            Ok(Err(NetError::NotThePairedDevice)) => answered = true,
+            Ok(Err(e)) => failed = Some(e),
+            Err(e) => log::warn(format_args!("a dial's task failed: {e}")),
         }
     }
-    None
+    match failed {
+        Some(e) if !answered => Err(e),
+        _ => Ok(None),
+    }
 }
 
 /// Runs a session future under a supervisor: if it panics, the UI gets an error screen

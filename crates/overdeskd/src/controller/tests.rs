@@ -482,6 +482,45 @@ async fn cancelling_a_pairing_does_not_turn_off_reconnecting() {
 }
 
 #[tokio::test]
+async fn cancelling_a_stranger_before_its_code_shows_does_not_turn_off_reconnecting() {
+    let inbound = || Phase::Connecting {
+        host: "127.0.0.1".into(),
+        inbound: true,
+    };
+    let (mut sup, _rx) = backing_off("cancel-stranger", inbound());
+    sup.stranger = true;
+    sup.command(Command::Disconnect);
+    assert!(!sup.suppressed);
+    sup.shared.begin(inbound());
+    sup.stranger = false;
+    sup.command(Command::Disconnect);
+    assert!(sup.suppressed, "cancelling a paired computer means leave me alone");
+}
+
+#[tokio::test]
+async fn a_plain_dial_follows_only_when_a_device_answered_that_is_none_of_the_paired_ones() {
+    let keys = |n: u8| (0..n).map(|i| ([i; 32], PairKey::from_bytes([i; 32])));
+    let silent = || NetError::Closed("setup timed out".into());
+    let tried = async |n, answers: u8| {
+        first_keyed(keys(n), move |peer, _| async move {
+            Err(if peer[0] < answers {
+                NetError::NotThePairedDevice
+            } else {
+                silent()
+            })
+        })
+        .await
+    };
+    assert!(matches!(tried(0, 0).await, Ok(None)), "nobody is paired");
+    assert!(matches!(tried(2, 2).await, Ok(None)), "a new device answered");
+    assert!(matches!(tried(2, 1).await, Ok(None)), "one reply is enough");
+    assert!(
+        matches!(tried(2, 0).await, Err(NetError::Closed(_))),
+        "a dead address costs no second wait"
+    );
+}
+
+#[tokio::test]
 async fn a_network_change_never_touches_a_live_session() {
     let (mut sup, rx) = backing_off("live", connected_to(OTHER));
     sup.network_changed(ME);

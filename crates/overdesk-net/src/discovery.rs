@@ -300,11 +300,13 @@ impl Mdns {
 const SUBNET_TTL: Duration = Duration::from_secs(5);
 
 /// An address and prefix length of one of our own LAN interfaces.
-type Subnet = (Ipv4Addr, u8);
+#[doc(hidden)]
+pub type Subnet = (Ipv4Addr, u8);
 
 /// Our own IPv4 interface subnets right now; empty when they cannot be read. A VPN tunnel is
 /// kept as its address alone (/32), so [`on_our_lan`] never dials it yet nothing counts as near it.
-fn own_subnets() -> Vec<Subnet> {
+#[doc(hidden)]
+pub fn own_subnets() -> Vec<Subnet> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .iter()
@@ -358,8 +360,12 @@ pub fn local_range(a: Ipv4Addr) -> bool {
 /// The announced addresses worth dialing: only those on a subnet of `own` if any is (a tunnel
 /// address never is), else local-range ones (private, link-local, carrier NAT), which keeps
 /// networks that relay announcements between subnets working. Never one of our own addresses: a
-/// forged announcement could aim a dial at this device. Never a public address.
-fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
+/// forged announcement could aim a dial at this device. Never a public address off our subnets.
+///
+/// Not part of the stable API: Overdesk Pro's phone app hears announcements through its own system's
+/// browser and picks where to dial by the same rule.
+#[doc(hidden)]
+pub fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
     let others = || addrs.iter().copied().filter(|a| own.iter().all(|(ip, _)| ip != a));
     let near: Vec<Ipv4Addr> = others().filter(|a| own.iter().any(|s| same_subnet(*a, *s))).collect();
     if near.is_empty() {
@@ -480,6 +486,9 @@ const MAX_ANNOUNCED: usize = 64;
 /// computer slept is noticed within this. Nothing is sent unless an id changed.
 const RECHECK: Duration = Duration::from_secs(600);
 
+/// The longest a dropped [`Advertiser`] waits for its goodbyes, all of them together, to be sent.
+const GOODBYE_WAIT: Duration = Duration::from_millis(200);
+
 /// A message to the thread that keeps an [`Advertiser`]'s announcements current.
 enum Msg {
     /// The pairing window opened (`true`) or closed: the pairing instance is announced or withdrawn.
@@ -525,8 +534,9 @@ struct Live {
 
 impl Live {
     /// Makes the registered instances the ones wanted now: new ones go out before the goodbye of the
-    /// ones they replace, so a listener that knows this device never sees it gone.
-    fn sync(&mut self) {
+    /// ones they replace, so a listener that knows this device never sees it gone. Returns what the
+    /// daemon answers on once it has sent each goodbye, for a caller that must not end before that.
+    fn sync(&mut self) -> Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>> {
         let day = rid::today();
         let mut want: BTreeMap<PeerId, bool> = self
             .keys
@@ -551,17 +561,21 @@ impl Live {
                 }
             }
         }
+        let mut goodbyes = Vec::new();
         self.up.retain(|id, full| {
             if want.contains_key(id) {
                 return true;
             }
-            // A full queue took nothing: kept, so the next sync withdraws it. No other error passes with a retry.
-            if matches!(self.mdns.daemon().unregister(full), Err(mdns_sd::Error::Again)) {
-                return true;
+            match self.mdns.daemon().unregister(full) {
+                Ok(sent) => goodbyes.push(sent),
+                // A full queue took nothing: kept, so the next sync withdraws it. No other error passes with a retry.
+                Err(mdns_sd::Error::Again) => return true,
+                Err(_) => {}
             }
             self.mdns.withdraw(*id);
             false
         });
+        goodbyes
     }
 }
 
@@ -572,7 +586,8 @@ impl Live {
 pub struct Advertiser {
     /// Sends the thread its messages.
     tx: mpsc::Sender<Msg>,
-    /// The thread that keeps the announcement current, joined on drop so the goodbye is sent.
+    /// The thread that keeps the announcement current, joined on drop, which waits for the goodbyes to
+    /// be sent, at most [`GOODBYE_WAIT`].
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -617,7 +632,11 @@ impl Advertiser {
                 live.sync();
             }
             (live.keys, live.pairing) = (BTreeSet::new(), None);
-            live.sync();
+            // The daemon has its own thread, and the process may end as soon as this one does.
+            let deadline = Instant::now() + GOODBYE_WAIT;
+            for sent in live.sync() {
+                let _ = sent.recv_deadline(deadline);
+            }
         });
         Ok(Self {
             tx,

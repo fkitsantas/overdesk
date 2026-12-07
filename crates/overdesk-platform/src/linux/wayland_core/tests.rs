@@ -624,3 +624,34 @@ fn buttons_round_trip() {
     }
     assert_eq!(button_from_evdev(1), None);
 }
+
+#[test]
+fn a_piece_of_text_is_queued_whole_or_not_at_all() {
+    let piece = crate::typing::MAX_CHARS;
+    assert!(text_fits(piece, QUEUE), "an empty queue takes a full piece");
+    assert!(text_fits(piece, RESERVE + 2 * piece));
+    assert!(
+        !text_fits(piece, RESERVE + 2 * piece - 1),
+        "it would eat into the reserve"
+    );
+    assert!(!text_fits(1, RESERVE));
+    assert!(text_fits(0, 0), "nothing to type always fits");
+}
+
+#[test]
+fn text_waits_for_room_until_there_is_some_or_the_task_ends_or_the_wait_is_over() {
+    // The slots left at each look (the last one stays), and how many looks were made.
+    let wait = |bound, looks: &[Option<usize>]| {
+        let n = std::cell::Cell::new(0);
+        let fits = room_for_text(64, bound, || {
+            n.set(n.get() + 1);
+            looks[(n.get() - 1).min(looks.len() - 1)]
+        });
+        (fits, n.get())
+    };
+    let long = Duration::from_secs(5);
+    assert_eq!(wait(long, &[Some(128), Some(150), Some(192)]), (true, 3));
+    assert_eq!(wait(long, &[Some(128), None]), (false, 2), "the portal task ended");
+    assert_eq!(wait(Duration::ZERO, &[Some(128)]), (false, 1), "the wait is over");
+    assert!(room_for_text(0, long, || None), "refused text needs no room");
+}

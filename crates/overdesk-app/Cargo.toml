@@ -44,7 +44,8 @@ version = "0.24.1"
 
 # Linux and the BSDs write the XDG autostart file themselves (src/login.rs): the crate leaves its path unquoted.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-auto-launch = "0.6.0"
+# 0.6.1 or later: it makes the path XML text itself, and before that it could not register one with an & in it.
+auto-launch = "0.6.1"
 
 # Linux uses the StatusNotifierItem (D-Bus) backend: its own worker thread, no GTK and no
 # libayatana-appindicator, so it fits an iced/winit main loop and the AppImage needs no GTK.

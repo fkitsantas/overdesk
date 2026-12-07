@@ -122,6 +122,14 @@ impl Block {
     /// [`PlaceError::Monitors`] for none or more than [`MAX_MONITORS`]; [`PlaceError::Layout`] for
     /// an empty or oversized monitor or two that overlap.
     pub fn new(monitors: Vec<Rect>) -> Result<Self, PlaceError> {
+        Self::boxed(monitors).map(|(block, _)| block)
+    }
+
+    /// [`Block::new`], with where the top-left corner of the bounding box was before the move.
+    ///
+    /// # Errors
+    /// As [`Block::new`].
+    pub fn boxed(monitors: Vec<Rect>) -> Result<(Self, (i32, i32)), PlaceError> {
         if monitors.is_empty() || monitors.len() > MAX_MONITORS {
             return Err(PlaceError::Monitors);
         }
@@ -135,7 +143,7 @@ impl Block {
         if monitors.iter().enumerate().any(overlap) {
             return Err(LayoutError::Overlap.into());
         }
-        Ok(Self(monitors))
+        Ok((Self(monitors), (left, top)))
     }
 
     /// The monitors, box-relative.
@@ -376,11 +384,13 @@ impl Placement {
                     })
                 }))
             } else {
-                // Walk back towards here, so a step blocked by another of our monitors stops flush with it.
-                let (cur, back) = (i64::from(self.offset), if dir.positive() { -1 } else { 1 });
-                std::iter::successors(Some(to), |o| Some(o + back))
-                    .take_while(|&o| o != cur)
-                    .find_map(|o| to_i32(o).ok().and_then(|offset| valid(Placement { offset, ..self })))
+                // Slid back towards here, so a step blocked by another of our monitors stops flush with it,
+                // but never past here: that would move against the arrow.
+                to_i32(to)
+                    .ok()
+                    .and_then(|offset| Placement { offset, ..self }.slid_clear(mine, theirs, dir.positive()))
+                    .filter(|p| p.offset != self.offset && (p.offset > self.offset) == dir.positive())
+                    .and_then(valid)
             }
         } else if dir == self.side.opposite() {
             or_block(valid(Placement { side: dir, ..self }))

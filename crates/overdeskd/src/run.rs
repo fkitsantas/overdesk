@@ -498,7 +498,7 @@ fn lay(engine: &mut Engine, platform: &(dyn Platform + Sync), desk: &Desk, on_de
     true
 }
 
-/// [`run_with`] on the one platform type and the one pair of listeners the controller uses, so the loop
+/// `run_with` (test builds only) on the one platform type and the one pair of listeners the controller uses, so the loop
 /// is compiled once instead of once per caller.
 pub(crate) async fn run_session(
     session: Session,

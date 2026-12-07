@@ -40,8 +40,8 @@ pub type PinMap = BTreeMap<Fingerprint, Option<PairKey>>;
 /// module docs for where) and its pinned peers (`pins.txt`, one line per peer: the hex fingerprint,
 /// then the hex pairing key).
 ///
-/// Anyone who can read the directory can impersonate this device, and anyone who can
-/// write it can add a trusted peer, so it is kept owner-only.
+/// Where the key is a plain file (`key.der`), anyone who can read the directory can impersonate this
+/// device; anyone who can write it can add a trusted peer. So it is kept owner-only.
 pub struct Store {
     /// Canonical path of the store directory; it names the OS key store entry.
     dir: PathBuf,
@@ -227,14 +227,38 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
     Ok(())
 }
 
+/// Refuses what is at `path` unless it is a plain file, a link to one or nothing: opening a FIFO hangs
+/// for ever, and one planted while others could write the folder is still there once it is private.
+fn plain_or_missing(path: &Path) -> Result<(), NetError> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(io(format!(
+            "{} is not a normal file. Delete it, then start Overdesk again.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The bytes of the plain file at `path`, `None` if it does not exist. Read in one piece of its own
+/// size, so a key leaves no unwiped copies of a growing buffer behind.
+fn read_plain(path: &Path) -> Result<Option<Vec<u8>>, NetError> {
+    plain_or_missing(path)?;
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
+
 /// The bytes of the file at `path`, `None` if it does not exist.
 ///
 /// # Errors
 ///
-/// [`NetError::Io`], naming the file, if it cannot be read or is longer than `cap` bytes: an error,
-/// not a truncation, so a partial read is never rewritten over the real file.
+/// [`NetError::Io`], naming the file, if it is not a plain file, cannot be read or is longer than
+/// `cap` bytes: an error, not a truncation, so a partial read is never rewritten over the real file.
 pub fn read_capped(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, NetError> {
     use std::io::Read;
+    plain_or_missing(path)?;
     let named = |e: &dyn std::fmt::Display| {
         io(format!(
             "{}: {e}",
@@ -431,11 +455,7 @@ impl Store {
             return Err(io(warning.to_string()));
         }
         let cert_path = self.dir.join("cert.der");
-        let cert = match std::fs::read(&cert_path) {
-            Ok(c) => Some(c),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(io(e)),
-        };
+        let cert = read_plain(&cert_path)?;
         let key = keystore::load(&self.dir, None, w).map_err(key_store)?;
         match (cert, key) {
             (Some(cert), Some(key)) => {
@@ -599,20 +619,13 @@ impl Store {
 
     /// Opens `<dir>/.lock`, making it first when `create`. A folder another user owns or can write is
     /// refused before anything in it is opened: they could swap `.lock` for a FIFO and hang the open.
-    /// One planted before the folder was made private again is still there, so what is not a plain
-    /// file is refused too.
     fn open_lock(&self, create: bool) -> Result<std::fs::File, NetError> {
         #[cfg(unix)]
         if let Some(warning) = shared_with_others(std::slice::from_ref(&self.dir), effective_uid()) {
             return Err(io(warning.to_string()));
         }
         let path = self.dir.join(".lock");
-        if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
-            return Err(io(format!(
-                "{} is not a normal file. Delete it, then start Overdesk again.",
-                path.display()
-            )));
-        }
+        plain_or_missing(&path)?;
         std::fs::OpenOptions::new()
             .write(true)
             .create(create)

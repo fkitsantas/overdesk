@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use overdesk_net::sync::Relock;
 
@@ -123,6 +124,11 @@ type Digest = (u64, usize);
 /// How many received texts [`ClipboardSync`] remembers to keep them from being sent back.
 const REMOTE_KEPT: usize = 4;
 
+/// How long such a text may take to come back: the write's gap, the slowest poll and a read's retries, with room
+/// to spare. One that never does (the peer went back to the text already here between two polls, or the OS refused
+/// the write) must not swallow the user's own copy of it later.
+const REMOTE_FOR: Duration = Duration::from_secs(10);
+
 /// The [`Digest`] of `text`.
 fn digest(text: &str) -> Digest {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -135,9 +141,10 @@ fn digest(text: &str) -> Digest {
 pub struct ClipboardSync {
     /// The text seen on the local clipboard at the last check.
     seen: Option<Digest>,
-    /// The newest texts peers sent that did not come back yet, oldest first (at most [`REMOTE_KEPT`]);
-    /// never echoed back. Several, so two peers' texts close together are both recognised.
-    remote: VecDeque<Digest>,
+    /// The newest texts peers sent that did not come back yet and when they came, oldest first (at most
+    /// [`REMOTE_KEPT`], each for [`REMOTE_FOR`]); never echoed back. Several, so two peers' texts close together
+    /// are both recognised.
+    remote: VecDeque<(Digest, Instant)>,
     /// Whether the last copy was too large to share and has not been reported yet.
     too_large: bool,
     /// Whether the starting clipboard could not be read cleanly (private, changing, unreadable):
@@ -181,7 +188,19 @@ impl ClipboardSync {
     /// swallow the user's later copy of the same text.
     fn drop_baseline_echo(&mut self) {
         let seen = self.seen;
-        self.remote.retain(|r| Some(*r) != seen);
+        self.remote.retain(|(r, _)| Some(*r) != seen);
+    }
+
+    /// Drops the oldest kept texts no echo will come of: those past their time, and one this device already holds,
+    /// as writing it changes nothing. (Behind another text it stays: by then that one is on the clipboard.)
+    fn settle(&mut self) {
+        while self
+            .remote
+            .front()
+            .is_some_and(|(r, at)| Some(*r) == self.seen || at.elapsed() >= REMOTE_FOR)
+        {
+            self.remote.pop_front();
+        }
     }
 
     /// [`ClipboardSync::rebase`] when the clipboard could not be read cleanly, as [`ClipboardSync::unknown`].
@@ -205,11 +224,12 @@ impl ClipboardSync {
         if now == self.seen {
             return None;
         }
+        self.settle();
         self.seen = now;
         // Only the peer's own text is an echo; a different reading must not forget it. Peers' texts are written in
         // the order they came, so those before this one were overwritten unread: no echo of them will come either.
         let echo = now
-            .and_then(|d| self.remote.iter().position(|r| *r == d))
+            .and_then(|d| self.remote.iter().position(|(r, _)| *r == d))
             .is_some_and(|i| self.remote.drain(..=i).next().is_some());
         let sendable = text.filter(|t| !echo && !t.is_empty());
         self.too_large = sendable.as_ref().is_some_and(|t| !fits_frame(t));
@@ -233,23 +253,18 @@ impl ClipboardSync {
 
     /// Records text the peer sent, so the change it causes here is not sent back.
     pub fn received(&mut self, text: &str) {
-        let d = digest(text);
-        // Already what this device holds: writing it changes nothing, so no echo will come and the
-        // digest would later swallow the user's own copy of the same text.
-        if self.seen == Some(d) {
-            return;
-        }
         if self.remote.len() == REMOTE_KEPT {
             self.remote.pop_front();
         }
-        self.remote.push_back(d);
+        self.remote.push_back((digest(text), Instant::now()));
+        self.settle();
     }
 
     /// Forgets a text from [`received`](Self::received) that was replaced before it was ever
     /// written: it never reaches the clipboard, so copying it later is a real copy, not an echo.
     pub fn unreceive(&mut self, text: &str) {
         let d = digest(text);
-        if let Some(i) = self.remote.iter().rposition(|r| *r == d) {
+        if let Some(i) = self.remote.iter().rposition(|(r, _)| *r == d) {
             self.remote.remove(i);
         }
     }

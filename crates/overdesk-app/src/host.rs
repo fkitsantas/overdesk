@@ -188,11 +188,15 @@ impl App {
     /// Opens the window, focused, and attaches the screen reader to it. The state it shows is the app's, so a window
     /// reopened after [`hide`](Self::hide) comes back as it was left; only the widgets' own focus and scroll start fresh.
     pub(super) fn open_window(&mut self) -> Task<Message> {
-        let (id, opened) = iced::window::open(super::window_settings(self.gestures.scale()));
+        // This window may open on another monitor: the saved zoom first, whatever the last one had room for.
+        self.drawn = self.gestures.zoom;
+        let scale = super::scale(self.drawn);
+        a11y::set_zoom(scale);
+        let (id, opened) = iced::window::open(super::window_settings(scale));
         self.window = Some(id);
         // At its normal size the window fits any monitor, so there is nothing to ask.
-        let room = if self.gestures.zoom > 0 {
-            super::ask_room(id, self.gestures.scale(), false)
+        let room = if self.drawn > 0 {
+            super::ask_room(id, scale, false)
         } else {
             Task::none()
         };

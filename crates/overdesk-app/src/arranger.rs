@@ -132,12 +132,7 @@ struct Drawn {
 
 /// A computer's monitors as a [`Block`] at the origin, and where its box was before that.
 pub(crate) fn boxed(b: &BlockView) -> Option<(Block, (i32, i32))> {
-    let block = Block::new(b.monitors.clone()).ok()?;
-    let at = b
-        .monitors
-        .iter()
-        .fold((i32::MAX, i32::MAX), |o, r| (o.0.min(r.x), o.1.min(r.y)));
-    Some((block, at))
+    Block::boxed(b.monitors.clone()).ok()
 }
 
 /// Where `other` sits if dragged by `delta` Desk pixels from where it is: the valid placement nearest.

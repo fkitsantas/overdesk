@@ -69,9 +69,6 @@ const FRAME_EVERY: Duration = Duration::from_millis(66);
 /// Full turns of the ribbon animation's phase per second.
 const PHASE_PER_SEC: f64 = 2.4;
 
-/// The newest gesture save that has been written; older ones that arrive late are skipped.
-static LAST_SAVED: Mutex<u64> = Mutex::new(0);
-
 /// What starts the controller: the contract of [`controller::spawn`], with the future boxed so that any async
 /// function or closure fits. It is called again after a failure, so it keeps what it needs rather than giving it up.
 pub type Spawn = Arc<dyn Fn(controller::Config, NativePlatform) -> SpawnFuture + Send + Sync>;
@@ -198,11 +195,11 @@ impl Executor {
 }
 
 impl Drop for Executor {
-    /// Dropping a runtime waits for its blocking tasks, and the tray's menu reader never ends:
-    /// leave them behind instead, so quitting cannot hang.
+    /// Dropping a runtime waits for its blocking tasks, and the tray's menu reader never ends: wait only
+    /// briefly, so this computer's goodbye to the network still goes out, then leave them behind.
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
+            runtime.shutdown_timeout(SHUTDOWN_GRACE);
         }
     }
 }
@@ -249,6 +246,15 @@ fn fit_window(id: iced::window::Id, zoom: f32) -> Task<Message> {
     }))
 }
 
+/// How many times its normal size the window is drawn at `zoom` steps.
+fn scale(zoom: u8) -> f32 {
+    overdeskd::gestures::Settings {
+        zoom,
+        ..Default::default()
+    }
+    .scale()
+}
+
 /// Asks how wide the monitor of the open window `id`, drawn at `zoom` times its normal size, is: [`Message::Room`] answers.
 fn ask_room(id: iced::window::Id, zoom: f32, grow: bool) -> Task<Message> {
     iced::window::monitor_size(id).map(move |size| Message::Room {
@@ -261,13 +267,6 @@ fn ask_room(id: iced::window::Id, zoom: f32, grow: bool) -> Task<Message> {
 /// The most zoom steps at which the page (see [`MIN`]) is no wider than a monitor `width` points wide: a window wider
 /// than that would hold buttons nobody can reach, as the page scrolls only up and down.
 fn widest_zoom(width: f32) -> u8 {
-    let scale = |zoom| {
-        overdeskd::gestures::Settings {
-            zoom,
-            ..Default::default()
-        }
-        .scale()
-    };
     (1..=overdeskd::gestures::ZOOM_MAX)
         .take_while(|z| MIN.width * scale(*z) <= width)
         .last()
@@ -414,11 +413,15 @@ struct App {
     notice: Option<String>,
     /// What each gesture a Mac reports does on this computer, the Mac that made the choices appear, and the window's zoom.
     gestures: overdeskd::gestures::Settings,
+    /// The zoom steps the window is drawn at: the saved ones, or fewer while its monitor has no room for them.
+    drawn: u8,
     /// Whether those could not be read at start, so they are the defaults and the file may still hold the user's own:
     /// nothing is saved over it until the user changes one.
     gestures_unread: bool,
     /// Counts the gesture saves, so the newest one wins when they finish out of order.
     save_seq: u64,
+    /// The newest gesture save that has been written; older ones that arrive late are skipped.
+    last_saved: Arc<Mutex<u64>>,
     /// The nearby devices on screen, those fading out included.
     shown: Vec<rows::Listed>,
     /// Which screen is showing (see [`App::screen_key`]), to notice a change.
@@ -577,9 +580,11 @@ impl App {
             login_error: None,
             licence: Activation::default(),
             notice: None,
+            drawn: gestures.zoom,
             gestures,
             gestures_unread,
             save_seq: 0,
+            last_saved: Arc::default(),
             shown: Vec::new(),
             key: 0,
             changed: None,
@@ -871,15 +876,15 @@ impl App {
                     // Only as far as the monitor has room.
                     Zoom::In => self
                         .window
-                        .map_or_else(Task::none, |id| ask_room(id, self.gestures.scale(), true)),
-                    Zoom::Out => self.zoom_to(self.gestures.zoom.saturating_sub(1)),
+                        .map_or_else(Task::none, |id| ask_room(id, scale(self.drawn), true)),
+                    Zoom::Out => self.zoom_to(self.drawn.saturating_sub(1)),
                     Zoom::Reset => self.zoom_to(0),
                 };
             }
             Message::Room { width, grow } => {
-                let (now, most) = (self.gestures.zoom, widest_zoom(width));
-                if grow {
-                    return self.zoom_to((now + 1).min(most));
+                let (now, most) = (self.drawn, widest_zoom(width));
+                if grow && now < most {
+                    return self.zoom_to(now + 1);
                 }
                 if let Some(id) = self.window.filter(|_| now > most) {
                     // Not saved: the user's choice was made on a wider monitor. The window opened too wide for this
@@ -963,9 +968,9 @@ impl App {
                 self.licence.finish(result);
                 self.refresh_pro();
                 // The result can land anywhere: only a focused window showing the row (the idle page) has a button to
-                // move to; otherwise the task would unfocus the address field the user is typing in.
+                // move to, and only a focus that went with the row's old buttons moves: the user may be typing an address.
                 if self.pairing_wanted() {
-                    return focus::to(view::LICENCE_BUTTON);
+                    return focus::to_if_lost(view::LICENCE_BUTTON);
                 }
             }
             Message::OpenSettings(p) => open_settings(p),
@@ -988,17 +993,18 @@ impl App {
 
     /// Draws the page `zoom` steps larger than normal and saves that, if it is not so already.
     fn zoom_to(&mut self, zoom: u8) -> Task<Message> {
-        if zoom == self.gestures.zoom {
+        if zoom == self.drawn && zoom == self.gestures.zoom {
             return Task::none();
         }
+        self.gestures.zoom = zoom;
         let drawn = self.draw_at(zoom);
         Task::batch([self.save_gestures(), drawn])
     }
 
     /// Draws the page `zoom` steps larger than normal, in a window wide enough for it.
     fn draw_at(&mut self, zoom: u8) -> Task<Message> {
-        self.gestures.zoom = zoom;
-        let scale = self.gestures.scale();
+        self.drawn = zoom;
+        let scale = scale(zoom);
         a11y::set_zoom(scale);
         let fit = self.window.map_or_else(Task::none, |id| fit_window(id, scale));
         // The page is laid out anew: what the keyboard is on must still show.
@@ -1176,11 +1182,11 @@ impl App {
         let settings = self.gestures.clone();
         self.gestures_unread = false; // from here on the file holds what this run knows
         self.save_seq += 1;
-        let (seq, store) = (self.save_seq, self.store.clone());
+        let (seq, store, last) = (self.save_seq, self.store.clone(), self.last_saved.clone());
         Task::perform(
             async move {
                 let saved = host::off_thread(
-                    move || save_newest(&LAST_SAVED, seq, &settings, &store),
+                    move || save_newest(&last, seq, &settings, &store),
                     |e| Err(overdesk_net::transport::NetError::Io(e)),
                 )
                 .await;

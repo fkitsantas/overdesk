@@ -1247,11 +1247,7 @@ mod file {
         name: Option<&str>,
         _w: &mut Vec<StoreWarning>,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
-        match std::fs::read(path(dir, name)) {
-            Ok(b) => Ok(Some(Zeroizing::new(b))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io(e)),
-        }
+        Ok(super::super::read_plain(&path(dir, name))?.map(Zeroizing::new))
     }
 
     /// Backend of [`super::save`]; a plain file has nothing to warn about.

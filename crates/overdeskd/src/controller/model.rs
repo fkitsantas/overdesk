@@ -162,8 +162,8 @@ pub struct NearbyDevice {
 pub struct PairedDevice {
     /// The device's id; pass it to [`Command::Forget`].
     pub id: PeerId,
-    /// Its name as last heard, or "A paired computer" ("A paired Mac" when its system is known) if
-    /// it has not been heard since this run began.
+    /// Its name as last heard (kept across restarts), or "A paired computer" ("A paired Mac" when its
+    /// system is known) if none is saved.
     pub name: String,
     /// Whether it is in the nearby list now.
     pub online: bool,
@@ -185,7 +185,8 @@ pub struct AppState {
     /// The current connection lifecycle phase.
     pub phase: Phase,
     /// The desk: while connected, the live one; otherwise the computer chosen as in [`DeskView::other`]
-    /// at its saved place. `None` until a computer with saved monitors exists.
+    /// at its saved place. `None` only until the controller first publishes it, or when this computer's monitors
+    /// make no valid block; with no computer to show it is [`DeskView::other`] that is `None`.
     pub desk: Option<DeskView>,
     /// Whether unknown devices may currently start pairing with this one.
     pub pairing_open: bool,

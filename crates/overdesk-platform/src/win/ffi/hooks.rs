@@ -603,7 +603,7 @@ fn send_motion(ctx: &mut HookCtx, dx: i32, dy: i32, absolute: bool, now: Instant
         ctx.ballistics.apply(dx, dy, dt_ms)
     };
     let swallowing = ctx.swallow.load(Ordering::Relaxed);
-    // Mid-screen and short: no need to read the cursor at all. (A pixel is never smaller than a
+    // Mid-screen and short: no need to read the cursor at all. (A pixel is never larger than a
     // logical unit here, so judging the step in pixels only keeps more, never less.)
     if ctx.tx.skips_move(dx, dy, swallowing) {
         return;

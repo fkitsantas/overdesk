@@ -21,8 +21,9 @@ use crate::{LayoutError, Move, Rect, Switcher, desk_sides, exit_push, remap_key,
 /// After the source of input changes, it holds for this long, so two people bumping
 /// two mice don't fight over the cursor.
 pub const TAKEOVER_HOLD_MS: u64 = 300;
-/// After a local key or button press, or a local takeover, a peer's `Focus` naming this device is
-/// ignored for this long, so a peer cannot re-grab focus right after the user takes it back.
+/// After a local key or button press, deliberate local motion or a local takeover, a peer's `Focus`
+/// naming this device is refused (and the peer told) for this long, so a peer cannot re-grab focus
+/// right after the user takes it back.
 pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
 /// Ceiling of the refocus cooldown once the peer keeps re-grabbing focus inside it.
 pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 5000;
@@ -419,7 +420,7 @@ impl Engine {
                     return;
                 }
                 // The OS cursor stops at a monitor edge; only a push off an edge with no
-                // monitor beyond it can carry the cursor onto the peer.
+                // monitor of ours directly across it can carry the cursor onto the peer.
                 let (push_x, push_y) = exit_push(&self.monitors, (x, y), (dx, dy));
                 if (push_x, push_y) == (0, 0) {
                     return;

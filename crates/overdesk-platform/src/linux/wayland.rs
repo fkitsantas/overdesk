@@ -40,8 +40,8 @@ use portal::{capture, inject};
 use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
 use super::wayland_core::{
-    HOME, Input, Machine, Out, Pointer, ScrollOut, desk_bounds, drop_empty, evdev_from_button, home_corner,
-    plan_barriers, portal_unavailable, scroll_out,
+    HOME, Input, Machine, Out, Pointer, QUEUE, RESERVE, ScrollOut, desk_bounds, drop_empty, evdev_from_button,
+    home_corner, plan_barriers, portal_unavailable, room_for_text, scroll_out,
 };
 use crate::input::{
     CTRL_KEY, Captured, Neighbours, Notches, Pressed, Rect, Sink, Warning, Warnings, box_relative, cap_scroll,
@@ -57,8 +57,9 @@ const TOKEN_FILE: &str = "wayland-restore-token";
 /// How long dropping an adapter waits for its portal task to finish releasing. Short: the drop
 /// may run on an async worker, and the compositor frees held input when the session closes anyway.
 const DROP_WAIT: Duration = Duration::from_millis(250);
-/// How long one portal call of the capture task may take. A stalled portal would stop the loop while
-/// the compositor keeps redirecting local input, so a call past this ends the session instead.
+/// How long one portal call may take. A stalled portal would stop the capture loop while the
+/// compositor keeps redirecting local input, so a call past this ends the session instead. Text
+/// waits no longer than this for room in the injection queue.
 const PORTAL_CALL: Duration = Duration::from_secs(2);
 
 /// Runs one portal call within [`PORTAL_CALL`]; `Err` says it timed out, otherwise the call's own result.
@@ -360,12 +361,6 @@ fn merge(msg: &mut Msg, next: Msg) -> Option<Msg> {
     }
 }
 
-/// Requests the injection queue holds; past it input is dropped instead of piling up behind a
-/// slow portal.
-const QUEUE: usize = 256;
-/// Queue slots only releases may use, so letting go of a key or button always finds room.
-const RESERVE: usize = 64;
-
 /// Whether `msg` may be queued with `free` slots left: releases always, everything else only
 /// while the reserve is untouched. A lost motion or press is harmless; a lost release is a
 /// stuck key.
@@ -374,13 +369,6 @@ const RESERVE: usize = 64;
 /// in one stall); the key then stays down until the next release of it.
 fn admit(msg: &Msg, free: usize) -> bool {
     matches!(msg, Msg::Key(_, false) | Msg::Keysym(_, false) | Msg::Button(_, false)) || free > RESERVE
-}
-
-/// Whether a piece of `chars` characters (a press and a release each) fits with `free` slots left
-/// without touching the reserve. A piece that does not fit is refused whole, so a word is never
-/// typed with holes in it.
-fn text_fits(chars: usize, free: usize) -> bool {
-    free >= RESERVE + 2 * chars
 }
 
 /// Injects input through the RemoteDesktop portal.
@@ -507,13 +495,14 @@ impl Injector {
 
     /// Types `text` (see `typing::typed`): each character as a keysym the compositor maps itself.
     /// A compositor may type a keysym only when its active layout has it and drop others without an
-    /// error, so an emoji or a character from another script may be lost unseen. A piece the queue has no
-    /// room for is dropped whole ([`text_fits`]). The text is never logged.
+    /// error, so an emoji or a character from another script may be lost unseen. Long text comes as many
+    /// pieces at once, faster than the portal takes them, so this blocks until the queue has room; a
+    /// piece that finds none in [`PORTAL_CALL`] is dropped whole. The text is never logged.
     pub fn text(&mut self, text: &str) {
         let text = typed(text);
         // Only this thread posts and the portal task only drains, so room seen here stays.
-        let free = self.tx.as_ref().map_or(0, MsgTx::capacity);
-        if !text_fits(text.chars().count(), free) {
+        let free = || self.tx.as_ref().filter(|tx| !tx.is_closed()).map(MsgTx::capacity);
+        if !room_for_text(text.chars().count(), PORTAL_CALL, free) {
             self.dropped();
             return;
         }

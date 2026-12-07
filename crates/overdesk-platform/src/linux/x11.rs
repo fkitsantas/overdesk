@@ -27,7 +27,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use super::events::{merge_overlapping, x_button};
+use super::events::{mapped_button, merge_overlapping, unmapped_button, x_button};
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
 use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares, still_lent};
@@ -314,6 +314,19 @@ impl Capture {
         let _ = self.cmds.send(cmd);
         wake_thread(&self.conn, self.wake, cmd);
     }
+}
+
+/// The server's pointer map, for [`mapped_button`] and [`unmapped_button`]; empty if it does not answer.
+/// Read for every button, so a change counts at once. A press and its release always agree: the server
+/// refuses to change a button that is down, and no two buttons may mean the same.
+///
+/// shortcut: a map of one device only (`xinput set-button-map`) is not read. Read it by source
+/// device if someone drives from a mouse set up that way.
+fn pointer_map(conn: &RustConnection) -> Vec<u8> {
+    conn.get_pointer_mapping()
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map_or_else(Vec::new, |r| r.map)
 }
 
 /// Size of the screen whose root window is `root` in pixels, `(1, 1)` if the server lists none.
@@ -653,8 +666,9 @@ impl Thread {
         report.is_none_or(|c| self.send(c))
     }
 
-    /// Reports a raw button edge (see [`button_event`]).
+    /// Reports what a raw edge of button `n` means (see [`mapped_button`] and [`button_event`]).
     fn button(&mut self, n: u32, pressed: bool) -> bool {
+        let n = mapped_button(&pointer_map(&self.conn), n);
         button_event(n, pressed, self.frozen.is_some()).is_none_or(|c| self.send(c))
     }
 
@@ -782,8 +796,9 @@ impl Injector {
         self.click(x_button(button), pressed);
     }
 
-    /// One press or release of X11 button `n`.
+    /// One press or release of what apps see as X11 button `n`.
     fn click(&self, n: u8, pressed: bool) {
+        let n = unmapped_button(&pointer_map(&self.conn), n);
         let kind = if pressed {
             xproto::BUTTON_PRESS_EVENT
         } else {
@@ -792,8 +807,12 @@ impl Injector {
         self.fake(kind, n, 0, 0);
     }
 
-    /// `count` press-release pairs of wheel button `n`, sent in one flush.
+    /// `count` press-release pairs of what apps see as wheel button `n`, sent in one flush.
     fn wheel_clicks(&self, n: u8, count: i32) {
+        if count == 0 {
+            return; // most trackpad steps: do not ask the server for its map
+        }
+        let n = unmapped_button(&pointer_map(&self.conn), n);
         for _ in 0..count.abs() {
             self.queue_fake(xproto::BUTTON_PRESS_EVENT, n, 0, 0);
             self.queue_fake(xproto::BUTTON_RELEASE_EVENT, n, 0, 0);
@@ -1004,7 +1023,9 @@ fn offers_hint(targets: &[u32], hint: u32) -> bool {
 struct Probe {
     /// The check's own connection.
     conn: RustConnection,
-    /// Window the `TARGETS` answer is requested into; lives as long as the connection.
+    /// Root window of the default screen, the parent of `win`.
+    root: xproto::Window,
+    /// Window the `TARGETS` answer is requested into; replaced after a question without an answer.
     win: xproto::Window,
     /// The `CLIPBOARD` atom.
     clipboard: u32,
@@ -1026,11 +1047,24 @@ impl Probe {
         let targets = targets.reply().map_err(x11)?.atom;
         Ok(Self {
             conn,
+            root,
             win,
             clipboard,
             targets,
             hint: 0,
         })
+    }
+
+    /// Replaces the answer window, so a late answer to the last question cannot pass for one to the
+    /// next: the new window has another id ([`is_answer`] compares it). A new connection would not do,
+    /// because the server may give it the old one's ids. Goes out with the next question, so an
+    /// owner that is only slow still finds the old window.
+    fn renew_window(&mut self) -> Result<(), LinuxError> {
+        let win = self.conn.generate_id().map_err(x11)?;
+        input_only_window(&self.conn, win, self.root)?;
+        self.conn.destroy_window(self.win).map_err(x11)?;
+        self.win = win;
+        Ok(())
     }
 
     /// Asks the CLIPBOARD owner for its `TARGETS` and reports whether it offers
@@ -1100,11 +1134,16 @@ pub fn clipboard_is_private() -> bool {
         let Some(probe) = slot.as_mut() else {
             return false;
         };
-        // Late answers to an earlier, timed-out question are not an answer to this one.
+        // What came since the last question answers nothing now.
         while matches!(probe.conn.poll_for_event(), Ok(Some(_))) {}
         match probe.query() {
             Ok(Some(private)) => return private,
-            Ok(None) => return true,
+            Ok(None) => {
+                if probe.renew_window().is_err() {
+                    *slot = None;
+                }
+                return true;
+            }
             Err(e) => {
                 *slot = None;
                 if !connection_dead(&e) {

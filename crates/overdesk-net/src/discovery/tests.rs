@@ -823,7 +823,12 @@ fn a_withdrawn_announcement_is_still_ours_until_its_goodbye_has_looped_back() {
         up: BTreeMap::from([(gone, "not.registered".into())]),
     };
     mdns.0.own.relock().insert(gone, None);
-    live.sync();
+    let goodbyes = live.sync();
+    assert_eq!(goodbyes.len(), 1, "the one who ends waits for it");
+    assert!(
+        goodbyes[0].recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the daemon answers"
+    );
     assert!(
         live.up.is_empty() && mdns.is_own(&gone),
         "our own goodbye must still be filtered"

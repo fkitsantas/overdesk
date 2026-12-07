@@ -37,7 +37,7 @@ pub const VPN_HINT: &str =
 pub(super) struct Auto {
     /// The paired device being dialed.
     pub(super) peer: PeerId,
-    /// The phase the user was on before the attempt (`Idle` or `Lost`).
+    /// The phase the user was on before the attempt (`Idle`, `Lost` or `Error`).
     pub(super) restore: Phase,
     /// Whether the address dialed is a remembered one that differs from the announced one: its
     /// failure says nothing about the announced address, which is tried at once.

@@ -25,6 +25,20 @@ pub fn button_from_x(n: u32) -> Option<Button> {
     X_BUTTONS.iter().find(|e| u32::from(e.1) == n).map(|e| e.0)
 }
 
+/// What button number `n` of a device means under the server's pointer `map` (`xmodmap -e "pointer =
+/// 3 2 1"`): raw events carry the number before the map. 0 is a button the user switched off; a
+/// number past the map stays as it is.
+pub fn mapped_button(map: &[u8], n: u32) -> u32 {
+    let i = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+    i.and_then(|i| map.get(i)).map_or(n, |&m| u32::from(m))
+}
+
+/// The number to press so that the server's pointer `map` makes it `n`: the inverse of
+/// [`mapped_button`], for XTest, whose buttons go through the map. `n` itself when nothing maps to it.
+pub fn unmapped_button(map: &[u8], n: u8) -> u8 {
+    (1..=u8::MAX).zip(map).find(|e| *e.1 == n).map_or(n, |e| e.0)
+}
+
 /// A wheel button press (4 up, 5 down, 6 left, 7 right) as `(dx, dy)` in 1/120 clicks,
 /// positive right and up like `Captured::Scroll`.
 pub fn wheel_from_x(n: u32) -> Option<(i32, i32)> {

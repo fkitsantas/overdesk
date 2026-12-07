@@ -1,3 +1,5 @@
+use std::sync::MutexGuard;
+
 use super::*;
 
 #[test]
@@ -45,19 +47,6 @@ fn a_full_queue_drops_everything_but_releases() {
     }
     assert!(admit(&Msg::Key(30, true), RESERVE + 1));
     assert!(admit(&Msg::Motion(1.0, 1.0), QUEUE));
-}
-
-#[test]
-fn a_piece_of_text_is_queued_whole_or_not_at_all() {
-    let piece = crate::typing::MAX_CHARS;
-    assert!(text_fits(piece, QUEUE), "an empty queue takes a full piece");
-    assert!(text_fits(piece, RESERVE + 2 * piece));
-    assert!(
-        !text_fits(piece, RESERVE + 2 * piece - 1),
-        "it would eat into the reserve"
-    );
-    assert!(!text_fits(1, RESERVE));
-    assert!(text_fits(0, 0), "nothing to type always fits");
 }
 
 #[test]
@@ -214,11 +203,14 @@ fn the_capture_commands_go_out_on_a_channel_and_the_adapter_knows_when_it_is_dea
     assert!(!c.is_alive());
 }
 
-/// The injector's pointer tracker is process-wide: tests that move the pointer take turns.
-static POINTER_TESTS: Mutex<()> = Mutex::new(());
+/// The injector's pointer tracker is process-wide, and any injector makes it forget on
+/// `release_all` and drop: tests that have one take turns.
+static TURN: Mutex<()> = Mutex::new(());
 
 /// An injector over a queue of `room` requests that no portal reads, and that queue's receiver.
-fn injector(room: usize) -> (Injector, MsgRx<Msg>) {
+/// The turn comes first, so that it ends after the injector is dropped.
+fn injector(room: usize) -> (MutexGuard<'static, ()>, Injector, MsgRx<Msg>) {
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let (tx, rx) = bounded(room);
     let (_done_tx, done) = channel(); // gone at once: dropping the injector does not wait
     let inj = Injector {
@@ -232,7 +224,7 @@ fn injector(room: usize) -> (Injector, MsgRx<Msg>) {
         scrolls: Vec::new(),
         drop_logged: overdesk_proto::log::Latch::new(),
     };
-    (inj, rx)
+    (turn, inj, rx)
 }
 
 fn queued(rx: &mut MsgRx<Msg>) -> Vec<Msg> {
@@ -241,7 +233,7 @@ fn queued(rx: &mut MsgRx<Msg>) -> Vec<Msg> {
 
 #[test]
 fn buttons_and_keys_are_queued_by_evdev_code_and_tracked_until_released() {
-    let (mut inj, mut rx) = injector(QUEUE);
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
     inj.button(Button::Left, true);
     assert!(inj.key(0x04, true));
     assert!(!inj.key(0xFFFF_FFFF, true), "a code Linux has no key for");
@@ -258,7 +250,7 @@ fn buttons_and_keys_are_queued_by_evdev_code_and_tracked_until_released() {
 
 #[test]
 fn a_full_queue_drops_a_press_and_lets_go_of_everything_but_still_takes_a_release() {
-    let (mut inj, mut rx) = injector(1); // never more than the reserve free: only releases fit
+    let (_turn, mut inj, mut rx) = injector(1); // never more than the reserve free: only releases fit
     inj.key(0x04, true);
     inj.button(Button::Right, true);
     assert!(queued(&mut rx).is_empty(), "the presses were dropped");
@@ -272,7 +264,7 @@ fn a_full_queue_drops_a_press_and_lets_go_of_everything_but_still_takes_a_releas
 
 #[test]
 fn scrolling_is_smooth_for_pixels_and_whole_steps_for_wheel_notches() {
-    let (mut inj, mut rx) = injector(QUEUE);
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
     inj.scroll(0, 40, ScrollUnit::Pixel, Phase::Changed);
     assert!(matches!(queued(&mut rx)[..], [Msg::Smooth(..)]));
     inj.scroll(0, 120, ScrollUnit::Notch120, Phase::None);
@@ -283,7 +275,7 @@ fn scrolling_is_smooth_for_pixels_and_whole_steps_for_wheel_notches() {
 
 #[test]
 fn a_pinch_is_ctrl_down_a_wheel_step_and_ctrl_up_and_other_gestures_are_ignored() {
-    let (mut inj, mut rx) = injector(QUEUE);
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
     inj.gesture(Gesture::Rotate { millideg: 9000 }, Phase::Changed);
     assert!(queued(&mut rx).is_empty());
     inj.gesture(Gesture::Magnify { milli: 100 }, Phase::Changed);
@@ -296,8 +288,7 @@ fn a_pinch_is_ctrl_down_a_wheel_step_and_ctrl_up_and_other_gestures_are_ignored(
 
 #[test]
 fn the_pointer_moves_by_relative_steps_and_the_adapter_dies_with_its_queue() {
-    let _turn = POINTER_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let (mut inj, mut rx) = injector(QUEUE);
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
     with_pointer(Pointer::forget);
     inj.pointer(100.0, 50.0);
     let moves = queued(&mut rx);
@@ -312,9 +303,33 @@ fn the_pointer_moves_by_relative_steps_and_the_adapter_dies_with_its_queue() {
 
 #[test]
 fn dropping_an_injector_releases_what_it_holds_without_waiting() {
-    let (mut inj, mut rx) = injector(QUEUE);
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
     inj.key(0x04, true);
     queued(&mut rx);
     drop(inj);
     assert!(matches!(queued(&mut rx)[..], [Msg::Key(_, false)]));
+}
+
+#[test]
+fn long_text_waits_for_the_portal_and_arrives_whole_and_in_order() {
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
+    let text: String = ('a'..='z').cycle().take(200).collect();
+    let portal = std::thread::spawn(move || {
+        let mut got = String::new();
+        while let Some(msg) = rx.blocking_recv() {
+            let Msg::Keysym(sym, pressed) = msg else {
+                panic!("not text")
+            };
+            if pressed {
+                got.extend(u8::try_from(sym).ok().map(char::from)); // a Latin-1 keysym is its character
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        got
+    });
+    for piece in text.as_bytes().chunks(crate::typing::MAX_CHARS) {
+        inj.text(std::str::from_utf8(piece).unwrap());
+    }
+    drop(inj);
+    assert_eq!(portal.join().unwrap(), text);
 }

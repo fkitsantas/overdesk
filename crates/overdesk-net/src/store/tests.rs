@@ -421,6 +421,41 @@ fn a_fifo_left_as_the_lock_in_a_private_folder_is_refused_and_never_hangs() {
 
 #[cfg(unix)]
 #[test]
+fn a_fifo_left_as_a_store_file_in_a_private_folder_is_refused_and_never_hangs() {
+    let dir = temp_dir("fifofiles");
+    Store::open(&dir).unwrap();
+    for file in ["cert.der", "pins.txt"] {
+        // Its own mode, or a umask of 002 has it refused as writable by others before it is read.
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(dir.join(file))
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo is part of every Unix");
+        let d = dir.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let s = Store::open(&d).unwrap();
+            done.send(if file == "cert.der" {
+                s.identity().err()
+            } else {
+                s.pins().err()
+            })
+        });
+        let refusal = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let refusal = refusal.expect("a store file hung").expect("refused");
+        assert!(refusal.to_string().contains("not a normal file"), "{refusal}");
+        std::fs::remove_file(dir.join(file)).unwrap();
+    }
+    // A link to a plain file is an honest store.
+    Store::open(&dir).unwrap().identity().unwrap();
+    std::fs::rename(dir.join("cert.der"), dir.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("cert.der")).unwrap();
+    Store::open(&dir).unwrap().identity().unwrap();
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn the_identity_in_a_folder_others_can_write_is_refused_and_left_alone() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("openidentity");
@@ -570,7 +605,7 @@ fn a_file_that_cannot_be_opened_or_read_is_an_error_naming_it_not_an_absent_file
     let under_a_file = read_capped(&dir.join("plain").join("x"), 9).unwrap_err().to_string();
     assert!(under_a_file.contains("x:"), "{under_a_file}");
     let a_folder = read_capped(&dir.join("folder"), 9).unwrap_err().to_string();
-    assert!(a_folder.contains("folder:"), "{a_folder}");
+    assert!(a_folder.contains("folder is not a normal file"), "{a_folder}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

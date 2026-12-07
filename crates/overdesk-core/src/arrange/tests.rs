@@ -428,6 +428,16 @@ fn a_step_blocked_by_our_other_monitor_stops_flush_with_it() {
         assert_eq!(q, Placement { offset: 0, ..p }, "fine {fine}");
         assert_eq!(q.origin(&mine, &theirs), Ok((50, 100)));
     }
+    // From a spot the upper monitor covers, the way clear is down: never that way on an arrow up.
+    let covered = Placement { offset: -10, ..p };
+    assert_eq!(covered.step(&mine, &theirs, Side::Above, true), covered);
+}
+
+#[test]
+fn a_block_says_where_its_corner_was() {
+    let (block, at) = Block::boxed(vec![r(50, -30, 10, 10), r(-20, 40, 10, 10)]).unwrap();
+    assert_eq!(at, (-20, -30));
+    assert_eq!(block.monitors(), [r(70, 0, 10, 10), r(0, 70, 10, 10)]);
 }
 
 #[test]

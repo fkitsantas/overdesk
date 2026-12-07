@@ -160,6 +160,28 @@ fn dropping_the_executor_does_not_wait_for_a_parked_blocking_task() {
 }
 
 #[test]
+fn dropping_the_executor_waits_for_what_a_task_does_as_it_ends() {
+    /// Takes a moment to drop, as the announcement does until its goodbye is sent.
+    struct Goodbye(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for Goodbye {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+    use iced::Executor as _;
+    let ex = Executor::new().unwrap();
+    let (tx, sent) = std::sync::mpsc::channel();
+    let goodbye = Goodbye(Some(tx));
+    ex.spawn(async move {
+        let _goodbye = goodbye;
+        std::future::pending::<()>().await;
+    });
+    drop(ex);
+    assert_eq!(sent.try_recv(), Ok(()));
+}
+
+#[test]
 fn the_ribbon_phase_follows_the_clock_not_the_frame_count() {
     let mut app = App::new(Screen::Starting, ThemeMode::Light);
     let t = app.epoch;
@@ -182,7 +204,7 @@ fn focusing_the_window_marks_it_visible() {
     let _ = app.apply(Message::Focus(true));
     assert!(app.visible);
 }
-use super::testing::{FakeTray, app, edition, run, run_in_window, run_with, running, sent, state_of};
+use super::testing::{FakeTray, app, edition, run, run_in_window, run_typing, run_with, running, sent, state_of};
 use overdesk_proto::{FEATURE_MAGIC_MOUSE, FEATURE_TRACKPAD};
 use overdeskd::controller::PeerView;
 use overdeskd::gestures::{GestureAction, Settings};
@@ -788,6 +810,11 @@ fn without_an_edition_activation_does_nothing_and_a_result_is_kept() {
         [view::LICENCE_BUTTON],
         "the row's button is another one now"
     );
+    let done = on_screen.apply(Message::Activated(Err("no licence".into())));
+    assert!(
+        run_typing(done).focused.is_empty(),
+        "the user is typing an address: the next Space must not press the button"
+    );
     on_screen.focused = false;
     assert!(
         focused(on_screen.apply(Message::Activated(Err("no licence".into())))).is_empty(),
@@ -1002,7 +1029,7 @@ fn zooming_goes_up_to_twice_the_size_and_is_saved_with_the_other_choices() {
     for _ in 0..5 {
         let _ = app.apply(grow(f32::INFINITY)); // a system that does not say how wide its monitor is
     }
-    assert_eq!(app.gestures.scale(), 2.0);
+    assert_eq!((app.gestures.scale(), app.drawn), (2.0, 4));
     let _ = run(app.apply(Message::Zoom(Zoom::Out)));
     assert_eq!(
         overdeskd::gestures::Settings::load(&app.store).unwrap().scale(),
@@ -1010,9 +1037,9 @@ fn zooming_goes_up_to_twice_the_size_and_is_saved_with_the_other_choices() {
         "kept for the next start"
     );
     let _ = app.apply(Message::Zoom(Zoom::Reset));
-    assert_eq!(app.gestures.scale(), 1.0);
+    assert_eq!((app.gestures.scale(), app.drawn), (1.0, 0));
     app.window = Some(iced::window::Id::unique());
-    app.gestures.zoom = 1;
+    (app.gestures.zoom, app.drawn) = (1, 1);
     let asked = run_in_window(app.apply(Message::Zoom(Zoom::In)), None);
     assert!(
         matches!(
@@ -1636,27 +1663,54 @@ fn the_page_is_never_enlarged_past_the_width_of_the_monitor() {
     );
     let mut app = app("zoom-room");
     app.window = Some(iced::window::Id::unique());
-    app.gestures.zoom = 2;
+    (app.gestures.zoom, app.drawn) = (2, 2);
     let narrow = |grow| Message::Room { width: 1093.0, grow };
     assert_eq!(app.apply(narrow(true)).units(), 0, "no room for a step more");
     assert_eq!(app.apply(narrow(false)).units(), 0, "the saved zoom fits");
     // Saved on a wider monitor: the window that opened too wide is brought onto this one, and the choice is kept.
-    app.gestures.zoom = 4;
+    (app.gestures.zoom, app.drawn) = (4, 4);
     app.save_seq = 7;
     let ran = run_in_window(app.apply(narrow(false)), None);
     assert_eq!(ran.window.last().map(String::as_str), Some("maximize true"));
-    assert_eq!((app.gestures.zoom, app.save_seq), (2, 7), "drawn smaller, not saved");
-    // A window asks as it opens, unless it opens at its normal size.
+    assert_eq!(
+        (app.gestures.zoom, app.drawn, app.save_seq),
+        (4, 2, 7),
+        "drawn smaller, not saved"
+    );
+    assert_eq!(
+        app.apply(narrow(true)).units(),
+        0,
+        "no room for a step more: the choice stays"
+    );
+    let _ = run(app.apply(Message::Gesture(Trigger::SwipeLeft, GestureAction::Overview)));
+    assert_eq!(
+        Settings::load(&app.store).unwrap().zoom,
+        4,
+        "saving another choice keeps it too"
+    );
+    // A window asks as it opens, unless it opens at its normal size. It may be on the wider monitor again.
     let asks = |app: &mut App| run_in_window(app.open_window(), None).messages;
     assert!(
         matches!(
             asks(&mut app)[..],
             [Message::Room {
-                width: 1500.0,
+                width: 2000.0,
                 grow: false
             }]
         ),
-        "asked at 1.5 times the size"
+        "asked at the saved size, twice the normal one"
+    );
+    assert_eq!(app.drawn, 4);
+    // From the smaller size the user's own step is the new choice.
+    let _ = run_in_window(app.apply(narrow(false)), None);
+    let _ = run(app.apply(Message::Zoom(Zoom::Out)));
+    assert_eq!((app.gestures.zoom, app.drawn), (1, 1));
+    (app.gestures.zoom, app.drawn) = (2, 0);
+    let _ = run(app.apply(Message::Zoom(Zoom::Reset)));
+    assert_eq!(
+        Settings::load(&app.store).unwrap().zoom,
+        0,
+        "drawn at it already, but not saved"
     );
     app.gestures.zoom = 0;
     assert!(asks(&mut app).is_empty());
