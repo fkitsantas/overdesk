@@ -25,3 +25,23 @@ fn every_wheel_button_is_one_notch_in_its_direction() {
         [Some((0, n)), Some((0, -n)), Some((-n, 0)), Some((n, 0)), None, None]
     );
 }
+
+#[test]
+fn overlapping_monitors_become_the_box_around_them_and_the_rest_stay() {
+    let r = |x, y, w, h| Rect { x, y, w, h };
+    let beside = r(1920, 0, 1280, 1024);
+    let side_by_side = vec![r(0, 0, 1920, 1080), beside];
+    assert_eq!(
+        merge_overlapping(side_by_side.clone()),
+        side_by_side,
+        "touching is no overlap"
+    );
+    let mirrored = vec![r(0, 0, 1920, 1080), r(0, 0, 1920, 1080), beside];
+    assert_eq!(merge_overlapping(mirrored), side_by_side);
+    let smaller_mirror = vec![r(0, 0, 1024, 768), beside, r(0, 0, 1920, 1080)];
+    assert_eq!(merge_overlapping(smaller_mirror), side_by_side);
+    // The first overlaps neither of the others, only the box around the two.
+    let chained = vec![r(0, 900, 100, 100), r(0, 0, 500, 500), r(400, 400, 600, 600)];
+    assert_eq!(merge_overlapping(chained), [r(0, 0, 1000, 1000)]);
+    assert!(merge_overlapping(Vec::new()).is_empty());
+}

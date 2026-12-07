@@ -27,7 +27,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use super::events::x_button;
+use super::events::{merge_overlapping, x_button};
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
 use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares, still_lent};
@@ -108,7 +108,8 @@ const LAYOUT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 struct Layout {
     /// The root window, which spans every monitor: the desktop box, starting at 0,0.
     size: (u32, u32),
-    /// The active RandR monitors; empty without RandR, which leaves the root as one monitor.
+    /// The active RandR monitors, overlapping ones as one; empty without RandR, which leaves the
+    /// root as one monitor.
     monitors: Vec<Rect>,
     /// Root-window pixels to logical units and back.
     map: Option<Map>,
@@ -171,17 +172,15 @@ fn read_layout(conn: &RustConnection, root: xproto::Window) -> Option<Layout> {
         .ok()
         .and_then(|c| c.reply().ok())
         .map(|r| {
-            r.monitors
-                .iter()
-                .map(|m| {
-                    map.rect(Rect {
-                        x: i32::from(m.x),
-                        y: i32::from(m.y),
-                        w: u32::from(m.width),
-                        h: u32::from(m.height),
-                    })
+            let rects = r.monitors.iter().map(|m| {
+                map.rect(Rect {
+                    x: i32::from(m.x),
+                    y: i32::from(m.y),
+                    w: u32::from(m.width),
+                    h: u32::from(m.height),
                 })
-                .collect()
+            });
+            merge_overlapping(rects.collect())
         })
         .unwrap_or_default();
     Some(Layout {
@@ -199,8 +198,8 @@ pub fn main_display_size() -> (u32, u32) {
     layout().size
 }
 
-/// The active RandR monitors in logical box coordinates; empty without RandR or a server,
-/// which leaves the root as one monitor. Read at most once a second.
+/// The active RandR monitors in logical box coordinates, overlapping ones as one; empty without
+/// RandR or a server, which leaves the root as one monitor. Read at most once a second.
 pub fn monitors() -> Vec<Rect> {
     layout().monitors.clone()
 }

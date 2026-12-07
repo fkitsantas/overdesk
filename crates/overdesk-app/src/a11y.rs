@@ -491,7 +491,12 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
                 _ => Role::Button,
             }),
         };
-        node.set_label(item.label.as_str());
+        if item.kind == Kind::Text {
+            // AccessKit reads a label's text from its value: Windows and Linux would find it nameless otherwise.
+            node.set_value(item.label.as_str());
+        } else {
+            node.set_label(item.label.as_str());
+        }
         let b = item.bounds;
         node.set_bounds(Rect {
             x0: f64::from(b.x) * scale,

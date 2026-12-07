@@ -1,4 +1,5 @@
 use super::*;
+use overdesk_proto::PeerId;
 
 fn state(phase: Phase) -> AppState {
     AppState {
@@ -48,10 +49,6 @@ fn the_status_line_tells_each_phase_apart() {
     assert_eq!(text(peer(Mode::Driven)), "PC is using Mac");
 }
 
-#[test]
-fn a_peer_key_is_its_id_in_hex() {
-    assert_eq!(peer_key(&PeerId([0xab; 16])), "ab".repeat(16));
-}
 /// A nearby device of one repeated id byte.
 fn near(n: u8, paired: bool) -> overdeskd::controller::NearbyDevice {
     overdeskd::controller::NearbyDevice {
@@ -131,7 +128,7 @@ fn each_menu_item_asks_for_its_own_action() {
     assert_eq!(action_for(DIAGNOSTICS), Action::SaveDiagnostics);
     assert_eq!(action_for(LOGIN), Action::ToggleLogin);
     assert_eq!(action_for(QUIT), Action::Quit);
-    let key = peer_key(&PeerId([7; 16]));
+    let key = PeerId([7; 16]).to_hex();
     assert_eq!(action_for(&format!("{CONNECT}{key}")), Action::Connect(key));
 }
 

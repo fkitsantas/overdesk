@@ -31,16 +31,16 @@ fn settings_save_to_the_store() {
     let mut s = Settings::default();
     s.map.set(Trigger::SwipeRight, GestureAction::Forward);
     s.save(&dir).unwrap();
-    assert_eq!(Settings::load(&dir), s);
+    assert_eq!(Settings::load(&dir).unwrap(), s);
     set_live(s.map);
     // The chord follows the live choice on whatever desktop runs the test.
     let want = s.map.get(Trigger::SwipeRight, desktop()).chord(desktop());
     assert_eq!(chord_for(Gesture::TwoFingerSwipe { right: true }), want);
-    assert_eq!(Settings::load(&dir.join("missing")), Settings::default());
-    // A file grown past the cap is damaged: the defaults, even with real choices at its start.
+    assert_eq!(Settings::load(&dir.join("missing")).unwrap(), Settings::default());
+    // A file grown past the cap is damaged: an error, so nobody takes it for an empty one.
     let huge = s.render() + &"x\n".repeat(32 * 1024 + 1);
     std::fs::write(dir.join(GESTURES_FILE), huge).unwrap();
-    assert_eq!(Settings::load(&dir), Settings::default());
+    assert!(Settings::load(&dir).is_err());
     set_live(GestureMap::default());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -98,4 +98,23 @@ fn a_mac_has_no_picker_and_replays_smart_zoom_itself() {
     assert_eq!(has_picker(), desktop() != Desktop::Mac);
     assert_eq!(chord_for(Gesture::SmartZoom).is_none(), cfg!(target_os = "macos"));
     assert_eq!(chord_for(Gesture::Magnify { milli: 5 }), None);
+}
+
+#[test]
+fn a_read_that_fails_for_a_moment_is_tried_again_and_one_that_never_works_is_an_error() {
+    let failing = |times: u32| {
+        let mut tries = 0;
+        let read = retrying(|| {
+            tries += 1;
+            if tries > times {
+                Ok(tries)
+            } else {
+                Err(NetError::Io("held".into()))
+            }
+        });
+        (read.ok(), tries)
+    };
+    assert_eq!(failing(0), (Some(1), 1));
+    assert_eq!(failing(3), (Some(4), 4));
+    assert_eq!(failing(9), (None, 4));
 }

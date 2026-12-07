@@ -879,15 +879,22 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    a_cmd.send(Command::Disconnect).unwrap();
-    wait(&mut a, "A idle again", |p| *p == Phase::Idle).await;
-    a_cmd.send(redial(None)).unwrap();
-    let again = wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
-    let desk = again.desk.unwrap();
-    assert!(
-        x_of(&desk.other.unwrap()) < x_of(&desk.me),
-        "no side picked: the saved side, not the default right"
-    );
+    let typed = Command::Connect {
+        address: b.borrow().address.unwrap(),
+        side: None,
+        expect: None,
+    };
+    for (how, connect) in [("picked from the list", redial(None)), ("by a typed address", typed)] {
+        a_cmd.send(Command::Disconnect).unwrap();
+        wait(&mut a, "A idle again", |p| *p == Phase::Idle).await;
+        a_cmd.send(connect).unwrap();
+        let again = wait(&mut a, "A reconnected", |p| matches!(p, Phase::Connected { .. })).await;
+        let desk = again.desk.unwrap();
+        assert!(
+            x_of(&desk.other.unwrap()) < x_of(&desk.me),
+            "{how}, no side picked: the saved side, not the default right"
+        );
+    }
 }
 
 #[tokio::test]

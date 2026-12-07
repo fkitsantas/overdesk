@@ -27,6 +27,13 @@ fn pause_is_plain_and_num_lock_extended() {
 }
 
 #[test]
+fn print_screen_with_alt_and_pause_with_ctrl_are_the_same_keys() {
+    assert_eq!(scan_to_code(0x0054), Some(0x46)); // Alt+Print Screen
+    assert_eq!(scan_to_code(0xE046), Some(0x48)); // Ctrl+Pause
+    assert_eq!(scan_to_code(0x0046), Some(0x47), "plain 0x46 stays Scroll Lock");
+}
+
+#[test]
 fn jis_and_korean_keys_map() {
     for (scan, code) in [(0x79, 0x8A), (0x7B, 0x8B), (0xF2, 0x90), (0xF1, 0x91)] {
         assert_eq!(scan_to_code(scan), Some(code));

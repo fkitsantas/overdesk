@@ -317,15 +317,16 @@ fn the_tree_has_a_window_over_every_item_in_order_with_pixels_for_points() {
         other,
         off,
         item(Kind::Button, "Pair"),
+        item(Kind::Text, "Windows, connected"),
     ];
     let update = tree(&items, 2.0);
 
     assert_eq!(update.tree_id, TreeId::ROOT);
     assert_eq!(update.tree.as_ref().map(|t| t.root), Some(ROOT));
-    assert_eq!(update.nodes.len(), 6);
+    assert_eq!(update.nodes.len(), 7);
     let (window_id, window) = update.nodes.last().unwrap();
     assert_eq!((*window_id, window.role()), (ROOT, Role::Window));
-    let ids: Vec<_> = update.nodes[..5].iter().map(|(id, _)| *id).collect();
+    let ids: Vec<_> = update.nodes[..6].iter().map(|(id, _)| *id).collect();
     assert_eq!(window.children(), ids);
 
     let node = |i: usize| &update.nodes[i].1;
@@ -341,6 +342,11 @@ fn the_tree_has_a_window_over_every_item_in_order_with_pixels_for_points() {
     assert!(node(3).is_disabled() && !node(3).supports_action(Action::Click));
     assert!(node(4).supports_action(Action::Click) && node(4).supports_action(Action::Focus));
     assert!(!node(0).supports_action(Action::Click), "text is only read");
+    assert_eq!(
+        (node(5).role(), node(5).value(), node(5).label()),
+        (Role::Label, Some("Windows, connected"), None),
+        "Windows and Linux read plain text from the value alone"
+    );
     assert_eq!(
         node(0).bounds(),
         Some(Rect {

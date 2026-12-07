@@ -4,7 +4,7 @@ use super::StoreWarning;
 use super::Zeroizing;
 #[cfg(free_unix)]
 use super::finish_import;
-use super::{Plan, plan, ss_cleared};
+use super::{Plan, plan, ss_cleared, within};
 
 /// The backend choice for every combination of Secret Service state and file key.
 #[test]
@@ -33,6 +33,19 @@ fn a_delete_with_no_secret_service_is_clean_but_a_locked_one_is_not() {
     assert!(ss_cleared(None), "no service, no default collection: nothing to remove");
     assert!(ss_cleared(Some(Some(()))), "every item removed");
     assert!(!ss_cleared(Some(None)), "locked, or an item would not go");
+}
+
+/// A key store call that never answers is given up, and one that panics is not waited for.
+#[test]
+fn a_call_that_hangs_or_panics_gives_nothing_and_one_that_answers_gives_its_answer() {
+    use std::time::Duration;
+    let long = Duration::from_secs(60);
+    assert_eq!(within(long, || 7), Some(7));
+    let start = std::time::Instant::now();
+    assert_eq!(within(long, || -> u8 { panic!("a test panic") }), None);
+    let (_held, never) = std::sync::mpsc::channel::<u8>();
+    assert_eq!(within(Duration::from_millis(50), move || never.recv()), None);
+    assert!(start.elapsed() < long, "neither waits for the long limit");
 }
 
 /// A scratch store folder holding a fresh `cert.der` and the `key.der` of the same identity.

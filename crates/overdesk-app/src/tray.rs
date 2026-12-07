@@ -9,7 +9,6 @@
 //! the window then still works, but closing it hides it with no way back, so see
 //! `HostMsg::CloseRequested`, which quits when creating the tray failed.
 
-use overdesk_proto::PeerId;
 use overdeskd::Mode;
 use overdeskd::controller::{AppState, Phase, ends_attempt};
 use tray_icon::Icon;
@@ -46,7 +45,7 @@ const EXT: &str = "ext:";
 const SHOW: &str = "show";
 /// Menu item id of "Pair a device…": the window opens on its Pair a device screen when nothing else is going on.
 const PAIR: &str = "pair";
-/// Prefix of the id of a "Connect to {name}" item; the rest names the paired device (see [`peer_key`]).
+/// Prefix of the id of a "Connect to {name}" item; the rest is the paired device's id in hex.
 const CONNECT: &str = "connect:";
 /// Where the Connect items go in the menu: after the status line, its separator and "Pair a device…".
 const CONNECT_AT: usize = 3;
@@ -76,7 +75,7 @@ pub enum Action {
     Show,
     /// End the current session.
     Disconnect,
-    /// Connect to the paired device with this [`peer_key`].
+    /// Connect to the paired device with this id, in hex.
     Connect(String),
     /// An item the build's extension added, by its id.
     Menu(String),
@@ -106,7 +105,7 @@ fn shown_of(state: &AppState) -> Shown {
         .iter()
         .filter(|d| d.paired && !busy)
         .take(CONNECT_MAX)
-        .map(|d| (peer_key(&d.id), format!("Connect to {}", d.name)))
+        .map(|d| (d.id.to_hex(), format!("Connect to {}", d.name)))
         .collect();
     let pairing = match state.phase {
         Phase::Pairing { code, .. } => Some(code),
@@ -129,11 +128,6 @@ fn action_for(id: &str) -> Action {
         QUIT => Action::Quit,
         other => Action::Menu(other.strip_prefix(EXT).unwrap_or(other).to_owned()),
     }
-}
-
-/// A paired device's id as text, to carry in a menu item's id.
-pub fn peer_key(id: &PeerId) -> String {
-    id.0.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The status line for a state: "Not connected", "Connecting…", "Pairing, code 123 456" (the code to compare), "Couldn't connect: {why}" after an error, "Lost connection

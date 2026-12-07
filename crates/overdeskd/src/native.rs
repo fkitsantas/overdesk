@@ -515,7 +515,7 @@ impl NativePlatform {
     /// Fails if the OS refuses either, for example when a permission is missing.
     pub fn start(dir: &Path) -> Result<Self, StartError> {
         // The gesture choices saved by the app window; read once, then kept live by it.
-        crate::gestures::set_live(crate::gestures::Settings::load(dir).map);
+        crate::gestures::set_live(crate::gestures::Settings::load(dir).unwrap_or_default().map);
         let slot: Slot = Arc::default();
         let current = slot.clone();
         // The capture thread hands each event straight to the current session's queue (a

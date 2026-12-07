@@ -400,6 +400,27 @@ fn a_lock_swapped_for_a_fifo_in_a_folder_others_can_write_never_hangs_the_start(
 
 #[cfg(unix)]
 #[test]
+fn a_fifo_left_as_the_lock_in_a_private_folder_is_refused_and_never_hangs() {
+    let dir = temp_dir("fifoleft");
+    Store::open(&dir).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(dir.join(".lock")).status();
+    assert!(made.is_ok_and(|s| s.success()), "mkfifo is part of every Unix");
+    let d = dir.clone();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let s = Store::open(&d).unwrap();
+        done.send(None).unwrap();
+        done.send(s.identity().err()).unwrap();
+    });
+    let wait = std::time::Duration::from_secs(5);
+    assert!(rx.recv_timeout(wait).is_ok(), "open hung");
+    let refusal = rx.recv_timeout(wait).expect("identity hung").expect("refused");
+    assert!(refusal.to_string().contains("not a normal file"), "{refusal}");
+    cleanup(dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn the_identity_in_a_folder_others_can_write_is_refused_and_left_alone() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("openidentity");

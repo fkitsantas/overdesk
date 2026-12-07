@@ -313,7 +313,7 @@ fn connect_from_the_tray_dials_the_address_announced_now_and_holds_it_to_the_pai
         ..AppState::new("Me".into(), overdesk_proto::Os::MacOs)
     };
     let _ = app.apply(Message::State(nearby));
-    let key = |n: u8| tray::peer_key(&overdesk_proto::PeerId([n; 16]));
+    let key = |n: u8| overdesk_proto::PeerId([n; 16]).to_hex();
     let _ = host(&mut app, HostMsg::Tray(tray::Action::Connect(key(2))));
     assert_eq!(
         sent(&mut rx),
@@ -501,7 +501,7 @@ fn the_tray_items_for_a_report_and_for_saving_start_a_save_each() {
 
 #[test]
 fn a_report_before_the_controller_runs_says_so() {
-    let app = crate::testing::app("host-diag-early");
+    let mut app = crate::testing::app("host-diag-early");
     let ran = run(app.diagnose(false, fake_save));
     assert!(matches!(
         &ran.messages[..],
@@ -769,7 +769,7 @@ fn a_focus_gain_asks_for_a_tray_only_where_the_tray_may_start_late() {
 
 #[test]
 fn a_save_or_a_login_change_that_panics_is_reported_as_a_failure() {
-    let (app, _rx) = running("host-panic");
+    let (mut app, _rx) = running("host-panic");
     let ran = run(app.diagnose(false, |_, _, _| panic!("disk gone")));
     assert!(matches!(&ran.messages[..], [Message::Host(HostMsg::Diagnosed(Err(e)))] if e.contains("panic")));
     let ran = run(app.toggle_login(false, |_| panic!("registry gone")));
@@ -777,4 +777,21 @@ fn a_save_or_a_login_change_that_panics_is_reported_as_a_failure() {
         &ran.messages[..],
         [Message::Host(HostMsg::LoginDone { result: Err(e), .. })] if e.contains("panic")
     ));
+}
+
+#[test]
+fn a_new_attempt_clears_the_last_ones_error_so_the_same_failure_is_said_again() {
+    let (mut app, _rx) = running("host-again");
+    let failed = HostMsg::LoginDone {
+        from_tray: false,
+        result: Err("x".into()),
+    };
+    let _ = host(&mut app, failed);
+    assert!(app.login_error.is_some());
+    let _ = app.toggle_login(false, Ok);
+    assert_eq!(app.login_error, None);
+    let _ = host(&mut app, HostMsg::Diagnosed(Err("x".into())));
+    assert!(app.notice.is_some());
+    let _ = app.diagnose(false, fake_save);
+    assert_eq!(app.notice, None);
 }

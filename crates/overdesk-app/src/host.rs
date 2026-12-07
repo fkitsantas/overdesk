@@ -115,7 +115,7 @@ impl App {
             HostMsg::Tray(tray::Action::Connect(key)) => {
                 // The device's address is the one it announces now; a paired one is held to its pinned identity.
                 if let Screen::Running { state, .. } = &self.screen
-                    && let Some(d) = state.nearby.iter().find(|d| d.paired && tray::peer_key(&d.id) == key)
+                    && let Some(d) = state.nearby.iter().find(|d| d.paired && d.id.to_hex() == key)
                 {
                     self.send(Command::Connect {
                         address: d.address,
@@ -190,7 +190,16 @@ impl App {
     pub(super) fn open_window(&mut self) -> Task<Message> {
         let (id, opened) = iced::window::open(super::window_settings(self.gestures.scale()));
         self.window = Some(id);
-        opened.then(|_| a11y::attach()).chain(iced::window::gain_focus(id))
+        // At its normal size the window fits any monitor, so there is nothing to ask.
+        let room = if self.gestures.zoom > 0 {
+            super::ask_room(id, self.gestures.scale(), false)
+        } else {
+            Task::none()
+        };
+        opened
+            .then(|_| a11y::attach())
+            .chain(iced::window::gain_focus(id))
+            .chain(room)
     }
 
     /// Closes the window `id`, which frees its buffers (the tray brings a new one); pairing only stays open while the window is in use.
@@ -205,10 +214,11 @@ impl App {
     /// Saves the diagnostics file off the UI thread through `save` ([`diag::run`]: it also opens the
     /// support page when `report`, else the file manager), and reports back as [`HostMsg::Diagnosed`].
     fn diagnose(
-        &self,
+        &mut self,
         report: bool,
         save: fn(diag::Facts, &std::path::Path, bool) -> Result<diag::Saved, String>,
     ) -> Task<Message> {
+        self.notice = None; // the same failure again is said again only if it was gone meanwhile
         let (state, links) = match &self.screen {
             Screen::Running { state, .. } => (Some(state), usize::from(matches!(state.phase, Phase::Connected { .. }))),
             _ => (None, 0),
@@ -256,7 +266,7 @@ impl App {
     /// Asks again whether a tray can be had, on Linux, where the panel that hosts it may start after this app
     /// does (at login): the window just got the focus, so the user is there and a first tray is welcome.
     /// At most one probe runs, and none within [`TRAY_RETRY_GAP`] of the last one (`now` is passed in so tests need
-    /// no clock): each probe costs a thread, a runtime and a D-Bus connection.
+    /// no clock): each probe costs a D-Bus connection.
     pub(super) fn retry_tray(&mut self, now: Instant) -> Task<Message> {
         let too_soon = self
             .last_probe
@@ -286,7 +296,7 @@ impl App {
             &self.ext.as_ref().map(|e| e.menu()).unwrap_or_default(),
         ) {
             Ok(tray) => self.tray = Some(tray),
-            // Without a tray the window still works; closing it simply quits no more.
+            // Without a tray the window still works; closing it then quits the app.
             Err(e) => {
                 let first = !std::mem::replace(&mut self.tray_refused, true);
                 if first {
@@ -326,7 +336,8 @@ impl App {
 
     /// Starts flipping "Open at login" on the blocking pool through `change` ([`login::change`]: it reads and
     /// writes the OS's login items); [`HostMsg::LoginDone`] says what really happened.
-    fn toggle_login(&self, from_tray: bool, change: fn(bool) -> Result<bool, String>) -> Task<Message> {
+    fn toggle_login(&mut self, from_tray: bool, change: fn(bool) -> Result<bool, String>) -> Task<Message> {
+        self.login_error = None; // the same failure again is said again only if it was gone meanwhile
         let on = !self.login;
         Task::perform(off_thread(move || change(on), Err), move |result| {
             Message::Host(HostMsg::LoginDone { from_tray, result })

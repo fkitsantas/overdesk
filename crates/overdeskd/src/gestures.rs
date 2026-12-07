@@ -154,17 +154,19 @@ impl Settings {
         1.0 + f32::from(self.zoom) * 0.25
     }
 
-    /// The saved settings; the defaults if there are none, or if the file is unreadable, not
-    /// UTF-8 or over 64 KiB (it holds a few short lines, so a bigger one is damaged).
-    pub fn load(dir: &Path) -> Self {
-        let bytes = overdesk_net::store::read_capped(&dir.join(GESTURES_FILE), 64 * 1024);
-        Self::parse(
-            &bytes
-                .ok()
-                .flatten()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default(),
-        )
+    /// The saved settings; the defaults if there are none or the file is not UTF-8. A failed read is tried again
+    /// a few times: on Windows a virus scanner can hold the file for a moment. Blocks meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::Io`], also logged, if the file is there but cannot be read, or is over 64 KiB (it holds a few
+    /// short lines, so a bigger one is damaged). Use the defaults then, but do not save them over it unasked.
+    pub fn load(dir: &Path) -> Result<Self, NetError> {
+        let path = dir.join(GESTURES_FILE);
+        let bytes = retrying(|| overdesk_net::store::read_capped(&path, 64 * 1024))
+            .inspect_err(|e| overdesk_proto::log::warn(format_args!("could not read the gesture choices: {e}")))?;
+        let text = bytes.and_then(|b| String::from_utf8(b).ok());
+        Ok(Self::parse(&text.unwrap_or_default()))
     }
 
     /// Saves them, atomically. The caller makes them live with [`set_live`] first, so a slow disk never delays a choice.
@@ -175,6 +177,17 @@ impl Settings {
     pub fn save(&self, dir: &Path) -> Result<(), NetError> {
         overdesk_net::store::write_private(&dir.join(GESTURES_FILE), self.render().as_bytes())
     }
+}
+
+/// What `read` gives, asked up to three times more, 50 ms apart, while it fails.
+fn retrying<T>(mut read: impl FnMut() -> Result<T, NetError>) -> Result<T, NetError> {
+    for _ in 0..3 {
+        if let Ok(done) = read() {
+            return Ok(done);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    read()
 }
 
 /// The choices the injector follows; read per gesture, so a change applies without reconnecting.

@@ -531,7 +531,11 @@ fn choosing_a_gesture_applies_now_saves_to_disk_and_keeps_the_focus() {
     );
     assert_eq!(app.picking, None);
     assert_eq!(app.gestures.map.0[1], GestureAction::Overview);
-    assert_eq!(Settings::load(&app.store), app.gestures, "what the next start reads");
+    assert_eq!(
+        Settings::load(&app.store).unwrap(),
+        app.gestures,
+        "what the next start reads"
+    );
 }
 
 #[test]
@@ -566,12 +570,12 @@ fn the_newest_gesture_save_wins_however_they_finish() {
     save_newest(&last, 2, &named("two"), &dir).unwrap();
     save_newest(&last, 1, &named("one"), &dir).unwrap();
     assert_eq!(
-        Settings::load(&dir).seen.as_deref(),
+        Settings::load(&dir).unwrap().seen.as_deref(),
         Some("two"),
         "the late older save is skipped"
     );
     save_newest(&last, 3, &named("three"), &dir).unwrap();
-    assert_eq!(Settings::load(&dir).seen.as_deref(), Some("three"));
+    assert_eq!(Settings::load(&dir).unwrap().seen.as_deref(), Some("three"));
     let blocked = dir.join("file");
     std::fs::write(&blocked, b"x").unwrap();
     assert!(save_newest(&last, 5, &named("x"), &blocked.join("s")).is_err());
@@ -588,7 +592,7 @@ fn a_connected_mac_with_a_pointing_device_is_remembered_once() {
     let ran = run(app.on_state(with_mouse("Ada's Mac")));
     assert!(matches!(ran.messages[..], [Message::GesturesSaved(true)]));
     assert_eq!(app.gestures.seen.as_deref(), Some("Ada's Mac"));
-    assert_eq!(Settings::load(&app.store).seen.as_deref(), Some("Ada's Mac"));
+    assert_eq!(Settings::load(&app.store).unwrap().seen.as_deref(), Some("Ada's Mac"));
     assert_eq!(
         app.on_state(with_mouse("Ada's Mac")).units(),
         0,
@@ -994,13 +998,14 @@ fn zooming_goes_up_to_twice_the_size_and_is_saved_with_the_other_choices() {
         0,
         "never below the normal size"
     );
+    let grow = |width| Message::Room { width, grow: true };
     for _ in 0..5 {
-        let _ = app.apply(Message::Zoom(Zoom::In));
+        let _ = app.apply(grow(f32::INFINITY)); // a system that does not say how wide its monitor is
     }
     assert_eq!(app.gestures.scale(), 2.0);
     let _ = run(app.apply(Message::Zoom(Zoom::Out)));
     assert_eq!(
-        overdeskd::gestures::Settings::load(&app.store).scale(),
+        overdeskd::gestures::Settings::load(&app.store).unwrap().scale(),
         1.75,
         "kept for the next start"
     );
@@ -1008,8 +1013,20 @@ fn zooming_goes_up_to_twice_the_size_and_is_saved_with_the_other_choices() {
     assert_eq!(app.gestures.scale(), 1.0);
     app.window = Some(iced::window::Id::unique());
     app.gestures.zoom = 1;
+    let asked = run_in_window(app.apply(Message::Zoom(Zoom::In)), None);
+    assert!(
+        matches!(
+            asked.messages[..],
+            [Message::Room {
+                width: 1250.0,
+                grow: true
+            }]
+        ),
+        "1000 of the page's points at 1.25 times the size: {:?}",
+        asked.messages
+    );
     assert_eq!(
-        run_in_window(app.apply(Message::Zoom(Zoom::In)), None).window,
+        run_in_window(app.apply(grow(1250.0)), None).window,
         ["min 640x320", "resize 640x480"],
         "the window grows until every button has its room"
     );
@@ -1240,8 +1257,8 @@ fn after_a_forget_the_focus_lands_on_a_control_that_is_still_there() {
     assert_eq!(app.focus_after_forget(&id_of(1)), view::PAIRED_TOGGLE);
     set(&mut app, vec![paired(1, true), paired(2, false)]);
     assert!(
-        app.focus_after_forget(&id_of(1)).starts_with("connect:"),
-        "a listed device keeps its own row"
+        app.focus_after_forget(&id_of(1)) == view::ADDRESS_TOGGLE,
+        "a listed device leaves the list with its row"
     );
 }
 
@@ -1609,4 +1626,81 @@ fn the_pick_up_survives_tab_only_on_its_move_and_step_buttons() {
     assert!(on_pick_up(Some(view::MOVE_BUTTON)));
     assert!(!on_pick_up(Some("other")), "a control past the step buttons");
     assert!(!on_pick_up(None), "a control without an id, or none focused");
+}
+
+#[test]
+fn the_page_is_never_enlarged_past_the_width_of_the_monitor() {
+    assert_eq!(
+        [600.0, 799.0, 800.0, 1093.0, 1279.0, 1280.0, f32::INFINITY].map(widest_zoom),
+        [0, 0, 1, 2, 3, 4, 4]
+    );
+    let mut app = app("zoom-room");
+    app.window = Some(iced::window::Id::unique());
+    app.gestures.zoom = 2;
+    let narrow = |grow| Message::Room { width: 1093.0, grow };
+    assert_eq!(app.apply(narrow(true)).units(), 0, "no room for a step more");
+    assert_eq!(app.apply(narrow(false)).units(), 0, "the saved zoom fits");
+    // Saved on a wider monitor: the window that opened too wide is brought onto this one, and the choice is kept.
+    app.gestures.zoom = 4;
+    app.save_seq = 7;
+    let ran = run_in_window(app.apply(narrow(false)), None);
+    assert_eq!(ran.window.last().map(String::as_str), Some("maximize true"));
+    assert_eq!((app.gestures.zoom, app.save_seq), (2, 7), "drawn smaller, not saved");
+    // A window asks as it opens, unless it opens at its normal size.
+    let asks = |app: &mut App| run_in_window(app.open_window(), None).messages;
+    assert!(
+        matches!(
+            asks(&mut app)[..],
+            [Message::Room {
+                width: 1500.0,
+                grow: false
+            }]
+        ),
+        "asked at 1.5 times the size"
+    );
+    app.gestures.zoom = 0;
+    assert!(asks(&mut app).is_empty());
+}
+
+#[test]
+fn choices_that_could_not_be_read_are_not_saved_over_until_the_user_makes_one() {
+    let (mut app, _rx) = running("unread");
+    app.gestures_unread = true;
+    let seen = AppState {
+        phase: mac_peer("Ada's Mac", FEATURE_MAGIC_MOUSE),
+        ..state_of(&app).clone()
+    };
+    let _ = run(app.on_state(seen));
+    assert_eq!(app.gestures.seen.as_deref(), Some("Ada's Mac"), "known for this run");
+    assert_eq!(app.save_seq, 0, "but nothing the user did not ask for is written");
+    let _ = run(app.apply(Message::Gesture(Trigger::SwipeLeft, GestureAction::Overview)));
+    assert_eq!(Settings::load(&app.store).unwrap(), app.gestures, "a choice is saved");
+    assert!(!app.gestures_unread);
+}
+
+#[test]
+fn the_page_that_follows_try_again_takes_the_focus_and_a_plain_start_does_not() {
+    let started = || {
+        let (tx, _) = mpsc::unbounded_channel();
+        Message::Started(Ok((tx, watch::channel(AppState::new("Me".into(), Os::MacOs)).1)))
+    };
+    let failed = |app: &mut App| run(app.update_for(Message::Started(Err("x".into())), false)).focused;
+    let mut app = app("retry-focus");
+    app.key = app.screen_key();
+    app.focused = true;
+    assert!(failed(&mut app).is_empty(), "a first failure moves nothing");
+    let _ = app.update_for(Message::Retry, false);
+    assert_eq!(
+        failed(&mut app),
+        [view::RETRY_BUTTON],
+        "failed again: the new Try again"
+    );
+    let _ = app.update_for(Message::Retry, false);
+    assert_eq!(run(app.update_for(started(), false)).focused, [view::ADDRESS_TOGGLE]);
+    app.screen = Screen::Starting;
+    app.key = app.screen_key();
+    assert!(
+        run(app.update_for(started(), false)).focused.is_empty(),
+        "a plain start"
+    );
 }

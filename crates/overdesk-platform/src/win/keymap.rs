@@ -86,8 +86,9 @@ const KEYS: &[(u16, u32)] = &[
     (0xE04B, 0x50), // Left
     (0xE050, 0x51), // Down
     (0xE048, 0x52), // Up
-    // Low-level hooks and SendInput report Num Lock as extended 0xE045 and Pause as plain 0x45
-    // (the E1 1D 45 sequence is folded into one event); AutoHotkey's SC145 / SC045 agree.
+    // Low-level hooks report Num Lock as extended 0xE045 and Pause as plain 0x45 (the E1 1D 45
+    // sequence is folded into one event); AutoHotkey's SC145 / SC045 agree. `SendInput` does not
+    // take these two by scan code, so the injector names their virtual keys.
     (0xE045, 0x53),                 // Num Lock
     (0x0045, 0x48),                 // Pause
     (0xE035, 0x54),                 // Keypad /
@@ -146,15 +147,23 @@ const KEYS: &[(u16, u32)] = &[
     (0xE02E, PAGE_CONSUMER | 0xEA), // Volume down
 ];
 
+/// What the Pause key sends while Ctrl is held: Break.
+pub const BREAK_SCAN: u16 = 0xE046;
+
 /// Translates a Set 1 scan code (with `0xE0` in the high byte for extended keys, as
 /// reported by the `WH_KEYBOARD_LL` hook) to its Overdesk code, or `None` for keys
-/// Overdesk does not map. Right Shift is a plain key, but Windows may mark it extended, so both forms are it.
+/// Overdesk does not map. Some keys have a second form, which is the same key here.
 pub fn scan_to_code(scan: u16) -> Option<u32> {
-    let scan = if scan == 0xE036 { 0x0036 } else { scan };
+    let scan = match scan {
+        0xE036 => 0x0036, // Right Shift is a plain key, but Windows may mark it extended
+        0x0054 => 0xE037, // Print Screen with Alt held (SysRq)
+        BREAK_SCAN => 0x0045,
+        other => other,
+    };
     KEYS.iter().find(|k| k.0 == scan).map(|k| k.1)
 }
 
-/// Translates an Overdesk code to the Set 1 scan code `SendInput` injects for it, or
+/// Translates an Overdesk code to its Set 1 scan code, in the form the hook reports, or
 /// `None` when Windows has no such key. Falls back to the consumer-page twin so Mac
 /// keyboard-page media keys still work (see `consumer_twin`).
 pub fn code_to_scan(code: u32) -> Option<u16> {

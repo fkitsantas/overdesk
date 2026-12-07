@@ -354,19 +354,15 @@ impl Store {
     /// Deletes what a crash left of [`write_private`]: `<file>.<pid>.<n>.tmp`, which can hold a
     /// plaintext key on file backends. Only with the folder lock free (never waits for it) and only
     /// files untouched for a minute, so a writer in another process is not cut off. A folder others can
-    /// write is left alone, as [`Store::lock_dir`] refuses it.
+    /// write is left alone, as [`Store::open_lock`] refuses it.
     fn sweep_temp_files(&self) {
-        #[cfg(unix)]
-        if shared_with_others(std::slice::from_ref(&self.dir), effective_uid()).is_some() {
-            return;
-        }
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         let stale = |name: &str| {
             let mut parts = name.strip_suffix(".tmp").unwrap_or("").rsplitn(3, '.');
             matches!((parts.next(), parts.next(), parts.next()), (Some(n), Some(pid), Some(f)) if digits(n) && digits(pid) && !f.is_empty())
         };
         // No `.lock` yet means nothing has written under it, so there is nothing to sweep.
-        let Ok(lock) = std::fs::OpenOptions::new().write(true).open(self.dir.join(".lock")) else {
+        let Ok(lock) = self.open_lock(false) else {
             return;
         };
         if lock.try_lock().is_err() {
@@ -594,21 +590,35 @@ impl Store {
 
     /// Takes an exclusive lock on `<dir>/.lock`, held until the returned file drops, so that two
     /// processes sharing this directory cannot generate mismatched keys, lose a pin or bring back an
-    /// older secret. A folder another user owns or can write is refused before anything in it is
-    /// opened: they could swap `.lock` for a FIFO and hang the open.
+    /// older secret.
     fn lock_dir(&self) -> Result<std::fs::File, NetError> {
+        let f = self.open_lock(true)?;
+        f.lock().map_err(io)?;
+        Ok(f)
+    }
+
+    /// Opens `<dir>/.lock`, making it first when `create`. A folder another user owns or can write is
+    /// refused before anything in it is opened: they could swap `.lock` for a FIFO and hang the open.
+    /// One planted before the folder was made private again is still there, so what is not a plain
+    /// file is refused too.
+    fn open_lock(&self, create: bool) -> Result<std::fs::File, NetError> {
         #[cfg(unix)]
         if let Some(warning) = shared_with_others(std::slice::from_ref(&self.dir), effective_uid()) {
             return Err(io(warning.to_string()));
         }
-        let f = std::fs::OpenOptions::new()
+        let path = self.dir.join(".lock");
+        if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(io(format!(
+                "{} is not a normal file. Delete it, then start Overdesk again.",
+                path.display()
+            )));
+        }
+        std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
-            .open(self.dir.join(".lock"))
-            .map_err(io)?;
-        f.lock().map_err(io)?;
-        Ok(f)
+            .open(path)
+            .map_err(io)
     }
 
     /// Rewrites `pins.txt` atomically with `pins`, one line per peer.

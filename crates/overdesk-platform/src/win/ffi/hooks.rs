@@ -17,17 +17,17 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_SWITCHDESKTOP, OpenInputDesktop};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, MapVirtualKeyW, VK_PACKET};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK,
     RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DefWindowProcW, DispatchMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
-    LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, PostThreadMessageW, SPI_GETMOUSE, SPI_GETMOUSESPEED,
-    SetTimer, SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    LLKHF_INJECTED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, PostThreadMessageW, SPI_GETMOUSE,
+    SPI_GETMOUSESPEED, SetTimer, SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use super::display::{cursor_local, cursor_pixels, ensure_dpi_aware, primary_screen, screens, virtual_screen};
@@ -224,7 +224,9 @@ fn hook_panicked(which: &str) {
 
 /// Sends `captured` (the edge of `held`) and decides its delivery, with the escape chord checked
 /// first: the key that completes the chord goes to the engine as [`Captured::Escape`] instead.
-fn edge(ctx: &mut HookCtx, held: Held, down: bool, captured: Captured) -> bool {
+/// An edge another program `injected` is sent only while swallowing: a remapped key or the on-screen
+/// keyboard drives the peer, but a text expander must not take a driven PC back from the peer.
+fn edge(ctx: &mut HookCtx, held: Held, down: bool, captured: Captured, injected: bool) -> bool {
     if let Held::Key(code) = held
         && ctx.chord.key(code, down)
     {
@@ -235,16 +237,16 @@ fn edge(ctx: &mut HookCtx, held: Held, down: bool, captured: Captured) -> bool {
         send(ctx, Captured::Escape);
         // The Esc that completes the chord does not reach local apps either.
         ctx.local.swallow_until_release(held);
-    } else {
+    } else if !injected || ctx.swallow.load(Ordering::Relaxed) {
         send(ctx, captured);
     }
     let swallowing = ctx.swallow.load(Ordering::Relaxed);
     ctx.local.deliver_locally(held, down, swallowing)
 }
 
-/// `WH_KEYBOARD_LL` hook procedure. Forwards every physical key edge and returns a
-/// non-zero value to consume the key while swallowing; injected keys (tagged with
-/// [`INJECTED_TAG`]) and non-`HC_ACTION` calls go straight to the next hook.
+/// `WH_KEYBOARD_LL` hook procedure. Forwards key edges (another program's only while swallowing,
+/// see [`edge`]) and returns a non-zero value to consume the key while swallowing; our own injected
+/// keys (tagged with [`INJECTED_TAG`]) and non-`HC_ACTION` calls go straight to the next hook.
 ///
 /// # Safety
 ///
@@ -280,8 +282,9 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         return pass();
     }
     // The Ctrl ahead of AltGr and the Shift around Num Lock numpad keys are not key presses:
-    // never forward or track them.
-    if is_fake_modifier_scan(k.scanCode) {
+    // never forward or track them. Nor is text another program types (VK_PACKET), whose scan code
+    // field holds a character.
+    if k.vkCode == u32::from(VK_PACKET) || is_fake_modifier_scan(k.scanCode) {
         let up = k.flags & LLKHF_UP != 0;
         return if passes_unforwarded(up, swallowing()) {
             pass()
@@ -316,7 +319,7 @@ unsafe fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 code: code_,
                 pressed: down,
             };
-            let deliver = edge(ctx, Held::Key(code_), down, key);
+            let deliver = edge(ctx, Held::Key(code_), down, key, k.flags & LLKHF_INJECTED != 0);
             if code_ == CAPS_CODE {
                 CAPS.store(i8::from(ctx.caps.feed(down, deliver)), Ordering::Relaxed);
             }
@@ -406,7 +409,7 @@ unsafe fn mouse_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let deliver = CTX.with_borrow_mut(|c| {
         let Some(ctx) = c.as_mut() else { return true };
         match (wparam as u32, ev) {
-            (_, Some((held, down, captured))) => edge(ctx, held, down, captured),
+            (_, Some((held, down, captured))) => edge(ctx, held, down, captured, false),
             (WM_MOUSEWHEEL | WM_MOUSEHWHEEL, None) => {
                 let delta = hi as i16 as i32;
                 let (dx, dy) = if wparam as u32 == WM_MOUSEWHEEL {

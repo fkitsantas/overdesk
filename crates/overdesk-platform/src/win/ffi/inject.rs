@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    VK_NUMLOCK, VK_PAUSE,
 };
 #[cfg(not(test))]
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
@@ -23,7 +24,12 @@ use crate::input::{
 };
 use crate::typing::typed;
 use crate::win::events::{absolute, swap_buttons};
-use crate::win::keymap::code_to_scan;
+use crate::win::keymap::{BREAK_SCAN, code_to_scan};
+
+/// The Overdesk code of the Pause key.
+const PAUSE_KEY: u32 = 0x48;
+/// The Overdesk code of the right Ctrl key.
+const RIGHT_CTRL_KEY: u32 = 0xE4;
 
 /// Posts input that apps cannot tell apart from a real keyboard and mouse.
 pub struct Injector {
@@ -54,29 +60,39 @@ fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
     }
 }
 
-/// One keyboard record for `code` (its scan code, so the active layout maps it like a physical
-/// key; the `0xE0` prefix becomes a flag), or `None` for codes Windows has no key for.
+/// One keyboard record for `code` (see [`scan_input`]), or `None` for codes Windows has no key for.
 fn key_input(code: u32, pressed: bool) -> Option<INPUT> {
-    let scan = code_to_scan(code)?;
-    let mut flags = KEYEVENTF_SCANCODE;
-    if scan & 0xE000 == 0xE000 {
+    code_to_scan(code).map(|scan| scan_input(scan, pressed))
+}
+
+/// One keyboard record for `scan`, so the active layout maps it like a physical key; the `0xE0`
+/// prefix becomes a flag. Num Lock and Pause go by virtual key: they share scan code 0x45, which
+/// `SendInput` does not resolve to the form the hook reports.
+fn scan_input(scan: u16, pressed: bool) -> INPUT {
+    let extended = scan & 0xE000 == 0xE000;
+    let (vk, mut flags) = match (scan & 0xFF, extended) {
+        (0x45, true) => (VK_NUMLOCK, 0),
+        (0x45, false) => (VK_PAUSE, 0),
+        _ => (0, KEYEVENTF_SCANCODE),
+    };
+    if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     if !pressed {
         flags |= KEYEVENTF_KEYUP;
     }
-    Some(INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: 0,
+                wVk: vk,
                 wScan: scan & 0xFF,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: INJECTED_TAG,
             },
         },
-    })
+    }
 }
 
 /// The record that presses or releases the character of one UTF-16 `unit`; a surrogate pair is two.
@@ -229,6 +245,12 @@ impl Injector {
         let Some(input) = key_input(code, pressed) else {
             return false;
         };
+        // Pause with Ctrl held is Break. Pressed and released at once, as a keyboard sends it, so
+        // letting go of Ctrl first cannot leave it down.
+        if code == PAUSE_KEY && pressed && [CTRL_KEY, RIGHT_CTRL_KEY].iter().any(|c| self.keys.contains(c)) {
+            let _ = send_inputs(&[scan_input(BREAK_SCAN, true), scan_input(BREAK_SCAN, false)]);
+            return true;
+        }
         // Tracked only once sent, so a failed release stays held and `release_all` retries it.
         if send_inputs(&[input]) {
             self.keys.set(code, pressed);

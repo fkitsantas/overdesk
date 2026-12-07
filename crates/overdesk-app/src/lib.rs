@@ -249,6 +249,31 @@ fn fit_window(id: iced::window::Id, zoom: f32) -> Task<Message> {
     }))
 }
 
+/// Asks how wide the monitor of the open window `id`, drawn at `zoom` times its normal size, is: [`Message::Room`] answers.
+fn ask_room(id: iced::window::Id, zoom: f32, grow: bool) -> Task<Message> {
+    iced::window::monitor_size(id).map(move |size| Message::Room {
+        // iced counts in the page's own points. A system that does not say (Wayland at first) sets no limit.
+        width: size.map_or(f32::INFINITY, |s| s.width * zoom),
+        grow,
+    })
+}
+
+/// The most zoom steps at which the page (see [`MIN`]) is no wider than a monitor `width` points wide: a window wider
+/// than that would hold buttons nobody can reach, as the page scrolls only up and down.
+fn widest_zoom(width: f32) -> u8 {
+    let scale = |zoom| {
+        overdeskd::gestures::Settings {
+            zoom,
+            ..Default::default()
+        }
+        .scale()
+    };
+    (1..=overdeskd::gestures::ZOOM_MAX)
+        .take_while(|z| MIN.width * scale(*z) <= width)
+        .last()
+        .unwrap_or(0)
+}
+
 /// The window: 760x720 (never below 640x480), with a transparent title bar merged into the
 /// content on macOS so the backdrop runs to the top edge. Closing it only asks (the app hides it, or quits with no tray).
 /// With `zoom` it is only as much wider as the page needs: iced would enlarge both ways, past the screen's bottom,
@@ -389,6 +414,9 @@ struct App {
     notice: Option<String>,
     /// What each gesture a Mac reports does on this computer, the Mac that made the choices appear, and the window's zoom.
     gestures: overdeskd::gestures::Settings,
+    /// Whether those could not be read at start, so they are the defaults and the file may still hold the user's own:
+    /// nothing is saved over it until the user changes one.
+    gestures_unread: bool,
     /// Counts the gesture saves, so the newest one wins when they finish out of order.
     save_seq: u64,
     /// The nearby devices on screen, those fading out included.
@@ -403,6 +431,9 @@ struct App {
     scroll: f32,
     /// The folder the settings, the identity and the logs live in.
     store: std::path::PathBuf,
+    /// Whether Try again was pressed and its start has not ended yet: the button went with its page, so the page
+    /// that comes takes the focus.
+    retried: bool,
 }
 
 /// Everything that can change the app: controller events, system events and user input.
@@ -419,6 +450,13 @@ enum Message {
     Scrolled(f32),
     /// A shortcut asked for a larger page, a smaller one or the normal size.
     Zoom(Zoom),
+    /// How wide the window's monitor is (see [`ask_room`]).
+    Room {
+        /// Its width in points at the normal size; infinite when the system does not say.
+        width: f32,
+        /// Whether a step larger waits for this; otherwise the window has just opened at its saved zoom.
+        grow: bool,
+    },
     /// A key asked the page to scroll by this many pixels (negative is up).
     Page(f32),
     /// The controller started, or failed to.
@@ -505,7 +543,9 @@ impl App {
     /// An app showing `screen` in `theme`, with nothing typed, expanded or pending.
     fn new(screen: Screen, theme: ThemeMode) -> Self {
         let store = store_dir();
-        let gestures = overdeskd::gestures::Settings::load(&store);
+        let loaded = overdeskd::gestures::Settings::load(&store);
+        let gestures_unread = loaded.is_err();
+        let gestures = loaded.unwrap_or_default();
         a11y::set_zoom(gestures.scale());
         Self {
             screen,
@@ -538,6 +578,7 @@ impl App {
             licence: Activation::default(),
             notice: None,
             gestures,
+            gestures_unread,
             save_seq: 0,
             shown: Vec::new(),
             key: 0,
@@ -545,6 +586,7 @@ impl App {
             picking: None,
             scroll: 0.0,
             store,
+            retried: false,
         }
         .settled()
     }
@@ -706,10 +748,17 @@ impl App {
         let mut task = Task::batch([task, self.apply(message)]);
         let key = self.screen_key();
         if key != self.key {
-            // Back to idle from a connecting, pairing, connected, lost or error page: the button that ended it (Disconnect,
-            // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
-            if key == 3 && matches!(self.key, 4..=8) && self.focused {
-                task = Task::batch([task, focus::to(view::ADDRESS_TOGGLE)]);
+            let retried = matches!(key, 2 | 3) && std::mem::take(&mut self.retried);
+            let heir = match key {
+                // Back to idle from a connecting, pairing, connected, lost or error page: the button that ended it (Disconnect,
+                // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
+                // The same after Try again, but not after a plain start, where nobody has pressed anything.
+                3 if retried || matches!(self.key, 4..=8) => Some(view::ADDRESS_TOGGLE),
+                2 if retried => Some(view::RETRY_BUTTON),
+                _ => None,
+            };
+            if let Some(id) = heir.filter(|_| self.focused) {
+                task = Task::batch([task, focus::to(id)]);
                 sequenced = true; // the focus move ends in its own snapshot
             }
             (self.key, self.changed) = (key, Some(Instant::now()));
@@ -756,6 +805,7 @@ impl App {
             Message::Started(Err(e)) => self.screen = Screen::Failed(e),
             Message::Retry => {
                 self.screen = Screen::Starting;
+                self.retried = true;
                 return Task::perform(start(self.spawn.clone()), Message::Started);
             }
             Message::Quit => return iced::exit(),
@@ -817,19 +867,24 @@ impl App {
             Message::TabbedOut => self.cancel_moves(),
             Message::Page(by) => return focus::page(by),
             Message::Zoom(z) => {
-                let now = self.gestures.zoom;
-                let next = match z {
-                    Zoom::In => (now + 1).min(overdeskd::gestures::ZOOM_MAX),
-                    Zoom::Out => now.saturating_sub(1),
-                    Zoom::Reset => 0,
+                return match z {
+                    // Only as far as the monitor has room.
+                    Zoom::In => self
+                        .window
+                        .map_or_else(Task::none, |id| ask_room(id, self.gestures.scale(), true)),
+                    Zoom::Out => self.zoom_to(self.gestures.zoom.saturating_sub(1)),
+                    Zoom::Reset => self.zoom_to(0),
                 };
-                if next != now {
-                    self.gestures.zoom = next;
-                    let zoom = self.gestures.scale();
-                    a11y::set_zoom(zoom);
-                    let fit = self.window.map_or_else(Task::none, |id| fit_window(id, zoom));
-                    // The page is laid out anew: what the keyboard is on must still show.
-                    return Task::batch([self.save_gestures(), fit.chain(focus::reveal())]);
+            }
+            Message::Room { width, grow } => {
+                let (now, most) = (self.gestures.zoom, widest_zoom(width));
+                if grow {
+                    return self.zoom_to((now + 1).min(most));
+                }
+                if let Some(id) = self.window.filter(|_| now > most) {
+                    // Not saved: the user's choice was made on a wider monitor. The window opened too wide for this
+                    // one, perhaps partly off it: maximised, it is all there.
+                    return self.draw_at(most).chain(iced::window::maximize(id, true));
                 }
             }
             Message::Scrolled(y) => self.scroll = y,
@@ -929,6 +984,25 @@ impl App {
             Message::Host(m) => return self.apply_host(m),
         }
         Task::none()
+    }
+
+    /// Draws the page `zoom` steps larger than normal and saves that, if it is not so already.
+    fn zoom_to(&mut self, zoom: u8) -> Task<Message> {
+        if zoom == self.gestures.zoom {
+            return Task::none();
+        }
+        let drawn = self.draw_at(zoom);
+        Task::batch([self.save_gestures(), drawn])
+    }
+
+    /// Draws the page `zoom` steps larger than normal, in a window wide enough for it.
+    fn draw_at(&mut self, zoom: u8) -> Task<Message> {
+        self.gestures.zoom = zoom;
+        let scale = self.gestures.scale();
+        a11y::set_zoom(scale);
+        let fit = self.window.map_or_else(Task::none, |id| fit_window(id, scale));
+        // The page is laid out anew: what the keyboard is on must still show.
+        fit.chain(focus::reveal())
     }
 
     /// The window gained or lost the focus (`f`).
@@ -1056,19 +1130,18 @@ impl App {
         Task::batch([saving, self.sync_nearby(true)])
     }
 
-    /// Where Tab goes once the confirming Forget button for `id` is gone: the device's own row while it is listed.
-    /// An offline device sits in the paired list, which the view draws as nothing once it is empty, so when `id`
-    /// was the only one the always-present address button takes the focus (the paired toggle would vanish).
-    fn focus_after_forget(&self, id: &PeerId) -> String {
-        let row = || format!("connect:{}", tray::peer_key(id));
+    /// Where Tab goes once the confirming Forget button for `id` is gone: the device's row goes too, so the
+    /// always-present address button takes the focus. An offline device sits in the paired list, whose toggle is
+    /// nearer, but the view draws that only while another offline device is left.
+    fn focus_after_forget(&self, id: &PeerId) -> &'static str {
         let Screen::Running { state, .. } = &self.screen else {
-            return row();
+            return view::ADDRESS_TOGGLE;
         };
-        let offline = state.paired.iter().filter(|d| !d.online).count();
-        match (state.paired.iter().any(|d| d.id == *id && !d.online), offline) {
-            (false, _) => row(),
-            (true, 1) => view::ADDRESS_TOGGLE.to_string(),
-            (true, _) => view::PAIRED_TOGGLE.to_string(),
+        let mut offline = state.paired.iter().filter(|d| !d.online);
+        if offline.clone().any(|d| d.id == *id) && offline.any(|d| d.id != *id) {
+            view::PAIRED_TOGGLE
+        } else {
+            view::ADDRESS_TOGGLE
         }
     }
 
@@ -1090,7 +1163,9 @@ impl App {
         let mac = Some(peer).filter(|p| overdeskd::gestures::reports_pointing(p.os, p.features));
         if let Some(mac) = mac.filter(|m| self.gestures.seen.as_deref() != Some(m.name.as_str())) {
             self.gestures.seen = Some(mac.name.clone());
-            return self.save_gestures();
+            if !self.gestures_unread {
+                return self.save_gestures();
+            }
         }
         Task::none()
     }
@@ -1099,6 +1174,7 @@ impl App {
     /// apply, and a failure only costs them at the next start. [`Message::GesturesSaved`] says how it went.
     fn save_gestures(&mut self) -> Task<Message> {
         let settings = self.gestures.clone();
+        self.gestures_unread = false; // from here on the file holds what this run knows
         self.save_seq += 1;
         let (seq, store) = (self.save_seq, self.store.clone());
         Task::perform(

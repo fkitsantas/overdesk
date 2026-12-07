@@ -64,7 +64,7 @@ fn every_refusal_has_its_own_sentence_and_none_echoes_the_peer() {
     );
     assert_eq!(
         friendly(&NetError::NotThePairedDevice),
-        "That computer didn't recognise this connection. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again."
+        "That computer didn't recognise this connection. Check that the date is right on both computers. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again."
     );
 }
 
@@ -736,8 +736,25 @@ async fn connected_dials(name: &str) -> Connected {
 async fn a_peer_that_leaves_on_purpose_is_not_redialed_and_says_goodbye_in_words() {
     let mut s = connected_dials("leave").await;
     let closer = s.a.closer.relock().take().expect("the session holds its closer");
+    // Its goodbye on the network came during the session, so no other will follow.
+    let a = match &s.b_rx.borrow().phase {
+        Phase::Connected { peer, .. } => peer.id,
+        other => panic!("{other:?}"),
+    };
+    s.b.hear(overdesk_net::discovery::Change::Found(
+        overdesk_net::discovery::Nearby {
+            id: a,
+            name: String::new(),
+            os: Os::Linux,
+            address: "127.0.0.1:9".parse().unwrap(),
+            seen: 0,
+        },
+    ));
+    s.b.hear(overdesk_net::discovery::Change::Lost(a));
+    assert_eq!(s.b_rx.borrow().nearby.len(), 1, "connected: plainly there");
     closer.leave();
     until(&mut s.b_rx, "B idle", |s| s.phase == Phase::Idle).await;
+    assert!(s.b_rx.borrow().nearby.is_empty(), "it left: not listed as online");
     assert_eq!(s.b_rx.borrow().notice.as_deref(), Some("me disconnected."));
     assert!(s.b.left.relock().len() == 1, "not dialed again until it reappears");
 }

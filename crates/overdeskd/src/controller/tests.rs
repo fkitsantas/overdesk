@@ -826,3 +826,55 @@ async fn ending_a_live_session_tells_the_peer_why() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_computer_whose_goodbye_was_ignored_is_dropped_when_its_announced_address_does_not_answer() {
+    use overdesk_net::discovery::{Change, Nearby};
+    let (sh, rx) = shared("gone-dial");
+    let sh = Arc::new(sh);
+    sh.book.pin_blocking([2; 32], None).await.unwrap();
+    let found = Change::Found(Nearby {
+        id: OTHER,
+        name: String::new(),
+        os: Os::Linux,
+        address: "127.0.0.1:9".parse().unwrap(),
+        seen: 0,
+    });
+    sh.hear(found);
+    failed_dial(&sh, true).await;
+    assert_eq!(rx.borrow().nearby.len(), 1, "no goodbye: kept, and tried again later");
+    sh.begin(connected_to(OTHER));
+    sh.hear(Change::Lost(OTHER));
+    failed_dial_stale(&sh, true, true).await;
+    assert_eq!(
+        rx.borrow().nearby.len(),
+        1,
+        "a remembered address says nothing of this one"
+    );
+    failed_dial(&sh, true).await;
+    assert!(rx.borrow().nearby.is_empty());
+}
+
+#[tokio::test]
+async fn disconnecting_saves_a_new_place_without_waiting_for_its_timer() {
+    let (mut sup, _rx) = backing_off("flush", Phase::Idle);
+    let sh = sup.shared.clone();
+    sh.book.pin_blocking([2; 32], None).await.unwrap();
+    sh.learn_peer(&[2; 32], OTHER, ("Desk", Os::Linux), vec![]);
+    let left = overdesk_core::arrange::Placement {
+        mine: 0,
+        side: Side::Left,
+        theirs: 0,
+        offset: 0,
+    };
+    sh.want(OTHER, left); // `place` without its timer, so only the command can write it
+    sup.command(Command::Disconnect);
+    let saved = || load_peers(&sh.dir).unwrap()[&OTHER].placement;
+    for _ in 0..200 {
+        if saved().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(saved(), Some(left));
+}

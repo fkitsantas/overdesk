@@ -450,12 +450,12 @@ pub fn forget_prompt(name: &str) -> String {
 /// The id of the Cancel button of a device's Forget question, where the focus lands when it opens (Forget itself would
 /// let a quick double Enter confirm). Per device, because the app's list and Pro's Apple TV list each ask their own.
 pub fn forget_cancel_id(id: &PeerId) -> String {
-    format!("forget-confirm:{}", crate::tray::peer_key(id))
+    format!("forget-confirm:{}", id.to_hex())
 }
 
 /// The id of a device's Forget button, where the focus returns when the question is cancelled.
 pub fn forget_id(id: &PeerId) -> String {
-    format!("forget:{}", crate::tray::peer_key(id))
+    format!("forget:{}", id.to_hex())
 }
 
 /// A Forget button for the device `name` (`id`), or once `confirming` the question with its Forget and Cancel, carrying

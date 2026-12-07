@@ -46,7 +46,7 @@ impl App {
                 input_monitoring,
                 accessibility,
             } => permissions_view(*input_monitoring, *accessibility, self.late_start),
-            Screen::Starting => Motion::new(text("Starting…").style(muted)).heading(1).into(),
+            Screen::Starting => live(Motion::new(text("Starting…").style(muted)).heading(1)),
             Screen::Failed(e) => column![
                 live(
                     column![
@@ -58,7 +58,10 @@ impl App {
                 ),
                 Space::new().height(12),
                 row![
-                    big("Try again").style(style::primary).on_press(Message::Retry),
+                    big("Try again")
+                        .id(RETRY_BUTTON)
+                        .style(style::primary)
+                        .on_press(Message::Retry),
                     big("Quit").style(style::secondary).on_press(Message::Quit),
                 ]
                 .spacing(10),
@@ -296,7 +299,7 @@ impl App {
         let connected = peer
             .filter(|p| gestures::reports_pointing(p.os, p.features))
             .map(|p| p.name.as_str());
-        // As `gestures::section_mac`, which would copy the name every frame.
+        // Borrowed, so the name is not copied every frame.
         gestures::has_picker()
             .then(|| connected.or(self.gestures.seen.as_deref()))
             .flatten()
@@ -490,7 +493,7 @@ impl App {
             scroll: self.scroll,
         };
         let confirming = self.forget.asking() == Some(d.id) && !l.leaving;
-        let (verb, key) = (if d.paired { "Connect" } else { "Pair" }, crate::tray::peer_key(&d.id));
+        let (verb, key) = (if d.paired { "Connect" } else { "Pair" }, d.id.to_hex());
         let go = button(text(verb))
             .id(format!("{}:{key}", verb.to_lowercase()))
             .named(format!("{verb}, {}", d.name))
@@ -600,12 +603,13 @@ impl App {
         .on_press(Message::TogglePaired);
         let mut section = column![toggle].spacing(8).align_x(Alignment::Center).width(Fill);
         if self.show_paired {
-            for d in away {
+            // Keyed: a device that comes online leaves this list, and would otherwise hand its focus to the next one.
+            let rows = away.into_iter().map(|d| {
                 let action = forget_row(&d.name, self.forget.asking() == Some(d.id), d.id, forget_messages(d.id));
                 let action = row![show_button(state, d.id, &d.name), action]
                     .spacing(8)
                     .align_y(Alignment::Center);
-                section = section.push(row_fx(
+                let row = row_fx(
                     container(
                         row![
                             named_quiet(d.os, text(d.name.as_str()).font(bold())),
@@ -620,8 +624,10 @@ impl App {
                     .width(Fill)
                     .style(style::panel),
                     None,
-                ));
-            }
+                );
+                (d.id, row)
+            });
+            section = section.push(keyed_column(rows, 8.0));
         }
         section.into()
     }
@@ -937,6 +943,8 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
 
 /// The id of the licence row's one button, whichever state the row is in, so the focus can follow it.
 pub const LICENCE_BUTTON: &str = "licence-button";
+/// The id of Try again on the page for a start that failed, so a second failure hands the focus to the new one.
+pub(crate) const RETRY_BUTTON: &str = "retry";
 /// The id of the Cancel that waits for the other side's answer to the pairing code.
 pub const PAIRING_CANCEL: &str = "pairing-cancel";
 

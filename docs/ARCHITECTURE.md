@@ -124,14 +124,17 @@ Each device has a long-lived key pair inside a self-signed certificate. Its `Pee
 the first 16 bytes of the SHA-256 fingerprint of that certificate.
 
 **What a network sees.** A device never announces its `PeerId` over mDNS, so nobody on a shared
-network can follow a laptop from place to place. It announces a rotating id instead: the first
-16 bytes of SHA-256 of a fixed label, its certificate fingerprint and the UTC day number. It
-announces its name only while its pairing window is open. Each paired device knows the other's
-fingerprint, so it works out the other's ids for yesterday, today and tomorrow and recognises it
-(a day of clock difference is tolerated); anyone else sees an id that looks random and changes
-every day. A device without a name in its announcement and not paired is not listed, since it
-cannot be paired with anyway. Everything after discovery is unchanged: the real id appears only
-inside the encrypted connection, and trust still rests on the pinned certificate fingerprint.
+network can follow a laptop from place to place. It makes one announcement for each paired device
+instead, under a rotating id: the first 16 bytes of SHA-256 of a fixed label, the secret the two
+devices derived when they paired, the announcer's certificate fingerprint and the UTC day number.
+The paired device holds the same secret, so it works out the other's ids for yesterday, today and
+tomorrow and recognises it (a day of clock difference is tolerated); anyone else, even someone who
+has seen the certificate, sees an id that looks random and changes every day. While its pairing
+window is open, a device also announces its name, under a fresh random id. A device without a name
+in its announcement and not paired is not listed, since it cannot be paired with anyway. Dialing
+the announced port tells a stranger no more: unless pairing is open, a dialer that cannot prove it
+holds a pairing secret is shown a throwaway certificate. The real id appears only inside the
+encrypted connection, and trust still rests on the pinned certificate fingerprint.
 
 1. The devices connect over mutual TLS 1.3. Certificate *chains* are not checked, but the
    handshake signature always is, so a device must hold the private key of the

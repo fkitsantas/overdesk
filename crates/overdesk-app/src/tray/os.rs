@@ -170,38 +170,27 @@ fn escape(text: &str) -> String {
 /// Whether the desktop has a tray to show the icon in, asked off the UI thread because the
 /// Linux/BSD answer waits on the session bus. Other systems always have one.
 pub async fn probe() -> bool {
+    // A stuck session bus must not hold up the window: no answer soon counts as no host, and drops the query.
     #[cfg(free_unix)]
-    return tokio::task::spawn_blocking(host_present).await.unwrap_or(false);
+    return tokio::time::timeout(std::time::Duration::from_secs(2), host_present())
+        .await
+        .is_ok_and(|present| present.unwrap_or(false));
     #[cfg(not(free_unix))]
     true
 }
 
 /// Whether a StatusNotifier host (the desktop's tray) is running. tray-icon's Linux backend
 /// assumes one and would otherwise draw nothing while the window hid itself on close.
-/// No session bus counts as no host. zbus 6 is async-only, so a throwaway runtime on its own
-/// thread (never nested in one the caller may be inside) answers this one query.
+/// No session bus is an error, which counts as no host.
 #[cfg(free_unix)]
-fn host_present() -> bool {
-    async fn owned() -> zbus::Result<bool> {
-        let bus = zbus::Connection::session().await?;
-        let name = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
-        zbus::fdo::DBusProxy::new(&bus)
-            .await?
-            .name_has_owner(name)
-            .await
-            .map_err(Into::into)
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .is_ok_and(|rt| rt.block_on(owned()).unwrap_or(false)),
-        );
-    });
-    // A stuck session bus must not hold up the window: no answer soon counts as no host.
-    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
+async fn host_present() -> zbus::Result<bool> {
+    let bus = zbus::Connection::session().await?;
+    let name = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
+    zbus::fdo::DBusProxy::new(&bus)
+        .await?
+        .name_has_owner(name)
+        .await
+        .map_err(Into::into)
 }
 
 /// Streams the user's tray menu picks.

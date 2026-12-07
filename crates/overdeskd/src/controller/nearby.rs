@@ -97,7 +97,7 @@ pub(super) fn drop_at(found: &mut BTreeMap<PeerId, Nearby>, id: PeerId, at: std:
 /// [`MAX_UNPAIRED_NEARBY`] are remembered, so announcements from a hostile network cannot grow
 /// the list without bound and a new real device is never ignored. Paired devices are always kept,
 /// and a `Lost` for the `connected` peer is ignored: it is plainly there, and a forged goodbye
-/// must not hide it. Returns what [`apply`] does.
+/// must not hide it (the caller remembers it, see `Shared::drop_gone`). Returns what [`apply`] does.
 pub(super) fn apply_capped(
     found: &mut BTreeMap<PeerId, Nearby>,
     mut change: Change,

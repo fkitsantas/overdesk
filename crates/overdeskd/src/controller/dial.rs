@@ -60,7 +60,7 @@ fn friendly(e: &NetError) -> &'static str {
         NetError::Refused(CloseReason::PairingFailed) => "Pairing didn't work. Try again.",
         NetError::Untrusted => "This computer isn't paired with that one. Pair them first.",
         NetError::NotThePairedDevice => {
-            "That computer didn't recognise this connection. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again."
+            "That computer didn't recognise this connection. Check that the date is right on both computers. If you reach it through a port forward or a virtual machine, connect to its own address instead, or pair them again."
         }
         _ => {
             "Couldn't reach the other computer. Check that Overdesk is open there and that both are on the same network."
@@ -203,6 +203,10 @@ impl Dial {
         let vpn = (shared.vpn)();
         if vpn && self.auto.is_some() && !shared.vpn_warned.swap(true, Ordering::SeqCst) {
             shared.notify(VPN_HINT.to_owned());
+        }
+        // Not at the address it announced either (a stale one says nothing about that).
+        if let Some(a) = self.auto.as_ref().filter(|a| !a.stale) {
+            shared.drop_gone(a.peer);
         }
         self.fail(
             if vpn && self.auto.is_none() {
@@ -545,6 +549,7 @@ impl Dial {
         match ended {
             Ended::PeerLeft => {
                 shared.left.relock().insert(peer_id);
+                shared.drop_gone(peer_id);
                 let who = if named { peer } else { "The other computer".to_owned() };
                 return self.set_noticing(Phase::Idle, format!("{who} disconnected."));
             }

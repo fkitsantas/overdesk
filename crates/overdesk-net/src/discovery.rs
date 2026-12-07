@@ -552,12 +552,15 @@ impl Live {
             }
         }
         self.up.retain(|id, full| {
-            let keep = want.contains_key(id);
-            if !keep {
-                let _ = self.mdns.daemon().unregister(full);
-                self.mdns.withdraw(*id);
+            if want.contains_key(id) {
+                return true;
             }
-            keep
+            // A full queue took nothing: kept, so the next sync withdraws it. No other error passes with a retry.
+            if matches!(self.mdns.daemon().unregister(full), Err(mdns_sd::Error::Again)) {
+                return true;
+            }
+            self.mdns.withdraw(*id);
+            false
         });
     }
 }

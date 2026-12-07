@@ -446,3 +446,43 @@ fn the_most_recent_rank_goes_to_the_computer_that_connects() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_forgotten_computer_that_is_online_leaves_the_list_at_once() {
+    let (shared, rx, dir, store) = fresh("forget-online");
+    let fp = [3; 32];
+    store.pin(fp).unwrap();
+    shared.hear(Change::Found(heard(3, "", 5000)));
+    assert!(rx.borrow().nearby[0].paired);
+    shared.forget_files(peer_id(&fp));
+    assert!(rx.borrow().nearby.is_empty(), "{:?}", rx.borrow().nearby);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_goodbye_heard_during_the_session_counts_once_the_computer_is_gone_unless_it_announced_since() {
+    let (shared, rx, dir, store) = fresh("gone");
+    let fp = [3; 32];
+    store.pin(fp).unwrap();
+    let id = peer_id(&fp);
+    let found = || Change::Found(heard(3, "", 5000));
+    shared.hear(found());
+    shared.begin(Phase::Connected {
+        peer: crate::controller::PeerView {
+            id,
+            name: "Desk".into(),
+            os: Os::Windows,
+            features: 0,
+        },
+        mode: overdesk_core::engine::Mode::Local,
+    });
+    shared.hear(Change::Lost(id));
+    assert_eq!(rx.borrow().nearby.len(), 1, "connected: plainly there");
+    shared.hear(found());
+    shared.drop_gone(id);
+    assert_eq!(rx.borrow().nearby.len(), 1, "it announced itself again");
+    shared.hear(Change::Lost(id));
+    shared.drop_gone(id);
+    assert!(rx.borrow().nearby.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

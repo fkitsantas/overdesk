@@ -207,8 +207,8 @@ pub struct Placement {
 }
 
 impl Placement {
-    /// Where the other block's top-left corner lies in our coordinates, with the block placed.
-    fn place(self, mine: &Block, theirs: &Block) -> Result<((i32, i32), Vec<Rect>), PlaceError> {
+    /// Where the other block's top-left corner lies in our coordinates, whether or not the block fits there.
+    fn corner(self, mine: &Block, theirs: &Block) -> Result<(i32, i32), PlaceError> {
         let (m, t) = (mine.get(self.mine)?, theirs.get(self.theirs)?);
         let off = i64::from(self.offset);
         let (gx, gy) = match self.side {
@@ -217,7 +217,12 @@ impl Placement {
             Side::Below => (i64::from(m.x) + off, m.bottom()),
             Side::Above => (i64::from(m.x) + off, i64::from(m.y) - i64::from(t.h)),
         };
-        let at = (to_i32(gx - i64::from(t.x))?, to_i32(gy - i64::from(t.y))?);
+        Ok((to_i32(gx - i64::from(t.x))?, to_i32(gy - i64::from(t.y))?))
+    }
+
+    /// [`Placement::corner`], with the block placed there, if it fits.
+    fn place(self, mine: &Block, theirs: &Block) -> Result<((i32, i32), Vec<Rect>), PlaceError> {
+        let (m, at) = (mine.get(self.mine)?, self.corner(mine, theirs)?);
         let placed = theirs.0.iter().map(|r| shifted(r, at)).collect::<Result<Vec<_>, _>>()?;
         let (dx, dy) = self.side.dir();
         if !m.adjacent(&placed[usize::from(self.theirs)], dx, dy) {
@@ -274,28 +279,58 @@ impl Placement {
         best.map(|b| b.1)
     }
 
+    /// This placement, slid along its edge past every monitor of ours in the way (towards the start of the
+    /// edge when `back`): the first offset that way where nothing overlaps. It may be past the shared edge.
+    fn slid_clear(mut self, mine: &Block, theirs: &Block, back: bool) -> Option<Placement> {
+        loop {
+            let at = self.corner(mine, theirs).ok()?;
+            let hit = theirs.0.iter().find_map(|b| {
+                let b = shifted(b, at).ok()?;
+                mine.0.iter().find(|a| a.overlaps(&b)).map(|a| (*a, b))
+            });
+            let Some((a, b)) = hit else { return Some(self) };
+            let ((a, al), (b, bl)) = (along(&a, self.side), along(&b, self.side));
+            let by = if back { a - bl - b } else { a + al - b };
+            self.offset = to_i32(i64::from(self.offset) + by).ok()?;
+        }
+    }
+
     /// The valid placement whose corner is nearest to `want`, the corner a drag asks for: for each
-    /// pair of monitors and side the offset is the one that follows the pointer, kept to a shared edge.
+    /// pair of monitors and side the offset is the one that follows the pointer, kept to a shared edge
+    /// and slid flush with another of our monitors in the way there.
     /// `None` only if nothing fits (it cannot happen for blocks made by [`Block::new`]).
     pub fn snap(mine: &Block, theirs: &Block, want: (i32, i32)) -> Option<Placement> {
-        Self::all(mine, theirs)
-            .filter_map(|(mi, ti, side)| {
-                let (m, t) = (&mine.0[usize::from(mi)], &theirs.0[usize::from(ti)]);
-                let ((ms, ml), (ts, tl)) = (along(m, side), along(t, side));
-                let want_along = if side.horizontal() { want.1 } else { want.0 };
-                let offset = to_i32((i64::from(want_along) + ts - ms).clamp(1 - tl, ml - 1)).ok()?;
-                let p = Placement {
-                    mine: mi,
-                    side,
-                    theirs: ti,
-                    offset,
-                };
-                let o = p.origin(mine, theirs).ok()?;
-                let dist = |a: i32, b: i32| (i64::from(a) - i64::from(b)).pow(2);
-                Some((dist(o.0, want.0) + dist(o.1, want.1), p))
-            })
-            .min_by_key(|c| c.0)
-            .map(|c| c.1)
+        let sq = |a: i32, b: i32| (i64::from(a) - i64::from(b)).pow(2);
+        let dist = |p: Placement| p.corner(mine, theirs).ok().map(|o| sq(o.0, want.0) + sq(o.1, want.1));
+        let mut best: Option<(i64, Placement)> = None;
+        for (mi, ti, side) in Self::all(mine, theirs) {
+            let (m, t) = (&mine.0[usize::from(mi)], &theirs.0[usize::from(ti)]);
+            let ((ms, ml), (ts, tl)) = (along(m, side), along(t, side));
+            let want_along = if side.horizontal() { want.1 } else { want.0 };
+            let Ok(offset) = to_i32((i64::from(want_along) + ts - ms).clamp(1 - tl, ml - 1)) else {
+                continue;
+            };
+            let p = Placement {
+                mine: mi,
+                side,
+                theirs: ti,
+                offset,
+            };
+            let nearer = |d: i64, best: Option<(i64, Placement)>| best.is_none_or(|(b, _)| d < b);
+            // Sliding only takes it further from `want`.
+            if !dist(p).is_some_and(|d| nearer(d, best)) {
+                continue;
+            }
+            for q in [false, true]
+                .into_iter()
+                .filter_map(|back| p.slid_clear(mine, theirs, back))
+            {
+                if let Some(d) = dist(q).filter(|&d| nearer(d, best) && q.origin(mine, theirs).is_ok()) {
+                    best = Some((d, q));
+                }
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// The placement on `side` that lines the other block's top edges up when side by side and its

@@ -224,7 +224,7 @@ pub enum Command {
         /// The other device's address.
         address: SocketAddrV4,
         /// Where the other device's screen sits relative to this one, as the dialer authors the Desk;
-        /// `None` for the placement saved for `expect` (the right if nothing is saved).
+        /// `None` for the placement saved for the computer that answers (the right if nothing is saved).
         side: Option<Side>,
         /// The device this must turn out to be. The UI sets it when the user picked a
         /// nearby device shown as paired: mDNS is unauthenticated, so the dialed peer's

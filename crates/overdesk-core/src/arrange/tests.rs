@@ -254,6 +254,44 @@ fn a_snap_goes_to_the_nearest_edge() {
 }
 
 #[test]
+fn a_snap_into_an_inner_corner_stays_in_it() {
+    // A laptop beside a taller display, bottoms aligned: the notch above the laptop.
+    let mine = Block::new(vec![r(0, 540, 1440, 900), r(1440, 0, 2560, 1440)]).unwrap();
+    let theirs = whole(1280, 720);
+    let snapped = Placement::snap(&mine, &theirs, (170, -170)).unwrap();
+    assert_eq!(
+        snapped.origin(&mine, &theirs),
+        Ok((160, -180)),
+        "flush with both, not above the display"
+    );
+}
+
+#[test]
+fn no_valid_corner_is_nearer_than_the_snap() {
+    let small = |rng: &mut Rng| {
+        let (w, h) = (3 + rng.below(4) as u32, 3 + rng.below(4) as u32);
+        let (left, right) = (rng.below(6) as i32, rng.below(6) as i32);
+        Block::new(vec![r(0, left, w, h), r(w as i32, right, h, w)]).unwrap()
+    };
+    let mut rng = Rng(11);
+    for _ in 0..60 {
+        let (mine, theirs) = (small(&mut rng), small(&mut rng));
+        let want = (rng.below(30) as i32 - 15, rng.below(30) as i32 - 15);
+        let far = |at: (i32, i32)| (at.0 - want.0).pow(2) + (at.1 - want.1).pow(2);
+        let all = (-40..40).flat_map(|x| (-40..40).map(move |y| (x, y)));
+        let nearest = all
+            .filter(|&at| Placement::of(&mine, &theirs, at).is_some())
+            .map(far)
+            .min();
+        let at = Placement::snap(&mine, &theirs, want)
+            .unwrap()
+            .origin(&mine, &theirs)
+            .unwrap();
+        assert_eq!(Some(far(at)), nearest, "{mine:?} {theirs:?} {want:?}");
+    }
+}
+
+#[test]
 fn every_step_is_a_valid_placement_whatever_the_arrows() {
     let mut rng = Rng(9);
     let mut moved = 0;

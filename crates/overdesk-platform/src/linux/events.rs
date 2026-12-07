@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pure X11 input semantics.
 
-use overdesk_proto::Button;
+use overdesk_proto::{Button, Rect};
 
 use crate::input::UNITS_PER_NOTCH;
 
@@ -35,6 +35,25 @@ pub fn wheel_from_x(n: u32) -> Option<(i32, i32)> {
         7 => (UNITS_PER_NOTCH, 0),
         _ => return None,
     })
+}
+
+/// Joins monitors that overlap into the box around them, until none do. RandR lists one monitor per
+/// active CRTC, so mirrored screens come as two in the same place, and a desk with overlapping
+/// monitors is refused.
+pub fn merge_overlapping(mut monitors: Vec<Rect>) -> Vec<Rect> {
+    let mut i = 0;
+    while i < monitors.len() {
+        let a = monitors[i];
+        if let Some(j) = (i + 1..monitors.len()).find(|&j| a.overlaps(&monitors[j])) {
+            let b = monitors.remove(j);
+            monitors[i] = Rect::bounding(&[a, b]).unwrap_or(a);
+            // The larger box can reach a monitor already passed: look at all of them again.
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    monitors
 }
 
 #[cfg(test)]

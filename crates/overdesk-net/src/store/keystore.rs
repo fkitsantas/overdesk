@@ -995,6 +995,15 @@ fn ss_cleared(reached: Option<Option<()>>) -> bool {
     reached.is_none_or(|done| done.is_some())
 }
 
+/// Runs `f` on a thread of its own and waits at most `limit` for what it returns. `None` if it took
+/// longer (the thread is left to itself, so `f` owns all it uses) or panicked.
+#[cfg(any(free_unix, test))]
+fn within<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(limit).ok()
+}
+
 /// The `key.der` found next to a Secret Service key `held`. One identical to it is a leftover of an
 /// interrupted migration: removed, and a failed delete is retried on the next load. A different one
 /// that was not trusted is left alone, and said so.
@@ -1032,31 +1041,42 @@ fn secret_file_is_ours(dir: &Path, name: &str) -> bool {
 mod imp {
     use super::{
         NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, file, file_may_replace, finish_import, plan,
-        remove_stale_key_file, secret_file_is_ours, settle_key_file, ss_cleared,
+        remove_stale_key_file, secret_file_is_ours, settle_key_file, ss_cleared, within,
     };
     use crate::transport::io;
     use secret_service::EncryptionType;
     use secret_service::blocking::{Collection, SecretService};
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// How long the Secret Service may take: zbus waits for an answer without end, and a daemon that
+    /// hangs or asks a question nobody sees never gives one. Long enough for a person to answer.
+    const TIMEOUT: Duration = Duration::from_secs(120);
 
     /// Runs `f` against the default collection on a fresh thread, so the blocking zbus
     /// calls can never run inside the caller's tokio runtime (that would panic). Outer `None`
     /// if the service is unreachable or has no default collection; inner `None` if the
     /// collection is locked (unlocking could pop an interactive prompt, so a locked keyring
-    /// counts as unavailable), `f` gave up, or the thread panicked. The DH session is used so
-    /// the secret is encrypted on the bus.
-    fn with_collection<T: Send>(f: impl FnOnce(&Collection<'_>) -> Option<T> + Send) -> Option<Option<T>> {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let ss = SecretService::connect(EncryptionType::Dh).ok()?;
-                // Never `get_any_collection`: it falls back to the volatile `session` collection, whose
-                // key vanishes at logout after the 0600 file was already deleted.
-                let col = ss.get_default_collection().ok()?;
-                Some(if col.is_locked().unwrap_or(true) { None } else { f(&col) })
+    /// counts as unavailable), `f` gave up, the thread panicked, or it all took longer than
+    /// [`TIMEOUT`]. The DH session is used so the secret is encrypted on the bus.
+    fn with_collection<T: Send + 'static>(
+        f: impl FnOnce(&Collection<'_>) -> Option<T> + Send + 'static,
+    ) -> Option<Option<T>> {
+        let started = Instant::now();
+        within(TIMEOUT, move || {
+            let ss = SecretService::connect(EncryptionType::Dh).ok()?;
+            // Never `get_any_collection`: it falls back to the volatile `session` collection, whose
+            // key vanishes at logout after the 0600 file was already deleted.
+            let col = ss.get_default_collection().ok()?;
+            let locked = col.is_locked().unwrap_or(true);
+            // A daemon that wakes up after the caller gave up must not have an old change made to it.
+            Some(if locked || started.elapsed() >= TIMEOUT {
+                None
+            } else {
+                f(&col)
             })
-            .join()
-            .unwrap_or(Some(None))
         })
+        .unwrap_or(Some(None))
     }
 
     /// The item attributes identifying this store's key, or its named secret.
@@ -1080,7 +1100,7 @@ mod imp {
     /// Reads the key: outer `None` = Secret Service unusable, inner `None` = no item.
     fn ss_get(dir: &Path, name: Option<&str>) -> Option<Option<Zeroizing<Vec<u8>>>> {
         let a = attrs(dir, name);
-        with_collection(|c| {
+        with_collection(move |c| {
             let items = c.search_items(borrowed(&a)).ok()?;
             match items.first() {
                 Some(i) => i.get_secret().ok().map(|s| Some(Zeroizing::new(s))),
@@ -1094,8 +1114,9 @@ mod imp {
     fn ss_set(dir: &Path, name: Option<&str>, key: &[u8]) -> bool {
         let a = attrs(dir, name);
         let label = name.map_or_else(|| "Overdesk device key".to_owned(), |n| format!("Overdesk {n}"));
-        let stored = with_collection(|c| {
-            c.create_item(&label, borrowed(&a), key, true, "application/octet-stream")
+        let secret = Zeroizing::new(key.to_vec());
+        let stored = with_collection(move |c| {
+            c.create_item(&label, borrowed(&a), &secret, true, "application/octet-stream")
                 .ok()
                 .map(|_| ())
         });
@@ -1108,7 +1129,7 @@ mod imp {
     /// is merely down while an older copy sits in the keyring, that copy comes back on the next load.
     fn ss_delete(dir: &Path, name: Option<&str>) -> bool {
         let a = attrs(dir, name);
-        ss_cleared(with_collection(|c| {
+        ss_cleared(with_collection(move |c| {
             for i in c.search_items(borrowed(&a)).ok()? {
                 i.delete().ok()?;
             }

@@ -352,6 +352,8 @@ impl Supervisor {
                 let was = self.suppressed;
                 let pairing = matches!(shared.state.borrow().phase, Phase::Pairing { .. });
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
+                // Quit and Restart send this and end the process before a placement's timer runs out.
+                drop(tokio::spawn(shared.clone().flush_now()));
                 // Cancelling a pairing is not "leave me alone" for the computers already paired.
                 if pairing {
                     self.suppressed = was;
@@ -631,16 +633,17 @@ fn dial(
     let trust = shared.book.generation();
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
-        // `None`: what is saved for the peer (the right for one never connected).
-        let place = match (side, expect) {
-            (Some(side), _) => Arrangement::Side(side),
-            (None, Some(id)) => task_shared.arrangement(id),
-            (None, None) => Arrangement::Side(Side::Right),
-        };
         // A paired device's certificate is checked in the handshake, before ours is sent.
         let link = match expect.and_then(|id| task_shared.pin_of(id)) {
             Some((peer, key)) => node.connect_paired(address, peer, key).await,
             None => typed(&node, &task_shared, address).await,
+        };
+        // `None`: what is saved for the peer (the right for one never connected). Read once the link is up, as
+        // only then is it known which computer answers at a typed address.
+        let peer = expect.or_else(|| link.as_ref().ok().map(|l| peer_id(&l.peer_fingerprint())));
+        let place = match (side, peer) {
+            (None, Some(id)) => task_shared.arrangement(id),
+            (side, _) => Arrangement::Side(side.unwrap_or(Side::Right)),
         };
         if auto.is_some() && link.is_ok() {
             task_shared.set(generation, Phase::Connecting { host, inbound: false }, None);

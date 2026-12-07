@@ -69,6 +69,38 @@ fn a_key_goes_in_by_scan_code_with_the_extended_prefix_as_a_flag() {
 }
 
 #[test]
+fn num_lock_and_pause_go_in_by_virtual_key() {
+    let num = keyboard(&key_input(0x53, true).unwrap());
+    assert_eq!((num.wVk, num.dwFlags), (VK_NUMLOCK, KEYEVENTF_EXTENDEDKEY));
+    let pause = keyboard(&key_input(0x48, false).unwrap());
+    assert_eq!((pause.wVk, pause.dwFlags), (VK_PAUSE, KEYEVENTF_KEYUP));
+    assert_eq!((num.wScan, pause.wScan), (0x45, 0x45));
+}
+
+#[test]
+fn pause_with_either_ctrl_held_is_a_whole_break_and_nothing_stays_down() {
+    for ctrl in [0xE0, 0xE4] {
+        let mut inj = Injector::new().unwrap();
+        inj.key(ctrl, true);
+        calls();
+        assert!(inj.key(0x48, true));
+        let brk: Vec<_> = calls()
+            .concat()
+            .iter()
+            .map(keyboard)
+            .map(|k| (k.wVk, k.wScan, k.dwFlags))
+            .collect();
+        let down = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+        assert_eq!(brk, [(0, 0x46, down), (0, 0x46, down | KEYEVENTF_KEYUP)]);
+        inj.key(ctrl, false);
+        assert!(inj.keys.snapshot().is_empty());
+        calls();
+        inj.key(0x48, true);
+        assert_eq!(keyboard(&only()).wVk, VK_PAUSE, "plain again without Ctrl");
+    }
+}
+
+#[test]
 fn a_scroll_is_a_vertical_then_a_horizontal_wheel_record_and_only_the_used_ones() {
     let (both, n) = wheel_inputs(240, -120, ScrollUnit::Notch120);
     let (v, h) = (mouse(&both[0]), mouse(&both[1]));

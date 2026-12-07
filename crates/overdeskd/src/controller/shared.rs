@@ -147,6 +147,9 @@ pub(super) struct Shared {
     rids: Mutex<Rids>,
     /// Devices heard on the network, by id.
     pub(super) found: Mutex<BTreeMap<PeerId, Nearby>>,
+    /// Peers whose goodbye was heard, and ignored, during their own session, with no announcement since.
+    /// Discovery says it once, so it is kept until [`drop_gone`](Self::drop_gone) acts on it.
+    gone: Mutex<BTreeSet<PeerId>>,
     /// Who this device is, as sent to peers.
     pub(super) me: Me,
     /// The embedder's hook that vets each peer, if any.
@@ -213,6 +216,7 @@ impl Shared {
             generation: AtomicU64::new(0),
             rids: Mutex::default(),
             found: Mutex::default(),
+            gone: Mutex::default(),
             me,
             admit,
             save_warned: AtomicBool::new(false),
@@ -325,7 +329,7 @@ impl Shared {
         self.refresh_nearby();
     }
 
-    /// Decides that `peer` sits at `placement`, in memory at once; [`flush_placement`](Self::flush_placement) writes it.
+    /// Decides that `peer` sits at `placement`, in memory at once; [`flush_placements`](Self::flush_placements) writes it.
     pub(super) fn want(&self, peer: PeerId, placement: Placement) {
         self.placed.relock().insert(peer, placement);
     }
@@ -579,6 +583,11 @@ impl Shared {
                 Phase::Connected { peer, .. } => Some(peer.id),
                 _ => None,
             };
+            if matches!(change, Change::Lost(_)) && connected == Some(id) {
+                self.gone.relock().insert(id);
+            } else {
+                self.gone.relock().remove(&id);
+            }
             // Back after being gone (or never seen) counts as a move: whatever failed before is old news.
             let back = before.is_none() && matches!(change, Change::Found(_));
             let moved = apply_capped(&mut found, change, pins, connected);
@@ -606,6 +615,15 @@ impl Shared {
     pub(super) fn drop_found(&self, id: PeerId, at: std::net::SocketAddr) {
         let dropped = drop_at(&mut self.found.relock(), id, at);
         if dropped {
+            self.refresh_nearby();
+        }
+    }
+
+    /// Takes `id` off the list if its goodbye was ignored during its session. For when the peer turned out to
+    /// be gone (it left, or a dial could not reach it), not when the session ends: where only the announcements
+    /// are lost, the list is what a dropped link is redialed from.
+    pub(super) fn drop_gone(&self, id: PeerId) {
+        if self.gone.relock().remove(&id) && self.found.relock().remove(&id).is_some() {
             self.refresh_nearby();
         }
     }
@@ -737,6 +755,9 @@ impl Shared {
             *shown = None;
         }
         drop(shown);
+        // Heard under an id only its pairing key explains: its goodbye can no longer be matched to this entry.
+        self.found.relock().remove(&peer);
+        self.gone.relock().remove(&peer);
         self.refresh_nearby();
     }
 }

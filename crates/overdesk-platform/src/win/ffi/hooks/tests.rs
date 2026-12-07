@@ -22,8 +22,13 @@ fn sent(rx: &Receiver<Captured>) -> Vec<Captured> {
 
 /// What the keyboard hook answers for a key event: 0 passes it on, 1 consumes it.
 fn key(code: i32, scan: u32, flags: u32, extra: usize) -> LRESULT {
+    key_vk(code, 0, scan, flags, extra)
+}
+
+/// [`key`] with virtual key `vk`.
+fn key_vk(code: i32, vk: u16, scan: u32, flags: u32, extra: usize) -> LRESULT {
     let k = KBDLLHOOKSTRUCT {
-        vkCode: 0,
+        vkCode: vk.into(),
         scanCode: scan,
         flags,
         time: 0,
@@ -113,6 +118,44 @@ fn keys_windows_invents_or_overdesk_does_not_know_are_not_forwarded() {
     assert_eq!(key(ACTION, 0x21, LLKHF_EXTENDED, 0), CONSUME);
     assert_eq!(key(ACTION, 0x21, LLKHF_EXTENDED | UP, 0), pass());
     assert!(sent(&rx).is_empty());
+}
+
+#[test]
+fn a_key_another_program_injects_is_sent_only_while_swallowing() {
+    let (swallow, rx) = install(false);
+    assert_eq!(
+        key(ACTION, 0x1E, LLKHF_INJECTED, 0),
+        pass(),
+        "it still reaches local apps"
+    );
+    assert_eq!(key(ACTION, 0x1E, LLKHF_INJECTED | UP, 0), pass());
+    assert!(sent(&rx).is_empty(), "nobody is at the keyboard");
+    swallow.store(true, Ordering::Relaxed);
+    assert_eq!(key(ACTION, 0x1E, LLKHF_INJECTED, 0), CONSUME);
+    let code = 0x04;
+    assert_eq!(sent(&rx), [Captured::Key { code, pressed: true }]);
+}
+
+#[test]
+fn the_escape_chord_works_with_injected_keys_while_not_swallowing() {
+    let (_swallow, rx) = install(false);
+    for (scan, flags) in [(0x1D, DOWN), (0x38, DOWN), (0x5B, LLKHF_EXTENDED)] {
+        key(ACTION, scan, flags | LLKHF_INJECTED, 0);
+    }
+    assert_eq!(key(ACTION, 0x01, LLKHF_INJECTED, 0), CONSUME);
+    assert_eq!(sent(&rx), [Captured::Escape]);
+}
+
+#[test]
+fn text_another_program_types_is_not_read_as_scan_codes() {
+    let (swallow, rx) = install(false);
+    let text = |c, flags| key_vk(ACTION, VK_PACKET, u32::from(c), flags | LLKHF_INJECTED, 0);
+    assert_eq!(text('1', DOWN), pass());
+    assert_eq!(text('1', UP), pass());
+    swallow.store(true, Ordering::Relaxed);
+    assert_eq!(text('1', DOWN), CONSUME, "not typed here while the peer is driven");
+    assert_eq!(text('1', UP), pass());
+    assert!(sent(&rx).is_empty(), "'1' is 0x31, the scan code of N");
 }
 
 #[test]

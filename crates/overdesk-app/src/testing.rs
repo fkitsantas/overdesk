@@ -17,7 +17,7 @@ pub(crate) struct Ran {
     pub(crate) focused: Vec<String>,
 }
 
-/// The ids a focus task is offered: the fixed ones (the Move button and the address toggle too), the Forget Cancel of the test devices `[n; 16]`, and one decoy.
+/// The ids a focus task is offered: the fixed ones (the Move button, the address toggle and Try again too), the Forget Cancel of the test devices `[n; 16]`, and one decoy.
 fn probed() -> Vec<String> {
     let cancels = (0..10).map(|n| kit::forget_cancel_id(&PeerId([n; 16])));
     [
@@ -25,6 +25,7 @@ fn probed() -> Vec<String> {
         view::LICENCE_BUTTON,
         view::MOVE_BUTTON,
         view::ADDRESS_TOGGLE,
+        view::RETRY_BUTTON,
         "decoy",
     ]
     .map(String::from)
@@ -60,7 +61,7 @@ pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
 }
 
 /// [`run`] with a window open: it answers the oldest-window query, says `minimized` when asked
-/// whether it is minimised, is 507x480 points when asked its size, and `Ran::window` lists what the task asked of it.
+/// whether it is minimised, is 507x480 points when asked its size, on a monitor 1000 points wide, and `Ran::window` lists what the task asked of it.
 pub(crate) fn run_in_window(task: Task<Message>, minimized: Option<bool>) -> Ran {
     drive(|| task, Some(minimized))
 }
@@ -104,6 +105,8 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>) -> 
                     W::Minimize(_, on) => ran.window.push(format!("minimize {on}")),
                     W::GainFocus(_) => ran.window.push("focus".into()),
                     W::GetSize(_, reply) => drop(reply.send(iced::Size::new(507.0, 480.0))),
+                    W::GetMonitorSize(_, reply) => drop(reply.send(Some(iced::Size::new(1000.0, 600.0)))),
+                    W::Maximize(_, on) => ran.window.push(format!("maximize {on}")),
                     W::SetMinSize(_, Some(s)) => ran.window.push(format!("min {}x{}", s.width, s.height)),
                     W::Resize(_, s) => ran.window.push(format!("resize {}x{}", s.width, s.height)),
                     _ => {}

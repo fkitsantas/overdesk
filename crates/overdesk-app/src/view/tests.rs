@@ -1637,3 +1637,46 @@ fn tab_walks_from_the_held_move_button_through_its_four_step_buttons_and_out() {
     rig.run(focusable::focus_previous());
     assert!(!on_pick_up(&mut rig), "Shift+Tab before Move puts it back");
 }
+
+#[test]
+fn the_focus_stays_with_its_computer_when_one_above_it_leaves_the_paired_list() {
+    use crate::a11y::tests::walked;
+    let away = |n: u8, online| PairedDevice {
+        id: id_of(n),
+        name: format!("PC{n}"),
+        online,
+        os: None,
+    };
+    let page = |first_online| {
+        let mut app = idle(|s| s.paired = vec![away(1, first_online), away(2, false), away(3, false)]);
+        app.show_paired = true;
+        app
+    };
+    let (before, after) = (page(false), page(true));
+    let size = iced::Size::new(900.0, 3000.0);
+    let mut rig = crate::motion::tests::Rig::new(before.view(), size);
+    rig.run(iced::advanced::widget::operation::focusable::focus(
+        crate::kit::forget_id(&id_of(2)).into(),
+    ));
+    rig.el = after.view();
+    rig.tree.diff(&rig.el);
+    rig.node = rig.el.as_widget_mut().layout(
+        &mut rig.tree,
+        &rig.r,
+        &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let focused: Vec<_> = walked(&mut rig, None)
+        .into_iter()
+        .filter(|i| i.focused)
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(focused, ["Forget PC2"]);
+}
+
+#[test]
+fn starting_is_said_by_a_screen_reader() {
+    let app = App::new(Screen::Starting, crate::ThemeMode::Light);
+    let mut rig = crate::motion::tests::Rig::new(app.view(), iced::Size::new(900.0, 900.0));
+    let items = crate::a11y::tests::walked(&mut rig, None);
+    assert!(items.iter().any(|i| i.label == "Starting…" && i.live), "{items:?}");
+}
