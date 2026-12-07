@@ -42,10 +42,12 @@ impl Identity {
     ///
     /// Returns [`NetError::Tls`] if key or certificate generation fails.
     pub fn generate() -> Result<Self, NetError> {
-        let ck = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()]).map_err(tls)?;
+        // Named, as rcgen's default changes between versions and every Overdesk takes only this one (see `schemes`).
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(tls)?;
+        let params = rcgen::CertificateParams::new(vec![SERVER_NAME.into()]).map_err(tls)?;
         Ok(Self {
-            cert: ck.cert.der().clone(),
-            key: Zeroizing::new(ck.signing_key.serialize_der()),
+            cert: params.self_signed(&key).map_err(tls)?.der().clone(),
+            key: Zeroizing::new(key.serialize_der()),
         })
     }
 
@@ -179,8 +181,8 @@ impl PinLater {
         verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
     }
 
-    /// The one signature scheme our certificates use (`rcgen` makes ECDSA P-256 keys, and
-    /// every build has), advertised to the peer. Offering less keeps the parsing of a
+    /// The one signature scheme our certificates use (ECDSA P-256, in every
+    /// build so far), advertised to the peer. Offering less keeps the parsing of a
     /// peer's still unauthenticated certificate and signature to the one algorithm.
     fn schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ECDSA_NISTP256_SHA256]
