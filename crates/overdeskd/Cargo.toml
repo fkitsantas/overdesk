@@ -13,7 +13,7 @@ overdesk-net = { path = "../overdesk-net" }
 overdesk-platform = { path = "../overdesk-platform" }
 overdesk-proto.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal"] }
 
 # Text only here; the image clipboard (arboard's `image-data`, which pulls in the `image` crate)
 # is the `pro-clipboard` feature below.

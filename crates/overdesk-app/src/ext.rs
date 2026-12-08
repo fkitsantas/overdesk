@@ -134,6 +134,9 @@ pub trait Extension: Send + Sync {
     fn on_button(&self) {}
     /// The controller published `state`, or the app has just received its first one.
     fn on_state(&self, _state: &AppState) {}
+    /// The system ends the app and [`run_with`](crate::run_with) will not return: Cmd+Q, the Dock's Quit or a logout on a
+    /// Mac. The process ends right after, so what must be done is done before this returns.
+    fn on_system_quit(&self) {}
     /// The screens this build adds to the window, if any (see [`ProUi`]).
     fn ui(&self) -> Option<&dyn ProUi> {
         None

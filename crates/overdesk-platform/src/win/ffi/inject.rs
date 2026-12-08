@@ -274,7 +274,10 @@ impl Injector {
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, _phase: Phase) {
         let (dx, dy) = cap_scroll(dx, dy, unit);
         let (inputs, n) = wheel_inputs(dx, dy, unit);
-        let _ = send_inputs(&inputs[..n]);
+        // A trackpad's scroll may begin and end with no distance, and an empty send counts as one that worked.
+        if n > 0 {
+            let _ = send_inputs(&inputs[..n]);
+        }
     }
 
     /// Replays a pinch as Ctrl+mouse wheel, the zoom shortcut of browsers, editors and

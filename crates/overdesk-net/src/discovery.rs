@@ -28,7 +28,8 @@ use std::{
 
 /// DNS-SD service type under which Overdesk devices announce themselves.
 pub const SERVICE: &str = "_overdesk._udp.local.";
-/// Events buffered between the mDNS thread and the consumer; more are dropped. Shared with the Pro browsers.
+/// Events buffered between the mDNS thread and the consumer; [`forward_with`] says what happens to
+/// more. Shared with the Pro browsers.
 #[doc(hidden)]
 pub const EVENT_QUEUE: usize = 256;
 
@@ -482,8 +483,9 @@ impl Announcement {
 /// Most paired peers announced to at once; a desk has a handful.
 const MAX_ANNOUNCED: usize = 64;
 
-/// The longest the announcement goes without a look at the clock, so a day that turned while the
-/// computer slept is noticed within this. Nothing is sent unless an id changed.
+/// The longest the announcement and the browse go without a look at the clock, so a day that turned
+/// while the computer slept, or a date put right, is noticed within this. Nothing is sent unless an id
+/// changed or the date jumped ([`Holds::jumped`]).
 const RECHECK: Duration = Duration::from_secs(600);
 
 /// The longest a dropped [`Advertiser`] waits for its goodbyes, all of them together, to be sent.
@@ -682,6 +684,8 @@ struct Holds {
     /// When the next one is due, set by a goodbye that arrived after the last query was sent (the
     /// device's answer to that one would have been suppressed by what we had cached).
     ask_at: Option<Instant>,
+    /// The UTC day of the last look at the clock that found no jump, or of the last browse.
+    day: Option<u32>,
 }
 
 impl Holds {
@@ -725,6 +729,18 @@ impl Holds {
             self.ask_at = None;
         }
         due
+    }
+
+    /// Whether the date moved by more than a day since the last look: it was wrong before, so a paired
+    /// device's id may have been taken for a stranger's, and the daemon does not report an unchanged
+    /// announcement again unless a new browse replays its cache. True until a browse went out and `day`
+    /// was set. A midnight is no jump: tomorrow's ids are recognised already.
+    fn jumped(&mut self, today: u32) -> bool {
+        let jumped = self.day.is_some_and(|day| day.abs_diff(today) > 1);
+        if !jumped {
+            self.day = Some(today);
+        }
+        jumped
     }
 
     /// Notes that the browse is being started over at `now`, after its stream closed with events lost:
@@ -796,13 +812,13 @@ fn older_first<T>(stale: &Option<mdns_sd::Receiver<T>>, current: T, later: &mut 
 
 /// The next event of the browse: what the replaced `stale` stream still holds comes first (a short
 /// wait, so the current stream and the deadlines are not stalled), and `stale` is dropped once it
-/// disconnects. Then the current `events` are waited for until `due` (`None`: a plain blocking wait,
-/// no wakeups). `Ok(None)` when nothing came; `Err` when `events` closed. A current event taken
-/// while a stale one arrived meanwhile is left in `later`, so the stale one is still handled first.
+/// disconnects. Then the current `events` are waited for until `due`. `Ok(None)` when nothing came;
+/// `Err` when `events` closed. A current event taken while a stale one arrived meanwhile is left in
+/// `later`, so the stale one is still handled first.
 fn next_event<T>(
     stale: &mut Option<mdns_sd::Receiver<T>>,
     events: &mdns_sd::Receiver<T>,
-    due: Option<Instant>,
+    due: Instant,
     later: &mut Option<T>,
 ) -> Result<Option<T>, ()> {
     if let Some(parked) = later.take() {
@@ -819,13 +835,10 @@ fn next_event<T>(
         }
         _ => *stale = None,
     }
-    match due {
-        None => events.recv().map(Some).map_err(|_| ()),
-        Some(at) => match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
-            Ok(event) => Ok(Some(event)),
-            Err(mdns_sd::RecvTimeoutError::Timeout) => Ok(None),
-            Err(_) => Err(()),
-        },
+    match events.recv_timeout(due.saturating_duration_since(Instant::now())) {
+        Ok(event) => Ok(Some(event)),
+        Err(mdns_sd::RecvTimeoutError::Timeout) => Ok(None),
+        Err(_) => Err(()),
     }
 }
 
@@ -836,7 +849,7 @@ fn instance_id(fullname: &str) -> Option<PeerId> {
 }
 
 /// Runs the thread that turns the browse `events` into changes on `tx`, shared with the Pro browser.
-/// `map` turns an event other than a removal into a change (a full queue drops it);
+/// `map` turns an event other than a removal into a change, which waits for room in a full queue;
 /// `is_own` says which ids are this process's own announcements; `lost` makes the change for a gone
 /// device. An announcement whose TXT `id` is not its instance's ([`instance_id`]) is dropped: a goodbye
 /// names only the instance, so that device could never be reported gone.
@@ -845,9 +858,10 @@ fn instance_id(fullname: &str) -> Option<PeerId> {
 /// for [`GOODBYE_GRACE`] while the daemon browses again (the record is already dropped, and a present
 /// device answers), and reported only if the device did not announce meanwhile. At most
 /// [`MAX_HELD`] are held; more are ignored. `gate` is the browser's, to end it safely. The thread ends
-/// when the browser drops, the daemon shuts down or the receiver drops, and sleeps without wakeups while
-/// nothing is held. mdns-sd also closes a stream that falls too far behind (a flood of announcements);
-/// the browse is then started over after [`ASK_GAP`].
+/// when the browser drops, the daemon shuts down or the receiver drops, and while nothing is held wakes
+/// only every [`RECHECK`], to browse again if the date jumped ([`Holds::jumped`]).
+/// mdns-sd also closes a stream that falls too far behind (a flood of announcements, or a consumer too
+/// slow to make room); the browse is then started over after [`ASK_GAP`].
 fn forward_browse<T: Send + 'static>(
     daemon: ServiceDaemon,
     gate: Arc<BrowseGate>,
@@ -867,16 +881,20 @@ fn forward_browse<T: Send + 'static>(
                     return; // receiver dropped
                 }
             }
+            let today = rid::today();
             // A replaced stream is read until the daemon disconnects it (it does so once it handles the
             // new browse), and only then may another browse replace the current one (a pending ask
             // waits), so no stream is dropped with events still in it.
-            if stale.is_none() && holds.ask(now) {
+            if stale.is_none() && (holds.ask(now) || holds.jumped(today)) {
                 match gate.rebrowse(&daemon) {
-                    Ok(Some(next)) => stale = Some(std::mem::replace(&mut events, next)),
+                    Ok(Some(next)) => {
+                        stale = Some(std::mem::replace(&mut events, next));
+                        holds.day = Some(today);
+                    }
                     _ => holds.ask_at = Some(now + ASK_GAP), // no query went out: asked again well before the goodbyes fall due
                 }
             }
-            let event = match next_event(&mut stale, &events, holds.next(), &mut later) {
+            let event = match next_event(&mut stale, &events, holds.next().unwrap_or(now + RECHECK), &mut later) {
                 Ok(Some(event)) => event,
                 Ok(None) => continue,
                 Err(()) if gate.stop.load(SeqCst) => break,
@@ -923,7 +941,7 @@ fn forward_browse<T: Send + 'static>(
                 }
                 event => map(event),
             };
-            if change.is_some_and(|c| !forward_with(&tx, c, true)) {
+            if change.is_some_and(|c| !forward_with(&tx, c, false)) {
                 break; // receiver dropped
             }
         }
@@ -1019,9 +1037,10 @@ impl Browser {
     }
 }
 
-/// Passes `change` on; `false` once the receiver is gone. A `lossy` change (a `Found` or a network
-/// change: the next announcement refreshes the entry, and others stay queued) is dropped on a full
-/// queue, but a removal is announced once, so it waits for room. Shared with the Pro adapters.
+/// Passes `change` on; `false` once the receiver is gone. A `lossy` change (a network
+/// change, which only makes a redial come sooner) is dropped on a full queue. Any other waits for room:
+/// the daemon reports a removal once, and an announcement not again until it changes. Shared with the
+/// Pro adapters.
 #[doc(hidden)]
 pub fn forward_with<T>(tx: &mpsc::SyncSender<T>, change: T, lossy: bool) -> bool {
     if lossy {

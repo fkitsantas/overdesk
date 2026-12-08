@@ -443,7 +443,12 @@ fn forgetting_held_keys_starts_the_escape_chord_over() {
             chord.key(code, true);
         }
     });
+    CTX.with_borrow_mut(|c| c.as_mut().unwrap().local.swallow_until_release(Held::Key(0x29)));
     forget_held();
+    assert!(
+        CTX.with_borrow_mut(|c| c.as_mut().unwrap().local.deliver_locally(Held::Key(0x29), true, false)),
+        "the chord's Esc was let go unseen, so the next one is ordinary"
+    );
     assert!(
         !CTX.with_borrow_mut(|c| c.as_mut().unwrap().chord.key(0x29, true)),
         "Esc alone is no chord"

@@ -420,7 +420,7 @@ async fn a_new_announced_address_ends_that_peers_backoff_only() {
 #[tokio::test]
 async fn a_network_change_ends_the_backoff_and_redials_at_once() {
     let (mut sup, rx) = backing_off("redial", Phase::Idle);
-    sup.auto_dial(ME);
+    sup.auto_dial(ME, Instant::now());
     assert!(!sup.busy(), "still backing off");
     sup.network_changed(ME);
     assert!(sup.busy(), "dialing without waiting for the tick");
@@ -440,7 +440,7 @@ async fn a_lost_phase_redials_even_while_the_old_attempt_has_not_finished() {
     sup.shared.retry_after.relock().clear();
     sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending())));
     assert!(sup.busy());
-    sup.auto_dial(ME);
+    sup.auto_dial(ME, Instant::now());
     assert_eq!(sup.aimed, Some(OTHER), "the wake is not lost");
     assert_eq!(rx.borrow().phase, Phase::Idle);
 }
@@ -495,6 +495,17 @@ async fn cancelling_a_stranger_before_its_code_shows_does_not_turn_off_reconnect
     sup.stranger = false;
     sup.command(Command::Disconnect);
     assert!(sup.suppressed, "cancelling a paired computer means leave me alone");
+}
+
+#[tokio::test]
+async fn cancelling_a_dial_turns_off_reconnecting_only_when_it_was_to_a_paired_computer() {
+    let (mut sup, _rx) = backing_off("cancel-dial", connecting());
+    sup.command(Command::Disconnect);
+    assert!(!sup.suppressed, "a typed address, or a computer to pair with");
+    sup.shared.begin(connecting());
+    sup.aimed = Some(OTHER);
+    sup.command(Command::Disconnect);
+    assert!(sup.suppressed, "a paired computer: leave me alone");
 }
 
 #[tokio::test]
@@ -686,7 +697,7 @@ async fn another_computers_automatic_dial_is_not_aborted_for_a_new_target() {
     sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
     let running = sup.active.as_ref().map(|t| t.0.abort_handle()).unwrap();
     sup.aimed = Some(OTHER);
-    sup.auto_dial(ME);
+    sup.auto_dial(ME, Instant::now());
     tokio::task::yield_now().await;
     assert!(!running.is_finished(), "left to finish");
     assert_eq!(sup.aimed, Some(OTHER));
@@ -715,7 +726,7 @@ async fn an_automatic_dial_shows_nothing_until_it_reaches_the_computer() {
     });
     sup.shared.retry_after.relock().clear();
     // Only the lower id dials, and it has to be this one.
-    sup.auto_dial(PeerId([0; 16]));
+    sup.auto_dial(PeerId([0; 16]), Instant::now());
     assert!(sup.busy());
     assert_eq!(
         rx.borrow().phase,

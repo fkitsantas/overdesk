@@ -63,7 +63,7 @@ pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
 }
 
 /// The id the tree gives the item named `label`.
-fn id_of(items: &[Item], label: &str) -> u64 {
+pub(crate) fn id_of(items: &[Item], label: &str) -> u64 {
     let i = items.iter().position(|i| i.label == label).unwrap();
     node_id(&items[..i], &items[i]).0
 }

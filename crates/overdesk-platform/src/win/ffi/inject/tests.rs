@@ -199,7 +199,7 @@ fn a_scroll_is_capped_and_sent_in_one_call() {
     assert_eq!(all.len(), 1);
     assert_eq!(mouse(&all[0][0]).mouseData as i32, 7680, "64 notches at most");
     inj.scroll(0, 0, ScrollUnit::Pixel, Phase::None);
-    assert!(calls().iter().all(Vec::is_empty), "nothing to scroll sends nothing");
+    assert!(calls().is_empty(), "nothing to scroll sends nothing");
 }
 
 #[test]

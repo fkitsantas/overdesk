@@ -613,11 +613,14 @@ fn a_disabled_tap_forgets_held_keys_and_hands_swallowed_input_back() {
         ctx.chord.borrow_mut().key(code, true);
     }
     ctx.local.borrow_mut().deliver_locally(Held::Key(4), true, false);
+    ctx.local.borrow_mut().swallow_until_release(Held::Key(0x29));
     recover_after_disable(&ctx);
     assert!(!ctx.swallow.load(Ordering::Relaxed));
     assert_eq!(rx.try_recv(), Ok(Captured::Escape));
     // The chord starts from nothing: Esc alone is not the chord any more.
     assert!(!ctx.chord.borrow_mut().key(0x29, true));
+    // The chord's own Esc was let go unseen, so the next one is ordinary.
+    assert!(ctx.local.borrow_mut().deliver_locally(Held::Key(0x29), true, false));
     // `Held::Key(4)` was pressed locally and stays known, so its release still goes local.
     assert!(ctx.local.borrow_mut().deliver_locally(Held::Key(4), false, true));
     // Not swallowing: nothing to announce.

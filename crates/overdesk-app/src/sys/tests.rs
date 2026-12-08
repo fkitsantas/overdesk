@@ -440,3 +440,22 @@ fn a_hung_up_hand_off_is_not_a_failure_but_a_refusal_is() {
     assert!(hand_off_done(&Error::from(ErrorKind::ConnectionReset)));
     assert!(!hand_off_done(&Error::from(ErrorKind::ConnectionRefused)));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn the_quit_runs_before_the_post_that_ends_the_app_returns() {
+    use objc2_foundation::{NSNotificationCenter, NSString};
+    let center = NSNotificationCenter::new(); // its own: nothing in this process is told to end
+    let (tx, rx) = std::sync::mpsc::channel();
+    os::on_system_quit(&center, move || tx.send(()).unwrap());
+    let post = |name: &NSString| {
+        // SAFETY: no object is given, so nothing can have the wrong type.
+        unsafe { center.postNotificationName_object(name, None) };
+        rx.try_iter().count()
+    };
+    assert_eq!(post(&NSString::from_str("another")), 0);
+    // SAFETY: a constant of AppKit, which is linked.
+    let terminate = unsafe { objc2_app_kit::NSApplicationWillTerminateNotification };
+    assert_eq!(post(terminate), 1);
+}

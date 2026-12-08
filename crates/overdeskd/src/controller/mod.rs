@@ -255,14 +255,14 @@ impl Supervisor {
 
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
     /// session runs or pairing or connecting is under way, or after the user disconnected; it also dials from Idle, Lost and Error.
-    fn auto_dial(&mut self, my_id: PeerId) {
+    /// `now` is the caller's, which sets its timer by the same reading.
+    fn auto_dial(&mut self, my_id: PeerId, now: Instant) {
         let picked = {
             let state = self.shared.state.borrow();
             // An error screen waits for the user, but the computers already paired keep reconnecting behind it.
             if self.suppressed || ends_attempt(&state.phase) {
                 return;
             }
-            let now = Instant::now();
             pick(
                 my_id,
                 &state.nearby,
@@ -278,10 +278,7 @@ impl Supervisor {
             if self.auto_dialing() && self.aimed.is_some_and(|a| a != t.id) {
                 return;
             }
-            self.shared
-                .retry_after
-                .relock()
-                .insert(t.id, Instant::now() + DIAL_HOLD);
+            self.shared.retry_after.relock().insert(t.id, now + DIAL_HOLD);
             let good = self.shared.good.relock().get(&t.id).copied();
             let address = good.unwrap_or(t.address);
             self.aimed = Some(t.id);
@@ -307,7 +304,7 @@ impl Supervisor {
     /// (`auto_dial` does nothing while connected or busy).
     fn network_changed(&mut self, my_id: PeerId) {
         self.shared.reset_backoff(None);
-        self.auto_dial(my_id);
+        self.auto_dial(my_id, Instant::now());
     }
 
     /// Carries out one UI command.
@@ -352,7 +349,8 @@ impl Supervisor {
                 let was = self.suppressed;
                 let pairing = match shared.state.borrow().phase {
                     Phase::Pairing { .. } => true,
-                    Phase::Connecting { .. } => self.stranger, // dialed in, its code not shown yet
+                    // A stranger whose code is not shown yet, or the user's own dial to no paired computer in particular.
+                    Phase::Connecting { inbound, .. } => self.stranger || (!inbound && self.aimed.is_none()),
                     _ => false,
                 };
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
@@ -449,15 +447,16 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
         } else {
             Some(ctl.down_since.unwrap_or_else(Instant::now))
         };
+        // One reading for the dial and for the timers below: a backoff that ended between two would get neither.
+        let now = Instant::now();
         if connected {
             // As `auto_dial` used to find out at a tick: the user wants these two together.
             ctl.suppressed = false;
         } else {
-            ctl.auto_dial(my_id);
+            ctl.auto_dial(my_id, now);
         }
         let retry_at = (!connected)
             .then(|| {
-                let now = Instant::now();
                 ctl.shared
                     .retry_after
                     .relock()
@@ -471,7 +470,7 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
         let retry_at = retry_at
             .into_iter()
             .chain(ctl.down_since.map(|t| t + HIGHER_DIALS_AFTER).filter(|t| {
-                *t > Instant::now()
+                *t > now
                     && ctl
                         .shared
                         .state

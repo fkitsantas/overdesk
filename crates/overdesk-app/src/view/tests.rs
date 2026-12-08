@@ -1024,7 +1024,7 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
         "Connect, Bo's Mac",
         "Forget Bo's Mac",
         "Enter an address instead",
-        "Open at login: Off",
+        "Open at login",
         "Report a bug…",
         "Save diagnostics file",
     ] {
@@ -1604,6 +1604,23 @@ fn a_paired_computer_has_a_show_on_desk_button_ticked_when_it_is_the_one_shown()
     };
     assert_eq!(state("On the desk, Studio"), Some(State::Chosen(true)));
     assert_eq!(state("Show on desk, Kitchen Mac"), Some(State::Chosen(false)));
+}
+
+#[test]
+fn the_login_switch_and_a_show_on_desk_button_stay_the_same_control_when_they_are_pressed() {
+    use crate::a11y::tests::id_of;
+    let studio = device("Studio", Os::MacOs, 2, true);
+    let app = |on: bool| {
+        let mut app = idle(|s| {
+            s.nearby = vec![studio.clone()];
+            s.desk = crate::tests::desk_state(Some(true)).desk.filter(|_| on);
+        });
+        app.login = on;
+        app
+    };
+    let (off, on) = (reading_of(&app(false)), reading_of(&app(true)));
+    assert_eq!(id_of(&off, "Open at login"), id_of(&on, "Open at login"));
+    assert_eq!(id_of(&off, "Show on desk, Studio"), id_of(&on, "On the desk, Studio"));
 }
 
 #[test]

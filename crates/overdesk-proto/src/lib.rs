@@ -18,10 +18,10 @@ pub const MAX_SCREEN_SIDE: u32 = 65_535;
 
 /// Wire protocol revision announced in [`Control::Hello`]. Bumped on any change that
 /// makes old and new peers decode each other's frames differently, or that a peer must not
-/// be spoken to without. Version 2 is the per-monitor Desk: every peer sends [`Control::Monitors`],
-/// so a version 1 peer is refused by the `Hello` check on both sides, with no second code path.
-/// Optional extras are negotiated with the `FEATURE_*` bits of [`Control::Hello`] instead, so a
-/// peer only sends what the other announced.
+/// be spoken to without. Version 2 is the per-monitor Desk: every peer must announce
+/// [`FEATURE_ARRANGE`] and send [`Control::Monitors`] right after its `Hello`, and a version 1 peer
+/// is refused by the `Hello` check on both sides. Optional extras are negotiated with the other
+/// `FEATURE_*` bits of [`Control::Hello`], so a peer only sends what the other announced.
 pub const PROTOCOL_VERSION: u16 = 2;
 /// [`Control::Hello`] feature bit: the peer types [`Control::KeyText`] (an Android TV).
 /// A sender must not send `KeyText` to a peer that did not announce it.
@@ -40,7 +40,7 @@ pub const FEATURE_TRACKPAD: u64 = 16;
 /// [`Control::Hello`] feature bit: the sender understands [`Control::Lease`].
 pub const FEATURE_LEASE_BUILD: u64 = 32;
 /// [`Control::Hello`] feature bit: the peer takes [`Control::Monitors`] and mid-session
-/// [`Control::Desk`] edits. A sender must not send either to a peer that did not announce it.
+/// [`Control::Desk`] edits. Mandatory in version 2: a peer that does not announce it is refused.
 pub const FEATURE_ARRANGE: u64 = 64;
 /// [`Control::Hello`] feature bit: the peer takes [`Control::Phone`]. A sender must not send
 /// `Phone` to a peer that did not announce it.
@@ -334,7 +334,7 @@ pub enum Control {
         Vec<u8>,
     ),
     /// The sender's monitors, in its own box coordinates (the box's top-left is the origin).
-    /// Only sent to a peer that announced [`FEATURE_ARRANGE`].
+    /// Every version 2 peer sends it right after [`Control::Hello`].
     Monitors {
         /// One rectangle per monitor, at most [`MAX_MONITORS`].
         #[serde(

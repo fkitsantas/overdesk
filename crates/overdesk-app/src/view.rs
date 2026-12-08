@@ -418,6 +418,7 @@ impl App {
             } else {
                 "Open at login: Off"
             })
+            .named("Open at login") // the switch says the state
             .switch(self.login)
             .style(style::segment(self.login))
             .on_press(Message::Host(HostMsg::ToggleLogin))
@@ -729,6 +730,7 @@ fn show_button<'a>(state: &AppState, id: PeerId, name: &str) -> Element<'a, Mess
         .is_some_and(|o| o.id == id);
     small(ticked(if on { "On the desk" } else { "Show on desk" }, on))
         .named(format!("{}, {name}", if on { "On the desk" } else { "Show on desk" }))
+        .id(format!("show:{}", id.to_hex())) // its name changes when it is pressed, and a reader must keep its place
         .selected(on)
         .style(style::segment(on))
         .on_press(Message::Send(Command::ShowDesk(Some(id))))

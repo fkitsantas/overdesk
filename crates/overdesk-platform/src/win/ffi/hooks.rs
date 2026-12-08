@@ -646,13 +646,14 @@ fn ballistics_from(speed: Option<i32>, accel: Option<[i32; 3]>, curve: Option<([
 }
 
 /// Forgets what the hooks could not have seen while one was gone: key edges missed in that gap
-/// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
+/// would leave the escape chord wrong and its Esc swallowed. The "pressed locally" set is kept: a stale entry is
 /// harmless, while clearing it could leave a local key stuck down (what is down at install is
 /// added by [`seed_held`]).
 fn forget_held() {
     CTX.with_borrow_mut(|c| {
         if let Some(ctx) = c {
             ctx.chord = EscapeChord::default();
+            ctx.local.forget_swallowed();
         }
     });
 }

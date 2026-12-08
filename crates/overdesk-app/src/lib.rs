@@ -36,8 +36,10 @@ pub use launch::{claim_single_instance, run, run_with};
 use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,26 +184,50 @@ fn log_panics() {
 }
 
 /// The async runtime for the app: two workers instead of one per core, since the app only
-/// waits on a few sockets and timers. The runtime is only ever `None` while dropping.
-struct Executor(Option<tokio::runtime::Runtime>);
+/// waits on a few sockets and timers. The runtime itself is in [`RUNTIME`], for [`end_runtime`].
+struct Executor(tokio::runtime::Handle);
 
-impl Executor {
-    /// The runtime, which lives until the executor is dropped.
-    fn runtime(&self) -> &tokio::runtime::Runtime {
-        self.0
-            .as_ref()
-            .expect("the runtime lives until the executor is dropped")
+thread_local! {
+    /// The app's runtime, on the main thread, where the window's loop runs and where a Mac says that it ends the app.
+    /// Not dropped with the thread: a plain drop of a runtime can wait for ever (see [`end_runtime`]).
+    static RUNTIME: ManuallyDrop<RefCell<Option<tokio::runtime::Runtime>>> =
+        const { ManuallyDrop::new(RefCell::new(None)) };
+}
+
+/// Ends the app's runtime, if it has not ended yet. Dropping a runtime waits for its blocking tasks, and the tray's
+/// menu reader never ends: wait only briefly, so this computer's goodbye to the network still goes out, then leave
+/// them behind.
+fn end_runtime() {
+    if let Some(runtime) = RUNTIME.with(|r| r.take()) {
+        runtime.shutdown_timeout(SHUTDOWN_GRACE);
     }
 }
 
 impl Drop for Executor {
-    /// Dropping a runtime waits for its blocking tasks, and the tray's menu reader never ends: wait only
-    /// briefly, so this computer's goodbye to the network still goes out, then leave them behind.
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_timeout(SHUTDOWN_GRACE);
-        }
+        end_runtime();
     }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Where [`system_quit`] reaches the running controller. Weak: the controller ends when the app lets go of its sender.
+    static COMMANDS: RefCell<Option<mpsc::WeakUnboundedSender<Command>>> = const { RefCell::new(None) };
+}
+
+/// Cmd+Q, the Dock's Quit or a logout on a Mac: the process ends when this returns, and neither [`App::quit`] nor
+/// anything after the window's loop runs. So the same goodbyes are said here, and take no longer.
+#[cfg(target_os = "macos")]
+fn system_quit(ext: Option<&dyn Extension>) {
+    let commands = COMMANDS.with_borrow(|c| c.as_ref()?.upgrade());
+    if commands.is_some_and(|c| c.send(Command::Disconnect).is_ok()) {
+        std::thread::sleep(SHUTDOWN_GRACE); // the controller works on the runtime's own threads
+    }
+    end_runtime();
+    if let Some(ext) = ext {
+        ext.on_system_quit();
+    }
+    overdesk_proto::log::flush(); // a pending "repeated N times" is not lost at exit
 }
 
 impl iced::Executor for Executor {
@@ -212,19 +238,23 @@ impl iced::Executor for Executor {
             .thread_keep_alive(std::time::Duration::from_secs(5))
             .enable_all()
             .build()
-            .map(|runtime| Self(Some(runtime)))
+            .map(|runtime| {
+                let handle = runtime.handle().clone();
+                RUNTIME.with(|r| r.replace(Some(runtime)));
+                Self(handle)
+            })
     }
 
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        drop(self.runtime().spawn(future));
+        drop(self.0.spawn(future));
     }
 
     fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
-        self.runtime().block_on(future)
+        self.0.block_on(future)
     }
 
     fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.runtime().enter();
+        let _guard = self.0.enter();
         f()
     }
 }
@@ -785,6 +815,8 @@ impl App {
                 if let Some(ext) = &self.ext {
                     ext.on_state(&state);
                 }
+                #[cfg(target_os = "macos")]
+                COMMANDS.set(Some(commands.downgrade()));
                 self.screen = Screen::Running { commands, state };
                 self.feed = Some(Feed {
                     id: self.feed.as_ref().map_or(1, |f| f.id + 1),
@@ -974,7 +1006,8 @@ impl App {
                 }
             }
             Message::OpenSettings(p) => open_settings(p),
-            Message::Relaunch => match relaunch() {
+            // As the user sees it now, however this copy was started: an open window comes back, a hidden one stays in the tray.
+            Message::Relaunch => match relaunch(self.window.is_none()) {
                 // The new copy is up: exit without unwinding, so drop the icon now or Windows keeps a ghost.
                 Ok(()) => {
                     self.tray = None;

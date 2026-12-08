@@ -22,14 +22,55 @@ fn runs_of_motion_and_of_smooth_scroll_fold_but_nothing_else_does() {
 
 #[test]
 fn a_homing_move_never_folds_with_the_move_after_it() {
-    let mut m = Msg::Motion(-HOME, -HOME);
+    let mut m = Msg::Motion(-HOME, 0.0);
     assert!(matches!(
         merge(&mut m, Msg::Motion(5.0, 6.0)),
         Some(Msg::Motion(5.0, 6.0))
     ));
-    assert!(matches!(m, Msg::Motion(x, y) if x == -HOME && y == -HOME));
+    assert!(matches!(m, Msg::Motion(x, y) if x == -HOME && y == 0.0));
     let mut real = Msg::Motion(5.0, 6.0);
     assert!(merge(&mut real, Msg::Motion(HOME, 0.0)).is_some());
+}
+
+/// A tracker that does not know the position, on two monitors side by side.
+fn lost_on_two_monitors() -> Pointer {
+    let z = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    };
+    let mut p = Pointer::default();
+    p.set_desk(&[z, Rect { x: 1920, ..z }], None);
+    p
+}
+
+#[test]
+fn nothing_folds_while_homing_over_two_monitors() {
+    let mut moves = Vec::new();
+    lost_on_two_monitors().move_to(5.0, 6.0, &mut moves);
+    for pair in moves.windows(2) {
+        let mut first = Msg::Motion(pair[0].0, pair[0].1);
+        assert!(
+            merge(&mut first, Msg::Motion(pair[1].0, pair[1].1)).is_some(),
+            "{pair:?}"
+        );
+    }
+}
+
+#[test]
+fn homing_is_queued_whole_or_not_at_all() {
+    let mut moves = Vec::new();
+    lost_on_two_monitors().move_to(5.0, 6.0, &mut moves);
+    for (room, queues) in [(moves.len(), moves.len()), (moves.len() - 1, 0)] {
+        let (_turn, mut inj, mut rx) = injector(RESERVE + room);
+        with_pointer(|p| *p = lost_on_two_monitors());
+        inj.pointer(5.0, 6.0);
+        let known = with_pointer(|p| p.get());
+        with_pointer(|p| *p = Pointer::default()); // the other tests have no desk
+        assert_eq!(queued(&mut rx).len(), queues);
+        assert_eq!(known.is_some(), queues > 0, "a homing not sent is done again");
+    }
 }
 
 #[test]
@@ -308,7 +349,7 @@ fn after_release_all_the_next_move_homes_first() {
     inj.release_all();
     inj.pointer(0.0, 40.0);
     let first = queued(&mut rx).into_iter().next();
-    assert!(matches!(first, Some(Msg::Motion(x, y)) if x.abs() == HOME && y.abs() == HOME));
+    assert!(matches!(first, Some(Msg::Motion(x, y)) if x.abs() == HOME && y == 0.0));
 }
 
 #[test]

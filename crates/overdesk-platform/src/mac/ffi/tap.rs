@@ -310,12 +310,13 @@ fn went_deaf(deaf: &mut bool, enabled: bool) -> bool {
 /// Forgets the chord, Dock swipe and modifier state the tap cannot have followed while it was off.
 fn forget_missed(ctx: &TapCtx) {
     *ctx.chord.borrow_mut() = EscapeChord::default();
+    ctx.local.borrow_mut().forget_swallowed();
     ctx.dock.borrow_mut().reset();
     forget_generic_downs();
 }
 
 /// Forgets what the tap could not have seen while it was off: key edges missed in that gap
-/// would leave the escape chord wrong. The "pressed locally" set is kept: a stale entry is
+/// would leave the escape chord wrong and its Esc swallowed. The "pressed locally" set is kept: a stale entry is
 /// harmless, while clearing it could leave a local key stuck down. If input was being swallowed, the peer that has it cannot be trusted to hand it
 /// back, so give it back now and tell the engine.
 fn recover_after_disable(ctx: &TapCtx) {

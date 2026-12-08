@@ -40,7 +40,7 @@ use portal::{capture, inject};
 use super::ffi::LinuxError;
 use super::keymap::code_to_keycode;
 use super::wayland_core::{
-    HOME, Input, Machine, Out, Pointer, QUEUE, RESERVE, ScrollOut, desk_bounds, drop_empty, evdev_from_button,
+    HOME, Input, Machine, Out, Pointer, QUEUE, RESERVE, ScrollOut, all_fit, desk_bounds, drop_empty, evdev_from_button,
     plan_barriers, portal_unavailable, room_for_text, scroll_out, wishes,
 };
 use crate::input::{
@@ -344,8 +344,9 @@ enum Msg {
 
 /// Folds `next` into `msg` when both are the same kind of motion (their deltas add up, which
 /// is the same motion delivered once). Gives `next` back when it cannot be folded. A homing move
-/// (see `HOME`) never folds: the compositor clamps it at the corner, so a sum with the real move
-/// after it would be clamped too and the tracked position would be off.
+/// (see `HOME`) never folds: the compositor clamps it at a monitor's edge, so a sum with the move
+/// after it would be clamped too and the tracked position would be off. The short steps of homing
+/// need no mark of their own, because each stands between two such moves.
 fn merge(msg: &mut Msg, next: Msg) -> Option<Msg> {
     let homing = |m: &Msg| matches!(m, Msg::Motion(x, y) if x.abs().max(y.abs()) >= HOME);
     if homing(msg) || homing(&next) {
@@ -451,9 +452,10 @@ impl Injector {
     /// it was last known to be.
     pub fn pointer(&mut self, x: f64, y: f64) {
         with_pointer(|p| p.move_to(x, y, &mut self.moves));
+        let fits = all_fit(self.moves.len(), self.tx.as_ref().map_or(0, MsgTx::capacity));
         for (dx, dy) in self.moves.drain(..) {
             // A dropped delta leaves the cursor offset; forget the position so the next move homes.
-            if !Self::post(&self.tx, Msg::Motion(dx, dy)) {
+            if !fits || !Self::post(&self.tx, Msg::Motion(dx, dy)) {
                 with_pointer(Pointer::forget);
             }
         }

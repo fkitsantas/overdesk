@@ -16,7 +16,7 @@ pub(super) async fn register() {
 }
 
 /// Reads the portal zones, sets barriers on the union's outer edges that have a neighbour (none
-/// without a session) and enables capture.
+/// without a session; see [`plan_barriers`]) and enables capture.
 pub(super) async fn arm(
     ic: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
@@ -39,7 +39,7 @@ pub(super) async fn arm(
         .collect();
     drop_empty(&mut list);
     let primary = desk_bounds(&list).ok_or("the compositor reported no screens")?;
-    let barriers: Vec<Barrier> = plan_barriers(primary, &list, neighbours)
+    let barriers: Vec<Barrier> = plan_barriers(&list, neighbours)
         .into_iter()
         .filter_map(|b| {
             let id = std::num::NonZeroU32::new(b.id)?;
@@ -51,6 +51,8 @@ pub(super) async fn arm(
         .map_err(|e| e.to_string())?
         .response()
         .map_err(|e| e.to_string())?;
+    // The outermost monitor's edge is always free as a whole, which every compositor takes, so KDE's
+    // denial of the part edges alone never gets here.
     if !barriers.is_empty() && done.failed_barriers().len() >= barriers.len() {
         return Err("the compositor denied every pointer barrier".into());
     }

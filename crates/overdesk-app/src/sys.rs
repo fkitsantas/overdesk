@@ -12,6 +12,8 @@ use overdeskd::{Me, store_dir};
 use super::{PORT, Permission};
 
 mod os;
+#[cfg(target_os = "macos")]
+pub(super) use os::on_system_quit;
 pub(super) use os::{exit_after_relaunch, open_settings, relaunch, second_launches, single_instance, start};
 
 /// The controller's settings for this computer: listening on [`PORT`] and announcing itself, under

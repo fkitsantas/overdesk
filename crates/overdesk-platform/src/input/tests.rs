@@ -20,6 +20,18 @@ fn the_chords_escape_never_reaches_local_apps_but_the_next_one_does() {
     assert!(!local.deliver_locally(esc, false, false), "release");
     assert!(local.deliver_locally(esc, true, false), "a later press is ordinary");
     assert!(local.deliver_locally(esc, false, false));
+    // Capture was off when the key was let go.
+    local.deliver_locally(Held::Key(4), true, false);
+    local.swallow_until_release(esc);
+    local.forget_swallowed();
+    assert!(
+        local.deliver_locally(esc, true, false),
+        "its release was missed, so this press is ordinary"
+    );
+    assert!(
+        local.deliver_locally(Held::Key(4), false, true),
+        "what is down locally is kept"
+    );
 }
 
 #[test]

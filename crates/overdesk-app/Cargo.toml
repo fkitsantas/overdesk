@@ -33,6 +33,10 @@ tray-icon = "0.28.0"
 # Each screen reader attaches to the window iced already made (src/a11y/os.rs): VoiceOver, NVDA/Narrator, Orca.
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = "0.27.2"
+# The system's own quit (src/sys/os.rs); all three are in the tree already, at these versions.
+block2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = "0.35.2"

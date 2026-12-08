@@ -128,7 +128,6 @@ impl Subpixel {
 /// box is a device's "screen" on the Desk: capture reports positions relative to its origin and
 /// injection adds the origin back, so OS origins may be negative. The monitors need not fill it;
 /// these rectangles give the engine the holes.
-#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
     let (ox, oy) = Rect::bounding(rects).map_or((0, 0), |b| (b.x, b.y));
     rects
@@ -142,7 +141,6 @@ pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
 }
 
 /// Global OS coordinates to box-relative ones (`origin` is the box's top-left).
-#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn to_local(global: i32, origin: i32) -> i32 {
     global.saturating_sub(origin)
 }
@@ -437,7 +435,7 @@ impl Warnings {
     }
 }
 
-/// Which edges of the desk (left, right, top, bottom) have a neighbouring screen; `None` while
+/// Which edges of this computer's monitors (left, right, top, bottom) have a neighbouring screen; `None` while
 /// no session runs, which a backend treats as none of them.
 pub type Neighbours = Option<[bool; 4]>;
 
@@ -834,6 +832,13 @@ impl LocalDowns {
     /// its release must not reach local apps (the chord's Esc would otherwise close a dialog).
     pub fn swallow_until_release(&mut self, held: Held) {
         self.1 = Some(held);
+    }
+
+    /// Forgets the key marked by [`LocalDowns::swallow_until_release`]: its release may have come
+    /// while capture was off, and the next ordinary press of it would be eaten.
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(crate) fn forget_swallowed(&mut self) {
+        self.1 = None;
     }
 
     /// Records `held` as already delivered locally: a key down before the hook started, so its

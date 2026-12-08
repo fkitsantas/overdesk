@@ -621,11 +621,13 @@ impl Shared {
 
     /// Takes `id` off the list if its goodbye was ignored during its session. For when the peer turned out to
     /// be gone (it left, or a dial could not reach it), not when the session ends: where only the announcements
-    /// are lost, the list is what a dropped link is redialed from.
-    pub(super) fn drop_gone(&self, id: PeerId) {
-        if self.gone.relock().remove(&id) && self.found.relock().remove(&id).is_some() {
+    /// are lost, the list is what a dropped link is redialed from. Returns whether that goodbye was heard.
+    pub(super) fn drop_gone(&self, id: PeerId) -> bool {
+        let gone = self.gone.relock().remove(&id);
+        if gone && self.found.relock().remove(&id).is_some() {
             self.refresh_nearby();
         }
+        gone
     }
 
     /// Reports a failed save of a small file (a name, a side) to the log, and to the user once per

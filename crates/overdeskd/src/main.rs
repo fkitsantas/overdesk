@@ -9,6 +9,7 @@
 //! `--headless` prints what would be injected instead of touching input (for testing).
 //! `--exit-after SECS` quits unconditionally after SECS: a safety net while testing,
 //! since process exit always returns input to this device.
+//! Ctrl+C, and SIGTERM on Unix, quit the same way: with a goodbye, and every injected key released.
 //! `OVERDESK_HOME` overrides where the identity and pinned peers are stored.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
@@ -148,19 +149,22 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
     let mut started = false;
     let mut connected = false;
     let exit = async {
-        match args.exit_after {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
-            None => std::future::pending().await,
+        let Some(s) = args.exit_after else {
+            return stopped().await;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(s)) => format!("--exit-after {s}s reached; exiting."),
+            said = stopped() => said,
         }
     };
     tokio::pin!(exit);
     loop {
         tokio::select! {
             // Say goodbye first: the exit must release held injected keys, which a bare process exit skips.
-            () = &mut exit => {
+            said = &mut exit => {
                 send(Command::Disconnect);
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                println!("--exit-after {}s reached; exiting.", args.exit_after.unwrap_or(0));
+                println!("{said}");
                 return Ok(());
             }
             _ = reopen.tick(), if args.pair => send(Command::AllowPairing(true)),
@@ -229,6 +233,30 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
             }
         }
     }
+}
+
+/// Waits until the user or the system asks this process to stop (Ctrl+C, or SIGTERM on Unix), and returns the line to
+/// print. A signal that cannot be listened for keeps its default, which ends the process.
+async fn stopped() -> String {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => drop(signal.recv().await),
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+    "Stopped.".into()
 }
 
 /// Runs a Keychain helper child, or builds the runtime and serves.

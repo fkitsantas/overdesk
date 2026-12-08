@@ -91,19 +91,6 @@ fn session_detection_and_error_text() {
 }
 
 #[test]
-fn barrier_ids_map_back_to_edges() {
-    for e in EDGES {
-        assert_eq!(Edge::from_barrier_id(e.barrier_id()), Some(e));
-    }
-    assert_eq!(Edge::from_barrier_id(0), None);
-    assert_eq!(
-        Edge::from_barrier_id(5),
-        Some(Edge::Left),
-        "extra runs of an edge map back to it"
-    );
-}
-
-#[test]
 fn barriers_sit_on_the_outer_edges_of_the_union() {
     let right = Rect {
         x: 1920,
@@ -111,29 +98,30 @@ fn barriers_sit_on_the_outer_edges_of_the_union() {
         w: 1280,
         h: 1024,
     };
-    let b = plan_barriers(desk_bounds(&[Z, right]).unwrap(), &[Z, right], Some([true; 4]));
+    let b = plan_barriers(&[Z, right], Some([true; 4]));
     let find = |e: Edge| b.iter().filter(|b| b.edge == e).collect::<Vec<_>>();
     // The shared edge is interior; along the top each zone has its own barrier, as the portal wants.
     let top: Vec<_> = find(Edge::Top).iter().map(|t| (t.x1, t.y1, t.x2, t.y2, t.id)).collect();
     assert_eq!(top, [(0, 0, 1919, 0, 3), (1920, 0, 3199, 0, 7)]);
-    let r = find(Edge::Right)[0];
-    assert_eq!((r.x1, r.y1, r.x2, r.y2), (3200, 0, 3200, 1023));
-    // The bottom box edge (1080) lies only on the left zone.
-    let bt = find(Edge::Bottom)[0];
-    assert_eq!((bt.x1, bt.y1, bt.x2, bt.y2), (0, 1080, 1919, 1080));
-    assert_eq!(plan_barriers(Z, &[Z], Some([true; 4])).len(), 4);
-    let only_right = plan_barriers(Z, &[Z], Some([false, true, false, false]));
+    // Of the taller zone's right edge only the part below the other zone is an outer one.
+    let r: Vec<_> = find(Edge::Right).iter().map(|b| (b.x1, b.y1, b.x2, b.y2)).collect();
+    assert_eq!(r, [(1920, 1024, 1920, 1079), (3200, 0, 3200, 1023)]);
+    // Each zone's bottom has nothing below it, the shorter one's too.
+    let bottom: Vec<_> = find(Edge::Bottom).iter().map(|b| (b.x1, b.y1, b.x2, b.y2)).collect();
+    assert_eq!(bottom, [(0, 1080, 1919, 1080), (1920, 1024, 3199, 1024)]);
+    assert_eq!(plan_barriers(&[Z], Some([true; 4])).len(), 4);
+    let only_right = plan_barriers(&[Z], Some([false, true, false, false]));
     assert_eq!(only_right.iter().map(|b| b.edge).collect::<Vec<_>>(), [Edge::Right]);
-    assert!(plan_barriers(Z, &[Z], Some([false; 4])).is_empty());
+    assert!(plan_barriers(&[Z], Some([false; 4])).is_empty());
     assert!(
-        plan_barriers(Z, &[Z], None).is_empty(),
+        plan_barriers(&[Z], None).is_empty(),
         "with no session every edge is left alone"
     );
 }
 
 #[test]
-fn barriers_skip_box_edges_no_zone_touches_and_gaps_between_zones() {
-    // Stacked right column of two zones with a gap, left zone shorter than the box.
+fn barriers_leave_out_what_lies_across_another_zone() {
+    // Stacked right column of two zones with a gap, which the left zone looks into.
     let left = Rect {
         x: 0,
         y: 0,
@@ -153,15 +141,72 @@ fn barriers_skip_box_edges_no_zone_touches_and_gaps_between_zones() {
         h: 400,
     };
     let zones = [left, top_r, low_r];
-    let b = plan_barriers(desk_bounds(&zones).unwrap(), &zones, Some([true; 4]));
-    let right: Vec<_> = b.iter().filter(|b| b.edge == Edge::Right).collect();
-    assert_eq!(right.len(), 2, "two zones on the right edge");
-    assert_eq!((right[0].y1, right[0].y2, right[0].id), (0, 399, 2));
-    assert_eq!((right[1].y1, right[1].y2, right[1].id), (600, 999, 6));
-    assert_eq!(Edge::from_barrier_id(6), Some(Edge::Right));
-    // Only `left` reaches the box's left edge, and only its own rows are guarded.
-    let l = b.iter().find(|b| b.edge == Edge::Left).unwrap();
-    assert_eq!((l.y1, l.y2), (0, 499));
+    let b = plan_barriers(&zones, Some([true; 4]));
+    let on = |e: Edge| {
+        let one = b.iter().filter(|b| b.edge == e);
+        one.map(|b| (b.x1, b.y1, b.x2, b.y2, b.id)).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        on(Edge::Right),
+        [
+            (1000, 400, 1000, 499, 2),
+            (2000, 0, 2000, 399, 6),
+            (2000, 600, 2000, 999, 10)
+        ]
+    );
+    assert_eq!(on(Edge::Left), [(0, 0, 0, 499, 1), (1000, 600, 1000, 999, 5)]);
+    // One pixel looks into the gap: no line.
+    let close = [left, Rect { h: 499, ..top_r }];
+    let right = plan_barriers(&close, Some([false, true, false, false]));
+    assert_eq!(right.iter().map(|b| b.x1).collect::<Vec<_>>(), [2000]);
+}
+
+/// A laptop beside a taller display: above the laptop is a notch, and another computer may sit in it.
+const NOTCH: [Rect; 2] = [
+    Rect {
+        x: 0,
+        y: 540,
+        w: 1440,
+        h: 900,
+    },
+    Rect {
+        x: 1440,
+        y: 0,
+        w: 2560,
+        h: 1440,
+    },
+];
+
+#[test]
+fn a_computer_in_the_notch_of_uneven_monitors_is_reached_from_both() {
+    let b = plan_barriers(&NOTCH, Some([true, false, true, false]));
+    let lines: Vec<_> = b.iter().map(|b| (b.x1, b.y1, b.x2, b.y2, b.id)).collect();
+    // The laptop's top is free as a whole, so it is one barrier; of the display's left only a part is.
+    assert_eq!(
+        lines,
+        [
+            (0, 540, 0, 1439, 1),
+            (1440, 0, 1440, 539, 5),
+            (0, 540, 1439, 540, 3),
+            (1440, 0, 3999, 0, 7)
+        ]
+    );
+    let hit = |barrier, pos| armed(&NOTCH).step(0, Input::Activated { id: 1, pos, barrier });
+    let push = |dx, dy, x, y| Out::Emit(Captured::Moved { dx, dy, x, y });
+    // KDE adds the motion to the position: it may lie in the notch, nearer the other monitor.
+    assert_eq!(
+        hit(Some(3), (1400.0, 300.0)),
+        [Out::Landing((1400.0, 541.0)), push(0, -1, 1400, 540)]
+    );
+    assert_eq!(
+        hit(Some(5), (1300.0, 535.0)),
+        [Out::Landing((1441.0, 535.0)), push(-1, 0, 1440, 535)]
+    );
+    assert_eq!(
+        hit(None, (1440.0, 200.0)),
+        [Out::Landing((1441.0, 200.0)), push(-1, 0, 1440, 200)],
+        "the nearest barrier when the compositor does not say"
+    );
 }
 
 #[test]
@@ -577,31 +622,217 @@ fn homing_picks_a_corner_that_lies_on_a_zone() {
     let z = |x, y, w, h| Rect { x, y, w, h };
     // Laptop low-left beside a taller display: top-left is a hole.
     let l = [z(0, 180, 1440, 900), z(1440, 0, 1920, 1080)];
-    assert_eq!(home_corner(&l, None), (3359.0, 0.0));
+    assert_eq!(home_corner(&l, Some([false, false, false, true])), (3359.0, 0.0));
     let l = [z(0, 0, 1440, 900), z(1440, 0, 1920, 1080)];
-    assert_eq!(home_corner(&l, None), (0.0, 0.0));
+    assert_eq!(home_corner(&l, Some([false, true, false, true])), (0.0, 0.0));
+    assert_eq!(
+        home_corner(&l, None),
+        (3359.0, 1079.0),
+        "away from GNOME's hot corner and top bar"
+    );
     // Negative origin: corners are box-relative.
     assert_eq!(
         home_corner(&[z(-100, -50, 100, 50), z(0, 0, 100, 100)], None),
-        (0.0, 0.0)
+        (199.0, 149.0)
     );
     assert_eq!(home_corner(&[], None), (0.0, 0.0));
-    let mut p = Pointer::default();
-    p.set_desk(&[z(0, 180, 1440, 900), z(1440, 0, 1920, 1080)], None);
-    assert_eq!(moves(&mut p, 3359.0, 10.0), vec![(HOME, -HOME), (0.0, 10.0)]);
+}
+
+/// Two or more monitors as `(x, y, w, h)`.
+type Desk = &'static [(i32, i32, u32, u32)];
+
+/// Desks on which homing arrives from everywhere. The box of each starts at 0, 0.
+const DESKS: [(&str, Desk); 9] = [
+    ("side by side", &[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]),
+    (
+        "three in a row",
+        &[(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (3840, 0, 1920, 1080)],
+    ),
+    ("a notch", &[(0, 540, 1440, 900), (1440, 0, 2560, 1440)]),
+    ("stacked", &[(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]),
+    ("small and stacked", &[(0, 0, 960, 540), (0, 540, 960, 540)]),
+    (
+        "L-shape",
+        &[(0, 0, 1920, 1080), (0, 1080, 1920, 1080), (1920, 1080, 1920, 1080)],
+    ),
+    (
+        "staircase down",
+        &[(0, 0, 1920, 1080), (1920, 540, 1920, 1080), (3840, 1080, 1920, 1080)],
+    ),
+    (
+        "staircase up",
+        &[(0, 1080, 1920, 1080), (1920, 540, 1920, 1080), (3840, 0, 1920, 1080)],
+    ),
+    (
+        "different sizes",
+        &[(0, 0, 3840, 2160), (3840, 1440, 1280, 720), (5120, 1440, 1080, 1920)],
+    ),
+];
+
+fn zones(desk: Desk) -> Vec<Rect> {
+    desk.iter().map(|&(x, y, w, h)| Rect { x, y, w, h }).collect()
+}
+
+/// Whether `d` is a long move of homing, which `merge` in `wayland` never folds.
+fn long(d: &(f64, f64)) -> bool {
+    d.0.abs().max(d.1.abs()) >= HOME
+}
+
+/// The corners and the middle of `z`.
+fn starts(z: &Rect) -> [(f64, f64); 5] {
+    let (l, t) = (f64::from(z.x), f64::from(z.y));
+    let (r, b) = ((z.right() - 1) as f64, (z.bottom() - 1) as f64);
+    [
+        (l, t),
+        (r, t),
+        (l, b),
+        (r, b),
+        (((l + r) / 2.0).floor(), ((t + b) / 2.0).floor()),
+    ]
+}
+
+/// Mutter's `meta_seat_impl_filter_relative_motion` (with one `scale` on every monitor) and
+/// `constrain_to_viewports`: a move that ends on no monitor is clamped to the one it started on.
+fn mutter(zones: &[Rect], scale: f64, p: (f64, f64), d: (f64, f64)) -> (f64, f64) {
+    let to = (p.0 + d.0 * scale, p.1 + d.1 * scale);
+    if zones.iter().any(|z| contains(z, to)) {
+        return to;
+    }
+    zones.iter().find(|z| contains(z, p)).map_or(to, |z| clamp(z, to))
+}
+
+/// KWin's `PointerInputRedirection::updatePosition` and `applyEdgeBarrier`, with its default settings.
+#[derive(Default)]
+struct Kwin {
+    /// `m_movementInEdgeBarrier`.
+    held: (f64, f64),
+    /// `m_lastEdgeBarrierType`, as whether it was the corner one.
+    corner: bool,
+}
+
+impl Kwin {
+    fn moved(&mut self, zones: &[Rect], p: (f64, f64), d: (f64, f64)) -> (f64, f64) {
+        // `Workspace::outputAt`.
+        let at = |p| {
+            zones
+                .iter()
+                .min_by(|a, b| distance(p, clamp(a, p)).total_cmp(&distance(p, clamp(b, p))))
+        };
+        let to = (p.0 + d.0, p.1 + d.1);
+        let (last, next) = (at(p).unwrap(), at(to).unwrap());
+        let to = clamp(next, to);
+        let mut new = to;
+        if contains(next, p) {
+            self.held = (0.0, 0.0);
+        } else {
+            new = clamp(last, to);
+            let corner = [f64::from(last.x), last.right() as f64].into_iter().any(|x| {
+                [f64::from(last.y), last.bottom() as f64]
+                    .into_iter()
+                    .any(|y| (new.0 - x).abs() + (new.1 - y).abs() <= 15.0)
+            });
+            if corner != self.corner {
+                self.held = (0.0, 0.0);
+            }
+            self.corner = corner;
+            let width = if corner { 2000.0 } else { 100.0 };
+            self.held = (self.held.0 + to.0 - new.0, self.held.1 + to.1 - new.1);
+            let len = self.held.0.hypot(self.held.1);
+            if len > width {
+                let part = 1.0 - width / len;
+                new = (new.0 + self.held.0 * part, new.1 + self.held.1 * part);
+                self.held = (0.0, 0.0);
+            }
+        }
+        // `screenContainsPos`: a step into a gap is not made at all.
+        if zones.iter().any(|z| contains(z, new)) { new } else { p }
+    }
+}
+
+#[test]
+fn homing_ends_in_its_corner_from_any_monitor_of_any_desk() {
+    for (name, desk) in DESKS {
+        let zones = zones(desk);
+        // Every set of guarded edges, so every corner of the box that has a monitor.
+        for guarded in (0..16).map(|n| std::array::from_fn(|i| n >> i & 1 == 1)) {
+            let mut pointer = Pointer::default();
+            pointer.set_desk(&zones, Some(guarded));
+            let home = pointer.home;
+            let homing = moves(&mut pointer, home.0, home.1);
+            // A guarded first pixel adds one last move, away from it.
+            let homing = &homing[..=homing.iter().rposition(long).unwrap()];
+            for start in zones.iter().flat_map(starts) {
+                for scale in [1.0, 2.0, 4.0] {
+                    let end = homing.iter().fold(start, |p, d| mutter(&zones, scale, p, *d));
+                    assert_eq!(end, home, "GNOME, {name}, scale {scale}, from {start:?}");
+                }
+                let mut kwin = Kwin::default();
+                let end = homing.iter().fold(start, |p, d| kwin.moved(&zones, p, *d));
+                assert_eq!(end, home, "KDE, {name}, from {start:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn homing_gets_stuck_on_gnome_behind_a_short_monitor_between_two_taller_ones() {
+    let zones = zones(&[(0, 0, 1920, 1440), (1920, 400, 1280, 720), (3200, 200, 1920, 1080)]);
+    let mut pointer = Pointer::default();
+    pointer.set_desk(&zones, None);
+    let home = pointer.home;
+    let homing = moves(&mut pointer, home.0, home.1);
+    let end = |start| homing.iter().fold(start, |p, d| mutter(&zones, 1.0, p, *d));
+    assert_eq!(home, (0.0, 1439.0));
+    assert_eq!(end((3300.0, 600.0)), home, "beside the short one");
+    assert_eq!(end((3300.0, 250.0)), (3200.0, 1279.0), "the documented limit");
+}
+
+#[test]
+fn the_move_after_homing_ends_where_it_should_on_every_monitor() {
+    for (name, desk) in DESKS {
+        let zones = zones(desk);
+        for (start, to) in zones
+            .iter()
+            .flat_map(|a| zones.iter().map(|b| (starts(a)[4], starts(b)[4])))
+        {
+            let mut pointer = Pointer::default();
+            pointer.set_desk(&zones, None);
+            let all = moves(&mut pointer, to.0, to.1);
+            let end = all.iter().fold(start, |p, d| mutter(&zones, 1.0, p, *d));
+            assert_eq!(end, to, "GNOME, {name}, from {start:?}");
+        }
+    }
+}
+
+#[test]
+fn every_short_step_of_homing_stands_between_two_long_ones_and_all_of_it_fits_in_the_queue() {
+    for (n, calls) in [(1, 2), (2, 38), (3, 56), (40, 182)] {
+        let row: Vec<Rect> = (0..n).map(|i| Rect { x: i * 1920, ..Z }).collect();
+        let mut pointer = Pointer::default();
+        pointer.set_desk(&row, None);
+        let all = moves(&mut pointer, 5.0, 6.0);
+        assert!(all_fit(all.len(), QUEUE), "{n} monitors");
+        let homing = &all[..all.len() - 1];
+        assert_eq!(homing.len(), calls);
+        assert!(long(&homing[0]) && long(&homing[homing.len() - 1]));
+        assert!(
+            homing.windows(2).all(|w| w.iter().any(long)),
+            "two short steps would fold"
+        );
+    }
 }
 
 #[test]
 fn homing_keeps_away_from_guarded_edges_when_it_can() {
     // Guarded edges: left, right, top, bottom.
     let home = |edges| home_corner(&[Z], Some(edges));
-    assert_eq!(home([false, true, false, false]), (0.0, 0.0));
-    assert_eq!(home([true, false, false, false]), (1919.0, 0.0));
-    assert_eq!(home([false, false, true, false]), (0.0, 1079.0));
-    assert_eq!(home([true, false, true, false]), (1919.0, 1079.0));
+    assert_eq!(home([false; 4]), (1919.0, 1079.0), "far from GNOME's hot corner");
+    assert_eq!(home([false, true, false, false]), (0.0, 1079.0));
+    assert_eq!(home([true, false, false, true]), (1919.0, 0.0));
+    assert_eq!(home([false, true, false, true]), (0.0, 0.0));
     assert_eq!(
-        home([true, true, true, false]),
-        (0.0, 1079.0),
+        home([true, true, false, true]),
+        (1919.0, 0.0),
         "one guarded edge, not two"
     );
     // Top-right is the only corner away from the left edge and it is a hole: a zone comes first.
@@ -614,14 +845,17 @@ fn homing_keeps_away_from_guarded_edges_when_it_can() {
             h: 500,
         },
     ];
-    assert_eq!(home_corner(&l, Some([true, false, false, false])), (0.0, 0.0));
+    assert_eq!(home_corner(&l, Some([true, false, false, false])), (0.0, 1079.0));
 }
 
 #[test]
 fn injected_moves_stay_off_a_guarded_left_or_top_edge() {
     let mut p = Pointer::default();
     p.set_desk(&[Z], Some([true, false, false, true]));
-    assert_eq!(moves(&mut p, 0.0, 40.0), vec![(HOME, -HOME), (-1918.0, 40.0)]);
+    assert_eq!(
+        moves(&mut p, 0.0, 40.0),
+        vec![(HOME, 0.0), (0.0, -HOME), (-1918.0, 40.0)]
+    );
     assert_eq!(p.get(), Some((1.0, 40.0)));
     assert!(moves(&mut p, 0.0, 40.0).is_empty(), "already as far as it goes");
     assert_eq!(moves(&mut p, 1919.0, 0.0), vec![(1918.0, -40.0)], "the top is free");
@@ -629,6 +863,19 @@ fn injected_moves_stay_off_a_guarded_left_or_top_edge() {
     assert_eq!(moves(&mut p, 0.0, 0.0), vec![(-1919.0, 1.0)], "now the left is");
     p.set_desk(&[Z], None);
     assert_eq!(moves(&mut p, 0.0, 0.0), vec![(0.0, -1.0)], "no session, no barrier");
+    // Also on an edge inside the box, and only along the barrier. The box does not start at 0, 0.
+    let away = NOTCH.map(|z| Rect { x: z.x - 1440, ..z });
+    p.set_desk(&away, Some([true, false, true, false]));
+    for (to, at) in [
+        ((1440.0, 100.0), (1441.0, 100.0)),
+        ((1440.0, 539.0), (1441.0, 539.0)),
+        ((1440.0, 540.0), (1440.0, 540.0)),
+        ((700.0, 540.0), (700.0, 541.0)),
+        ((1440.0, 0.0), (1441.0, 1.0)),
+    ] {
+        moves(&mut p, to.0, to.1);
+        assert_eq!(p.get(), Some(at));
+    }
 }
 
 #[test]
@@ -660,7 +907,10 @@ fn new_edges_release_a_capture_before_the_barriers_are_set_again() {
 #[test]
 fn pointer_homes_once_then_moves_relatively() {
     let mut p = Pointer::default();
-    assert_eq!(moves(&mut p, 100.0, 50.0), vec![(-HOME, -HOME), (100.0, 50.0)]);
+    assert_eq!(
+        moves(&mut p, 100.0, 50.0),
+        vec![(-HOME, 0.0), (0.0, -HOME), (100.0, 50.0)]
+    );
     assert_eq!(moves(&mut p, 90.0, 60.0), vec![(-10.0, 10.0)]);
     assert!(moves(&mut p, 90.0, 60.0).is_empty());
     let mut known = Pointer::default();
@@ -668,7 +918,10 @@ fn pointer_homes_once_then_moves_relatively() {
     assert_eq!(moves(&mut known, 15.0, 10.0), vec![(5.0, 0.0)]);
     assert_eq!(known.get(), Some((15.0, 10.0)));
     known.forget();
-    assert_eq!(moves(&mut known, 15.0, 10.0), vec![(-HOME, -HOME), (15.0, 10.0)]);
+    assert_eq!(
+        moves(&mut known, 15.0, 10.0),
+        vec![(-HOME, 0.0), (0.0, -HOME), (15.0, 10.0)]
+    );
 }
 
 #[test]
@@ -718,14 +971,14 @@ fn buttons_round_trip() {
 #[test]
 fn a_piece_of_text_is_queued_whole_or_not_at_all() {
     let piece = crate::typing::MAX_CHARS;
-    assert!(text_fits(piece, QUEUE), "an empty queue takes a full piece");
-    assert!(text_fits(piece, RESERVE + 2 * piece));
+    assert!(all_fit(2 * piece, QUEUE), "an empty queue takes a full piece");
+    assert!(all_fit(2 * piece, RESERVE + 2 * piece));
     assert!(
-        !text_fits(piece, RESERVE + 2 * piece - 1),
+        !all_fit(2 * piece, RESERVE + 2 * piece - 1),
         "it would eat into the reserve"
     );
-    assert!(!text_fits(1, RESERVE));
-    assert!(text_fits(0, 0), "nothing to type always fits");
+    assert!(!all_fit(2, RESERVE));
+    assert!(all_fit(0, 0), "nothing to type always fits");
 }
 
 #[test]

@@ -29,56 +29,50 @@ fn the_dialed_address_does_not_depend_on_announcement_order() {
     }
 }
 
-/// [`forward_with`] as the browse thread uses it: only a removal waits for room.
-fn forward(tx: &mpsc::SyncSender<Change>, change: Change) -> bool {
-    let lossy = !matches!(change, Change::Lost(_));
-    forward_with(tx, change, lossy)
-}
-
 #[test]
 fn a_replaced_stream_is_read_first_and_only_its_disconnect_ends_it() {
     let (old_tx, old) = flume::unbounded();
     let (new_tx, new) = flume::unbounded();
     let (mut stale, mut later) = (Some(old), None);
+    let soon = || Instant::now() + Duration::from_secs(10);
     old_tx.send(1).unwrap();
     new_tx.send(2).unwrap();
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(1)));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Ok(Some(1)));
     // Quiet but still connected: the current stream is read after the short wait, the old one kept.
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(2)));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Ok(Some(2)));
     assert!(stale.is_some() && later.is_none());
-    assert_eq!(next_event(&mut stale, &new, Some(Instant::now()), &mut later), Ok(None));
+    assert_eq!(next_event(&mut stale, &new, Instant::now(), &mut later), Ok(None));
     // A current event parked behind a stale one still yields to every further stale one.
     later = Some(10);
     old_tx.send(12).unwrap();
     old_tx.send(13).unwrap();
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(12)));
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(13)));
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(10)));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Ok(Some(12)));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Ok(Some(13)));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Ok(Some(10)));
     drop(old_tx);
     new_tx.send(3).unwrap();
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Ok(Some(3)));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Ok(Some(3)));
     assert!(stale.is_none());
     drop(new_tx);
-    assert_eq!(next_event(&mut stale, &new, None, &mut later), Err(()));
+    assert_eq!(next_event(&mut stale, &new, soon(), &mut later), Err(()));
 }
 
 #[test]
-fn a_full_queue_drops_a_sighting_but_never_a_removal() {
+fn a_full_queue_drops_a_lossy_change_but_never_another() {
     let (tx, rx) = mpsc::sync_channel(1);
-    let found = Change::Found(parse(&good(), &[V4], 4433).unwrap());
-    assert!(forward(&tx, found.clone()));
-    assert!(forward(&tx, found.clone()), "dropped, not an error");
-    let lost = Change::Lost(PeerId([1; 16]));
-    let sender = std::thread::spawn({
-        let lost = lost.clone();
-        move || forward(&tx, lost)
-    });
-    assert_eq!(rx.recv().unwrap(), found);
-    assert_eq!(rx.recv().unwrap(), lost, "the removal waited for room");
+    assert!(forward_with(&tx, 1, true));
+    assert!(forward_with(&tx, 2, true), "dropped, not an error");
+    let sender = std::thread::spawn(move || forward_with(&tx, 3, false));
+    std::thread::sleep(Duration::from_millis(50)); // so that a drop would have happened by now
+    assert_eq!(rx.recv(), Ok(1));
+    assert_eq!(rx.recv(), Ok(3), "waited for room");
     assert!(sender.join().unwrap());
     let (tx, rx) = mpsc::sync_channel(1);
     drop(rx);
-    assert!(!forward(&tx, found), "receiver gone");
+    assert!(
+        !forward_with(&tx, 1, true) && !forward_with(&tx, 1, false),
+        "receiver gone"
+    );
 }
 
 #[test]
@@ -735,6 +729,52 @@ fn a_device_is_found_and_lost_by_one_id_or_not_at_all() {
         "gone under the id it was found by"
     );
     gate.close(mdns.daemon());
+}
+
+#[test]
+fn a_device_heard_while_the_queue_is_full_is_still_reported() {
+    let _one = ENGINE.relock();
+    let mdns = Mdns::start().expect("engine");
+    let (tx, events) = flume::unbounded();
+    let (gate, rx) = forwarded(&mdns, events, |e| match e {
+        ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
+        _ => None,
+    });
+    let ids: Vec<String> = (0..=EVENT_QUEUE as u16).map(|i| id(i).to_hex()).collect();
+    for hex in &ids {
+        let txt = [("id", hex.as_str())];
+        let info = ServiceInfo::new(SERVICE, hex, "pc.local.", "192.0.2.1", 4433, &txt[..]).unwrap();
+        let svc = Box::new(info.as_resolved_service());
+        tx.send(ServiceEvent::ServiceResolved(svc)).unwrap();
+    }
+    // Nothing is read until the thread has taken the last one, for which the queue has no room.
+    let wait = Duration::from_secs(10);
+    let deadline = Instant::now() + wait;
+    while !tx.is_empty() {
+        assert!(Instant::now() < deadline, "the thread stopped taking events");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50)); // so that a drop would have happened by now
+    for hex in &ids {
+        assert_eq!(rx.recv_timeout(wait), Ok(format!("{hex}.{SERVICE}")));
+    }
+    gate.close(mdns.daemon());
+}
+
+#[test]
+fn a_date_that_jumped_asks_for_a_new_browse_until_one_went_out_but_a_midnight_does_not() {
+    let mut holds = Holds::default();
+    assert!(!holds.jumped(100), "the first look");
+    assert!(
+        !holds.jumped(101) && !holds.jumped(102),
+        "each midnight is a day from the last"
+    );
+    for corrected in [104, 102, 20_000] {
+        assert!(holds.jumped(corrected));
+        assert!(holds.jumped(corrected), "no browse went out yet");
+        holds.day = Some(corrected);
+        assert!(!holds.jumped(corrected));
+    }
 }
 
 /// An unsigned goodbye (a TTL-0 PTR) for `hex`, as any host on the LAN could send it.

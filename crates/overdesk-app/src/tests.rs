@@ -181,6 +181,53 @@ fn dropping_the_executor_waits_for_what_a_task_does_as_it_ends() {
     assert_eq!(sent.try_recv(), Ok(()));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_controller() {
+    use iced::Executor as _;
+    /// Says it was dropped, a moment later, as the announcement does once its goodbye is sent.
+    struct Announced(std::sync::mpsc::Sender<&'static str>);
+    impl Drop for Announced {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = self.0.send("withdrawn");
+        }
+    }
+    /// An extension with something of its own to finish.
+    struct Finishes(std::sync::mpsc::Sender<&'static str>);
+    impl Extension for Finishes {
+        fn on_system_quit(&self) {
+            let _ = self.0.send("extension");
+        }
+    }
+    let ex = Executor::new().unwrap();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    let (_state, state) = watch::channel(AppState::new("Me".into(), Os::MacOs));
+    let mut app = app("system-quit");
+    let _ = app.apply(Message::Started(Ok((commands, state))));
+    let (said, heard) = std::sync::mpsc::channel();
+    let ext = Finishes(said.clone());
+    ex.spawn(async move {
+        let announced = Announced(said);
+        while let Some(command) = rx.recv().await {
+            assert_eq!(command, Command::Disconnect);
+            tokio::time::sleep(Duration::from_millis(50)).await; // the goodbye, the release of the keys, the save
+            let _ = announced.0.send("left");
+        }
+    });
+    // The tray's menu reader never ends, and must not hold up a logout.
+    let (release, parked) = std::sync::mpsc::channel::<()>();
+    ex.enter(|| tokio::task::spawn_blocking(move || parked.recv()));
+    let started = Instant::now();
+    system_quit(Some(&ext));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["left", "withdrawn", "extension"]);
+    // What AppKit still tells the window after that finds a runtime that has ended, and the executor's drop nothing to do.
+    ex.spawn(async {});
+    assert!(matches!(app.screen, Screen::Running { .. }));
+    drop((ex, release));
+}
+
 #[test]
 fn the_ribbon_phase_follows_the_clock_not_the_frame_count() {
     let mut app = App::new(Screen::Starting, ThemeMode::Light);

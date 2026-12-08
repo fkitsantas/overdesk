@@ -63,6 +63,25 @@ pub(crate) fn exit_after_relaunch() -> ! {
     std::process::exit(0);
 }
 
+/// Runs `quit` when the system ends the app itself: Cmd+Q, the Dock's Quit and a logout make AppKit tell `center` and
+/// then end the process, without the window's loop ever returning. An observer, because the delegate that could be asked
+/// is winit's own. `center` keeps it for as long as the process runs.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn on_system_quit(center: &objc2_foundation::NSNotificationCenter, quit: impl Fn() + Send + 'static) {
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| quit());
+    // SAFETY: the name is AppKit's own constant, no object and no queue are given, so nothing can have the wrong type and
+    // the block runs on the thread that posts; what it captures is `Send`, as the block must be. `center` copies the block.
+    drop(unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSApplicationWillTerminateNotification),
+            None,
+            None,
+            &block,
+        )
+    });
+}
+
 /// Takes the one-per-user lock in the store folder and keeps it until the process ends. `false`
 /// when another copy holds it. It retries for a second, since a relaunch starts the new copy
 /// while the old one is still exiting. Any other failure (the folder, the file, the lock) is logged
@@ -85,11 +104,10 @@ pub(crate) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
 /// permissions to the bundle rather than to the terminal or parent that started it. An
 /// AppImage runs from a temporary mount, so it restarts the file `$APPIMAGE` names instead
 /// (which may just have been replaced). On success the caller ends this process with
-/// [`exit_after_relaunch`]; on failure this one must stay.
-pub(crate) fn relaunch() -> std::io::Result<()> {
+/// [`exit_after_relaunch`]; on failure this one must stay. With `background` the new copy starts in the tray.
+pub(crate) fn relaunch(background: bool) -> std::io::Result<()> {
     let exe = relaunch_exe(std::env::var_os("APPIMAGE"))?;
-    // A login-started copy stays in the tray.
-    relaunch_command(&exe, crate::background(), cfg!(target_os = "macos"))
+    relaunch_command(&exe, background, cfg!(target_os = "macos"))
         .spawn()
         .map(drop)
 }

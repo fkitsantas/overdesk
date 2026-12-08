@@ -8,21 +8,26 @@ use std::time::{Duration, Instant};
 use overdesk_proto::{Button, Phase, ScrollUnit};
 
 use super::keymap::keycode_to_code;
-use crate::input::{Captured, EscapeChord, Neighbours, Notches, Rect, Subpixel};
+use crate::input::{Captured, EscapeChord, Neighbours, Notches, Rect, Subpixel, box_relative};
 
 /// How long an activation may stay unclaimed. The engine answers an edge crossing with
 /// `set_swallow(true)` at once; no answer means it ignored the crossing (no neighbour on that
 /// stretch of the edge, or a local button is held), so capture is handed back.
 pub(crate) const ARBITRATION_MS: u64 = 400;
-/// Relative motion that surely reaches the homing corner (see `home_corner`), used to find the pointer when its
-/// position is unknown.
+/// Relative motion longer than any desk, used to find the pointer when its position is unknown. It
+/// reaches the edge of the monitor the pointer is on; see [`Pointer::move_to`] for getting further.
 pub const HOME: f64 = 32768.0;
+/// How often homing pushes along one axis before it turns to the other. KDE holds the pointer back at
+/// a monitor's corner until it was pushed 2000 units into the next one, so a small monitor needs several.
+const PUSHES: usize = 5;
+/// The most rounds of homing (see [`Pointer::move_to`]), so that all of it fits in the queue.
+const MAX_ROUNDS: usize = 10;
 /// Requests the injection queue holds; past it input is dropped instead of piling up behind a
 /// slow portal. Only text waits for room (see [`room_for_text`]).
 pub const QUEUE: usize = 256;
 /// Queue slots only releases may use, so letting go of a key or button always finds room.
 pub const RESERVE: usize = 64;
-/// Barrier ids are fixed per edge (index + 1) so an activation maps back to its edge.
+/// The order of the edges in [`Neighbours`]; barrier ids start from it (see [`Edge::barrier_id`]).
 const EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 
 /// The display server family of this session.
@@ -88,30 +93,41 @@ pub(crate) fn desk_bounds(zones: &[Rect]) -> Option<Rect> {
 }
 
 /// A box corner pixel that lies on a zone (an L-shaped layout may have none at its top-left),
-/// relative to the box; top-left if the zones touch none (a plus shape). Pointer homing runs into
-/// this corner, and compositors count injected motion against our own barriers, so the corner with
-/// the fewest guarded edges (see [`plan_barriers`]) wins; of equals the first of top-left,
-/// top-right, bottom-left, bottom-right.
+/// relative to the box; top-left if the zones touch none (a plus shape). Pointer homing runs towards
+/// the two edges of this corner, and compositors count injected motion against our own barriers (see
+/// [`plan_barriers`]), also those of these edges on other monitors. So the corner with the fewest
+/// guarded edges wins; of equals the first of bottom-right, bottom-left, top-right, top-left: GNOME's hot
+/// corner opens the overview, and it and the top bar have barriers of their own, which stop a move from
+/// one monitor to the next along the top of the primary one.
 ///
 /// shortcut: with neighbours on two opposite edges every corner has a guarded edge, so homing can
 /// still start a capture, which ends after [`ARBITRATION_MS`].
+///
+/// shortcut: in a plus shape the pointer is not at the top-left after homing, so it is off until its
+/// position is learned; home to a corner of one zone if anyone has such a desk.
 fn home_corner(zones: &[Rect], neighbours: Neighbours) -> (f64, f64) {
     let Some(b) = desk_bounds(zones) else { return (0.0, 0.0) };
     let (r, d) = (f64::from(b.w) - 1.0, f64::from(b.h) - 1.0);
     let [left, right, top, bottom] = neighbours.unwrap_or_default();
-    [
-        (0.0, 0.0, [left, top]),
-        (r, 0.0, [right, top]),
-        (0.0, d, [left, bottom]),
+    let corners = [
         (r, d, [right, bottom]),
-    ]
-    .into_iter()
-    .filter(|&(x, y, _)| {
-        let p = (x + f64::from(b.x), y + f64::from(b.y));
-        zones.iter().any(|z| contains(z, p))
-    })
-    .min_by_key(|(.., guarded)| guarded.iter().filter(|g| **g).count())
-    .map_or((0.0, 0.0), |(x, y, _)| (x, y))
+        (0.0, d, [left, bottom]),
+        (r, 0.0, [right, top]),
+        (0.0, 0.0, [left, top]),
+    ];
+    corners
+        .into_iter()
+        .filter(|&(x, y, _)| {
+            let p = (x + f64::from(b.x), y + f64::from(b.y));
+            zones.iter().any(|z| contains(z, p))
+        })
+        .min_by_key(|(.., guarded)| guarded.iter().filter(|g| **g).count())
+        .map_or((0.0, 0.0), |(x, y, _)| (x, y))
+}
+
+/// The square of the distance from `p` to `q`, enough to compare two distances.
+fn distance(p: (f64, f64), q: (f64, f64)) -> f64 {
+    (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
 }
 
 /// Nearest point of any zone to `p`: `p` itself when inside one.
@@ -119,11 +135,10 @@ pub(crate) fn clamp_to_zones(zones: &[Rect], p: (f64, f64)) -> (f64, f64) {
     if zones.iter().any(|z| contains(z, p)) {
         return p;
     }
-    let dist = |q: &(f64, f64)| (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2);
     zones
         .iter()
         .map(|z| clamp(z, p))
-        .min_by(|a, b| dist(a).total_cmp(&dist(b)))
+        .min_by(|a, b| distance(p, *a).total_cmp(&distance(p, *b)))
         .unwrap_or(p)
 }
 
@@ -142,14 +157,9 @@ pub enum Edge {
 
 impl Edge {
     /// The base barrier id of this edge (1..=4, never zero as the portal requires). An edge
-    /// split over several zone runs adds multiples of 4 for the extra barriers.
+    /// with several barriers adds multiples of 4 for the extra barriers.
     pub fn barrier_id(self) -> u32 {
         EDGES.iter().position(|e| *e == self).map_or(1, |i| i as u32 + 1)
-    }
-
-    /// The edge a barrier id belongs to, whichever run of that edge it guards.
-    pub fn from_barrier_id(id: u32) -> Option<Self> {
-        EDGES.get((usize::try_from(id).ok()?.checked_sub(1)?) % 4).copied()
     }
 
     /// Outward unit motion across this edge.
@@ -168,7 +178,7 @@ impl Edge {
 pub struct Barrier {
     /// Edge it guards.
     pub edge: Edge,
-    /// Portal barrier id: [`Edge::barrier_id`] plus 4 per further zone on the same edge.
+    /// Portal barrier id: [`Edge::barrier_id`] plus 4 per further barrier on the same edge.
     pub id: u32,
     /// Start x, inclusive.
     pub x1: i32,
@@ -180,64 +190,83 @@ pub struct Barrier {
     pub y2: i32,
 }
 
-/// Barriers on the outer edges of the bounding box `desk`, only where a zone's own edge lies
-/// on it (the portal denies barriers elsewhere). Each zone there gets a barrier of its own along its
-/// whole edge: the portal denies one that spans two zones. Edges between neighbouring zones are never on the box edge.
-/// `neighbours` says which box edges (left, right, top, bottom) have a neighbouring screen: a
+impl Barrier {
+    /// The pixel next to this barrier, on the zone it belongs to, that is nearest `p`.
+    fn pixel(&self, p: (f64, f64)) -> (f64, f64) {
+        // Right and bottom barriers lie just past their zone.
+        let (ox, oy) = self.edge.outward();
+        (
+            p.0.clamp(f64::from(self.x1), f64::from(self.x2)) - f64::from(ox.max(0)),
+            p.1.clamp(f64::from(self.y1), f64::from(self.y2)) - f64::from(oy.max(0)),
+        )
+    }
+}
+
+/// Barriers on the outer edges of the union of all zones, each on the edge of one zone (the portal
+/// denies a line that spans two) and only along the part of it with no other zone directly across.
+/// These edges need not lie on the bounding box: beside a taller monitor, a shorter one leaves a notch, and
+/// another computer may sit in it. An edge that is free as a whole stays one barrier, because KDE
+/// denies one that fills only part of an edge; GNOME takes both. A one-pixel part gets none, which
+/// GNOME denies.
+///
+/// `neighbours` says which edges (left, right, top, bottom) have a neighbouring screen: a
 /// barrier on any other would only freeze the pointer while the engine ignores the crossing.
-/// `None` (no session) guards none.
-pub fn plan_barriers(desk: Rect, zones: &[Rect], neighbours: Neighbours) -> Vec<Barrier> {
-    let (x, y) = (i64::from(desk.x), i64::from(desk.y));
-    let (r, b) = (desk.right(), desk.bottom());
+/// `None` (no session) guards none. The ids of one edge do not depend on which others are guarded.
+///
+/// shortcut: `neighbours` does not say which monitor the neighbour is at, so that edge is guarded on every
+/// monitor, and a push where nobody is stops the pointer for `ARBITRATION_MS`. Pass the
+/// stretches that face the neighbour if that gets in the way.
+pub fn plan_barriers(zones: &[Rect], neighbours: Neighbours) -> Vec<Barrier> {
     let mut out = Vec::new();
     for (edge, wanted) in EDGES.into_iter().zip(neighbours.unwrap_or_default()) {
         if !wanted {
             continue;
         }
-        // (start, end) of each zone's span along this edge, for zones lying on it.
-        let mut spans: Vec<(i64, i64)> = zones
-            .iter()
-            .filter_map(|z| match edge {
-                Edge::Left => (i64::from(z.x) == x).then_some((i64::from(z.y), z.bottom())),
-                Edge::Right => (z.right() == r).then_some((i64::from(z.y), z.bottom())),
-                Edge::Top => (i64::from(z.y) == y).then_some((i64::from(z.x), z.right())),
-                Edge::Bottom => (z.bottom() == b).then_some((i64::from(z.x), z.right())),
-            })
-            .collect();
-        spans.sort_unstable();
-        for (i, (s0, s1)) in spans.into_iter().enumerate() {
-            let (s0, s1) = (s0 as i32, (s1 - 1) as i32);
-            // Right and bottom barriers sit on the line just past the box, as the portal docs show.
-            let (x1, y1, x2, y2) = match edge {
-                Edge::Left => (desk.x, s0, desk.x, s1),
-                Edge::Right => (r as i32, s0, r as i32, s1),
-                Edge::Top => (s0, desk.y, s1, desk.y),
-                Edge::Bottom => (s0, b as i32, s1, b as i32),
+        let mut id = edge.barrier_id();
+        // A zone's near and far side across the edge, then its start and end along it.
+        let sides = |z: &Rect| match edge {
+            Edge::Left | Edge::Right => (i64::from(z.x), z.right(), i64::from(z.y), z.bottom()),
+            Edge::Top | Edge::Bottom => (i64::from(z.y), z.bottom(), i64::from(z.x), z.right()),
+        };
+        for z in zones {
+            let (near, far, start, end) = sides(z);
+            // Right and bottom barriers sit on the line just past the zone, as the portal docs show.
+            let (line, outside) = match edge {
+                Edge::Left | Edge::Top => (near, near - 1),
+                Edge::Right | Edge::Bottom => (far, far),
             };
-            out.push(Barrier {
-                edge,
-                id: edge.barrier_id() + 4 * i as u32,
-                x1,
-                y1,
-                x2,
-                y2,
-            });
+            // The stretches with a zone directly across, in order, and the end as the last one.
+            let mut across: Vec<(i64, i64)> = zones
+                .iter()
+                .map(sides)
+                .filter(|&(n, f, s, e)| (n..f).contains(&outside) && s < end && e > start)
+                .map(|(_, _, s, e)| (s, e))
+                .chain([(end, end)])
+                .collect();
+            across.sort_unstable();
+            let mut from = start;
+            for (s, e) in across {
+                if s - from >= 2 {
+                    let (line, a, b) = (line as i32, from as i32, (s - 1) as i32);
+                    let (x1, y1, x2, y2) = match edge {
+                        Edge::Left | Edge::Right => (line, a, line, b),
+                        Edge::Top | Edge::Bottom => (a, line, b, line),
+                    };
+                    out.push(Barrier {
+                        edge,
+                        id,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                    });
+                    id += 4;
+                }
+                from = from.max(e);
+            }
         }
     }
     out
-}
-
-/// The desk box's edge nearest `p`; the fallback when the compositor cannot say which
-/// barrier fired.
-fn nearest_edge(z: Rect, p: (f64, f64)) -> Edge {
-    let d = [
-        p.0 - f64::from(z.x),
-        z.right() as f64 - p.0,
-        p.1 - f64::from(z.y),
-        z.bottom() as f64 - p.1,
-    ];
-    let i = (0..4).min_by(|a, b| d[*a].total_cmp(&d[*b])).unwrap_or(0);
-    EDGES[i]
 }
 
 /// Pointer buttons and their evdev codes (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA).
@@ -518,7 +547,19 @@ impl Machine {
     /// Starts an activation: reports the crossing to the engine as an outward push at the
     /// edge, which is what a local cursor stopping at that edge looks like to it.
     fn activate(&mut self, now_ms: u64, id: u32, pos: (f32, f32), barrier: Option<u32>, out: &mut Vec<Out>) {
-        let (Some(z), State::Idle | State::Active(_)) = (self.primary, &self.state) else {
+        if matches!(self.state, State::Disarmed) {
+            return;
+        }
+        let p = (f64::from(pos.0), f64::from(pos.1));
+        // The guarded edges are among all four, with the same ids. The position may be past the edge and
+        // nearer another one, so the nearest is taken only when the compositor does not say which fired.
+        let all = plan_barriers(&self.zones, Some([true; 4]));
+        let nearest = |a: &&Barrier, b: &&Barrier| distance(p, a.pixel(p)).total_cmp(&distance(p, b.pixel(p)));
+        let Some(hit) = all
+            .iter()
+            .find(|b| Some(b.id) == barrier)
+            .or_else(|| all.iter().min_by(nearest))
+        else {
             return;
         };
         // A new activation over a swallowing one would otherwise drop it silently, leaving
@@ -526,20 +567,8 @@ impl Machine {
         if matches!(&self.state, State::Active(a) if a.swallowing) {
             out.push(Out::Emit(Captured::Escape));
         }
-        let p = (f64::from(pos.0), f64::from(pos.1));
-        let edge = barrier
-            .and_then(Edge::from_barrier_id)
-            .unwrap_or_else(|| nearest_edge(z, p));
-        let (ox, oy) = edge.outward();
-        // Pin to the box edge, then to the nearest zone point: on a non-rectangular layout the
-        // crossing row may fall outside every zone.
-        let pinned = match edge {
-            Edge::Left => (f64::from(z.x), p.1),
-            Edge::Right => ((z.right() - 1) as f64, p.1),
-            Edge::Top => (p.0, f64::from(z.y)),
-            Edge::Bottom => (p.0, (z.bottom() - 1) as f64),
-        };
-        let entry = clamp_to_zones(&self.zones, pinned);
+        let (ox, oy) = hit.edge.outward();
+        let entry = hit.pixel(p);
         // Release one pixel inside the edge so the cursor does not re-trigger the barrier.
         let release_at = (entry.0 - f64::from(ox), entry.1 - f64::from(oy));
         self.motion = Subpixel::default();
@@ -630,9 +659,11 @@ pub struct Pointer {
     pos: Option<(f64, f64)>,
     /// Box corner the pointer is driven into when its position is unknown; see `home_corner`.
     home: (f64, f64),
-    /// The smallest position moved to: 1 across a guarded left or top edge, else 0. Those barriers lie
-    /// on the first pixel itself, and GNOME starts a capture for a move that only ends on one.
-    min: (f64, f64),
+    /// Rounds of homing from one monitor to the next: none with a single one, else one per monitor.
+    rounds: usize,
+    /// The left and top barriers, relative to the desk box. They lie on the first pixel itself, and
+    /// GNOME starts a capture for a move that only ends on one, so no move ends there.
+    first_pixel: Vec<Barrier>,
 }
 
 impl Pointer {
@@ -640,8 +671,13 @@ impl Pointer {
     /// that injected motion keeps off the barriers.
     pub fn set_desk(&mut self, zones: &[Rect], neighbours: Neighbours) {
         self.home = home_corner(zones, neighbours);
-        let [left, _, top, _] = neighbours.unwrap_or_default();
-        self.min = (f64::from(u8::from(left)), f64::from(u8::from(top)));
+        self.rounds = if zones.len() > 1 {
+            zones.len().min(MAX_ROUNDS)
+        } else {
+            0
+        };
+        self.first_pixel = plan_barriers(&box_relative(zones), neighbours);
+        self.first_pixel.retain(|b| matches!(b.edge, Edge::Left | Edge::Top));
     }
 
     /// Records a position learned elsewhere (see [`Out::Landing`]).
@@ -660,13 +696,41 @@ impl Pointer {
     }
 
     /// Appends to `moves` the relative moves that bring the pointer to `(x, y)`. With no known position it first
-    /// homes to the corner found by [`Pointer::set_desk`] (see `home_corner`; the compositor
-    /// clamps there), then moves from there.
+    /// homes to the corner found by [`Pointer::set_desk`] (see `home_corner`), then moves from there.
+    ///
+    /// The compositor clamps a move of [`HOME`] at a monitor's edge. On GNOME that is the monitor the
+    /// pointer is on, so with several a step of one unit, short enough for any size and scale, takes it
+    /// over the edge and the next push to the far side. KDE holds it back there instead (see
+    /// `PUSHES`). The way on may open only after the other axis (a staircase), hence the rounds.
+    ///
+    /// shortcut: GNOME's pointer gets stuck where a monitor's own corner towards `home` has no other
+    /// monitor beside it, as on the far side of a U, or of a short monitor between two that reach past
+    /// it both above and below. It is then off until its position is learned; plan a path
+    /// through the zones if such desks turn up. KDE can miss some uneven desks of three or more too.
     pub fn move_to(&mut self, x: f64, y: f64, moves: &mut Vec<(f64, f64)>) {
-        let (x, y) = (x.max(self.min.0), y.max(self.min.1));
+        let (mut x, mut y) = (x, y);
+        for b in &self.first_pixel {
+            let at = b.pixel((x, y));
+            // Within the pixel: a fraction of it counts too.
+            if (0.0..1.0).contains(&(x - at.0)) && (0.0..1.0).contains(&(y - at.1)) {
+                match b.edge {
+                    Edge::Left => x = at.0 + 1.0,
+                    _ => y = at.1 + 1.0,
+                }
+            }
+        }
         let from = self.pos.unwrap_or_else(|| {
             let toward = |c: f64| if c > 0.0 { HOME } else { -HOME };
-            moves.push((toward(self.home.0), toward(self.home.1)));
+            // One axis at a time: GNOME stops a move at a barrier from either side, and a diagonal
+            // could leave one monitor and meet the edge of another from behind.
+            let axes = [(toward(self.home.0), 0.0), (0.0, toward(self.home.1))];
+            for (dx, dy) in (0..self.rounds).flat_map(|_| axes) {
+                for _ in 1..PUSHES {
+                    moves.extend([(dx, dy), (dx / HOME, dy / HOME)]);
+                }
+                moves.push((dx, dy));
+            }
+            moves.extend(axes);
             self.home
         });
         if (x - from.0, y - from.1) != (0.0, 0.0) {
@@ -676,11 +740,11 @@ impl Pointer {
     }
 }
 
-/// Whether a piece of `chars` characters (a press and a release each) fits with `free` slots left
-/// without touching the reserve. It is queued whole or not at all, so a word is never typed with
-/// holes in it.
-fn text_fits(chars: usize, free: usize) -> bool {
-    chars == 0 || free >= RESERVE + 2 * chars
+/// Whether `requests` requests fit with `free` slots left without touching the reserve. A piece of
+/// text and the moves of one homing are queued whole or not at all: a word is never typed with holes
+/// in it, and a homing with a hole ends anywhere and would only fill the queue.
+pub fn all_fit(requests: usize, free: usize) -> bool {
+    requests == 0 || free >= RESERVE + requests
 }
 
 /// Blocks until a piece of `chars` characters fits in the queue, at most `bound`; false when it
@@ -692,7 +756,8 @@ pub fn room_for_text(chars: usize, bound: Duration, free: impl Fn() -> Option<us
     let start = Instant::now();
     loop {
         match free() {
-            n if text_fits(chars, n.unwrap_or(0)) => return true,
+            // A press and a release each.
+            n if all_fit(2 * chars, n.unwrap_or(0)) => return true,
             Some(_) if start.elapsed() < bound => std::thread::sleep(POLL),
             _ => return false,
         }

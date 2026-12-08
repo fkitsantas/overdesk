@@ -157,6 +157,27 @@ fn connecting_to_nobody_fails() {
     assert_eq!(d.child.wait().unwrap().code(), Some(1));
 }
 
+#[cfg(unix)]
+#[test]
+fn ctrl_c_and_a_terminate_signal_say_goodbye_before_the_process_ends() {
+    for signal in ["-INT", "-TERM"] {
+        let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--name", "lis"]);
+        let addr = listener.listening();
+        let mut dialer = Daemon::start(&["connect", &addr, "--pair", "--headless"]);
+        for d in [&mut listener, &mut dialer] {
+            d.expect("Pairing request from");
+            d.type_line("y");
+        }
+        listener.expect("Connected to");
+        dialer.expect("Connected to");
+        let pid = listener.child.id().to_string();
+        assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
+        dialer.expect("lis disconnected.");
+        listener.expect("Stopped.");
+        assert!(listener.child.wait().unwrap().success(), "{signal}");
+    }
+}
+
 #[test]
 fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
     let port = free_port();

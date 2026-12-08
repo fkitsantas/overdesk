@@ -50,6 +50,13 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
         }
         None => (None, None),
     };
+    #[cfg(target_os = "macos")]
+    {
+        let ext = extension.clone();
+        sys::on_system_quit(&objc2_foundation::NSNotificationCenter::defaultCenter(), move || {
+            super::system_quit(ext.as_deref());
+        });
+    }
     let launch = Launch {
         spawn,
         ext: extension,
