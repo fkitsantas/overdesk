@@ -268,7 +268,7 @@ impl Capture {
         let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         // Best effort: without XFixes the cursor merely stays visible while swallowing.
         let _ = conn.xfixes_query_version(4, 0).map(|c| c.reply());
-        // Unbounded on purpose: a key or button release must never be dropped; moves are merged downstream.
+        // Unbounded on purpose: a grab, ungrab or quit must never be dropped or block the caller.
         let (cmds, inbox) = mpsc::channel();
         let mut state = Thread {
             conn: conn.clone(),
@@ -1022,7 +1022,8 @@ impl Injector {
     }
 }
 
-tracked_injector!(Injector, drop, pre = restore_spares);
+// Last, as it may sleep: the remote user's keys and buttons must not stay down meanwhile.
+tracked_injector!(Injector, drop, post = restore_spares);
 
 /// How long to wait for the selection owner to answer `TARGETS`. This runs on each copy
 /// event, so it stays short.

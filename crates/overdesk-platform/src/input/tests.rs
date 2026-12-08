@@ -132,19 +132,25 @@ impl Fake {
         self.buttons.set(b, down);
         self.log.push(format!("{b:?}{}", if down { "+" } else { "-" }));
     }
+    fn before(&mut self) {
+        self.log.push("pre".into());
+    }
+    fn after(&mut self) {
+        self.log.push("post".into());
+    }
 }
 
-tracked_injector!(Fake);
+tracked_injector!(Fake, pre = before, post = after);
 
 #[test]
-fn release_all_frees_keys_newest_first_then_buttons() {
+fn release_all_frees_keys_newest_first_then_buttons_between_its_hooks() {
     let mut f = Fake::default();
     f.key(1, true);
     f.key(2, true);
     f.button(Button::Left, true);
     f.log.clear();
     f.release_all();
-    assert_eq!(f.log, ["k2-", "k1-", "Left-"]);
+    assert_eq!(f.log, ["pre", "k2-", "k1-", "Left-", "post"]);
     assert!(f.keys.as_slice().is_empty() && f.buttons.as_slice().is_empty());
 }
 

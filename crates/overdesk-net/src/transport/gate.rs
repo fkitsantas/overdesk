@@ -114,8 +114,9 @@ impl Gated {
         }
     }
 
-    /// The decoy for a dialer that reached this device at `ip` on UTC `day`: one key per day and
-    /// address, not per connection, so a stranger's handshake costs no key generation.
+    /// The decoy for a dialer that reached this device at `ip` on UTC `day`. The last one made is kept,
+    /// so repeated handshakes at one address cost no key generation; another address or day makes a
+    /// new one.
     fn decoy(&self, day: u32, ip: IpAddr) -> Option<Arc<SingleCertAndKey>> {
         let ip = ip.to_canonical();
         let mut decoy = self.decoy.relock();

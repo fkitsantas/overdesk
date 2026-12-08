@@ -361,8 +361,17 @@ fn write_first(dirs: &[(PathBuf, bool)], name: &str, text: &str) -> Result<(Path
 const FILE_NAME: &str = "overdesk-diagnostics.txt";
 
 /// The whole file: the header (versions, system, then the connection facts and the edition's own
-/// lines) and the newest of `logs`, at most [`MAX_BYTES`].
-fn compose(facts: &Facts, osv: &str, displays: &str, vpn: bool, now: u64, logs: &str) -> String {
+/// lines) and the newest of `logs`, at most [`MAX_BYTES`]. `clean` (see [`scrub`]) runs on each part
+/// before the cut, as a placeholder can be longer than what it hides.
+fn compose(
+    facts: &Facts,
+    osv: &str,
+    displays: &str,
+    vpn: bool,
+    now: u64,
+    logs: &str,
+    clean: impl Fn(&str) -> String,
+) -> String {
     let mut header = vec![
         format!("Overdesk diagnostics, {}", log::utc(now)),
         format!("app: {}", facts.edition.version),
@@ -374,7 +383,8 @@ fn compose(facts: &Facts, osv: &str, displays: &str, vpn: bool, now: u64, logs: 
     ];
     header.extend(facts.lines.iter().cloned());
     header.extend(facts.edition.lines.iter().cloned());
-    build(&header, logs, MAX_BYTES)
+    let header: Vec<String> = header.iter().map(|h| clean(h)).collect();
+    build(&header, &clean(logs), MAX_BYTES)
 }
 
 /// `pro` or `free`, as the support link and the header say it.
@@ -432,14 +442,12 @@ fn save(facts: &Facts, osv: &str, store: &Path, downloads: Option<PathBuf>) -> R
         .join(", ");
     log::flush(); // a pending "repeated N times" belongs in what is read
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    // One scrub over the header (the system, the network and the edition's lines can carry addresses and
+    // The scrub covers the header (the system, the network and the edition's lines can carry addresses and
     // paths too) and the log tail, which `read_logs` has already cut to a bounded size.
     let logs = read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf));
-    let text = scrub(
-        &compose(facts, osv, &displays, overdeskd::vpn_active(), log::now(), &logs),
-        &[store, home.as_deref().unwrap_or(Path::new(""))],
-        &facts.names,
-    );
+    let prefixes = [store, home.as_deref().unwrap_or(Path::new(""))];
+    let clean = |text: &str| scrub(text, &prefixes, &facts.names);
+    let text = compose(facts, osv, &displays, overdeskd::vpn_active(), log::now(), &logs, clean);
     let mut dirs: Vec<(PathBuf, bool)> = downloads.into_iter().map(|d| (d, true)).collect();
     dirs.push((store.to_path_buf(), false));
     let (path, in_downloads) = write_first(&dirs, FILE_NAME, &text)?;

@@ -12,7 +12,7 @@ fn install(swallowing: bool) -> (Arc<AtomicBool>, Receiver<Captured>) {
     let swallow = Arc::new(AtomicBool::new(swallowing));
     install_ctx(tx, swallow.clone());
     // Plain scaling, whatever the user's pointer settings are.
-    CTX.with_borrow_mut(|c| c.as_mut().unwrap().ballistics = Ballistics::new(10, false, 1.0, None));
+    CTX.with_borrow_mut(|c| c.as_mut().unwrap().ballistics = Ballistics::new(10, false, None));
     (swallow, rx)
 }
 
@@ -510,20 +510,17 @@ fn a_curve_value_is_five_points_of_exactly_forty_bytes() {
 
 #[test]
 fn the_pointer_model_falls_back_to_plain_scaling_and_leaves_the_dpi_to_the_monitor() {
-    let plain = Ballistics::new(10, false, 1.0, None);
+    let plain = Ballistics::new(10, false, None);
     assert_eq!(ballistics_from(None, None, None), plain, "nothing readable");
     assert_eq!(
         ballistics_from(Some(10), Some([6, 10, 0]), None),
         plain,
         "acceleration off"
     );
-    assert_eq!(
-        ballistics_from(Some(20), None, None),
-        Ballistics::new(20, false, 1.0, None)
-    );
+    assert_eq!(ballistics_from(Some(20), None, None), Ballistics::new(20, false, None));
     let curve = Some(([0, 1, 2, 3, 4], [0, 2, 4, 6, 8]));
     assert_eq!(
         ballistics_from(Some(10), Some([6, 10, 1]), curve),
-        Ballistics::new(10, true, 1.0, curve)
+        Ballistics::new(10, true, curve)
     );
 }

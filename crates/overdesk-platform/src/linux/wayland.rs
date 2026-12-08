@@ -111,7 +111,7 @@ where
     // back, the dead sender is dropped and a fresh thread gets it.
     for _ in 0..2 {
         if g.is_none() {
-            // Unbounded on purpose: a job (a release, a teardown) must never be dropped; moves are merged downstream.
+            // Unbounded on purpose: a job starts an adapter's task and must never be dropped.
             let (jobs, mut rx) = unbounded_channel::<Job>();
             let (ok_tx, ok) = channel();
             std::thread::Builder::new()

@@ -707,7 +707,8 @@ pub(crate) fn chord_events(chord: &[u32], held: impl Fn(u32) -> bool) -> Vec<(u3
 /// Gives an injector the two methods every backend shares, over its `keys` and `buttons`
 /// ([`Pressed`]) fields and its tracked `key` and `button` senders: `chord` and `release_all`.
 /// `drop` also makes dropping it release everything; `pre = name` names a method of the injector
-/// that `release_all` calls first (the Mac ends an open gesture there).
+/// that `release_all` calls first (the Mac ends an open gesture there), and `post = name` one it calls
+/// last: a hook that may wait goes there, so nothing stays held meanwhile.
 macro_rules! tracked_injector {
     ($ty:ty, drop $(, $($rest:tt)*)?) => {
         $crate::input::tracked_injector!($ty $(, $($rest)*)?);
@@ -719,7 +720,7 @@ macro_rules! tracked_injector {
             }
         }
     };
-    ($ty:ty $(, pre = $pre:ident)?) => {
+    ($ty:ty $(, pre = $pre:ident)? $(, post = $post:ident)?) => {
         impl $ty {
             /// Types `chord` (a shortcut such as Ctrl+Up) through the tracked key path, so
             /// `release_all` covers it: presses in order, releases in reverse, and a key the remote
@@ -740,6 +741,7 @@ macro_rules! tracked_injector {
                 for button in self.buttons.snapshot() {
                     self.button(button, false);
                 }
+                $(self.$post();)?
             }
         }
     };

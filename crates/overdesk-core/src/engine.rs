@@ -133,7 +133,8 @@ pub enum Inject {
     /// Type `text`: the sender's own layout already produced it ([`Control::KeyText`]), for
     /// a receiver with no keyboard of its own. Desktop adapters type it.
     Text {
-        /// Every producer checks it with [`overdesk_proto::key_text_is_valid`].
+        /// Each character passes [`overdesk_proto::key_text_is_valid`]; the whole may be longer than a
+        /// `KeyText` (the desktop adapters type up to 64 characters).
         text: String,
     },
     /// A scroll event.
@@ -432,8 +433,10 @@ impl Engine {
                     return;
                 }
                 // The OS cursor stops at a monitor edge; only a push off an edge with no
-                // monitor of ours directly across it can carry the cursor onto the peer.
-                let (push_x, push_y) = exit_push(&self.monitors, (x, y), (dx, dy));
+                // monitor of ours directly across it can carry the cursor onto the peer. The position
+                // is the snapped one: the OS may report a point just off every monitor (rounded by
+                // the display scale), from which any move would look like an exit.
+                let (push_x, push_y) = exit_push(&self.monitors, self.switcher.local(), (dx, dy));
                 if (push_x, push_y) == (0, 0) {
                     return;
                 }

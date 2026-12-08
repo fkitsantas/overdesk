@@ -790,6 +790,32 @@ impl BrowseGate {
         }
     }
 
+    /// Empties the daemon's cache of [`SERVICE`] after an overflow. The cache has no size limit and a new
+    /// browse replays all of it at once, so one too full for a stream would close every later browse, for
+    /// as long as the sender of its records chose. The daemon empties it only when it stops a browse that
+    /// is still live, so one is started and stopped, and its stream read as fast as the replay fills it.
+    /// Should that overflow too, the next browse does as well and leads back here.
+    ///
+    /// shortcut: this races the daemon's replay, and the daemon wins more often the more is cached (on an
+    /// M-series Mac, about half the time with 3,000 devices and nearly always with 10,000), so a large
+    /// enough cache still is never emptied; upgrade once mdns-sd can cap its cache or empty it on request.
+    ///
+    /// Only for after an overflow: a device that then leaves without a goodbye is no longer reported gone.
+    fn flush(&self, daemon: &ServiceDaemon) {
+        let held = self.lock.relock();
+        if self.stop.load(SeqCst) {
+            return;
+        }
+        // A daemon too busy for either command is left to the browse that follows, which replaces this one.
+        let Ok(replay) = daemon.browse(SERVICE) else { return };
+        if daemon.stop_browse(SERVICE).is_err() {
+            return;
+        }
+        drop(held); // a browser being dropped need not wait for the replay
+        // The daemon disconnects the stream; the timeout is for one that shut down with the browse unread.
+        while replay.recv_timeout(ASK_GAP).is_ok() {}
+    }
+
     /// Marks the browser dropped and stops the browse; no later [`Self::rebrowse`] starts one.
     pub fn close(&self, daemon: &ServiceDaemon) {
         let _held = self.lock.relock();
@@ -861,7 +887,8 @@ fn instance_id(fullname: &str) -> Option<PeerId> {
 /// when the browser drops, the daemon shuts down or the receiver drops, and while nothing is held wakes
 /// only every [`RECHECK`], to browse again if the date jumped ([`Holds::jumped`]).
 /// mdns-sd also closes a stream that falls too far behind (a flood of announcements, or a consumer too
-/// slow to make room); the browse is then started over after [`ASK_GAP`].
+/// slow to make room); the browse is then started over after [`ASK_GAP`], with the daemon's cache emptied
+/// ([`BrowseGate::flush`]).
 fn forward_browse<T: Send + 'static>(
     daemon: ServiceDaemon,
     gate: Arc<BrowseGate>,
@@ -899,8 +926,9 @@ fn forward_browse<T: Send + 'static>(
                 Ok(None) => continue,
                 Err(()) if gate.stop.load(SeqCst) => break,
                 Err(()) => {
-                    // The wait comes first: the new browse replays the daemon's cache, which may overflow again.
+                    // The wait comes first, so that a flood that goes on costs one attempt per interval.
                     std::thread::sleep(ASK_GAP);
+                    gate.flush(&daemon);
                     holds.restarted(Instant::now());
                     match gate.rebrowse(&daemon) {
                         Ok(Some(next)) => {

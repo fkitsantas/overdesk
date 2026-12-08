@@ -777,26 +777,115 @@ fn a_date_that_jumped_asks_for_a_new_browse_until_one_went_out_but_a_midnight_do
     }
 }
 
+/// The dotted `name` as a DNS message spells it.
+fn dns_name(name: &str) -> Vec<u8> {
+    let labels = name.trim_end_matches('.').split('.');
+    let mut out: Vec<u8> = labels
+        .flat_map(|l| [&[l.len() as u8][..], l.as_bytes()].concat())
+        .collect();
+    out.push(0);
+    out
+}
+
+/// An unsigned mDNS response with `records` (owner, type, data), all living `ttl` seconds.
+fn dns_response(ttl: u32, records: &[(&str, u8, Vec<u8>)]) -> Vec<u8> {
+    let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, records.len() as u8, 0, 0, 0, 0];
+    for (owner, kind, data) in records {
+        packet.extend(dns_name(owner));
+        packet.extend([0, *kind, 0, 1]);
+        packet.extend(ttl.to_be_bytes());
+        packet.extend((data.len() as u16).to_be_bytes());
+        packet.extend(data);
+    }
+    packet
+}
+
 /// An unsigned goodbye (a TTL-0 PTR) for `hex`, as any host on the LAN could send it.
 fn forged_goodbye(hex: &str) -> Vec<u8> {
-    let name = |labels: &[&str]| -> Vec<u8> {
-        let mut out: Vec<u8> = labels
-            .iter()
-            .flat_map(|l| [&[l.len() as u8][..], l.as_bytes()].concat())
-            .collect();
-        out.push(0);
-        out
+    dns_response(0, &[(SERVICE, 12, dns_name(&format!("{hex}.{SERVICE}")))])
+}
+
+/// An unsigned announcement of `hex`, complete enough to be resolved, that lives for days.
+fn forged_announcement(hex: &str) -> Vec<u8> {
+    let full = format!("{hex}.{SERVICE}");
+    let srv = [&[0, 0, 0, 0, 0x11, 0x51][..], &dns_name("pc.local")].concat();
+    let txt = [&[35][..], b"id=", hex.as_bytes()].concat();
+    let records = [
+        (SERVICE, 12, dns_name(&full)),
+        (&full, 33, srv),
+        (&full, 16, txt),
+        ("pc.local", 1, vec![192, 0, 2, 1]),
+    ];
+    dns_response(400_000, &records)
+}
+
+/// An engine of its own that hears nothing but this computer's loopback, and the address it hears it at.
+fn loopback_engine() -> (Mdns, SocketAddrV4) {
+    // The port was free a moment ago; if somebody took it meanwhile, another one is tried.
+    let (daemon, port) = (0..20)
+        .find_map(|_| {
+            let free = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            Some((ServiceDaemon::new_with_port(port).ok()?, port))
+        })
+        .expect("a free port");
+    daemon.disable_interface(IfKind::All).unwrap();
+    daemon.enable_interface(IfKind::LoopbackV4).unwrap();
+    let engine = Engine {
+        daemon,
+        browsing: Default::default(),
+        own: Default::default(),
     };
-    let (owner, target) = (
-        name(&["_overdesk", "_udp", "local"]),
-        name(&[hex, "_overdesk", "_udp", "local"]),
-    );
-    let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-    packet.extend(&owner);
-    packet.extend([0, 12, 0, 1, 0, 0, 0, 0]);
-    packet.extend((target.len() as u16).to_be_bytes());
-    packet.extend(target);
-    packet
+    (Mdns(Arc::new(engine)), SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+#[test]
+fn a_cache_too_full_to_replay_is_emptied_so_that_new_devices_are_heard_again() {
+    let (mdns, at) = loopback_engine();
+    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let wait = Duration::from_secs(10);
+    // A stranger fills the cache and leaves. Each one is awaited, so that no datagram is lost.
+    let events = mdns.daemon().browse(SERVICE).unwrap();
+    while !matches!(events.recv_timeout(wait).unwrap(), ServiceEvent::SearchStarted(_)) {}
+    for i in 0..1000 {
+        sender.send_to(&forged_announcement(&id(i).to_hex()), at).unwrap();
+        while !matches!(events.recv_timeout(wait).unwrap(), ServiceEvent::ServiceResolved(_)) {}
+    }
+    // Nobody reads this one, so the replay closes it.
+    let unread = mdns.daemon().browse(SERVICE).unwrap();
+    let deadline = Instant::now() + wait;
+    while !unread.is_disconnected() {
+        assert!(Instant::now() < deadline, "the cache is not full enough to overflow");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A consumer that takes its time over every device, as the app does.
+    let newcomer = id(u16::MAX).to_hex();
+    let (gate, rx) = forwarded(&mdns, unread, |e| match e {
+        ServiceEvent::ServiceResolved(svc) => {
+            std::thread::sleep(Duration::from_millis(1));
+            svc.fullname.starts_with(&id(u16::MAX).to_hex()).then_some(svc.fullname)
+        }
+        _ => None,
+    });
+    // Announced again and again: the daemon ignores a device while no browse is live.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let heard = loop {
+        sender.send_to(&forged_announcement(&newcomer), at).unwrap();
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(heard) => break heard,
+            Err(e) => assert!(Instant::now() < deadline, "never heard the newcomer: {e}"),
+        }
+    };
+    assert_eq!(heard, format!("{newcomer}.{SERVICE}"));
+    // What the stranger left is gone from the cache, not only from the stream.
+    let cached = mdns.daemon().browse_cache(SERVICE).unwrap();
+    let left = std::iter::from_fn(|| cached.recv_timeout(wait).ok())
+        .take_while(|e| !matches!(e, ServiceEvent::SearchStopped(_)))
+        .filter(|e| matches!(e, ServiceEvent::ServiceResolved(_)))
+        .count();
+    assert_eq!(left, 1, "only the newcomer");
+    gate.close(mdns.daemon());
 }
 
 #[test]

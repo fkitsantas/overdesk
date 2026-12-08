@@ -642,7 +642,7 @@ fn curve_points(bytes: &[u8]) -> Option<[u32; 5]> {
 /// curves. No DPI factor: `send_motion` divides by the scale of the monitor the cursor is on, the one
 /// DPI division (this model used to divide by the system DPI, which on uniform-DPI PCs is the same).
 fn ballistics_from(speed: Option<i32>, accel: Option<[i32; 3]>, curve: Option<([u32; 5], [u32; 5])>) -> Ballistics {
-    Ballistics::new(speed.unwrap_or(10), accel.is_some_and(|a| a[2] != 0), 1.0, curve)
+    Ballistics::new(speed.unwrap_or(10), accel.is_some_and(|a| a[2] != 0), curve)
 }
 
 /// Forgets what the hooks could not have seen while one was gone: key edges missed in that gap

@@ -146,6 +146,21 @@ fn a_peer_between_two_of_our_monitors_is_reached_from_both() {
 }
 
 #[test]
+fn a_position_reported_just_off_our_monitors_crosses_only_at_the_edge() {
+    // Two monitors of uneven height with the PC on their left; y = 540 is one row below the short one.
+    let mac = |x, w, h| ds(MAC, x, w, h);
+    let desk = Desk {
+        version: 1,
+        author: MAC,
+        screens: vec![ds(PC, -1920, 1920, 1080), mac(0, 960, 540), mac(960, 1280, 720)],
+    };
+    let mut e = Engine::new((MAC, Os::MacOs), (PC, Os::Windows), &desk).unwrap();
+    assert_eq!(e.handle(mv(-300, 0, 200, 540), 0), vec![], "200 short of the edge");
+    let a = e.handle(mv(-5, 0, 0, 540), 1);
+    assert_eq!(focus_of(&a).map(|f| f.0), Some(PC), "{a:?}");
+}
+
+#[test]
 fn never_switches_while_a_local_button_is_held() {
     let mut e = engine(MAC);
     e.handle(btn(Button::Left, true), 0);

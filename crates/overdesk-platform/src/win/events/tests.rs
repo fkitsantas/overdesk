@@ -100,7 +100,7 @@ fn speed_table_matches_documentation() {
 
 #[test]
 fn precision_off_scales_linearly_and_keeps_remainder() {
-    let mut b = Ballistics::new(5, false, 1.0, None); // 3/8
+    let mut b = Ballistics::new(5, false, None); // 3/8
     assert_eq!(b.apply(8, -8, 1.0), (3, -3));
     assert_eq!(b.apply(1, 1, 1.0), (0, 0), "0.375 carried, not lost");
     let total: i32 = (0..8).map(|_| b.apply(1, 0, 1.0).0).sum();
@@ -112,16 +112,16 @@ fn precision_on_interpolates_the_curve() {
     // Curve y = 2x on every segment: constant gain 2, including past the last point.
     let xs = [0, 0x10000, 0x20000, 0x30000, 0x40000];
     let ys = [0, 0x20000, 0x40000, 0x60000, 0x80000];
-    let mut b = Ballistics::new(10, true, 1.0, Some((xs, ys)));
+    let mut b = Ballistics::new(10, true, Some((xs, ys)));
     assert_eq!(b.apply(3, 0, 1.0), (6, 0));
     assert_eq!(b.apply(20, 0, 1.0), (40, 0), "extrapolated beyond the last point");
     assert!((b.gain(0.5) - 2.0).abs() < 1e-9);
     // Off, or unreadable curve: plain speed scaling.
-    assert_eq!(Ballistics::new(20, false, 1.0, Some((xs, ys))).apply(2, 0, 1.0), (7, 0));
+    assert_eq!(Ballistics::new(20, false, Some((xs, ys))).apply(2, 0, 1.0), (7, 0));
     assert_eq!(
-        Ballistics::new(10, true, 2.0, None).apply(2, 0, 1.0),
-        (4, 0),
-        "DPI factor"
+        Ballistics::new(10, true, None).apply(2, 0, 1.0),
+        (2, 0),
+        "unreadable curve"
     );
 }
 
@@ -129,7 +129,7 @@ fn precision_on_interpolates_the_curve() {
 fn the_gain_is_one_without_motion_or_with_a_flat_curve_segment() {
     let xs = [0, 0x10000, 0x20000, 0x30000, 0x30000]; // the last segment has no width
     let ys = [0, 0x20000, 0x40000, 0x60000, 0x80000];
-    let b = Ballistics::new(10, true, 1.0, Some((xs, ys)));
+    let b = Ballistics::new(10, true, Some((xs, ys)));
     assert_eq!(b.gain(0.0), 1.0, "no motion");
     assert_eq!(b.gain(5.0), 1.0, "past a zero-width last segment");
 }

@@ -307,7 +307,7 @@ fn the_header_has_peers_by_short_id_and_os_and_never_a_code_a_pin_or_a_name() {
 }
 
 #[test]
-fn the_file_has_its_header_lines_then_the_log_within_the_cap() {
+fn the_file_has_its_header_lines_then_the_log_within_the_cap_once_scrubbed() {
     let facts = Facts {
         edition: EditionReport {
             pro: true,
@@ -316,12 +316,14 @@ fn the_file_has_its_header_lines_then_the_log_within_the_cap() {
         },
         lines: vec!["connection: idle".into()],
         peers: vec![],
-        names: vec![],
+        names: vec!["Mac".into()], // shorter than its placeholder, so the scrub makes the log longer
     };
     let logs: String = (0..60_000)
-        .map(|n| format!("2026-01-01T00:00:00Z INFO line {n}\n"))
+        .map(|n| format!("2026-01-01T00:00:00Z INFO Mac line {n}\n"))
         .collect();
-    let text = compose(&facts, "macOS 15.2", "1440x900, 1920x1080", false, 1_000_000_000, &logs);
+    let clean = |text: &str| scrub(text, &[], &facts.names);
+    let displays = "1440x900, 1920x1080";
+    let text = compose(&facts, "macOS 15.2", displays, false, 1_000_000_000, &logs, clean);
     let head: Vec<&str> = text.lines().take(9).collect();
     assert_eq!(
         head,
@@ -337,7 +339,7 @@ fn the_file_has_its_header_lines_then_the_log_within_the_cap() {
             "# licence: Pro",
         ]
     );
-    assert!(text.len() <= MAX_BYTES && text.ends_with("INFO line 59999\n"));
+    assert!(text.len() <= MAX_BYTES && text.ends_with("INFO <device> line 59999\n"));
 }
 
 #[test]

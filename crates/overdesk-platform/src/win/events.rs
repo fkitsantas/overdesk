@@ -118,7 +118,7 @@ pub fn fixed_16_16(raw: u32) -> f64 {
 /// The user's pointer settings, applied to Raw Input deltas that bypass them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ballistics {
-    /// Slider multiplier from [`speed_factor`] times the DPI factor (96 / actual DPI).
+    /// Slider multiplier from [`speed_factor`].
     scale: f64,
     /// `(speed, output speed)` points of "Enhance pointer precision", in counts per ms;
     /// `None` when it is off or the curve could not be read.
@@ -128,14 +128,14 @@ pub struct Ballistics {
 }
 
 impl Ballistics {
-    /// Builds the model from `SPI_GETMOUSESPEED`, `SPI_GETMOUSE`'s acceleration flag, the
-    /// DPI factor and (only used when `enhance`) the X and Y curve points as 16.16 DWORDs.
-    pub fn new(speed: i32, enhance: bool, dpi_factor: f64, curve: Option<([u32; 5], [u32; 5])>) -> Self {
+    /// Builds the model from `SPI_GETMOUSESPEED`, `SPI_GETMOUSE`'s acceleration flag and
+    /// (only used when `enhance`) the X and Y curve points as 16.16 DWORDs.
+    pub fn new(speed: i32, enhance: bool, curve: Option<([u32; 5], [u32; 5])>) -> Self {
         let curve = curve
             .filter(|_| enhance)
             .map(|(xs, ys)| std::array::from_fn(|i| (fixed_16_16(xs[i]), fixed_16_16(ys[i]))));
         Self {
-            scale: speed_factor(speed) * dpi_factor,
+            scale: speed_factor(speed),
             curve,
             rest: (0.0, 0.0),
         }
