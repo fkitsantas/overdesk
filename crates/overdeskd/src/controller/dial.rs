@@ -28,6 +28,10 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long after an automatic dial reached the wrong device (stale or spoofed mDNS).
 pub const RETRY_AFTER_UNEXPECTED: Duration = Duration::from_secs(60);
 
+/// How long the display and the device name may take to read while a session is set up. The peer waits
+/// [`SETUP_TIMEOUT`] for our `Hello`, so it must leave before that.
+const READ_TIMEOUT: Duration = SETUP_TIMEOUT.saturating_sub(Duration::from_secs(1));
+
 /// What the user reads when a VPN is up and a computer cannot be reached.
 pub const VPN_HINT: &str =
     "Your VPN may be blocking your local network. Turn on Allow LAN access (or Local network sharing) in your VPN app.";
@@ -243,15 +247,6 @@ impl Dial {
         if let Err(unexpected) = check_expected(expect, &peer_fp, &self.shared.pins()) {
             // Someone else answered at the announced address: never offer to pair with them.
             link.close(CloseReason::UnexpectedPeer);
-            if let Some(a) = &self.auto {
-                log::warn(format_args!(
-                    "automatic dial reached a device that is not the paired one"
-                ));
-                // Blocking the id would let one forged announcement shut out the real device:
-                // forget only this address and retry on the normal short delay.
-                self.shared.drop_found(a.peer, link.remote_address());
-                return self.fail(unexpected.to_string(), RETRY_AFTER);
-            }
             return self.fail(unexpected.to_string(), RETRY_AFTER_UNEXPECTED);
         }
         // An unknown device: pairing is the only way in.
@@ -355,27 +350,35 @@ impl Dial {
         let pins = shared.pins();
         // The display may have changed since the last session (a monitor, a resolution): announce it as it is now.
         // The device walk behind the features is blocking IOKit work on a Mac: keep it off the async worker.
-        // A platform call that hangs must not stall dialing for good: fall back to the start-up values
-        // (an empty layout is never a baseline, so the session adopts the first real reading).
-        let (layout, me) = tokio::time::timeout(SETUP_TIMEOUT, async {
-            let layout = Layout::read_dyn(shared.platform.clone()).await;
-            let (base, size) = (shared.me.clone(), layout.size);
-            let platform = shared.platform.clone();
-            let me = tokio::task::spawn_blocking(move || session_me(&base, size, platform.device_name()))
-                .await
-                .unwrap_or_else(|e| {
-                    log::warn(format_args!(
-                        "reading the device name failed ({e}); using the start-up one"
-                    ));
-                    shared.me.clone()
-                });
-            (layout, me)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            log::warn("the display did not answer in time; connecting with the start-up values");
-            (Layout::default(), shared.me.clone())
-        });
+        // A platform call that hangs must not stall dialing for good: each reading falls back on its own to the
+        // start-up values, and both share one deadline.
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let layout = tokio::time::timeout_at(deadline, Layout::read_dyn(shared.platform.clone()))
+            .await
+            .unwrap_or_else(|_| {
+                log::warn("the display did not answer in time; connecting with the start-up size");
+                // Exactly what is announced, so the session sees that the real monitors differ from it.
+                Layout {
+                    size: Some((shared.me.width, shared.me.height)),
+                    monitors: Vec::new(),
+                }
+            });
+        let sized = with_size(&shared.me, layout.size);
+        let (base, platform) = (sized.clone(), shared.platform.clone());
+        let read = tokio::task::spawn_blocking(move || session_me(&base, None, platform.device_name()));
+        let me = match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(me)) => me,
+            Ok(Err(e)) => {
+                log::warn(format_args!(
+                    "reading the device name failed ({e}); using the start-up one"
+                ));
+                sized
+            }
+            Err(_) => {
+                log::warn("the device name did not answer in time; using the start-up one");
+                sized
+            }
+        };
         // Also what the idle desk draws: the monitors as they are now.
         shared.set_mine(layout.monitors.clone());
         let s = match establish(
@@ -573,15 +576,21 @@ impl Dial {
     }
 }
 
-/// `base` with the display size and device name read for this session, if the platform reports them.
-pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> Me {
+/// `base` with the display size `size`, if there is one.
+fn with_size(base: &Me, size: Option<(u32, u32)>) -> Me {
     let mut me = base.clone();
-    if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
-        me.name = name;
-    }
     if let Some((width, height)) = size.filter(|&(w, h)| w > 0 && h > 0) {
         me.width = width;
         me.height = height;
+    }
+    me
+}
+
+/// `base` with the display size and device name read for this session, if the platform reports them.
+pub fn session_me(base: &Me, size: Option<(u32, u32)>, name: Option<String>) -> Me {
+    let mut me = with_size(base, size);
+    if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+        me.name = name;
     }
     // Read per session: a Magic Mouse may have been paired since the last one.
     #[cfg(any(target_os = "macos", windows, free_unix))]

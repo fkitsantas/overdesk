@@ -143,19 +143,6 @@ async fn a_change_of_our_own_addresses_wakes_the_redial() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_dial_that_found_someone_else_drops_that_announcement_only_at_that_address() {
-    let (shared, rx, dir, _store) = fresh("drop-found");
-    shared.on_change(Change::Found(heard(8, "Desk PC", 5001)));
-    let id = rx.borrow().nearby[0].id;
-    let at = |port| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    shared.drop_found(id, at(9999));
-    assert_eq!(rx.borrow().nearby.len(), 1, "an announcement elsewhere stays");
-    shared.drop_found(id, at(5001));
-    assert!(rx.borrow().nearby.is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 #[cfg(unix)]
 #[test]
 fn a_forget_that_cannot_be_written_tells_the_user_to_try_again() {
@@ -199,13 +186,13 @@ fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     Rect { x, y, w, h }
 }
 
-/// A computer that connected: its line, with one 100x100 monitor, as the `rank`th.
-fn known(shared: &Shared, id: u8, rank: u32, monitors: Vec<Rect>) -> PeerId {
-    let id = PeerId([id; 16]);
+/// The saved line of a computer that connected as the `rank`th, with `monitors`. Pinning it is the test's own step.
+fn known(shared: &Shared, fp: u8, rank: u32, monitors: Vec<Rect>) -> PeerId {
+    let id = peer_id(&[fp; 32]);
     shared.peers.relock().insert(
         id,
         Known {
-            name: format!("pc{}", id.0[0]),
+            name: format!("pc{fp}"),
             os: Some(Os::Linux),
             monitors,
             last: rank,
@@ -221,7 +208,7 @@ fn other(rx: &watch::Receiver<AppState>) -> Option<PeerId> {
 
 #[test]
 fn the_idle_desk_shows_the_most_recent_computer_that_has_monitors_unless_one_is_picked() {
-    let (shared, rx, dir, _store) = fresh("idle-choice");
+    let (shared, rx, dir, store) = fresh("idle-choice");
     shared.refresh_nearby();
     let me = rx.borrow().desk.clone().unwrap().me;
     assert_eq!(
@@ -229,6 +216,9 @@ fn the_idle_desk_shows_the_most_recent_computer_that_has_monitors_unless_one_is_
         (vec![rect(0, 0, 1, 1)], true, None)
     );
     assert_eq!(other(&rx), None, "nobody paired: this computer alone");
+    for fp in 1..=3 {
+        store.pin([fp; 32]).unwrap();
+    }
     let (a, b) = (
         known(&shared, 1, 3, vec![rect(0, 0, 100, 100)]),
         known(&shared, 2, 5, vec![rect(0, 0, 200, 100)]),
@@ -259,6 +249,30 @@ fn the_idle_desk_shows_the_most_recent_computer_that_has_monitors_unless_one_is_
     shared.book.revoke(b);
     shared.refresh_nearby();
     assert_eq!(other(&rx), Some(a));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_line_that_outlived_its_pin_is_neither_drawn_nor_moved() {
+    let (shared, rx, dir, store) = fresh("no-pin");
+    let shared = Arc::new(shared);
+    store.pin([1; 32]).unwrap();
+    let paired = known(&shared, 1, 1, vec![rect(0, 0, 100, 100)]);
+    let left = known(&shared, 2, 2, vec![rect(0, 0, 100, 100)]);
+    shared.refresh_nearby();
+    assert_eq!(other(&rx), Some(paired), "not the most recent: that one is not paired");
+    shared.show(Some(left));
+    assert_eq!(other(&rx), Some(paired));
+    let place = Placement {
+        mine: 0,
+        side: Side::Left,
+        theirs: 0,
+        offset: 0,
+    };
+    shared.arrange(left, place);
+    assert!(shared.moved.relock().is_empty());
+    shared.arrange(paired, place);
+    assert!(shared.moved.relock().contains_key(&paired), "a paired one is moved");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

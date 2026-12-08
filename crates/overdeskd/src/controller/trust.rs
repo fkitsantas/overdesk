@@ -187,11 +187,6 @@ impl PinBook {
         (Arc::new(keyed.keys().copied().collect()), Arc::new(keyed))
     }
 
-    /// Whether `peer`'s Forget has not finished yet.
-    pub(super) fn is_forgetting(&self, peer: &PeerId) -> bool {
-        self.forgetting.relock().contains(peer)
-    }
-
     /// The cached reading, taken again if `pins.txt` changed.
     fn cached(&self) -> (Arc<BTreeSet<Fingerprint>>, Arc<PinMap>) {
         let stamp = self.stamp();

@@ -35,7 +35,10 @@ fn linux() -> bool {
     use ashpd::desktop::settings::{ReducedMotion, Settings};
     use std::time::Duration;
     let ask = async {
-        let settings = Settings::new().await.ok()?;
+        // Its own connection: `Settings::new` may create the one ashpd shares with the Wayland adapters for
+        // the life of the process, and that one would close with the runtime below.
+        let bus = ashpd::zbus::Connection::session().await.ok()?;
+        let settings = Settings::with_connection(bus).await.ok()?;
         if let Ok(m) = settings.reduced_motion().await {
             return Some(m == ReducedMotion::ReducedMotion);
         }

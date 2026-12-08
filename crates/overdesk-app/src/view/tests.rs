@@ -752,8 +752,60 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Restart to finish").as_slice(),
-        [Message::Relaunch]
+        [Message::Host(HostMsg::Request(Request::Restart))]
     ));
+}
+
+#[test]
+fn a_long_name_takes_nothing_from_the_buttons_beside_it() {
+    use crate::a11y::{Item, Kind};
+    // In both lists, at the narrowest the window gets: what each named button and text measures.
+    let laid = |name: &str| {
+        let mut app = idle(|s| {
+            s.nearby = vec![device(name, Os::Windows, 1, true)];
+            s.paired = vec![PairedDevice {
+                id: id_of(2),
+                name: name.into(),
+                os: Some(Os::Windows),
+                online: false,
+            }];
+        });
+        app.show_paired = true;
+        crate::a11y::reading(app.view(), iced::Size::new(crate::MIN.width, 3000.0))
+    };
+    let of = |items: &[Item], name: &str| -> Vec<_> {
+        let ours = items
+            .iter()
+            .filter(|i| i.kind == Kind::Button && i.label.ends_with(&format!(" {name}")));
+        ours.map(|i| i.bounds).collect()
+    };
+    let short = of(&laid("PC"), "PC");
+    assert_eq!(
+        short.len(),
+        5,
+        "Forget, Show on desk and Connect nearby; Show on desk and Forget below"
+    );
+    for name in ["Christopher's MacBook Pro in the study upstairs", &"W".repeat(64)] {
+        let items = laid(name);
+        let buttons = of(&items, name);
+        let widths = |all: &[iced::Rectangle]| all.iter().map(|b| b.width).collect::<Vec<_>>();
+        assert_eq!(widths(&buttons), widths(&short), "{name}");
+        let lines: Vec<_> = items.iter().filter(|i| i.label == name).map(|i| i.bounds).collect();
+        assert_eq!(lines.len(), 2, "once in each list");
+        for (line, first) in lines.iter().zip([buttons[0], buttons[3]]) {
+            assert!(
+                line.width > 100.0 && line.x + line.width <= first.x,
+                "{name}: {line:?} {first:?}"
+            );
+            assert!(line.height > 30.0, "{name} wraps, also when it is one word: {line:?}");
+        }
+        // The system's name is still there to read, with room.
+        let os = items.iter().filter(|i| i.label.starts_with("Windows"));
+        assert!(
+            os.clone().count() >= 2 && os.clone().all(|i| i.bounds.width > 40.0),
+            "{name}"
+        );
+    }
 }
 
 /// An extension that puts a word in every slot.

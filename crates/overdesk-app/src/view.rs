@@ -16,7 +16,7 @@ use overdeskd::gestures::{self, Trigger};
 
 use super::form::Activation;
 use super::{App, Extension, Message, Permission, Screen, backdrop, moves::Moves, style};
-use crate::ext::{Ctx, Msg, Slot};
+use crate::ext::{Ctx, Msg, Request, Slot};
 use crate::kit::{
     Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row,
     forgot_line, keyed_column, live, muted, named, named_quiet, nudges, os_word, row_fx, small, subtitle, ticked,
@@ -617,9 +617,15 @@ impl App {
                 let row = row_fx(
                     container(
                         row![
-                            named_quiet(d.os, text(d.name.as_str()).font(bold())),
-                            text(d.os.map_or("", os_word)).style(muted),
-                            Space::new().width(Fill),
+                            // Fills, so the buttons are measured first and a long name wraps in what they leave.
+                            row![
+                                named_quiet(d.os, text(d.name.as_str()).font(bold())),
+                                text(d.os.map_or("", os_word)).style(muted),
+                            ]
+                            .spacing(14)
+                            .align_y(Alignment::Center)
+                            .width(Fill)
+                            .wrap(),
                             action
                         ]
                         .spacing(14)
@@ -650,7 +656,8 @@ impl App {
                     small("Restart to finish")
                         .id(LICENCE_BUTTON)
                         .style(style::primary)
-                        .on_press(Message::Relaunch)
+                        // Not `Relaunch`: the controller first saves what was just moved and says goodbye.
+                        .on_press(Message::Host(HostMsg::Request(Request::Restart)))
                         .into(),
                 );
             }

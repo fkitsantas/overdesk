@@ -72,20 +72,6 @@ fn unpaired_devices_are_capped_but_paired_ones_always_fit() {
 }
 
 #[test]
-fn a_wrong_answer_drops_only_the_address_it_came_from() {
-    let mut found = BTreeMap::new();
-    found.insert(PeerId([3; 16]), seen(3, "x"));
-    let real = std::net::SocketAddr::from(seen(3, "x").address);
-    let other = std::net::SocketAddr::from(seen(4, "x").address);
-    assert!(
-        !drop_at(&mut found, PeerId([3; 16]), other),
-        "a different address stays"
-    );
-    assert!(drop_at(&mut found, PeerId([3; 16]), real));
-    assert!(found.is_empty());
-}
-
-#[test]
 fn only_the_lower_id_dials_a_paired_device() {
     let (none, left, now) = (BTreeMap::new(), BTreeSet::new(), Instant::now());
     let nearby = [dev(1, true), dev(5, false), dev(7, true), dev(9, true)];

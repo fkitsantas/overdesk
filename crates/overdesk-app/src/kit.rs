@@ -166,8 +166,8 @@ pub fn device_card<'a, M: 'a>(
         container(
             row![
                 Fx::new(glyph).decorative(),
-                column![name, info].spacing(2),
-                Space::new().width(Fill),
+                // Fills, so the buttons are measured first and a long name wraps in what they leave.
+                column![name, info].spacing(2).width(Fill),
                 forget.unwrap_or_else(|| Space::new().into()),
                 go.unwrap_or_else(|| Space::new().into()),
             ]
@@ -203,18 +203,21 @@ pub fn named<'a, M: 'a>(os: Option<Os>, name: impl Into<Element<'a, M>>) -> Elem
 
 /// [`named`] for a row that also writes the OS in words beside it: a screen reader reads those, not the mark.
 pub fn named_quiet<'a, M: 'a>(os: Option<Os>, name: text::Text<'a>) -> Element<'a, M> {
-    mark_row(Icon::of(os), os.map_or("", os_word), name, false)
+    marked_quiet(Icon::of(os), os.map_or("", os_word), name)
 }
 
 /// [`marked`] for a row that also writes `what` in words beside it: a screen reader reads those, not the mark.
 pub fn marked_quiet<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>) -> Element<'a, M> {
-    mark_row(icon, what, name, false)
+    mark_row(icon, what, name.wrapping(ANYWHERE), false)
 }
 
 /// A name with `icon` before it and `what` in the tooltip of the mark; with no icon the mark's space stays.
 pub fn marked<'a, M: 'a>(icon: Option<Icon>, what: &'a str, name: text::Text<'a>) -> Element<'a, M> {
-    mark_row(icon, what, name, true)
+    mark_row(icon, what, name.wrapping(ANYWHERE), true)
 }
+
+/// How a computer's name wraps: one long word breaks too, or it would run under the buttons beside it.
+const ANYWHERE: text::Wrapping = text::Wrapping::WordOrGlyph;
 
 /// [`marked`], and whether a screen reader is told `what`.
 fn mark_row<'a, M: 'a>(

@@ -308,43 +308,6 @@ async fn a_peer_whose_first_message_is_not_hello_fails_setup_quietly_or_loudly()
 }
 
 #[tokio::test]
-async fn an_automatic_dial_that_reaches_the_wrong_device_forgets_that_address_and_retries_soon() {
-    let (shared, rx, dir) = shared("wrong-device", Silent);
-    let (link, _far) = linked().await;
-    let at: std::net::SocketAddrV4 = link.remote_address().to_string().parse().unwrap();
-    let target = PeerId([5; 16]);
-    shared.found.relock().insert(
-        target,
-        overdesk_net::discovery::Nearby {
-            id: target,
-            name: "pc".into(),
-            os: Os::Windows,
-            address: at,
-            seen: 0,
-        },
-    );
-    shared.refresh_nearby();
-    let generation = shared.begin(Phase::Connecting {
-        host: "x".into(),
-        inbound: false,
-    });
-    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto(Phase::Idle));
-    dial.run(Ok(link), Side::Right, Direction::Outbound, Some(target)).await;
-    assert_eq!(rx.borrow().phase, Phase::Idle, "no error screen for an automatic dial");
-    assert!(
-        rx.borrow().nearby.is_empty(),
-        "the forged or stale announcement is dropped"
-    );
-    assert!(shared.found.relock().is_empty());
-    let wait = shared.retry_after.relock()[&target].saturating_duration_since(Instant::now());
-    assert!(
-        wait <= RETRY_AFTER,
-        "a short delay, not the minute of a manual dial: {wait:?}"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
 async fn a_peer_that_hangs_up_during_setup_is_heard_out() {
     let (state, _) = attempt("hangup", Direction::Outbound, None, Peer::HangsUp(CloseReason::Busy)).await;
     assert_eq!(
@@ -416,6 +379,33 @@ async fn a_display_that_cannot_be_read_in_time_announces_the_starting_size() {
     );
 }
 
+#[tokio::test]
+async fn monitors_that_could_not_be_read_in_time_are_agreed_again_once_they_can_be() {
+    // The first reading is too late; the session's own readings find another size than was announced.
+    let rig = Rig::default();
+    rig.width.store(2000, Ordering::SeqCst);
+    rig.slow_read.store(true, Ordering::SeqCst);
+    let (_, rx, ended) = held_session("late-display", rig).await;
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the session ends to announce the real monitors");
+    assert_eq!(rx.borrow().phase, Phase::Idle);
+}
+
+#[tokio::test]
+async fn a_device_name_that_comes_too_late_does_not_cost_the_display_that_was_read() {
+    let rig = Rig::default();
+    rig.width.store(2000, Ordering::SeqCst);
+    *rig.on_name.lock().unwrap() = Some(Box::new(|| {
+        std::thread::sleep(SETUP_TIMEOUT + Duration::from_millis(500));
+    }));
+    let (_, _, heard) = attempt_on("late-name", rig, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
+    assert!(
+        matches!(&heard, Some(Control::Hello { name, width: 2000, .. }) if name == "me"),
+        "{heard:?}"
+    );
+}
+
 /// What a test has run at a moment of its choosing.
 type Hook = Box<dyn Fn() + Send>;
 
@@ -438,6 +428,8 @@ struct Rig {
     renamed: Option<String>,
     /// The display's width; 0 reads as the platform default.
     width: Arc<std::sync::atomic::AtomicU32>,
+    /// Whether the next reading of the display comes too late for a session's setup.
+    slow_read: Arc<std::sync::atomic::AtomicBool>,
     /// Whether asking for the device name panics.
     name_panics: bool,
 }
@@ -486,6 +478,9 @@ impl Platform for Rig {
             .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1)
     }
     fn display_size(&self) -> Option<(u32, u32)> {
+        if self.slow_read.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(SETUP_TIMEOUT + Duration::from_millis(500));
+        }
         Some((self.width.load(Ordering::SeqCst), 800)).filter(|(w, _)| *w > 0)
     }
     fn device_name(&self) -> Option<String> {
@@ -561,9 +556,10 @@ async fn a_device_name_that_cannot_be_read_announces_the_starting_name() {
         name_panics: true,
         ..Rig::default()
     };
+    rig.width.store(2000, Ordering::SeqCst);
     let (_, _, heard) = attempt_on("name-panics", rig, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
     assert!(
-        matches!(&heard, Some(Control::Hello { name, .. }) if name == "me"),
+        matches!(&heard, Some(Control::Hello { name, width: 2000, .. }) if name == "me"),
         "{heard:?}"
     );
 }

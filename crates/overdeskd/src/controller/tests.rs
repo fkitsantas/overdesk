@@ -4,7 +4,7 @@ use overdesk_core::engine::Mode;
 use overdesk_net::transport::NetError;
 use overdesk_proto::Os;
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::model::PeerView;
 
@@ -529,6 +529,117 @@ async fn a_plain_dial_follows_only_when_a_device_answered_that_is_none_of_the_pa
         matches!(tried(2, 0).await, Err(NetError::Closed(_))),
         "a dead address costs no second wait"
     );
+}
+
+#[tokio::test]
+async fn every_paired_computer_is_tried_without_more_dials_at_once_than_a_listener_takes() {
+    /// How a dial of the pin with this number ends, besides the refusal of one too many.
+    async fn tried(fails: impl Fn(u8) -> bool) -> (Vec<u8>, usize, Result<Option<Link>, NetError>) {
+        let (seen, running, refused) = (Arc::new(Mutex::new(Vec::new())), Arc::default(), Arc::default());
+        let (seen_in, running_in, refused_in): (_, Arc<AtomicUsize>, Arc<AtomicUsize>) =
+            (seen.clone(), running, Arc::clone(&refused));
+        let keys = (0..9).map(|i| ([i; 32], PairKey::from_bytes([i; 32])));
+        let end = first_keyed(keys, move |peer, _| {
+            let (seen, running, refused) = (seen_in.clone(), running_in.clone(), refused_in.clone());
+            let fails = fails(peer[0]);
+            async move {
+                seen.relock().push(peer[0]);
+                if running.fetch_add(1, Ordering::SeqCst) >= MAX_HANDSHAKES_PER_IP {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                Err(if fails {
+                    NetError::Closed("lost".into())
+                } else {
+                    NetError::NotThePairedDevice
+                })
+            }
+        })
+        .await;
+        let mut seen = seen.relock().clone();
+        seen.sort_unstable();
+        (seen, refused.load(Ordering::SeqCst), end)
+    }
+    let all: Vec<u8> = (0..9).collect();
+    let (seen, refused, end) = tried(|_| false).await;
+    assert_eq!((seen, refused), (all.clone(), 0));
+    assert!(matches!(end, Ok(None)));
+    let (seen, ..) = tried(|n| n > 0).await;
+    assert_eq!(
+        seen, all,
+        "dials that fail otherwise leave nobody untried once a device has answered"
+    );
+    let (seen, _, end) = tried(|_| true).await;
+    assert_eq!(seen.len(), KEYED_AT_ONCE, "a dead address costs one wait");
+    assert!(matches!(end, Err(NetError::Closed(_))));
+}
+
+/// Passes datagrams between `listener` and whoever else writes to it, in order and `late` each way, so dials
+/// made together are in flight together, as on a real network. Returns its address.
+async fn slow_path(listener: SocketAddrV4, late: Duration) -> (SocketAddrV4, AbortOnDrop) {
+    let at = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let socket = Arc::new(tokio::net::UdpSocket::bind(at(0)).await.unwrap());
+    let address = at(socket.local_addr().unwrap().port());
+    let (queue, mut due) = mpsc::unbounded_channel::<(Instant, Vec<u8>, std::net::SocketAddr)>();
+    let out = socket.clone();
+    let task = tokio::spawn(async move {
+        let send = async {
+            while let Some((when, data, to)) = due.recv().await {
+                tokio::time::sleep_until(when).await;
+                let _ = out.send_to(&data, to).await;
+            }
+        };
+        let receive = async {
+            let (mut buf, mut dialer) = (vec![0; 65536], None);
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let to = if from == listener.into() {
+                    dialer
+                } else {
+                    dialer = Some(from);
+                    Some(listener.into())
+                };
+                let Some(to) = to else { continue };
+                let _ = queue.send((Instant::now() + late, buf[..n].to_vec(), to));
+            }
+        };
+        tokio::join!(send, receive);
+    });
+    (address, AbortOnDrop(task))
+}
+
+/// A real listener with its real limits: the computer at the typed address is one of many paired ones.
+#[tokio::test]
+async fn a_typed_address_reaches_one_of_many_paired_computers() {
+    use overdesk_net::transport::Identity;
+    let node = |id: &Identity| Arc::new(Node::bind(id, "127.0.0.1:0".parse().unwrap()).unwrap());
+    let (me, there) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let (my_fp, their_fp) = (me.fingerprint(), there.fingerprint());
+    let (dialer, listener) = (node(&me), node(&there));
+    let key = PairKey::from_bytes([77; 32]);
+    let pins = overdesk_net::store::PinMap::from([(my_fp, Some(key))]);
+    let (address, _path) = slow_path(listener.local_addr().unwrap(), Duration::from_millis(30)).await;
+    // The name is made for the address that was dialed.
+    listener.set_gate(move |name, _| knows(today(), &their_fp, address.into(), &pins, name));
+    let _listening = AbortOnDrop(tokio::spawn(async move {
+        while let Some(setup) = listener.accept_with(move |fp| *fp == my_fp).await {
+            tokio::spawn(async move {
+                // The link lives until the test ends: the dialer looks at it.
+                if let Ok(_link) = setup.await {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    }));
+    let mut keyed: Vec<_> = (0..12).map(|i| ([i; 32], PairKey::from_bytes([i; 32]))).collect();
+    keyed.insert(6, (their_fp, key)); // neither among the first to arrive nor among the last
+    let link = first_keyed(keyed, |peer, key| {
+        let dialer = dialer.clone();
+        async move { dialer.connect_paired(address, peer, Some(key)).await }
+    })
+    .await
+    .unwrap();
+    assert_eq!(link.expect("its key was tried").peer_fingerprint(), their_fp);
 }
 
 #[tokio::test]

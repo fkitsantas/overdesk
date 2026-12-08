@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 use super::Side;
 use super::model::{AppState, BlockView, DeskView, Phase};
-use super::nearby::{apply_capped, drop_at, nearby_list, paired_list, recognise};
+use super::nearby::{apply_capped, nearby_list, paired_list, recognise};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
 use crate::platform::DynPlatform;
@@ -388,14 +388,14 @@ impl Shared {
             return;
         }
         let Some(mine) = self.my_block() else { return };
-        let theirs = {
-            let known = self.peers.relock();
-            let gone = self.book.is_forgetting(&peer);
-            known
-                .get(&peer)
-                .filter(|_| !gone)
-                .and_then(|k| Block::new(k.monitors.clone()).ok())
-        };
+        // The pins say who is paired: a saved line can outlive its pin.
+        let paired = self.book.read().0.iter().any(|fp| peer_id(fp) == peer);
+        let theirs = self
+            .peers
+            .relock()
+            .get(&peer)
+            .filter(|_| paired)
+            .and_then(|k| Block::new(k.monitors.clone()).ok());
         // The canonical form, as a session would keep it.
         let canonical = theirs.and_then(|t| {
             let at = placement.origin(&mine, &t).ok()?;
@@ -456,8 +456,9 @@ impl Shared {
             true,
             None,
         );
-        let usable =
-            |id: &PeerId| !self.book.is_forgetting(id) && peers.get(id).is_some_and(|k| !k.monitors.is_empty());
+        // The pins say who is paired: a saved line can outlive its pin. Not `pins()`, which may publish a notice.
+        let paired: BTreeSet<PeerId> = self.book.read().0.iter().map(peer_id).collect();
+        let usable = |id: &PeerId| paired.contains(id) && peers.get(id).is_some_and(|k| !k.monitors.is_empty());
         let shown = (*self.shown.relock()).filter(usable);
         let id = shown.or_else(|| {
             peers
@@ -607,15 +608,6 @@ impl Shared {
         // A re-announcement of what is already known changes nothing, so the lists are not rebuilt.
         if changed {
             self.refresh_with(pins);
-        }
-    }
-
-    /// Forgets that `id` was heard at `at`, where a dial found someone else: its announcement
-    /// there was forged or stale. The device's own next announcement lists it again.
-    pub(super) fn drop_found(&self, id: PeerId, at: std::net::SocketAddr) {
-        let dropped = drop_at(&mut self.found.relock(), id, at);
-        if dropped {
-            self.refresh_nearby();
         }
     }
 

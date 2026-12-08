@@ -17,3 +17,26 @@ fn macos_answers_from_the_workspace_setting() {
     });
     assert_eq!(reduce_motion(), asked);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_the_setting_leaves_the_shared_portal_connection_open() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if rt.block_on(ashpd::zbus::Connection::session()).is_err() {
+        eprintln!("skipped: no session bus");
+        return;
+    }
+    reduce_motion();
+    let alive = async {
+        // `new` takes the shared connection, as the Wayland adapters do. The bus itself answers, so no portal is needed.
+        let shared = ashpd::desktop::settings::Settings::new().await.unwrap();
+        let bus = ashpd::zbus::fdo::DBusProxy::new(shared.connection()).await.unwrap();
+        bus.get_id().await.unwrap();
+    };
+    // On a closed connection these calls may wait without end instead of failing.
+    rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), alive).await })
+        .expect("the shared connection is closed");
+}

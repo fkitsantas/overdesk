@@ -66,9 +66,8 @@ Both computers must hold the same Desk before any input flows:
 
 Pro, with three or more devices, replicates the Desk as a versioned document that every peer keeps
 and edits: peers keep the highest `(version, author)`, and a received document is adopted only if
-its author is the peer that sent it, its version moves forward by at most 2²⁰, it has at most 64
-screens, every screen belongs to a paired peer and the layout is valid. That machinery lives outside
-this repository.
+its version moves forward by at most 2²⁰, it has at most 64 screens and the layout is valid. That
+machinery lives outside this repository.
 
 ## 4. Semantic input model
 
@@ -151,7 +150,10 @@ encrypted connection, and trust still rests on the pinned certificate fingerprin
 
 Because the dialer commits before it sees the listener's nonce, an attacker in the middle
 can't keep trying keys until the codes match. It gets one chance in a million per
-attempt, and every failed attempt is visible to the user.
+attempt. A wrong code that reaches the screen is seen by the user, and repeated declines delay
+further pairing. A dialer that learns the code and does not reveal its nonce shows no prompt;
+such attempts are possible only while pairing is open, run one at a time, are each delayed, and
+are limited per source address.
 
 5. Each user confirms that the codes match. The peer is pinned only after **both** sides
    confirm. Later connections are authenticated by the pinned fingerprint, with no prompt.

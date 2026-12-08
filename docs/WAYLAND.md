@@ -128,12 +128,13 @@ portal may find no match; whether that costs the consent dialog on every start i
 
 ## Crates
 
-`ashpd` 0.14.3 (features `tokio`, `input_capture`, `remote_desktop`, plus `screencast` which remote_desktop imports)
-and `reis` 0.7.1 (`tokio`; pure-Rust libei, MIT), with `tokio` and `futures-util`. One process-wide thread runs a
-current-thread runtime and a `LocalSet` (the EIS streams are not `Send`); it owns every portal session and bridges
-to the adapter's sync channels. Runtime backend choice: `WAYLAND_DISPLAY` or `XDG_SESSION_TYPE=wayland` selects the
-portals; if they are unavailable the error says so and that XWayland/X11 is not used (it reaches only XWayland
-windows).
+`ashpd` 0.14.3 (features `tokio`, `input_capture`, `remote_desktop`, `settings`, plus `screencast` which remote_desktop
+imports) and `reis` 0.7.1 (`tokio`; pure-Rust libei, MIT), with `tokio` and `futures-util`. One process-wide thread runs
+a current-thread runtime and a `LocalSet` (the EIS streams are not `Send`); it owns every portal session and bridges to
+the adapter's sync channels. ashpd keeps one D-Bus connection for the whole process, which closes with the runtime that
+opened it, so only this thread may use it: the read of the desktop's reduced-motion setting (`motion.rs`), on a
+short-lived runtime, opens its own. Runtime backend choice: `WAYLAND_DISPLAY` or `XDG_SESSION_TYPE=wayland` selects the
+portals; if they are unavailable the error says so and that XWayland/X11 is not used (it reaches only XWayland windows).
 
 ## Support and risks
 

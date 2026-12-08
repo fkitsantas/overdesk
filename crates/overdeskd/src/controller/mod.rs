@@ -19,7 +19,7 @@ use overdesk_net::discovery::{Advertiser, Browser, Mdns};
 use overdesk_net::pairing::{Fingerprint, PairKey, peer_id};
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
-use overdesk_net::transport::{CloseReason, Link, NetError, Node, knows};
+use overdesk_net::transport::{CloseReason, Link, MAX_HANDSHAKES_PER_IP, NetError, Node, knows};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
 use tokio::sync::mpsc::error::TrySendError;
@@ -658,9 +658,9 @@ fn dial(
 }
 
 /// Dials an address with no device in mind (typed, or from the command line). A paired device only shows
-/// its certificate to a dial that carries its pairing's key, so every keyed pin is tried at once (a wrong
-/// one aborts at the first reply). A device that answers to none of them is dialed plainly, to pair; one
-/// that does not answer at all costs one timeout.
+/// its certificate to a dial that carries its pairing's key, so every keyed pin is tried, a few at a time
+/// (a wrong one aborts at the first reply). A device that answers to none of them is dialed plainly, to pair;
+/// one that does not answer at all costs one timeout.
 async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
     let (_, keyed) = shared.pins_and_keys();
     let keyed = keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?)));
@@ -674,9 +674,15 @@ async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Resu
     }
 }
 
-/// The first of `connect(peer, key)` over every keyed pin to succeed, all running at once so a dead
-/// address costs one timeout. `None` when there are no keyed pins, or when a device answered that is none
-/// of them: worth a plain dial. Dropping the set aborts the dials still running.
+/// How many keyed dials [`first_keyed`] runs at once. A listener refuses more than [`MAX_HANDSHAKES_PER_IP`]
+/// handshakes from one address, and one refused may be the one with the right key. One slot stays free, for a
+/// wrong dial whose end has not reached the listener yet.
+const KEYED_AT_ONCE: usize = MAX_HANDSHAKES_PER_IP - 1;
+
+/// The first of `connect(peer, key)` over every keyed pin to succeed, `KEYED_AT_ONCE` of them running at a
+/// time. More start only once a device has answered, so a dead address costs one timeout however many are
+/// paired. `None` when there are no keyed pins, or when a device answered that is none of them: worth a
+/// plain dial. Dropping the set aborts the dials still running.
 /// The free daemon's typed dial and the Pro one both use it.
 ///
 /// # Errors
@@ -690,8 +696,10 @@ where
     F: Fn(Fingerprint, PairKey) -> Fut,
     Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
 {
+    // Collected, so the future does not hold the caller's iterator while it waits.
+    let mut keyed = keyed.into_iter().collect::<Vec<_>>().into_iter();
     let mut tries = tokio::task::JoinSet::new();
-    for (peer, key) in keyed {
+    for (peer, key) in keyed.by_ref().take(KEYED_AT_ONCE) {
         tries.spawn(connect(peer, key));
     }
     let (mut answered, mut failed) = (false, None);
@@ -701,6 +709,11 @@ where
             Ok(Err(NetError::NotThePairedDevice)) => answered = true,
             Ok(Err(e)) => failed = Some(e),
             Err(e) => log::warn(format_args!("a dial's task failed: {e}")),
+        }
+        if answered {
+            for (peer, key) in keyed.by_ref().take(KEYED_AT_ONCE - tries.len()) {
+                tries.spawn(connect(peer, key));
+            }
         }
     }
     match failed {

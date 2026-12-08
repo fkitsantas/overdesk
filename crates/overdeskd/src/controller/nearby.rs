@@ -83,16 +83,6 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
     }
 }
 
-/// Drops `id` from `found` if it is listed at `at`, the address a dial just found someone else
-/// at (a forged or stale announcement). Returns whether it was dropped. Another address the
-/// device announces since is left alone.
-pub(super) fn drop_at(found: &mut BTreeMap<PeerId, Nearby>, id: PeerId, at: std::net::SocketAddr) -> bool {
-    found
-        .get(&id)
-        .is_some_and(|n| std::net::SocketAddr::V4(n.address) == at)
-        && found.remove(&id).is_some()
-}
-
 /// Like [`apply`], but a device that is not paired displaces the oldest unpaired one (first heard) once
 /// [`MAX_UNPAIRED_NEARBY`] are remembered, so announcements from a hostile network cannot grow
 /// the list without bound and a new real device is never ignored. Paired devices are always kept,
