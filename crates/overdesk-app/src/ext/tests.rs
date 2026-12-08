@@ -23,6 +23,7 @@ fn every_host_call_reaches_the_app_as_its_own_request() {
         h.focus("go");
         h.restart();
         h.set_state(Arc::new(7_u8));
+        h.disconnect();
     });
     assert!(matches!(&requests[0], Request::Status(Some(l)) if *l == line));
     assert!(matches!(&requests[1], Request::Status(None)));
@@ -31,7 +32,8 @@ fn every_host_call_reaches_the_app_as_its_own_request() {
     assert!(matches!(&requests[4], Request::Focus(id) if id == "go"));
     assert!(matches!(&requests[5], Request::Restart));
     assert!(matches!(&requests[6], Request::State(Opaque(s)) if s.downcast_ref::<u8>() == Some(&7)));
-    assert_eq!(requests.len(), 7);
+    assert!(matches!(&requests[7], Request::Disconnect));
+    assert_eq!(requests.len(), 8);
 }
 
 #[test]

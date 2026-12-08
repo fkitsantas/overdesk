@@ -1,4 +1,5 @@
 use super::*;
+use crate::input::clamp;
 
 #[test]
 fn openbsd_is_x11_only() {
@@ -66,6 +67,7 @@ fn an_empty_zone_is_dropped_so_clamping_never_panics() {
     assert_eq!(m.zones.len(), 1);
     assert_eq!(clamp_to_zones(&m.zones, (-9.0, 9999.0)), (0.0, 1079.0));
     let mut flat = vec![Rect { w: 10, h: 0, ..empty }, Z, Rect { w: 0, h: 0, ..empty }];
+    assert_eq!(clamp_to_zones(&flat[..1], (99.0, 99.0)), (14.0, 5.0), "no panic");
     drop_empty(&mut flat);
     assert_eq!(flat, [Z], "a zero height or both go too");
 }
@@ -297,6 +299,25 @@ fn activation_reports_an_outward_push_at_the_edge() {
             })
         ]
     );
+}
+
+#[test]
+fn a_crossing_by_an_injected_step_is_taken_back_and_the_engine_never_hears_of_it() {
+    let mut m = armed(&[Z]);
+    let mut out = cross(&mut m, 0, Edge::Right, (1920.0, 540.0));
+    m.refuse(&mut out);
+    let at = (1918.0, 540.0);
+    assert_eq!(out, [Out::Landing(at), Out::Release { id: 7, at }]);
+    assert!(!m.is_active());
+    // Only for a moment after the step: later it is the user's mouse.
+    let mut p = Pointer::default();
+    p.set((5.0, 5.0));
+    assert!(!p.stepped_lately(Instant::now()));
+    p.stepped();
+    let t = p.stepped_at.unwrap();
+    assert_eq!(p.get(), None, "nobody knows where the step began");
+    assert!(p.stepped_lately(t));
+    assert!(!p.stepped_lately(t + Duration::from_millis(ARBITRATION_MS)));
 }
 
 #[test]

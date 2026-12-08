@@ -95,6 +95,10 @@ pub enum CloseReason {
     PairingPaused,
     /// The device is quitting or disconnecting on purpose; the peer sees [`NetError::PeerLeft`].
     Leave,
+    /// The user of a computer disconnected this phone, which must not dial again by itself; the phone
+    /// sees [`NetError::Refused`]. Only for phones (Overdesk Pro sends it): a computer gets
+    /// [`CloseReason::Leave`], because an older one reads this as [`CloseReason::Other`] and dials again.
+    Disconnected,
     /// The device has unpaired the peer; the peer sees [`NetError::Forgotten`].
     Forgotten,
     /// Any other reason, including every code this build does not know.
@@ -104,7 +108,7 @@ pub enum CloseReason {
 impl CloseReason {
     /// Every reason with its wire text, the one table `code`, `from_code` and the tests read;
     /// [`CloseReason::Other`] is last, the one `from_code` falls back to.
-    const TABLE: [(CloseReason, &'static str); 10] = [
+    const TABLE: [(CloseReason, &'static str); 11] = [
         (CloseReason::NotPaired, "not paired"),
         (CloseReason::Busy, "busy"),
         (CloseReason::UnexpectedPeer, "unexpected peer"),
@@ -113,6 +117,7 @@ impl CloseReason {
         (CloseReason::NeedsPro, "needs pro"),
         (CloseReason::PairingPaused, "pairing paused"),
         (CloseReason::Leave, "bye"),
+        (CloseReason::Disconnected, "disconnected"),
         (CloseReason::Forgotten, "forgotten"),
         (CloseReason::Other, "other"),
     ];

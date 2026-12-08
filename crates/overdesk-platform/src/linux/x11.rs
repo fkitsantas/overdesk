@@ -37,7 +37,8 @@ use super::x11_core::{
 };
 use crate::input::EscapeChord;
 use crate::input::{
-    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Warning, cap_scroll, pinch_notches, tracked_injector, with_ctrl,
+    CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches, tracked_injector,
+    with_ctrl,
 };
 use crate::scale::{Map, xft_dpi};
 use crate::typing::typed;
@@ -715,6 +716,8 @@ pub struct Injector {
     scroll: Notches,
     /// Carries the fraction of a Ctrl+wheel click between pinch events.
     pinch: Notches,
+    /// Carries the fraction of a pixel between the steps of [`Injector::pointer_by`].
+    steps: Subpixel,
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
     /// Spare keycodes still holding borrowed characters, each with the keysyms last written to it: put
@@ -745,6 +748,7 @@ impl Injector {
             buttons: Pressed::default(),
             scroll: Notches::default(),
             pinch: Notches::default(),
+            steps: Subpixel::default(),
             dead: AtomicBool::new(false),
             lent: Vec::new(),
             typed_at: Instant::now(),
@@ -787,6 +791,17 @@ impl Injector {
         let (x, y) = map_now().physical_point((x.round() as i32, y.round() as i32));
         let clamp = |v: i32| v.clamp(0, i32::from(i16::MAX)) as i16;
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, clamp(x), clamp(y));
+    }
+
+    /// Moves the pointer by a step in logical units. The server adds it to where the cursor is, without
+    /// acceleration, and stops it at the monitors' edges as it does a mouse.
+    pub fn pointer_by(&mut self, dx: f64, dy: f64) {
+        /// `FakeInput`'s detail for a motion that is relative.
+        const RELATIVE: u8 = 1;
+        let scale = f64::from(layout_now().dpi.max(96)) / 96.0; // 0 is "not read"
+        let (dx, dy) = self.steps.feed(dx * scale, dy * scale);
+        let clamp = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        self.fake(xproto::MOTION_NOTIFY_EVENT, RELATIVE, clamp(dx), clamp(dy));
     }
 
     /// Presses or releases `button` at the current cursor position, tracking it so

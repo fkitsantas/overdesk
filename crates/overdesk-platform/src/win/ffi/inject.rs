@@ -2,6 +2,7 @@
 //! Injection: `SendInput` for pointer, buttons, keys and scroll.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use windows_sys::Win32::Foundation::GetLastError;
@@ -20,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTO
 use super::display::{Screens, cursor_local, screens};
 use super::{INJECTED_TAG, WinError, XBUTTON1, XBUTTON2};
 use crate::input::{
-    CTRL_KEY, Notches, Pressed, UNITS_PER_NOTCH, cap_scroll, pinch_notches, to_units, tracked_injector,
+    CTRL_KEY, Notches, Pressed, UNITS_PER_NOTCH, cap_scroll, cursor_after, pinch_notches, to_units, tracked_injector,
 };
 use crate::typing::typed;
 use crate::win::events::{absolute, swap_buttons};
@@ -39,6 +40,8 @@ pub struct Injector {
     buttons: Pressed<Button>,
     /// Carries the fraction of a Ctrl+wheel step between pinch events.
     pinch: Notches,
+    /// Where (logical, desktop-box-relative) and when this injector last moved the pointer.
+    moved: Option<((i32, i32), Instant)>,
 }
 
 /// Builds one `SendInput` mouse record tagged with [`INJECTED_TAG`]. `dx`/`dy` are
@@ -194,6 +197,7 @@ impl Injector {
             keys: Pressed::default(),
             buttons: Pressed::default(),
             pinch: Notches::default(),
+            moved: None,
         })
     }
 
@@ -210,12 +214,22 @@ impl Injector {
         let (px, py) = map.physical_point((x as i32, y as i32));
         let (ax, ay) = absolute(px.saturating_sub(virt.x), py.saturating_sub(virt.y), virt.w, virt.h);
         LAST_WARP.store((u64::from(ax as u16) << 16) | u64::from(ay as u16), Ordering::Relaxed);
-        let _ = send_inputs(&[mouse_input(
+        let sent = send_inputs(&[mouse_input(
             ax,
             ay,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )]);
+        // The pixel's own point: past the monitors' edges the cursor stops there.
+        self.moved = sent.then(|| (map.logical_point((px, py)), Instant::now()));
+    }
+
+    /// Moves the pointer by a step from where the cursor is (see `cursor_after`), stopping at the
+    /// monitors' edges. Sent as a position: Windows puts its pointer speed and acceleration on a
+    /// relative move.
+    pub fn pointer_by(&mut self, dx: f64, dy: f64) {
+        let (x, y) = cursor_after(self.moved, Instant::now(), cursor_local);
+        self.pointer(f64::from(x) + dx, f64::from(y) + dy);
     }
 
     /// Presses or releases `button` at the current cursor position, tracking it so

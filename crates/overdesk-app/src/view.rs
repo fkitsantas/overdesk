@@ -284,10 +284,12 @@ impl App {
                     .spacing(6)
                     .align_y(Alignment::Center),
                 ]
-                .spacing(2),
-                Space::new().width(Fill),
+                .spacing(2)
+                // What Disconnect leaves: a long name wraps instead of squeezing it.
+                .width(Fill),
                 cancel(big("Disconnect")),
             ]
+            .spacing(12)
             .align_y(Alignment::Center),
         ]
         .spacing(4)
@@ -709,7 +711,12 @@ impl App {
             failed.map(|e| live(aside(e))),
             unopened.map(|url| {
                 row![
-                    live(aside(format!("Couldn't open the browser. Open {url} to activate."))),
+                    // What the button leaves; a link is one long word, which breaks between any two letters.
+                    live(
+                        aside(format!("Couldn't open the browser. Open {url} to activate."))
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                    ),
                     small("Copy link")
                         .style(style::secondary)
                         .on_press(Message::CopyCode(url.to_owned())),
@@ -929,10 +936,12 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
                     "Overdesk starts by itself once both are granted. If it doesn't, reopen it."
                 })
                 .style(muted)
+                // What the button leaves: the line wraps instead of squeezing it.
+                .width(Fill)
             ),
-            Space::new().width(Fill),
             big("Reopen Overdesk").style(style::primary).on_press(Message::Relaunch),
         ]
+        .spacing(12)
         .align_y(Alignment::Center),
     ]
     .spacing(10)

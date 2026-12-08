@@ -243,6 +243,24 @@ fn one_mid_screen_move_per_interval_is_let_through() {
 }
 
 #[test]
+fn a_mouse_that_reports_one_unit_at_a_time_is_seen_three_times_in_half_a_second() {
+    let f = MoveFilter::default();
+    f.set(Some(&[rect(0, 0, 10_000, 800)]));
+    let passed = (1..500)
+        .filter(|&t| !f.skips_at(1, 0, false, t) && at(&f, 1, 4000 + t as i32, 400, false, t))
+        .count();
+    assert!(passed >= 3, "the engine needs three units in 500 ms, got {passed}");
+}
+
+#[test]
+fn the_cursor_is_where_it_was_just_put_and_soon_after_where_the_system_says() {
+    let t = Instant::now();
+    assert_eq!(cursor_after(None, t, || 2), 2);
+    assert_eq!(cursor_after(Some((1, t)), t + POSTED_FOR / 2, || 2), 1);
+    assert_eq!(cursor_after(Some((1, t)), t + POSTED_FOR, || 2), 2);
+}
+
+#[test]
 fn an_idle_filter_drops_plain_moves_but_never_swallowed_ones() {
     let f = MoveFilter::default();
     f.set_idle(true);

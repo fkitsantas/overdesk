@@ -44,7 +44,7 @@ fn display_rect(id: objc2_core_graphics::CGDirectDisplayID) -> Rect {
 }
 
 /// Every active display's bounds in global points; empty when CoreGraphics reports none.
-fn read_displays() -> Vec<Rect> {
+pub(super) fn read_displays() -> Vec<Rect> {
     use objc2_core_graphics::{CGDirectDisplayID, CGGetActiveDisplayList};
     const MAX: usize = 32;
     let mut ids: [CGDirectDisplayID; MAX] = [0; MAX];

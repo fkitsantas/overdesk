@@ -202,6 +202,14 @@ fn a_run_of_moves_keeps_only_the_last_and_clicks_keep_their_place() {
     let mut batch = vec![mv(1), mv(2), click.clone(), mv(3), mv(4), mv(5), Inject::ReleaseAll];
     let out: Vec<_> = coalesce_moves(&mut batch).collect();
     assert_eq!(out, vec![mv(2), click, mv(5), Inject::ReleaseAll]);
+    // A step counts from where the move before it went, and no step replaces another.
+    let by = |dx| Inject::MoveBy { dx, dy: 0 };
+    let all = vec![mv(1), by(2), by(3), mv(4)];
+    assert_eq!(coalesce_moves(&mut all.clone()).collect::<Vec<_>>(), all);
+    assert!(
+        droppable(&by(1)),
+        "a flood of steps must not grow the queue without end"
+    );
     assert!(batch.is_empty());
     assert_eq!(coalesce_moves(&mut Vec::new()).count(), 0);
 }

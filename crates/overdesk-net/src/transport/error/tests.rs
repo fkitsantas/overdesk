@@ -12,6 +12,7 @@ fn every_close_reason_round_trips_and_a_peers_words_are_other() {
         (CloseReason::Busy, "busy"),
         (CloseReason::NeedsPro, "needs pro"),
         (CloseReason::Leave, "bye"),
+        (CloseReason::Disconnected, "disconnected"),
         (CloseReason::Forgotten, "forgotten"),
     ] {
         assert_eq!(r.code(), wire);

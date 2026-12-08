@@ -343,6 +343,20 @@ fn the_pointer_moves_by_relative_steps_and_the_adapter_dies_with_its_queue() {
 }
 
 #[test]
+fn a_step_goes_out_as_it_is_whatever_the_tracked_position() {
+    let (_turn, mut inj, mut rx) = injector(QUEUE);
+    for known in [Some((1.0, 40.0)), None] {
+        with_pointer(Pointer::forget);
+        if let Some(p) = known {
+            with_pointer(|t| t.set(p));
+        }
+        inj.pointer_by(-30.0, 4.0);
+        assert!(matches!(queued(&mut rx)[..], [Msg::Motion(-30.0, 4.0)]));
+        assert!(with_pointer(|p| p.get()).is_none(), "the next position homes first");
+    }
+}
+
+#[test]
 fn after_release_all_the_next_move_homes_first() {
     let (_turn, mut inj, mut rx) = injector(QUEUE);
     with_pointer(|p| p.set((300.0, 40.0)));

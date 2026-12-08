@@ -107,6 +107,15 @@ pub enum Inject {
         /// Target y in logical coordinates local to this device's screen.
         y: i32,
     },
+    /// Move the cursor by `dx`, `dy` from where it is when this is performed, stopping at the
+    /// monitors' edges. For a sender that does not know where the cursor is; the engine always
+    /// does, and uses [`Inject::Move`].
+    MoveBy {
+        /// Horizontal step in logical units, positive to the right.
+        dx: i32,
+        /// Vertical step in logical units, positive downwards.
+        dy: i32,
+    },
     /// Press or release a button at the current cursor position.
     Button {
         /// Button to press or release.
@@ -320,7 +329,7 @@ impl Engine {
 
     /// Applies one event at monotonic time `now_ms` (milliseconds, any epoch) and
     /// returns the actions to perform, in order. Events that do not apply in the
-    /// current mode are ignored and yield no actions. Allocates per call; the hub uses
+    /// current mode are ignored and yield no actions. Allocates per call; the daemon uses
     /// [`Engine::handle_into`].
     #[cfg(test)]
     pub fn handle(&mut self, event: Event, now_ms: u64) -> Vec<Action> {

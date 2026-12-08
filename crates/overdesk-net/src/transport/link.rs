@@ -44,6 +44,8 @@ pub struct Link {
     local: Fingerprint,
     /// Which side opened the connection; decides the pairing role.
     role: Role,
+    /// The peer's address when the connection was made; see [`Link::remote_address`].
+    pub(super) remote: SocketAddr,
     /// Set only by a successful [`Link::trust`]; gates every control call and splitting.
     trusted: bool,
     /// The connection receive window a trusted peer gets; an untrusted one has [`PRE_TRUST_WINDOW`].
@@ -124,6 +126,7 @@ impl Link {
             peer: peer_fingerprint(&conn)?,
             local,
             role,
+            remote: conn.remote_address(),
             trusted: false,
             trusted_window: trusted_window(transfers),
             held: None,
@@ -158,9 +161,12 @@ impl Link {
         self.role
     }
 
-    /// The peer's network address, for display before its name is known.
+    /// The peer's network address when the connection was made, for display before its name is
+    /// known and for the limits per source address. It never changes: QUIC lets a dialer move to
+    /// another address, and takes the new one before it is proven, so following it would let a
+    /// stranger have its failed pairings counted against someone else.
     pub fn remote_address(&self) -> SocketAddr {
-        self.conn.remote_address()
+        self.remote
     }
 
     /// Unlocks control, splitting, motion and transfers if `pinned` accepts the peer's fingerprint.
@@ -285,8 +291,10 @@ pub(super) async fn write_frame<T: Serialize>(
     conn: &Connection,
     msg: &T,
 ) -> Result<(), NetError> {
-    let frame = encode_frame(msg)?;
-    send.write_all(&frame).await.map_err(|e| closed_on(conn, e))
+    // Handed over whole: `write_all` would copy the frame once more.
+    send.write_chunk(encode_frame(msg)?.into())
+        .await
+        .map_err(|e| closed_on(conn, e))
 }
 
 /// [`write_frame`] bounded by `limit`; on expiry closes `conn`, because the frame may be

@@ -179,8 +179,53 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// How often one mid-screen move is still forwarded, so the engine sees local mouse use.
-const MID_SCREEN_EVERY_MS: u64 = 250;
+/// How often one mid-screen move is still forwarded, so the engine sees local mouse use. A fast mouse
+/// reports one unit per event and the engine counts three within 500 ms as use, so at least three moves
+/// must get through in that time.
+const MID_SCREEN_EVERY_MS: u64 = 125;
+
+/// How long after an injected move the system may still report the cursor where it was before it:
+/// posting is asynchronous.
+#[cfg(any(windows, target_os = "macos", test))]
+const POSTED_FOR: Duration = Duration::from_millis(100);
+
+/// Where the cursor is at `now`: where the injector `posted` it, if that was only a moment ago, else what
+/// the system says (`cursor`), because the user's own mouse moves it too.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn cursor_after<P>(posted: Option<(P, Instant)>, now: Instant, cursor: impl FnOnce() -> P) -> P {
+    match posted {
+        Some((at, when)) if now.saturating_duration_since(when) < POSTED_FOR => at,
+        _ => cursor(),
+    }
+}
+
+/// Whether the pixel at `p` is inside `z`.
+pub(crate) fn contains(z: &Rect, p: (f64, f64)) -> bool {
+    p.0 >= f64::from(z.x) && p.0 < z.right() as f64 && p.1 >= f64::from(z.y) && p.1 < z.bottom() as f64
+}
+
+/// The nearest point inside `z`; its edge if it has no pixel, as that must not panic the injector thread.
+pub(crate) fn clamp(z: &Rect, p: (f64, f64)) -> (f64, f64) {
+    let within = |v: f64, lo: i32, end: i64| v.clamp(lo.into(), (end - 1).max(lo.into()) as f64);
+    (within(p.0, z.x, z.right()), within(p.1, z.y, z.bottom()))
+}
+
+/// The square of the distance from `p` to `q`, enough to compare two distances.
+pub(crate) fn distance(p: (f64, f64), q: (f64, f64)) -> f64 {
+    (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
+}
+
+/// Nearest point of any zone to `p`: `p` itself when inside one.
+pub(crate) fn clamp_to_zones(zones: &[Rect], p: (f64, f64)) -> (f64, f64) {
+    if zones.iter().any(|z| contains(z, p)) {
+        return p;
+    }
+    zones
+        .iter()
+        .map(|z| clamp(z, p))
+        .min_by(|a, b| distance(p, *a).total_cmp(&distance(p, *b)))
+        .unwrap_or(p)
+}
 
 /// Lets a capture backend skip plain moves the engine cannot use, which are almost all of them
 /// while the cursor stays on this device: the daemon publishes the monitors while the engine is

@@ -239,7 +239,7 @@ async fn gone_resolves_when_the_peer_leaves() {
 }
 
 /// A dialer endpoint's raw QUIC connection to `server`, with no control stream opened, and the
-/// server's setup of it (which waits for that stream).
+/// server's setup of it (which waits for that stream). The handshake is over on both sides.
 #[allow(clippy::async_yields_async)] // the spawned setup is the point: it runs while the dial waits
 async fn raw_conn(
     server: &super::super::node::Node,
@@ -258,9 +258,39 @@ async fn raw_conn(
             .await
             .unwrap()
     };
+    // The server asks whether the peer is pinned as soon as its own side of the handshake is done.
+    let done = std::sync::Arc::new(tokio::sync::Notify::new());
+    let asked = done.clone();
+    let pinned = move |_: &Fingerprint| {
+        asked.notify_one();
+        false
+    };
     // The setup future must run while the dial waits for the handshake, so it is spawned at once.
-    let (conn, setup) = tokio::join!(dial, async { tokio::spawn(server.accept().await.unwrap()) });
+    let (conn, setup) = tokio::join!(dial, async { tokio::spawn(server.accept_with(pinned).await.unwrap()) });
+    done.notified().await;
     (endpoint, conn, setup)
+}
+
+#[tokio::test]
+async fn a_peer_that_moves_to_another_address_is_still_known_by_the_one_it_proved() {
+    let (_, server) = node();
+    let (endpoint, conn, setup) = raw_conn(&server).await;
+    let proven = endpoint.local_addr().unwrap();
+    // It moves before the control stream, so before the server has a link to ask.
+    endpoint
+        .rebind(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .unwrap();
+    let moved = endpoint.local_addr().unwrap();
+    assert_ne!(moved, proven);
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(&[STREAM_PREAMBLE]).await.unwrap();
+    let link = tokio::time::timeout(Duration::from_secs(5), setup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.conn.remote_address(), moved, "QUIC followed the move");
+    assert_eq!(link.remote_address(), proven);
 }
 
 #[tokio::test]

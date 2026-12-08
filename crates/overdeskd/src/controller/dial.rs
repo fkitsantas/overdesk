@@ -178,18 +178,16 @@ impl Dial {
         match &self.auto {
             None => self.error(msg),
             Some(a) => {
-                // The address that worked last may be gone: fall back to what is announced.
-                self.shared.good.relock().remove(&a.peer);
+                let strikes = {
+                    let mut all = self.shared.strikes.relock();
+                    let n = all.entry(a.peer).or_insert(0);
+                    *n = n.saturating_add(1);
+                    *n
+                };
                 if a.stale {
                     // The dial's own hold goes: the announced address is tried at once.
                     self.shared.retry_after.relock().remove(&a.peer);
                 } else {
-                    let strikes = {
-                        let mut all = self.shared.strikes.relock();
-                        let n = all.entry(a.peer).or_insert(0);
-                        *n = n.saturating_add(1);
-                        *n
-                    };
                     let until = Instant::now() + backoff(strikes, wait);
                     self.shared.retry_after.relock().insert(a.peer, until);
                 }
@@ -201,11 +199,13 @@ impl Dial {
     }
 
     /// [`Dial::fail`] for a computer that could not be reached, adding [`VPN_HINT`] while a VPN is up:
-    /// to a manual dial's error, and once (until a session connects) as a notice for an automatic one.
+    /// to a manual dial's error, and once (until a session connects) as a notice for an automatic one to a
+    /// computer announced here. One reached only by address may be on another network, where the hint is wrong.
     fn unreachable(&self, msg: String, wait: Duration) {
         let shared = &self.shared;
         let vpn = (shared.vpn)();
-        if vpn && self.auto.is_some() && !shared.vpn_warned.swap(true, Ordering::SeqCst) {
+        let announced = |a: &Auto| shared.found.relock().contains_key(&a.peer);
+        if vpn && self.auto.as_ref().is_some_and(announced) && !shared.vpn_warned.swap(true, Ordering::SeqCst) {
             shared.notify(VPN_HINT.to_owned());
         }
         // Not at the address it announced either (a stale one says nothing about that).
@@ -264,7 +264,11 @@ impl Dial {
         shared.left.relock().remove(&session.peer);
         shared.reset_backoff(Some(session.peer));
         if let (Direction::Outbound, SocketAddr::V4(at)) = (direction, from) {
-            shared.good.relock().insert(session.peer, at);
+            let mut good = shared.good.relock();
+            // Not once the user has disconnected: Disconnect ends this attempt, then clears the map.
+            if shared.generation.load(Ordering::SeqCst) == self.generation {
+                good.insert(session.peer, at);
+            }
         }
         self.serve(session, layout, &name, &peer_fp).await;
     }
@@ -420,7 +424,7 @@ impl Dial {
                     // (a Connect from the user clears `left`).
                     log::warn(format_args!("automatic dial will not work: {e}"));
                     shared.notify("That device needs Overdesk Pro, so Overdesk won't try again on its own.".into());
-                    shared.left.relock().insert(a.peer);
+                    shared.leave(a.peer);
                     self.set(a.restore.clone(), None);
                 } else if quiet {
                     self.give_up(quiet, e.to_string());
@@ -551,7 +555,7 @@ impl Dial {
         log::info(format_args!("session with {} ended: {ended:?}", short_id(&peer_id)));
         match ended {
             Ended::PeerLeft => {
-                shared.left.relock().insert(peer_id);
+                shared.leave(peer_id);
                 if shared.drop_gone(peer_id) {
                     // It is off the network already: no later loss would end the mark, and its next announcement is its return.
                     shared.left.relock().remove(&peer_id);

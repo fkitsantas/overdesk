@@ -346,6 +346,12 @@ fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
         "the session ends before the process is replaced"
     );
     assert!(matches!(ran.messages[..], [Message::Relaunch]));
+    assert_eq!(host(&mut app, HostMsg::Request(Request::Disconnect)).units(), 0);
+    assert_eq!(
+        sent(&mut rx),
+        [Command::Disconnect],
+        "the goodbye alone, and the app stays"
+    );
 }
 
 /// The saver the diagnostics task is given in place of the real one: it reports what it was asked.

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use overdesk_proto::{Button, Phase, ScrollUnit};
 
 use super::keymap::keycode_to_code;
-use crate::input::{Captured, EscapeChord, Neighbours, Notches, Rect, Subpixel, box_relative};
+use crate::input::{
+    Captured, EscapeChord, Neighbours, Notches, Rect, Subpixel, box_relative, clamp_to_zones, contains, distance,
+};
 
 /// How long an activation may stay unclaimed. The engine answers an edge crossing with
 /// `set_swallow(true)` at once; no answer means it ignored the crossing (no neighbour on that
@@ -73,19 +75,6 @@ pub fn drop_empty(zones: &mut Vec<Rect>) {
     zones.retain(|z| z.w > 0 && z.h > 0);
 }
 
-/// Whether the pixel at `p` is inside `z`.
-fn contains(z: &Rect, p: (f64, f64)) -> bool {
-    p.0 >= f64::from(z.x) && p.0 < z.right() as f64 && p.1 >= f64::from(z.y) && p.1 < z.bottom() as f64
-}
-
-/// The nearest point inside `z`.
-fn clamp(z: &Rect, p: (f64, f64)) -> (f64, f64) {
-    (
-        p.0.clamp(f64::from(z.x), (z.right() - 1) as f64),
-        p.1.clamp(f64::from(z.y), (z.bottom() - 1) as f64),
-    )
-}
-
 /// The engine's screen: the bounding box of every zone, as a [`Rect`]. `None` without zones.
 /// The zones need not fill it; see [`crate::input::box_relative`] and the engine's monitors.
 pub(crate) fn desk_bounds(zones: &[Rect]) -> Option<Rect> {
@@ -123,23 +112,6 @@ fn home_corner(zones: &[Rect], neighbours: Neighbours) -> (f64, f64) {
         })
         .min_by_key(|(.., guarded)| guarded.iter().filter(|g| **g).count())
         .map_or((0.0, 0.0), |(x, y, _)| (x, y))
-}
-
-/// The square of the distance from `p` to `q`, enough to compare two distances.
-fn distance(p: (f64, f64), q: (f64, f64)) -> f64 {
-    (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
-}
-
-/// Nearest point of any zone to `p`: `p` itself when inside one.
-pub(crate) fn clamp_to_zones(zones: &[Rect], p: (f64, f64)) -> (f64, f64) {
-    if zones.iter().any(|z| contains(z, p)) {
-        return p;
-    }
-    zones
-        .iter()
-        .map(|z| clamp(z, p))
-        .min_by(|a, b| distance(p, *a).total_cmp(&distance(p, *b)))
-        .unwrap_or(p)
 }
 
 /// A screen edge.
@@ -453,6 +425,13 @@ impl Machine {
         })
     }
 
+    /// Takes back the crossing just put into `out`: it was not the user's mouse that ran into the barrier.
+    /// The engine never hears of it, and the pointer comes back one pixel inside the edge.
+    pub fn refuse(&mut self, out: &mut Vec<Out>) {
+        out.retain(|o| !matches!(o, Out::Emit(Captured::Moved { .. })));
+        out.extend(self.release());
+    }
+
     /// Where the cursor will be when the running activation is released.
     fn landing(&self) -> Option<Out> {
         let (Some(z), State::Active(a)) = (self.primary, &self.state) else {
@@ -664,6 +643,8 @@ pub struct Pointer {
     /// The left and top barriers, relative to the desk box. They lie on the first pixel itself, and
     /// GNOME starts a capture for a move that only ends on one, so no move ends there.
     first_pixel: Vec<Barrier>,
+    /// When the pointer was last moved by a step from wherever it was.
+    stepped_at: Option<Instant>,
 }
 
 impl Pointer {
@@ -688,6 +669,19 @@ impl Pointer {
     /// Forgets the position (a move was lost), so the next move homes again.
     pub fn forget(&mut self) {
         self.pos = None;
+    }
+
+    /// Notes a step from wherever the pointer is: its position is no longer known.
+    pub fn stepped(&mut self) {
+        self.forget();
+        self.stepped_at = Some(Instant::now());
+    }
+
+    /// Whether an activation at `now` is put down to such a step, which may have run into a barrier,
+    /// and not to the user's own mouse.
+    pub fn stepped_lately(&self, now: Instant) -> bool {
+        self.stepped_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ARBITRATION_MS))
     }
 
     /// The last known position.

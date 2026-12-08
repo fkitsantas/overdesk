@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use objc2_app_kit::{NSEventPhase, NSEventType};
 
@@ -10,7 +11,14 @@ pub(super) fn deliver(ev: &CGEvent) {
     POSTED.with(|p| p.borrow_mut().extend(CGEvent::new_copy(Some(ev))));
 }
 
+/// The cursor [`CURSOR`] stands for, wherever the real one is.
+pub(super) fn system_cursor() -> Option<CGPoint> {
+    Some(CURSOR.get())
+}
+
 thread_local! {
+    /// Where this test's cursor is (global points).
+    static CURSOR: Cell<CGPoint> = const { Cell::new(CGPoint { x: 0.0, y: 0.0 }) };
     /// What [`deliver`] kept on this test's thread, oldest first.
     pub(super) static POSTED: RefCell<Vec<CFRetained<CGEvent>>> = const { RefCell::new(Vec::new()) };
 }
@@ -107,11 +115,80 @@ fn the_pointer_moves_inside_the_desktop_box_and_stops_at_its_edge() {
 
 #[test]
 fn the_cursor_is_read_in_desktop_box_coordinates() {
-    let Rect { w, h, .. } = desktop_bounds();
-    let (x, y) = Injector::cursor();
+    let Rect { x, y, .. } = desktop_bounds();
+    CURSOR.set(CGPoint {
+        x: f64::from(x) + 7.0,
+        y: f64::from(y) + 9.0,
+    });
+    assert_eq!(Injector::cursor(), (7.0, 9.0));
+}
+
+/// A point of the main display, whose corner is 0,0 in global points.
+fn main_display(x: f64, y: f64) -> CGPoint {
+    CGPoint { x, y }
+}
+
+/// Lets go of the "only a moment ago" of the last posted move.
+fn a_while_later(inj: &mut Injector) {
+    inj.moved = Instant::now().checked_sub(Duration::from_secs(1));
+}
+
+#[test]
+fn a_click_lands_where_the_user_left_the_cursor_and_right_after_a_move_where_that_went() {
+    let mut inj = injector();
+    CURSOR.set(main_display(50.0, 60.0));
+    inj.button(Button::Left, true);
+    inj.button(Button::Left, false);
+    for ev in posted() {
+        assert_eq!(CGEvent::location(Some(&ev)), main_display(50.0, 60.0));
+    }
+    // The system has not moved its cursor yet when the click follows a move at once.
+    let Rect { x: ox, y: oy, .. } = desktop_bounds();
+    inj.pointer(200.0 - f64::from(ox), 210.0 - f64::from(oy));
+    inj.moved = Some(Instant::now() + Duration::from_secs(60)); // a slow test machine is no pause
+    inj.button(Button::Left, true);
+    let press = posted().remove(1);
+    assert_eq!(CGEvent::location(Some(&press)), main_display(200.0, 210.0));
+    a_while_later(&mut inj);
+    inj.button(Button::Left, false);
+    assert_eq!(CGEvent::location(Some(&one())), main_display(50.0, 60.0));
+}
+
+#[test]
+fn a_posted_move_is_remembered_with_its_time() {
+    let mut inj = injector();
+    assert!(inj.moved.is_none());
+    inj.pointer(5.0, 5.0);
+    assert!(inj.moved.is_some());
+}
+
+#[test]
+fn a_step_starts_from_the_users_cursor_and_the_next_one_from_there() {
+    let mut inj = injector();
+    inj.pointer(5.0, 5.0);
+    a_while_later(&mut inj);
+    posted();
+    CURSOR.set(main_display(50.0, 60.0));
+    inj.pointer_by(3.0, -4.0);
+    let ev = one();
+    assert_eq!(CGEvent::location(Some(&ev)), main_display(53.0, 56.0));
+    assert_eq!(
+        CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaX),
+        3.0
+    );
+    assert_eq!(
+        CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaY),
+        -4.0
+    );
+    inj.moved = Some(Instant::now() + Duration::from_secs(60)); // the system's cursor still lags
+    inj.pointer_by(1.0, 1.0);
+    assert_eq!(CGEvent::location(Some(&one())), main_display(54.0, 57.0));
+    // Past every display it stops on one, so the way back starts at once.
+    inj.pointer_by(1.0e6, 1.0e6);
+    let at = CGEvent::location(Some(&one()));
     assert!(
-        (0.0..=f64::from(w)).contains(&x) && (0.0..=f64::from(h)).contains(&y),
-        "{x},{y}"
+        read_displays().iter().any(|d| d.contains((at.x as i64, at.y as i64))),
+        "{at:?}"
     );
 }
 

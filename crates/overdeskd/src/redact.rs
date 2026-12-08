@@ -65,7 +65,7 @@ pub fn redact_action(action: &Action) -> Shown {
         Action::Send(msg) => format!("Send({})", show_control(msg)),
         Action::SendMotion(_)
         | Action::Swallow(_)
-        | Action::Inject(Inject::Move { .. })
+        | Action::Inject(Inject::Move { .. } | Inject::MoveBy { .. })
         | Action::Inject(Inject::Button { .. })
         | Action::Inject(Inject::Scroll { .. })
         | Action::Inject(Inject::Gesture { .. })

@@ -461,6 +461,13 @@ impl Injector {
         }
     }
 
+    /// Moves the pointer by a step in logical units. Sent as it is and never based on the tracked
+    /// position, which does not follow the user's own mouse; the compositor stops it at the monitors' edges.
+    pub fn pointer_by(&mut self, dx: f64, dy: f64) {
+        with_pointer(Pointer::stepped);
+        Self::post(&self.tx, Msg::Motion(dx, dy));
+    }
+
     /// Presses or releases `button`, tracking it for [`Injector::release_all`].
     pub fn button(&mut self, button: Button, pressed: bool) {
         let code = i32::try_from(evdev_from_button(button)).unwrap_or(0);

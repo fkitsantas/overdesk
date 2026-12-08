@@ -808,6 +808,70 @@ fn a_long_name_takes_nothing_from_the_buttons_beside_it() {
     }
 }
 
+/// The laid-out width of the button `label` on `page`, at the narrowest the window gets.
+fn button_width<'a>(page: impl Into<Element<'a, Message>>, label: &str) -> f32 {
+    let items = crate::a11y::reading(page, iced::Size::new(crate::MIN.width, 3000.0));
+    let found = items
+        .iter()
+        .find(|i| i.kind == crate::a11y::Kind::Button && i.label == label);
+    found.expect(label).bounds.width
+}
+
+#[test]
+fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
+    // The two lines of the Mac's permissions screen: the first is as wide as the page alone.
+    let reopen = |late_start| {
+        let screen = Screen::Permissions {
+            input_monitoring: false,
+            accessibility: false,
+        };
+        let mut app = App::new(screen, ThemeMode::Light);
+        app.late_start = late_start;
+        button_width(app.settled().view(), "Reopen Overdesk")
+    };
+    assert!(reopen(true) > 100.0);
+    assert_eq!(reopen(false), reopen(true));
+
+    // The link to open by hand, whose key is one word of 64 letters and more.
+    let copy = |url: String| {
+        let mut app = idle(|_| {});
+        app.licence = Activation::Waiting {
+            code: "AB12-CD34".into(),
+            unopened: Some(url),
+            copied: None,
+            _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
+        };
+        app.ext = Some(Arc::new(edition(None)));
+        button_width(app.view(), "Copy link")
+    };
+    let short = copy("https://x.org".into());
+    assert!(short > 50.0);
+    assert_eq!(
+        copy(format!("https://overdesk.org/activate?h={}&o=linux", "d4".repeat(32))),
+        short
+    );
+
+    // The connected computer's name.
+    let leave = |name: &str| {
+        let peer = PeerView {
+            id: id_of(2),
+            name: name.into(),
+            os: Os::Windows,
+            features: 0,
+        };
+        let mode = Mode::Local;
+        button_width(running(Phase::Connected { peer, mode }, |_| {}).view(), "Disconnect")
+    };
+    let short = leave("PC");
+    assert!(short > 100.0);
+    for name in [
+        "Christopher's MacBook Pro in the study upstairs on the left",
+        &"W".repeat(64),
+    ] {
+        assert_eq!(leave(name), short, "{name}");
+    }
+}
+
 /// An extension that puts a word in every slot.
 struct Words;
 

@@ -111,7 +111,8 @@ fn transport(transfers: bool) -> Arc<TransportConfig> {
 
 /// The connection receive window until the peer is trusted: room for pairing messages (at most
 /// 128 bytes each) and a `Hello`, nothing more, so a peer that has merely completed TLS can make
-/// us buffer a few KB, not megabytes. [`Link::trust`] raises it to [`trusted_window`].
+/// us buffer a few KB of stream data, not megabytes. [`Link::trust`] raises it to [`trusted_window`].
+/// Datagrams are outside every window: they have their own 16 KiB buffer, trusted or not.
 pub(super) const PRE_TRUST_WINDOW: u32 = 8 * 1024;
 
 /// The connection receive window of a trusted peer: two frames, four with transfers.
@@ -628,6 +629,8 @@ pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'sta
     pinned: impl FnOnce(&Fingerprint) -> bool,
     charge: impl FnOnce() -> Option<Slot<K>>,
 ) -> Result<Link, NetError> {
+    // Read before the handshake ends: after it the peer can move to an address it has not proven.
+    let remote = connecting.remote_address();
     tokio::time::timeout(setup_timeout, async {
         let conn = tokio::select! {
             done = tokio::time::timeout(handshake_timeout, connecting) => {
@@ -646,9 +649,10 @@ pub async fn finish_incoming<K: Copy + Eq + std::hash::Hash + Send + Sync + 'sta
             };
             (Some(held), UNPAIRED_SETUP_TIMEOUT)
         };
-        let link = tokio::time::timeout(wait, Link::from_connection(conn, local, Role::Listener, transfers))
+        let mut link = tokio::time::timeout(wait, Link::from_connection(conn, local, Role::Listener, transfers))
             .await
             .map_err(|_| closed("setup timed out"))??;
+        link.remote = remote;
         Ok(match held {
             Some(held) => link.hold(held),
             None => link,

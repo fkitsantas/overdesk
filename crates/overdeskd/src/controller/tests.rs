@@ -686,18 +686,135 @@ async fn failed_dial_stale(shared: &Arc<Shared>, auto: bool, stale: bool) {
 }
 
 #[tokio::test]
-async fn a_failed_remembered_address_is_forgotten_and_the_announced_one_tried_at_once() {
+async fn a_failed_remembered_address_is_kept_and_the_announced_one_tried_at_once() {
     let (sh, _rx) = shared("stale-good");
     let sh = Arc::new(sh);
     let at = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
     sh.good.relock().insert(OTHER, at);
     failed_dial_stale(&sh, true, true).await;
-    assert!(sh.good.relock().is_empty() && sh.retry_after.relock().is_empty());
+    assert!(
+        sh.retry_after.relock().is_empty(),
+        "no wait before the announced address"
+    );
     failed_dial_stale(&sh, true, false).await;
     assert!(
         sh.retry_after.relock().contains_key(&OTHER),
         "the announced address backs off"
     );
+    assert_eq!(sh.good.relock().get(&OTHER), Some(&at), "tried again after it");
+}
+
+/// Waits for a dial to reach `socket`.
+async fn dialed(socket: &tokio::net::UdpSocket, what: &str) {
+    tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut [0; 2048]))
+        .await
+        .expect(what)
+        .expect(what);
+}
+
+#[tokio::test]
+async fn the_address_that_worked_last_and_the_announced_one_take_turns() {
+    let (mut sup, _rx) = backing_off("turns", Phase::Idle);
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let (good, announced) = (bind().await.unwrap(), bind().await.unwrap());
+    let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
+    sup.shared.good.relock().insert(OTHER, at(&good));
+    sup.shared.state.send_modify(|s| s.nearby[0].address = at(&announced));
+    for (strikes, socket) in [(0, &good), (1, &announced), (2, &good)] {
+        sup.shared.retry_after.relock().clear();
+        sup.shared.strikes.relock().insert(OTHER, strikes);
+        while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        sup.auto_dial(ME, Instant::now());
+        dialed(socket, "the dial after that many failures").await;
+    }
+}
+
+/// [`backing_off`], but `OTHER` is free to be dialed and not announced: it was lost after a session at a typed address.
+async fn by_address(name: &str) -> Supervisor {
+    let (sup, _rx) = backing_off(name, Phase::Lost { peer: "peer".into() });
+    sup.shared.state.send_modify(|s| s.nearby.clear());
+    sup.shared.retry_after.relock().clear();
+    sup.shared.book.pin_blocking([2; 32], None).await.unwrap();
+    sup.shared.good.relock().insert(OTHER, "127.0.0.1:9".parse().unwrap());
+    sup
+}
+
+#[tokio::test]
+async fn a_computer_lost_at_a_typed_address_is_redialed_there_until_it_left_or_was_disconnected_or_forgotten() {
+    let redials = |sup: &mut Supervisor| {
+        sup.shared.left.relock().clear(); // as a later Connect to another computer, or a loss on the network, does
+        sup.suppressed = false; // as any later session does
+        sup.auto_dial(PeerId([9; 16]), Instant::now());
+        sup.aimed == Some(OTHER)
+    };
+    let mut sup = by_address("typed-lost").await;
+    assert!(
+        redials(&mut sup),
+        "also by the higher id: the other side has no address"
+    );
+
+    let mut sup = by_address("typed-done").await;
+    sup.command(Command::Disconnect);
+    assert!(redials(&mut sup), "closing the Lost screen is no goodbye");
+
+    let mut sup = by_address("typed-wait").await;
+    sup.shared
+        .retry_after
+        .relock()
+        .insert(OTHER, Instant::now() + Duration::from_secs(3600));
+    assert!(!redials(&mut sup), "a failure is waited out");
+
+    let mut sup = by_address("typed-left").await;
+    sup.shared.leave(OTHER);
+    assert!(!redials(&mut sup), "it left");
+
+    let mut sup = by_address("typed-bye").await;
+    sup.shared.begin(connected_to(OTHER));
+    sup.command(Command::Disconnect);
+    assert!(!redials(&mut sup), "the user disconnected it");
+
+    let mut sup = by_address("typed-forgot").await;
+    sup.command(Command::Forget(OTHER));
+    assert!(!redials(&mut sup), "forgotten, also before the files are written");
+}
+
+/// A platform whose monitors a test changes.
+struct Screens(Mutex<Vec<overdesk_proto::Rect>>);
+
+impl crate::Clipboard for Screens {}
+
+impl Platform for Screens {
+    fn swallow(&self, _on: bool) {}
+    fn inject(&self, _action: overdesk_core::engine::Inject) {}
+    fn monitors(&self) -> Vec<overdesk_proto::Rect> {
+        self.0.relock().clone()
+    }
+}
+
+#[tokio::test]
+async fn opening_the_window_draws_the_idle_desk_with_the_monitors_as_they_are_now() {
+    let whole = overdesk_proto::Rect::whole;
+    let (mut sup, mut rx) = backing_off("undocked", Phase::Idle);
+    let screens = Arc::new(Screens(Mutex::new(vec![whole(1440, 900)])));
+    Arc::get_mut(&mut sup.shared).unwrap().platform = screens.clone();
+    sup.command(Command::AllowPairing(true));
+    let mut drawn = async |width: u32| {
+        let has = |s: &AppState| s.desk.as_ref().is_some_and(|d| d.me.monitors[0].w == width);
+        let waited = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(has)).await;
+        waited.expect("the desk follows the monitors").unwrap();
+    };
+    drawn(1440).await;
+    screens.0.relock()[0] = whole(1920, 1080);
+    sup.command(Command::AllowPairing(true));
+    drawn(1920).await;
+    // A display server that does not answer does not empty the desk.
+    screens.0.relock().clear();
+    sup.command(Command::AllowPairing(true));
+    // The reading's task is the only one that holds the state besides the pairing timer, so it is over once it let go.
+    sup.command(Command::AllowPairing(false));
+    let shared = sup.shared.clone();
+    crate::testing::wait_for("the reading", || Arc::strong_count(&shared) == 2).await;
+    drawn(1920).await;
 }
 
 #[tokio::test]
@@ -705,6 +822,20 @@ async fn a_vpn_hint_is_shown_once_for_automatic_dials_until_a_session_connects()
     let (mut sh, rx) = shared("vpn-auto");
     sh.vpn = || true;
     let sh = Arc::new(sh);
+    failed_dial(&sh, true).await;
+    assert_eq!(
+        rx.borrow().notice,
+        None,
+        "reached by address only: maybe not on this network"
+    );
+    let nearby = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: "127.0.0.1:9".parse().unwrap(),
+        seen: 0,
+    };
+    sh.found.relock().insert(OTHER, nearby);
     failed_dial(&sh, true).await;
     assert_eq!(rx.borrow().notice.as_deref(), Some(VPN_HINT));
     sh.state.send_modify(|s| s.notice = None);

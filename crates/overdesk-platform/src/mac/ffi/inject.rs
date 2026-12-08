@@ -11,9 +11,9 @@ use objc2_core_graphics::{
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-use super::display::desktop_bounds;
+use super::display::{desktop_bounds, read_displays};
 use super::{INJECTED_TAG, MacError, permissions};
-use crate::input::{Notches, Pressed, Rect, cap_scroll, tracked_injector};
+use crate::input::{Notches, Pressed, Rect, cap_scroll, clamp_to_zones, cursor_after, tracked_injector};
 use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, key_flags, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
 use crate::typing::{typed, utf16_chunks};
@@ -113,6 +113,16 @@ fn deliver(ev: &CGEvent) {
 #[cfg(test)]
 use tests::deliver;
 
+/// Where the system cursor is (global points); `None` if macOS does not say. Tests swap in their own,
+/// as the person at the machine that runs them moves the real one.
+#[cfg(not(test))]
+fn system_cursor() -> Option<CGPoint> {
+    // A fresh null event carries the current cursor location.
+    CGEvent::new(None).map(|e| CGEvent::location(Some(&e)))
+}
+#[cfg(test)]
+use tests::system_cursor;
+
 /// Posts input that apps cannot tell apart from real Apple hardware.
 pub struct Injector {
     /// `kCGEventSourceStateHIDSystemState` source, so posted events update the same
@@ -127,9 +137,11 @@ pub struct Injector {
     clicks: ClickCounter,
     /// Click count of the latest press, also stamped on its release as macOS expects.
     last_click_count: i64,
-    /// Last position this injector moved the pointer to (global points); presses and
-    /// releases are posted here.
+    /// Last position this injector moved the pointer to (global points), or the cursor when it was
+    /// created. The user's own mouse moves the cursor too: see [`Injector::at`].
     pos: CGPoint,
+    /// When this injector last moved the pointer.
+    moved: Option<Instant>,
     /// A magnify gesture begun but not yet ended, and a rotate one: a pinch-twist has both open at
     /// once, and `release_all` ends each.
     open_gesture: [bool; 2],
@@ -160,17 +172,14 @@ impl Injector {
 
     /// An injector posting from `source`, starting from wherever the cursor is now.
     fn with_source(source: CFRetained<CGEventSource>) -> Self {
-        // A fresh null event carries the current cursor location.
-        let pos = CGEvent::new(None)
-            .map(|e| CGEvent::location(Some(&e)))
-            .unwrap_or(CGPoint { x: 0.0, y: 0.0 });
         Self {
             source,
             keys: Pressed::default(),
             buttons: Pressed::default(),
             clicks: ClickCounter::default(),
             last_click_count: 1,
-            pos,
+            pos: system_cursor().unwrap_or(CGPoint { x: 0.0, y: 0.0 }),
+            moved: None,
             open_gesture: [false; 2],
             epoch: Instant::now(),
             double_click_ms: double_click_ms(),
@@ -198,7 +207,7 @@ impl Injector {
         let clamp = |v: f64, lo: i32, len: u32| v.clamp(f64::from(lo), f64::from(lo) + f64::from(len.max(1) - 1));
         let (x, y) = (clamp(x, ox, w), clamp(y, oy, h));
         let (dx, dy) = (x - self.pos.x, y - self.pos.y);
-        self.pos = CGPoint { x, y };
+        (self.pos, self.moved) = (CGPoint { x, y }, Some(Instant::now()));
         let (ty, button) = match move_kind(self.buttons.as_slice()) {
             MoveKind::Moved => (CGEventType::MouseMoved, CGMouseButton::Left),
             MoveKind::LeftDragged => (CGEventType::LeftMouseDragged, CGMouseButton::Left),
@@ -224,11 +233,27 @@ impl Injector {
         }
     }
 
+    /// Where the cursor is now (global points), see [`cursor_after`].
+    fn at(&self) -> CGPoint {
+        cursor_after(self.moved.map(|t| (self.pos, t)), Instant::now(), || {
+            system_cursor().unwrap_or(self.pos)
+        })
+    }
+
+    /// Moves the pointer by a step from where the cursor is, stopping at the displays' edges.
+    pub fn pointer_by(&mut self, dx: f64, dy: f64) {
+        // Also what `pointer` takes the event's deltas from, so apps that read those see this step.
+        self.pos = self.at();
+        let Rect { x: ox, y: oy, .. } = desktop_bounds();
+        // Each display's shape and not only the box: steps into a gap would add up unseen, and the
+        // cursor would stand still until as many came back.
+        let (x, y) = clamp_to_zones(&read_displays(), (self.pos.x + dx, self.pos.y + dy));
+        self.pointer(x - f64::from(ox), y - f64::from(oy));
+    }
+
     /// Where the system cursor actually is now (desktop-box points).
     pub fn cursor() -> (f64, f64) {
-        let p = CGEvent::new(None)
-            .map(|e| CGEvent::location(Some(&e)))
-            .unwrap_or(CGPoint { x: 0.0, y: 0.0 });
+        let p = system_cursor().unwrap_or(CGPoint { x: 0.0, y: 0.0 });
         let Rect { x: ox, y: oy, .. } = desktop_bounds();
         (p.x - f64::from(ox), p.y - f64::from(oy))
     }
@@ -245,9 +270,12 @@ impl Injector {
         }
     }
 
-    /// Presses or releases `button` at the injector's pointer position, with the
+    /// Presses or releases `button` at the current cursor position, with the
     /// click count and button number real hardware would report.
     pub fn button(&mut self, button: Button, pressed: bool) {
+        // Not kept in `pos`: an app that holds the cursor in place (a game) would make the next
+        // move's deltas jump.
+        let at = self.at();
         let (ty, cg_button, number) = match (button, pressed) {
             (Button::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, 0),
             (Button::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, 0),
@@ -265,12 +293,12 @@ impl Injector {
         };
         if pressed {
             let t_ms = self.epoch.elapsed().as_millis() as u64;
-            self.last_click_count =
-                self.clicks
-                    .press(button, t_ms, self.pos.x as i32, self.pos.y as i32, self.double_click_ms);
+            self.last_click_count = self
+                .clicks
+                .press(button, t_ms, at.x as i32, at.y as i32, self.double_click_ms);
         }
         // Tracked only once the event exists, so a failed press is never "held" for release_all.
-        if let Some(ev) = CGEvent::new_mouse_event(Some(&self.source), ty, self.pos, cg_button) {
+        if let Some(ev) = CGEvent::new_mouse_event(Some(&self.source), ty, at, cg_button) {
             self.buttons.set(button, pressed);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, self.last_click_count);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventButtonNumber, number);

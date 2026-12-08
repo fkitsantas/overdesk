@@ -23,7 +23,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::Side;
-use super::model::{AppState, BlockView, DeskView, Phase};
+use super::model::{AppState, BlockView, DeskView, NearbyDevice, Phase};
 use super::nearby::{apply_capped, nearby_list, paired_list, recognise};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
@@ -112,7 +112,9 @@ pub(super) struct Shared {
     /// on the network, or the user connects manually.
     pub(super) left: Mutex<BTreeSet<PeerId>>,
     /// The address each paired peer's last session was dialed at: tried first, since an
-    /// announcement on the network is unauthenticated and may be forged.
+    /// announcement on the network is unauthenticated and may be forged, and the only one for a peer
+    /// that is not announced (a typed address on another network). A peer that left or was
+    /// disconnected has none, so it is not redialed.
     pub(super) good: Mutex<BTreeMap<PeerId, std::net::SocketAddrV4>>,
     /// Earliest time an automatic dial to a peer may be retried after a failure.
     pub(super) retry_after: Mutex<BTreeMap<PeerId, Instant>>,
@@ -291,6 +293,36 @@ impl Shared {
         }
     }
 
+    /// Leaves `id` alone from now on: it is not redialed, announced or not.
+    pub(super) fn leave(&self, id: PeerId) {
+        self.left.relock().insert(id);
+        self.good.relock().remove(&id);
+    }
+
+    /// The paired devices that are not in `nearby` but have an address that worked (see `good`), as
+    /// [`pick`](super::pick) takes them: only the id and the address are real.
+    pub(super) fn unannounced(&self, nearby: &[NearbyDevice]) -> Vec<NearbyDevice> {
+        let good = self.good.relock();
+        if good.is_empty() {
+            return Vec::new(); // the common case reads no pins
+        }
+        // The pins say who is paired, at once after a Forget. Not `pins()`, which may publish a notice.
+        let pins = self.book.read().0;
+        pins.iter()
+            .map(peer_id)
+            .filter(|id| nearby.iter().all(|d| d.id != *id))
+            .filter_map(|id| {
+                Some(NearbyDevice {
+                    name: String::new(),
+                    os: self.me.os,
+                    address: *good.get(&id)?,
+                    id,
+                    paired: true,
+                })
+            })
+            .collect()
+    }
+
     /// Keeps what an authenticated peer said of itself, its monitors and where it sits (the newest
     /// in `placed`), and ranks it the most recent, unless it was forgotten meanwhile (its pin is
     /// gone): the check and the write share a lock with [`forget_files`](Self::forget_files). Blocks on the file.
@@ -421,6 +453,18 @@ impl Shared {
         if std::mem::replace(&mut *self.mine.relock(), monitors.clone()) != monitors {
             self.refresh_nearby();
         }
+    }
+
+    /// Reads this computer's monitors for the idle desk, in the background. A reading with none (a display
+    /// server that did not answer) keeps the last.
+    pub(super) fn read_mine(self: &Arc<Self>) {
+        let this = self.clone();
+        drop(tokio::spawn(async move {
+            let monitors = crate::Layout::read_dyn(this.platform.clone()).await.monitors;
+            if !monitors.is_empty() {
+                this.set_mine(monitors);
+            }
+        }));
     }
 
     /// This computer's monitors as a block: as read, else its whole screen.
@@ -744,6 +788,7 @@ impl Shared {
         }
         self.placed.relock().remove(&peer);
         self.moved.relock().remove(&peer);
+        self.good.relock().remove(&peer);
         let mut shown = self.shown.relock();
         if *shown == Some(peer) {
             *shown = None;

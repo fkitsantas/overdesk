@@ -212,6 +212,11 @@ impl Injector {
         dispatch!(self, pointer(x, y))
     }
 
+    /// Moves the pointer by a step in logical units from where it is.
+    pub fn pointer_by(&mut self, dx: f64, dy: f64) {
+        dispatch!(self, pointer_by(dx, dy))
+    }
+
     /// Presses or releases `button`.
     pub fn button(&mut self, button: Button, pressed: bool) {
         dispatch!(self, button(button, pressed))

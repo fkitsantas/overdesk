@@ -770,6 +770,31 @@ async fn a_display_change_reaches_the_peer_at_the_next_session() {
 }
 
 #[tokio::test]
+async fn a_session_at_a_typed_address_comes_back_by_itself_with_no_announcements() {
+    let (da, db) = (Display::new(1440, 900), Display::new(1920, 1080));
+    let (wa, wb) = (da.width.clone(), db.width.clone());
+    let (a_cmd, mut a) = spawn(config("addr-a", Os::MacOs, 1, 1), da).await.unwrap();
+    let (b_cmd, mut b) = spawn(config("addr-b", Os::Windows, 1, 1), db).await.unwrap();
+    connect_pair(&a_cmd, &mut a, &b_cmd, &mut b).await;
+    let sees = |w| {
+        move |s: &AppState| {
+            let other = s.desk.as_ref().and_then(|d| d.other.as_ref());
+            matches!(s.phase, Phase::Connected { .. }) && other.is_some_and(|o| o.monitors[0].w == w)
+        }
+    };
+    let back = async |rx: &mut watch::Receiver<AppState>, w, what: &str| {
+        let waited = tokio::time::timeout(Duration::from_secs(30), rx.wait_for(sees(w))).await;
+        waited.expect(what).unwrap();
+    };
+    // The dialer ends the session itself, to announce its new display.
+    wa.store(1000, Ordering::SeqCst);
+    back(&mut b, 1000, "back after the dialer's display changed").await;
+    // The other side ends it, which the dialer sees as a lost link; only the dialer has an address.
+    wb.store(1200, Ordering::SeqCst);
+    back(&mut a, 1200, "back after the link was lost").await;
+}
+
+#[tokio::test]
 async fn a_command_that_changes_nothing_publishes_nothing() {
     let (cmd, mut rx) = spawn(config("quiet", Os::Linux, 800, 600), Silent).await.unwrap();
     rx.mark_unchanged();

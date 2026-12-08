@@ -95,11 +95,8 @@ async fn spawn_dyn(
         config.admit,
         platform,
     ));
-    // The monitors for the idle desk, read off the startup path: a slow display server must not hold it up.
-    {
-        let (shared, platform) = (shared.clone(), shared.platform.clone());
-        tokio::spawn(async move { shared.set_mine(crate::Layout::read_dyn(platform).await.monitors) });
-    }
+    // Off the startup path: a slow display server must not hold it up.
+    shared.read_mine();
     // The real certificate goes to a paired device that proves its key and to anyone while pairing is
     // open; every other dialer gets a throwaway one, so the permanent id stays hidden.
     {
@@ -263,15 +260,12 @@ impl Supervisor {
             if self.suppressed || ends_attempt(&state.phase) {
                 return;
             }
-            pick(
-                my_id,
-                &state.nearby,
-                &self.shared.retry_after.relock(),
-                &self.shared.left.relock(),
-                now,
-                self.down_since.is_some_and(|t| now >= t + HIGHER_DIALS_AFTER),
-            )
-            .map(|t| (t, state.phase.clone()))
+            let (retry, left) = (self.shared.retry_after.relock(), self.shared.left.relock());
+            let either = self.down_since.is_some_and(|t| now >= t + HIGHER_DIALS_AFTER);
+            pick(my_id, &state.nearby, &retry, &left, now, either)
+                // One reached by a typed address is dialed whatever its id: only this side knows an address.
+                .or_else(|| pick(my_id, &self.shared.unannounced(&state.nearby), &retry, &left, now, true))
+                .map(|t| (t, state.phase.clone()))
         };
         if let Some((t, restore)) = picked {
             // Another computer's automatic dial is under way: let it finish instead of aborting it.
@@ -279,7 +273,9 @@ impl Supervisor {
                 return;
             }
             self.shared.retry_after.relock().insert(t.id, now + DIAL_HOLD);
-            let good = self.shared.good.relock().get(&t.id).copied();
+            // The address that worked last, and the announced one after each time it failed.
+            let failed = self.shared.strikes.relock().get(&t.id).is_some_and(|n| n % 2 == 1);
+            let good = self.shared.good.relock().get(&t.id).copied().filter(|_| !failed);
             let address = good.unwrap_or(t.address);
             self.aimed = Some(t.id);
             self.stranger = false;
@@ -329,6 +325,10 @@ impl Supervisor {
                 shared.window.answer_by_user(code, matches);
             }
             Command::AllowPairing(open) => {
+                // The window is in front and nothing is connected: the desk it shows follows a monitor plugged in or out.
+                if open {
+                    shared.read_mine();
+                }
                 let until = open.then(|| tokio::time::Instant::now() + PAIRING_WINDOW);
                 shared.set_pairing(until);
                 // One timer at a time: a new one replaces (and aborts) the last.
@@ -359,6 +359,10 @@ impl Supervisor {
                 // Cancelling a pairing is not "leave me alone" for the computers already paired.
                 if pairing {
                     self.suppressed = was;
+                } else if self.suppressed {
+                    // After the session's end, so it cannot add its own again. A later session lifts `suppressed`,
+                    // and must not bring back a computer that is not even announced.
+                    shared.good.relock().clear();
                 }
             }
             Command::Forget(peer) => {
@@ -438,7 +442,8 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
     let (claims_tx, mut claims) = mpsc::channel::<Link>(CLAIMS_QUEUED);
     // Nothing polls: the loop looks for a device to redial each time it wakes (a state change, which
     // covers every announcement and command; the end of a session's task; a network change) and
-    // sleeps until the next backoff ends. With nobody paired in view it does not wake at all.
+    // sleeps until the next backoff ends. With nobody paired in view, and nobody whose address worked
+    // before, it does not wake at all.
     let mut phase = ctl.shared.state.subscribe();
     loop {
         let connected = matches!(phase.borrow_and_update().phase, Phase::Connected { .. });

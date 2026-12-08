@@ -265,7 +265,7 @@ impl InjectQueue {
 fn droppable(action: &Inject) -> bool {
     use overdesk_proto::Phase;
     match action {
-        Inject::Move { .. } | Inject::Text { .. } => true,
+        Inject::Move { .. } | Inject::MoveBy { .. } | Inject::Text { .. } => true,
         Inject::Key { pressed, .. } | Inject::Button { pressed, .. } => *pressed,
         Inject::Scroll { phase, .. } | Inject::Gesture { phase, .. } => {
             !matches!(phase, Phase::Ended | Phase::Cancelled | Phase::MomentumEnded)
@@ -293,7 +293,8 @@ fn queue_inject(q: &InjectQueue, action: Inject) -> bool {
 
 /// Empties `batch`, yielding its actions in order except that a run of consecutive
 /// `Move`s collapses to the last one (positions are absolute; any other action in
-/// between keeps the moves on either side apart, so order against clicks is never changed).
+/// between, a `MoveBy` too, keeps the moves on either side apart, so order against clicks is never
+/// changed). Every `MoveBy` counts, so none is left out.
 fn coalesce_moves(batch: &mut Vec<Inject>) -> impl Iterator<Item = Inject> + '_ {
     let mut next = batch.drain(..).peekable();
     std::iter::from_fn(move || {
@@ -446,13 +447,14 @@ fn injector_loop(
             }
         }
         // Take everything queued: if the injector fell behind, only the newest
-        // of a run of moves matters (each is an absolute position).
+        // of a run of absolute moves matters.
         batch.push(first);
         batch.extend(actions.try_iter());
         moves.fetch_sub(batch.iter().filter(|a| droppable(a)).count(), Ordering::AcqRel);
         for a in coalesce_moves(&mut batch) {
             match a {
                 Inject::Move { x, y } => injector.pointer(x as f64, y as f64),
+                Inject::MoveBy { dx, dy } => injector.pointer_by(dx.into(), dy.into()),
                 Inject::Button { button, pressed } => injector.button(button, pressed),
                 Inject::Key { code, pressed } => {
                     injector.key(code, pressed);

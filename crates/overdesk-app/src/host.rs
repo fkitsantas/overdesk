@@ -328,6 +328,7 @@ impl App {
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
             Request::Focus(id) => return crate::focus::to(id),
+            Request::Disconnect => self.send(Command::Disconnect),
             Request::Refresh => {} // handling any message redraws the window
             Request::Restart => {
                 self.send(Command::Disconnect);

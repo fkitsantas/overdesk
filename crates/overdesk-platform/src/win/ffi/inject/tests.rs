@@ -115,7 +115,7 @@ fn a_scroll_is_a_vertical_then_a_horizontal_wheel_record_and_only_the_used_ones(
 }
 
 #[test]
-fn the_pointer_is_posted_absolute_across_the_virtual_screen_and_remembered_as_our_own_warp() {
+fn moves_and_steps_are_posted_absolute_across_the_virtual_screen_and_remembered_as_our_own_warp() {
     let mut inj = Injector::new().unwrap();
     // Not the origin: the hook tests use that point, and the last warp is process-wide.
     inj.pointer(100.0, 100.0);
@@ -128,6 +128,21 @@ fn the_pointer_is_posted_absolute_across_the_virtual_screen_and_remembered_as_ou
         LAST_WARP.load(Ordering::Relaxed),
         (u64::from(m.dx as u16) << 16) | u64::from(m.dy as u16)
     );
+    // A step is a position too, counted from the last move. In this test, as the last warp is process-wide.
+    let later = Instant::now() + std::time::Duration::from_secs(60); // a slow test machine is no pause
+    inj.moved = Some(((100, 100), later));
+    inj.pointer_by(3.0, -4.0);
+    let stepped = mouse(&only());
+    assert_eq!(inj.moved.unwrap().0, (103, 96));
+    inj.pointer(103.0, 96.0);
+    let moved = mouse(&only());
+    assert_eq!((stepped.dx, stepped.dy), (moved.dx, moved.dy));
+    assert_eq!(stepped.dwFlags, moved.dwFlags);
+    // A refused move never happened: the next step asks the system where the cursor is.
+    BLOCKED.set(true);
+    inj.pointer(5.0, 5.0);
+    BLOCKED.set(false);
+    assert!(inj.moved.is_none());
 }
 
 #[test]

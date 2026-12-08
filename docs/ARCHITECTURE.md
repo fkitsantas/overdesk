@@ -166,7 +166,7 @@ Any device on the network can complete a TLS handshake with its own self-signed
 certificate. Before pairing, it can only:
 
 - open **one** stream, and send frames of at most 128 bytes;
-- take up at most 8 KiB of buffered data (the pre-trust window; it grows only once the peer is trusted);
+- take up at most 8 KiB of buffered stream data (the pre-trust window; it grows only once the peer is trusted) and 16 KiB of datagrams;
 - hold its setup for 5 s, and a pairing for 60 s, including the user's answer.
 
 On top of that:

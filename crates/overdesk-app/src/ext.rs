@@ -2,7 +2,7 @@
 //! The one extension point of the app: a build hands [`run_with`](crate::run_with) an [`Extension`],
 //! and through it adds tray menu items, a status line, its own screens in the window ([`ProUi`], placed
 //! at the [`Slot`]s), and what the licence row and a bug report say about the edition. It asks the app
-//! for things through a [`Host`] (a notice, focus, a redraw, a restart, its state for its screens). The
+//! for things through a [`Host`] (a notice, focus, a redraw, a restart, a disconnect, its state for its screens). The
 //! app renders and forwards the clicks; it knows nothing about what any of it does, and with no
 //! extension it is the Free app.
 
@@ -47,6 +47,8 @@ pub(crate) enum Request {
     ShowWindow,
     /// End the session cleanly and start the app again.
     Restart,
+    /// End the session cleanly and stay open.
+    Disconnect,
     /// Put the keyboard focus on the button with this id.
     Focus(String),
     /// The extension's own state, lent to its views as [`Ctx::ext`].
@@ -116,6 +118,12 @@ impl Host {
     /// Ends any session and starts the app again, so a replaced binary runs.
     pub fn restart(&self) {
         let _ = self.0.send(Request::Restart);
+    }
+
+    /// Ends any session with a goodbye to the other computer. Returns at once: when something else is about to
+    /// end the process (an installer), give the goodbye a few hundred milliseconds to leave first.
+    pub fn disconnect(&self) {
+        let _ = self.0.send(Request::Disconnect);
     }
 }
 

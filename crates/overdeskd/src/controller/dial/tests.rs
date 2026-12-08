@@ -584,6 +584,7 @@ async fn a_session_that_the_user_has_left_before_it_starts_publishes_nothing() {
         "only this computer on the idle desk"
     );
     assert!(shared.closer.relock().is_none());
+    assert!(shared.good.relock().is_empty(), "no address to redial either");
 }
 
 #[tokio::test]
@@ -748,6 +749,7 @@ async fn a_peer_that_leaves_on_purpose_is_not_redialed_and_says_goodbye_in_words
             })
         };
         s.b.hear(found());
+        s.b.good.relock().insert(a, "127.0.0.1:9".parse().unwrap());
         if lost_before {
             s.b.hear(Change::Lost(a)); // its goodbye on the network: no other will follow
         }
@@ -755,6 +757,7 @@ async fn a_peer_that_leaves_on_purpose_is_not_redialed_and_says_goodbye_in_words
         closer.leave();
         until(&mut s.b_rx, "B idle", |s| s.phase == Phase::Idle).await;
         assert_eq!(s.b_rx.borrow().notice.as_deref(), Some("me disconnected."));
+        assert!(s.b.good.relock().is_empty(), "nor at the address that worked");
         assert_eq!(
             s.b_rx.borrow().nearby.is_empty(),
             lost_before,

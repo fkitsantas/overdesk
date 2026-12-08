@@ -169,8 +169,14 @@ pub(super) async fn capture_session(
         };
         for input in input.into_iter().chain(asked.into_iter().flatten()) {
             let failed = input == Input::Failed;
+            // Only this computer's own mouse crosses to another one, as on the other systems.
+            let refused =
+                matches!(input, Input::Activated { .. }) && with_pointer(|p| p.stepped_lately(Instant::now()));
             let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             machine.step_into(now, input, &mut pending);
+            if refused {
+                machine.refuse(&mut pending);
+            }
             if !carry_out(&mut machine, &mut pending, tx, ic, session, neighbours, now).await? {
                 return Ok(());
             }

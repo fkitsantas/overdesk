@@ -69,6 +69,9 @@ from a tracked position. The tracker learns the release position when a capture 
 move home. `ReleaseAll` makes it forget, because local use of the mouse is not seen; with no known position the pointer
 is first homed into a corner of the desk box.
 
+`MoveBy`, a step from wherever the pointer is, goes out as that same relative motion and never uses the tracker, which
+may be out of date. The tracker forgets its position then, so the next absolute target homes first.
+
 With one monitor, homing is one long move along each axis, and the compositor clamps it at the edges. With several, one
 long move is not enough (read in the sources, not tried: Mutter's `meta-seat-impl.c`, KWin's `pointer_input.cpp`, GNOME
 Shell's `layout.js`):
@@ -104,6 +107,9 @@ tried: Mutter's `meta-barrier-native.c` and `meta-input-capture-session.c`, KWin
   across a guarded left or top edge, injected moves stop one unit short of it.
 - A fast move from one monitor to another may cut the corner of a notch. If an edge there is guarded, Mutter starts a
   capture, which ends after 400 ms.
+- A `MoveBy` can run into a guarded edge, because nobody knows where it starts. On the other systems injected motion
+  never crosses to another computer, so an activation within 400 ms of such a step is released at once, and the engine
+  does not hear of it. A push of the user's own mouse in that time is refused too and works when repeated.
 
 Hand-test this on multi-monitor layouts.
 
