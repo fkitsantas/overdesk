@@ -80,6 +80,17 @@ pub(super) fn connect() -> Result<(RustConnection, xproto::Window), LinuxError> 
     Ok((conn, root))
 }
 
+/// The core keyboard mapping; `None` if the server does not answer.
+pub(super) fn key_map(conn: &RustConnection) -> Option<KeyMap> {
+    let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
+    let r = conn.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
+    Some(KeyMap {
+        min,
+        per: usize::from(r.keysyms_per_keycode),
+        syms: r.keysyms,
+    })
+}
+
 /// Whether the server's XKB keycodes name starts with `xfree86` (the kbd and wskbd drivers
 /// of FreeBSD and OpenBSD) rather than `evdev`. `Some(false)` when the server answered that it has
 /// no XKB or no name; `None` when a request failed, so the caller asks again at the next connect.
@@ -906,7 +917,7 @@ impl Injector {
 
     /// The keyboard mapping, active group and whether Caps Lock is on; `None` if the server does not answer.
     fn typing_state(&self) -> Option<(KeyMap, usize, bool)> {
-        let map = self.key_map()?;
+        let map = key_map(&self.conn)?;
         let xkb_on = xkb::use_extension(&self.conn, 1, 0)
             .ok()?
             .reply()
@@ -918,17 +929,6 @@ impl Injector {
             (usize::from(u8::from(s.group)), u16::from(s.locked_mods) & 0x02 != 0)
         });
         Some((map, group, caps))
-    }
-
-    /// The core keyboard mapping; `None` if the server does not answer.
-    fn key_map(&self) -> Option<KeyMap> {
-        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
-        let r = self.conn.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
-        Some(KeyMap {
-            min,
-            per: usize::from(r.keysyms_per_keycode),
-            syms: r.keysyms,
-        })
     }
 
     /// Presses and releases `keycode`, holding Shift and AltGr around it as asked.
@@ -988,7 +988,7 @@ impl Injector {
         settle(self.typed_at);
         let lent = std::mem::take(&mut self.lent);
         // No answer: the connection is gone, and the keycodes with it.
-        let Some(map) = self.key_map() else {
+        let Some(map) = key_map(&self.conn) else {
             return;
         };
         for (first, count) in runs(&still_lent(&map, &lent)) {

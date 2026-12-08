@@ -187,7 +187,7 @@ fn a_step_starts_from_the_users_cursor_and_the_next_one_from_there() {
     inj.pointer_by(1.0e6, 1.0e6);
     let at = CGEvent::location(Some(&one()));
     assert!(
-        read_displays().iter().any(|d| d.contains((at.x as i64, at.y as i64))),
+        displays().iter().any(|d| d.contains((at.x as i64, at.y as i64))),
         "{at:?}"
     );
 }
@@ -395,6 +395,48 @@ fn a_pinch_twist_has_both_gestures_ended_and_one_ending_first_leaves_the_other_o
     posted();
     inj.release_all();
     assert_eq!(posted().len(), 2);
+}
+
+#[test]
+fn release_all_ends_an_open_scroll_once_without_movement() {
+    let began = [Phase::MayBegin, Phase::Began, Phase::Changed];
+    let coasting = [Phase::Ended, Phase::MomentumBegan, Phase::Momentum];
+    for (phases, end) in [
+        (&began[..1], Some(Phase::Cancelled)),
+        (&began[..2], Some(Phase::Ended)),
+        (&began[..], Some(Phase::Ended)),
+        (&[Phase::MayBegin, Phase::Cancelled], None),
+        (&[Phase::Began, Phase::Ended], None),
+        (&coasting[..2], Some(Phase::MomentumEnded)),
+        (&coasting[..], Some(Phase::MomentumEnded)),
+        (&[Phase::Momentum, Phase::MomentumEnded], None),
+        (&[Phase::Changed, Phase::None], Some(Phase::Ended)), // a wheel click ends nothing
+        (&[Phase::None], None),
+    ] {
+        let mut inj = injector();
+        for &p in phases {
+            inj.scroll(3, 5, ScrollUnit::Pixel, p);
+        }
+        posted();
+        inj.release_all();
+        let ends: Vec<_> = posted()
+            .iter()
+            .map(|e| {
+                [
+                    CGEventField::ScrollWheelEventScrollPhase,
+                    CGEventField::ScrollWheelEventMomentumPhase,
+                    CGEventField::ScrollWheelEventPointDeltaAxis1,
+                    CGEventField::ScrollWheelEventPointDeltaAxis2,
+                    CGEventField::ScrollWheelEventIsContinuous,
+                ]
+                .map(|f| int(e, f))
+            })
+            .collect();
+        let want = end.map(phase_to_cg).map(|(touch, momentum)| [touch, momentum, 0, 0, 1]);
+        assert_eq!(ends, Vec::from_iter(want), "{phases:?}");
+        inj.release_all();
+        assert!(posted().is_empty(), "{phases:?}: ended once");
+    }
 }
 
 #[test]

@@ -27,9 +27,7 @@ async fn warnings_that_explain_missing_input_reach_every_window_and_others_only_
         .unwrap();
     assert_eq!(
         *heard.relock(),
-        [Some(
-            "Another app is holding the keyboard or mouse, so they stay on this computer."
-        )]
+        ["Another app is holding the keyboard or mouse, so they stay on this computer."]
     );
     // A running controller shows it to its user, and stops listening once it has ended.
     let dir = crate::testing::scratch("native-notice");

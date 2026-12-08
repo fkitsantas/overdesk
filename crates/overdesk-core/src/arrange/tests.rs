@@ -267,6 +267,28 @@ fn a_snap_into_an_inner_corner_stays_in_it() {
 }
 
 #[test]
+fn a_snap_towards_the_far_corner_of_the_plane_goes_that_way() {
+    // Theirs is wider than ours is tall, so on our left its squared distance is past i64::MAX.
+    let (mine, theirs) = (whole(100, 100), whole(400, 100));
+    let snapped = Placement::snap(&mine, &theirs, (i32::MAX, i32::MAX - 10)).unwrap();
+    assert_eq!(snapped.origin(&mine, &theirs), Ok((100, 99)));
+}
+
+#[test]
+fn a_snap_against_some_monitors_stays_clear_of_the_others() {
+    let mine = Block::new(vec![r(0, 0, 1920, 1080), r(1920, 1080, 1920, 1080)]).unwrap();
+    let (theirs, want) = (whole(1920, 1080), (3800, 1100));
+    assert_eq!(Placement::snap(&mine, &theirs, want).unwrap().mine, 1, "the nearest");
+    let snapped = Placement::snap_against(&mine, 1, &theirs, want).unwrap();
+    assert_eq!(
+        (snapped.mine, snapped.origin(&mine, &theirs)),
+        (0, Ok((1920, 0))),
+        "right of the first, slid up from the second"
+    );
+    assert_eq!(Placement::snap_against(&mine, 0, &theirs, want), None);
+}
+
+#[test]
 fn no_valid_corner_is_nearer_than_the_snap() {
     let small = |rng: &mut Rng| {
         let (w, h) = (3 + rng.below(4) as u32, 3 + rng.below(4) as u32);

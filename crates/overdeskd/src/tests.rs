@@ -10,7 +10,7 @@ fn listen_binds_the_default_port_or_the_given_address() {
     assert_eq!(a.listen, Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)));
     assert_eq!(
         (a.connect, a.pair, a.headless, a.side, a.name.as_str()),
-        (None, false, false, Side::Right, "host")
+        (None, false, false, None, "host")
     );
     let a = parsed("listen 127.0.0.1:9000 --pair --headless").unwrap();
     assert_eq!(a.listen, Some("127.0.0.1:9000".parse().unwrap()));
@@ -23,7 +23,13 @@ fn connect_takes_an_address_and_the_options() {
     assert_eq!(a.connect, Some("10.0.0.2:24801".parse().unwrap()));
     assert_eq!(
         (a.listen, a.side, a.name.as_str(), a.exit_after),
-        (None, Side::Left, "desk", Some(7))
+        (None, Some(Side::Left), "desk", Some(7))
+    );
+    let side = |flag: &str| parsed(&format!("connect 10.0.0.2:24801 {flag}")).unwrap().side;
+    assert_eq!(side(""), None, "the place saved for that computer stays");
+    assert_eq!(
+        ["--right", "--above", "--below"].map(side),
+        [Side::Right, Side::Above, Side::Below].map(Some)
     );
 }
 

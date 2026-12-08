@@ -209,10 +209,12 @@ fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_control
     let ext = Finishes(said.clone());
     ex.spawn(async move {
         let announced = Announced(said);
+        // A page covers the session: the first command only closes it.
+        let mut answers = ["page closed", "left"].into_iter();
         while let Some(command) = rx.recv().await {
             assert_eq!(command, Command::Disconnect);
             tokio::time::sleep(Duration::from_millis(50)).await; // the goodbye, the release of the keys, the save
-            let _ = announced.0.send("left");
+            let _ = announced.0.send(answers.next().expect("two commands"));
         }
     });
     // The tray's menu reader never ends, and must not hold up a logout.
@@ -221,7 +223,10 @@ fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_control
     let started = Instant::now();
     system_quit(Some(&ext));
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["left", "withdrawn", "extension"]);
+    assert_eq!(
+        heard.try_iter().collect::<Vec<_>>(),
+        ["page closed", "left", "withdrawn", "extension"]
+    );
     // What AppKit still tells the window after that finds a runtime that has ended, and the executor's drop nothing to do.
     ex.spawn(async {});
     assert!(matches!(app.screen, Screen::Running { .. }));
@@ -770,6 +775,46 @@ fn ending_a_session_hands_the_focus_to_the_address_toggle() {
         run(app.update_for(Message::State(idle), false)).focused.is_empty(),
         "an unfocused window keeps its focus where it was"
     );
+}
+
+/// An extension whose own page replaces the app's.
+struct OwnPage;
+
+impl Extension for OwnPage {
+    fn ui(&self) -> Option<&dyn ProUi> {
+        Some(self)
+    }
+}
+
+impl ProUi for OwnPage {
+    fn view<'a>(&'a self, slot: Slot, _cx: &Ctx<'a>) -> Option<iced::Element<'a, Msg>> {
+        (slot == Slot::Page).then(|| iced::widget::text("ext page").into())
+    }
+}
+
+#[test]
+fn a_session_that_ends_under_an_extensions_page_leaves_the_focus_on_that_page() {
+    let (mut app, _rx) = running("end-focus-ext");
+    app.ext = Some(Arc::new(OwnPage));
+    app.focused = true;
+    let idle = state_of(&app).clone();
+    for phase in [mac_peer("phone", 0), Phase::Lost { peer: "PC".into() }] {
+        let live = AppState { phase, ..idle.clone() };
+        let _ = app.update_for(Message::State(live), false);
+        let ran = run(app.update_for(Message::State(idle.clone()), false));
+        assert!(ran.focused.is_empty(), "{:?}", ran.focused);
+    }
+    // A code page covered it: its Cancel is gone, and the focus must not stay on whatever took that button's place.
+    let pairing = AppState {
+        phase: Phase::Pairing {
+            peer: "10.0.0.2".into(),
+            code: 7,
+        },
+        ..idle.clone()
+    };
+    let _ = app.update_for(Message::State(pairing), false);
+    let ran = run(app.update_for(Message::State(idle), false));
+    assert_eq!(ran.focused, [view::ADDRESS_TOGGLE]);
 }
 
 #[test]

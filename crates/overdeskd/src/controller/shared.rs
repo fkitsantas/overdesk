@@ -448,22 +448,19 @@ impl Shared {
         self.refresh_nearby();
     }
 
-    /// Records this computer's monitors as read now, for the desk drawn while idle.
+    /// Records this computer's monitors as read now, for the desk drawn while idle. A reading with none (a display
+    /// server that did not answer) keeps the last.
     pub(super) fn set_mine(&self, monitors: Vec<Rect>) {
-        if std::mem::replace(&mut *self.mine.relock(), monitors.clone()) != monitors {
+        if !monitors.is_empty() && std::mem::replace(&mut *self.mine.relock(), monitors.clone()) != monitors {
             self.refresh_nearby();
         }
     }
 
-    /// Reads this computer's monitors for the idle desk, in the background. A reading with none (a display
-    /// server that did not answer) keeps the last.
+    /// Reads this computer's monitors for the idle desk, in the background.
     pub(super) fn read_mine(self: &Arc<Self>) {
         let this = self.clone();
         drop(tokio::spawn(async move {
-            let monitors = crate::Layout::read_dyn(this.platform.clone()).await.monitors;
-            if !monitors.is_empty() {
-                this.set_mine(monitors);
-            }
+            this.set_mine(crate::Layout::read_dyn(this.platform.clone()).await.monitors);
         }));
     }
 

@@ -29,7 +29,8 @@ fn windows() -> bool {
     ok != 0 && on == 0
 }
 
-/// The desktop portal's `reduced-motion`, else GNOME's `enable-animations` switched off.
+/// The desktop portal's `reduced-motion`, or GNOME's `enable-animations` switched off. Both are asked:
+/// GNOME's portal answers "no preference" to the first whatever the second says.
 #[cfg(target_os = "linux")]
 fn linux() -> bool {
     use ashpd::desktop::settings::{ReducedMotion, Settings};
@@ -39,8 +40,8 @@ fn linux() -> bool {
         // the life of the process, and that one would close with the runtime below.
         let bus = ashpd::zbus::Connection::session().await.ok()?;
         let settings = Settings::with_connection(bus).await.ok()?;
-        if let Ok(m) = settings.reduced_motion().await {
-            return Some(m == ReducedMotion::ReducedMotion);
+        if matches!(settings.reduced_motion().await, Ok(ReducedMotion::ReducedMotion)) {
+            return Some(true);
         }
         let animations = settings
             .read::<bool>("org.gnome.desktop.interface", "enable-animations")

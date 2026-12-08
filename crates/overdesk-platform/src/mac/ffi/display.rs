@@ -7,12 +7,15 @@ use std::time::Duration;
 
 use crate::input::{Rect, Stamped, box_relative};
 
-/// How long a [`desktop_bounds`] reading is trusted. Nothing here is told of a display
+/// How long a [`desktop_bounds`] or [`displays`] reading is trusted. Nothing here is told of a display
 /// change, so this bounds how long a hot-plug can go unnoticed.
 const BOUNDS_TTL: Duration = Duration::from_secs(1);
 
 /// The last [`desktop_bounds`] reading.
 static BOUNDS: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
+
+/// The last [`displays`] reading.
+static DISPLAYS: Mutex<Stamped<Vec<Rect>>> = Mutex::new(Stamped::new());
 
 /// Bounding box of every active display in global points (main display at 0,0, y down;
 /// origins may be negative). Falls back to the main display if the list is unavailable.
@@ -43,8 +46,13 @@ fn display_rect(id: objc2_core_graphics::CGDirectDisplayID) -> Rect {
     }
 }
 
+/// [`read_displays`], cached for [`BOUNDS_TTL`] like [`desktop_bounds`].
+pub(super) fn displays() -> Vec<Rect> {
+    Stamped::cached(&DISPLAYS, BOUNDS_TTL, read_displays)
+}
+
 /// Every active display's bounds in global points; empty when CoreGraphics reports none.
-pub(super) fn read_displays() -> Vec<Rect> {
+fn read_displays() -> Vec<Rect> {
     use objc2_core_graphics::{CGDirectDisplayID, CGGetActiveDisplayList};
     const MAX: usize = 32;
     let mut ids: [CGDirectDisplayID; MAX] = [0; MAX];

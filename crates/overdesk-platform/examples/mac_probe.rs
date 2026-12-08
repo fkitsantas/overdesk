@@ -56,19 +56,18 @@ fn main() {
             std::thread::sleep(Duration::from_secs(3));
             // 60 steps of 16 ms each: pinch in 1% per step, then out, then rotate 30 degrees.
             let mut run = |g: Gesture| {
-                for (i, phase) in std::iter::once(Phase::Began)
+                for phase in std::iter::once(Phase::Began)
                     .chain(std::iter::repeat_n(Phase::Changed, 58))
                     .chain([Phase::Ended])
-                    .enumerate()
                 {
-                    inj.gesture(if i == 0 { Gesture::Magnify { milli: 0 } } else { g }, phase);
+                    inj.gesture(g, phase);
                     std::thread::sleep(Duration::from_millis(16));
                 }
             };
             run(Gesture::Magnify { milli: -10 });
             run(Gesture::Magnify { milli: 10 });
             run(Gesture::Rotate { millideg: 500 });
-            println!("Injected pinch in, pinch out, rotate 29 degrees (58 x 0.5).");
+            println!("Injected pinch in, pinch out, rotate 30 degrees (60 x 0.5).");
         }
         Some("jump") => {
             // Does the first real delta after an injected jump carry the jump itself?

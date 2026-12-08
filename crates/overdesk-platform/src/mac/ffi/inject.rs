@@ -11,7 +11,7 @@ use objc2_core_graphics::{
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-use super::display::{desktop_bounds, read_displays};
+use super::display::{desktop_bounds, displays};
 use super::{INJECTED_TAG, MacError, permissions};
 use crate::input::{Notches, Pressed, Rect, cap_scroll, clamp_to_zones, cursor_after, tracked_injector};
 use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, key_flags, move_kind, phase_to_cg};
@@ -51,7 +51,7 @@ fn button_number(b: Button) -> i64 {
 
 /// Builds a synthetic trackpad gesture event.
 ///
-/// PRIVATE, UNDOCUMENTED API (like the CGS calls above): macOS has no public way to post
+/// PRIVATE, UNDOCUMENTED API (like the CGS calls in `tap/thread.rs`): macOS has no public way to post
 /// a pinch or rotate, so this writes the event type (`kCGSEventGesture`, 29) and the
 /// gesture fields that WindowServer itself uses. It rules out the Mac App Store and may
 /// break in any future macOS release; the only effect then is that gestures do nothing.
@@ -145,6 +145,8 @@ pub struct Injector {
     /// A magnify gesture begun but not yet ended, and a rotate one: a pinch-twist has both open at
     /// once, and `release_all` ends each.
     open_gesture: [bool; 2],
+    /// The end a scroll's touch phases still need, and its momentum phases: `release_all` posts each.
+    open_scroll: [Option<Phase>; 2],
     /// Time origin for the click counter's millisecond timestamps.
     epoch: Instant,
     /// Double-click interval in ms, read once at creation.
@@ -181,6 +183,7 @@ impl Injector {
             pos: system_cursor().unwrap_or(CGPoint { x: 0.0, y: 0.0 }),
             moved: None,
             open_gesture: [false; 2],
+            open_scroll: [None; 2],
             epoch: Instant::now(),
             double_click_ms: double_click_ms(),
             notches: Notches::default(),
@@ -247,7 +250,7 @@ impl Injector {
         let Rect { x: ox, y: oy, .. } = desktop_bounds();
         // Each display's shape and not only the box: steps into a gap would add up unseen, and the
         // cursor would stand still until as many came back.
-        let (x, y) = clamp_to_zones(&read_displays(), (self.pos.x + dx, self.pos.y + dy));
+        let (x, y) = clamp_to_zones(&displays(), (self.pos.x + dx, self.pos.y + dy));
         self.pointer(x - f64::from(ox), y - f64::from(oy));
     }
 
@@ -258,8 +261,8 @@ impl Injector {
         (p.x - f64::from(ox), p.y - f64::from(oy))
     }
 
-    /// Ends the gestures left open, if any. An end carries no movement: the last Changed value would
-    /// apply a second time.
+    /// Ends the gestures and the scroll left open, if any. An end carries no movement: the last Changed
+    /// value would apply a second time.
     fn end_gesture(&mut self) {
         let [magnify, rotate] = self.open_gesture;
         if magnify {
@@ -267,6 +270,10 @@ impl Injector {
         }
         if rotate {
             self.gesture(Gesture::Rotate { millideg: 0 }, Phase::Ended);
+        }
+        for end in self.open_scroll.into_iter().flatten() {
+            // In pixels: a wheel scroll of nothing is not posted.
+            self.scroll(0, 0, ScrollUnit::Pixel, end);
         }
     }
 
@@ -355,7 +362,8 @@ impl Injector {
 
     /// Posts one scroll event with its gesture/momentum phase, so trackpad scrolling
     /// with inertia and rubber-banding looks native. Pixel deltas are marked continuous
-    /// like trackpad input; notch deltas become line scrolls like a wheel mouse.
+    /// like trackpad input; notch deltas become line scrolls like a wheel mouse. An unfinished
+    /// scroll is remembered so [`Self::release_all`] can end it.
     pub fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit, phase: Phase) {
         let (dx, dy) = cap_scroll(dx, dy, unit);
         let (cg_unit, dx, dy) = match unit {
@@ -372,6 +380,17 @@ impl Injector {
         let Some(ev) = CGEvent::new_scroll_wheel_event2(Some(&self.source), cg_unit, 2, dy, -dx, 0) else {
             return;
         };
+        let [touch, momentum] = &mut self.open_scroll;
+        match phase {
+            Phase::None => {}
+            // Fingers that rest and never scroll are cancelled. A scroll that began must be ended
+            // instead: WebKit lets a stretched page spring back on an end, not on a cancel.
+            Phase::MayBegin => *touch = Some(Phase::Cancelled),
+            Phase::Began | Phase::Changed => *touch = Some(Phase::Ended),
+            Phase::Ended | Phase::Cancelled => *touch = None,
+            Phase::MomentumBegan | Phase::Momentum => *momentum = Some(Phase::MomentumEnded),
+            Phase::MomentumEnded => *momentum = None,
+        }
         let (scroll_phase, momentum_phase) = phase_to_cg(phase);
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventScrollPhase, scroll_phase);
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventMomentumPhase, momentum_phase);

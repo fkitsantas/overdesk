@@ -815,6 +815,9 @@ async fn opening_the_window_draws_the_idle_desk_with_the_monitors_as_they_are_no
     let shared = sup.shared.clone();
     crate::testing::wait_for("the reading", || Arc::strong_count(&shared) == 2).await;
     drawn(1920).await;
+    // Nor does a dial whose reading timed out.
+    shared.set_mine(Vec::new());
+    drawn(1920).await;
 }
 
 #[tokio::test]

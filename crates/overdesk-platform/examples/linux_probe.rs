@@ -76,7 +76,8 @@ fn main() {
             for e in events.iter().filter(|e| !matches!(e, Captured::Moved { .. })) {
                 println!("{e:?}");
             }
-            let ok = moved > 0 && buttons == 2 && scrolls == 3 && keys == 4;
+            // Wheel clicks are reported only while input is swallowed, and here it is not.
+            let ok = moved > 0 && buttons == 2 && scrolls == 0 && keys == 4;
             println!("roundtrip {}", if ok { "OK" } else { "FAILED" });
             std::process::exit(i32::from(!ok));
         }

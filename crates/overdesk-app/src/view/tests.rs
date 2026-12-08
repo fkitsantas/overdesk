@@ -851,6 +851,38 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
         short
     );
 
+    // The licence row: the address it is licensed to, and the widest code.
+    let row = |licence: Activation, licensed_to: Option<&str>, label: &str| {
+        let mut app = idle(|_| {});
+        app.licence = licence;
+        app.ext = Some(Arc::new(edition(licensed_to)));
+        button_width(app.view(), label)
+    };
+    let again = |email: &str| row(Activation::Idle, Some(email), "Activate again");
+    let finish = |email: &str| row(Activation::Activated(email.into()), None, "Restart to finish");
+    let long = format!("{}@{}.example", "w".repeat(64), "m".repeat(60));
+    assert!(again("k@x.org") > 100.0 && finish("k@x.org") > 100.0);
+    assert_eq!(again(&long), again("k@x.org"));
+    assert_eq!(finish(&long), finish("k@x.org"));
+    let licensed = edition(Some(&long));
+    let app = idle(|_| {});
+    let items = crate::a11y::reading(app.licence_view(&licensed), iced::Size::new(560.0, 300.0));
+    let line = items.iter().find(|i| i.label.ends_with(&long)).expect("the address");
+    // More than the two lines that a break at the spaces alone would give, with the rest cut off.
+    assert!(line.bounds.height > 40.0, "{line:?}");
+    let stop = |code: &str| {
+        let waiting = Activation::Waiting {
+            code: code.into(),
+            unopened: None,
+            copied: None,
+            _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
+        };
+        row(waiting, None, "Cancel")
+    };
+    assert!(stop("1111-1111") > 50.0);
+    // Longer than a real code: the tests' font is narrower than the app's.
+    assert_eq!(stop(&"W".repeat(20)), stop("1111-1111"));
+
     // The connected computer's name.
     let leave = |name: &str| {
         let peer = PeerView {

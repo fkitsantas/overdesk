@@ -219,6 +219,11 @@ impl App {
         ui.view(slot, &cx).map(|e| e.map(|m| m.0))
     }
 
+    /// Whether the build's extension shows a page of its own in place of the app's.
+    pub(super) fn on_ext_page(&self) -> bool {
+        matches!(&self.screen, Screen::Running { state, .. } if self.ext_view(Slot::Page, state, None).is_some())
+    }
+
     /// The pairing code both screens must show, and the user's answer to it.
     fn pairing_view<'a>(&self, peer: &str, code: u32) -> Element<'a, Message> {
         let answer = |matches| Message::Send(Command::Answer { code, matches });
@@ -648,13 +653,21 @@ impl App {
     /// The "Overdesk Pro" row: the licensee, a restart prompt after activating, the wait for the
     /// browser, or the Activate Pro button.
     fn licence_view<'a>(&'a self, ext: &'a dyn Extension) -> Element<'a, Message> {
+        // Every row wraps: a button the words leave no room for goes below them, at its full size.
         let pair = |a: Element<'a, Message>, b: Element<'a, Message>| -> Element<'a, Message> {
-            row![a, b].spacing(10).align_y(Alignment::Center).into()
+            row![a, b]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .wrap()
+                .align_x(Alignment::Center)
+                .into()
         };
+        // An address is one long word, which breaks between any two letters.
+        let licensee = |email: &str| aside(format!("Pro, licensed to {email}")).wrapping(text::Wrapping::WordOrGlyph);
         let (waiting, failed, unopened, copied) = match &self.licence {
             Activation::Activated(email) => {
                 return pair(
-                    live(aside(format!("Pro, licensed to {email}"))),
+                    live(licensee(email)),
                     small("Restart to finish")
                         .id(LICENCE_BUTTON)
                         .style(style::primary)
@@ -686,11 +699,13 @@ impl App {
             ]
             .spacing(10)
             .align_y(Alignment::Center)
+            .wrap()
+            .align_x(Alignment::Center)
             .into(),
             // Activate again: a computer removed from the licence, or a switch to another account (which,
             // like any activation, ends with "Restart to finish": the running licence changes on restart).
             (None, Some(email)) => pair(
-                aside(format!("Pro, licensed to {email}")).into(),
+                licensee(email).into(),
                 small("Activate again")
                     .id(LICENCE_BUTTON)
                     .style(style::secondary)

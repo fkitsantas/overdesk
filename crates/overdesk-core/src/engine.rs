@@ -470,12 +470,13 @@ impl Engine {
         out.push(Action::Inject(Inject::ReleaseAll));
     }
 
-    /// Ends driving the peer: releases what we hold there and returns local input to local apps.
+    /// Ends driving the peer: returns local input to local apps and releases what we hold there.
+    /// Input comes first, because a send can wait for a peer that stopped reading.
     /// The caller puts the cursor back on this screen: the dead-reckoned position may still be
     /// in the peer's coordinates, and the real cursor is where it was when driving began.
     fn leave_driving(&mut self, out: &mut Vec<Action>) {
-        self.release_sent(out);
         out.push(Action::Swallow(false));
+        self.release_sent(out);
         self.mode = Mode::Local;
     }
 

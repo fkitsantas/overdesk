@@ -2,10 +2,11 @@
 //! `overdeskd`: run one Overdesk peer.
 //!
 //!   overdeskd listen [ADDR] [--pair] [--headless] [--name NAME]
-//!   overdeskd connect ADDR  [--pair] [--headless] [--name NAME] [--left|--above|--below]
+//!   overdeskd connect ADDR  [--pair] [--headless] [--name NAME] [--left|--right|--above|--below]
 //!
 //! It drives the app's controller. `--pair` keeps pairing open for a listener; an unknown device is
 //! accepted after both users confirm the 6-digit code (answer `y` on stdin). `connect` offers pairing too.
+//! Without a side, `connect` keeps the place saved for that computer (the right for a new one).
 //! `--headless` prints what would be injected instead of touching input (for testing).
 //! `--exit-after SECS` quits unconditionally after SECS: a safety net while testing,
 //! since process exit always returns input to this device.
@@ -39,8 +40,8 @@ struct Args {
     pair: bool,
     /// Whether to print actions instead of touching real input.
     headless: bool,
-    /// Where the peer's screen sits; only the dialer's choice counts.
-    side: Side,
+    /// Where the peer's screen sits; only the dialer's choice counts. `None` keeps the saved place.
+    side: Option<Side>,
     /// This device's name, as shown to the peer.
     name: String,
     /// Quit unconditionally after this many seconds, if set.
@@ -56,7 +57,7 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
         connect: None,
         pair: false,
         headless: false,
-        side: Side::Right,
+        side: None,
         name,
         exit_after: None,
     };
@@ -70,7 +71,7 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
         Some("connect") => args.connect = Some(addr(a.next())?),
         _ => {
             return Err(
-                "usage: overdeskd listen [ADDR] | connect ADDR [--pair] [--headless] [--left|--above|--below] [--name N] [--exit-after SECS]"
+                "usage: overdeskd listen [ADDR] | connect ADDR [--pair] [--headless] [--left|--right|--above|--below] [--name N] [--exit-after SECS]"
                     .into(),
             );
         }
@@ -79,9 +80,10 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
         match arg.as_str() {
             "--pair" => args.pair = true,
             "--headless" => args.headless = true,
-            "--left" => args.side = Side::Left,
-            "--above" => args.side = Side::Above,
-            "--below" => args.side = Side::Below,
+            "--left" => args.side = Some(Side::Left),
+            "--right" => args.side = Some(Side::Right),
+            "--above" => args.side = Some(Side::Above),
+            "--below" => args.side = Some(Side::Below),
             "--name" => args.name = a.next().ok_or("--name needs a value")?,
             "--exit-after" => {
                 let secs = a.next().ok_or("--exit-after needs seconds")?;
@@ -139,7 +141,7 @@ async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store
     if let Some(address) = args.connect {
         send(Command::Connect {
             address,
-            side: Some(args.side),
+            side: args.side,
             expect: None,
         });
     }

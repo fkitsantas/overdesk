@@ -142,9 +142,7 @@ async fn spawn_dyn(
     let weak = Arc::downgrade(&shared);
     // Owned by the control task: it ends with the controller instead of waiting for the next notice.
     let notices = AbortOnDrop(tokio::spawn(forward_notices(move |text| {
-        weak.upgrade()
-            .map(|shared| text.map(|t| shared.notify(t.into())))
-            .is_some()
+        weak.upgrade().map(|shared| shared.notify(text.into())).is_some()
     })));
     tokio::spawn(async move {
         let _notices = notices;
@@ -170,16 +168,17 @@ async fn spawn_dyn(
     Ok((commands, state_rx))
 }
 
-/// Hands each platform notice (see `native::notices`) to `deliver` (`None`: the notice was
-/// cleared) until it answers false, which it does once the controller is gone.
+/// Hands each platform notice (see `native::notices`) to `deliver` until it answers false, which it does
+/// once the controller is gone.
 /// A build with no native platform (Android TV) has no notices.
 #[doc(hidden)]
-pub async fn forward_notices(mut deliver: impl FnMut(Option<&'static str>) -> bool) {
+pub async fn forward_notices(mut deliver: impl FnMut(&'static str) -> bool) {
     #[cfg(any(target_os = "macos", windows, free_unix))]
     {
         let mut notices = crate::native::notices();
         while notices.changed().await.is_ok() {
-            if !deliver(*notices.borrow_and_update()) {
+            let text = *notices.borrow_and_update();
+            if text.is_some_and(|text| !deliver(text)) {
                 return;
             }
         }

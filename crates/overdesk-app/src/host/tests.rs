@@ -233,6 +233,9 @@ fn open_at_login_known_at_start_is_shown() {
     assert!(!app.login);
 }
 
+/// What ends every session: Pro's controller answers the first one only by closing a page shown over them.
+const GOODBYE: [Command; 2] = [Command::Disconnect, Command::Disconnect];
+
 #[test]
 fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
     let (mut app, mut rx) = running("host-close");
@@ -242,11 +245,7 @@ fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
     let started = std::time::Instant::now();
     let ran = run_with(|| host(&mut app, HostMsg::CloseRequested(id)));
     assert!(ran.exited, "no way back: quit");
-    assert_eq!(
-        sent(&mut rx),
-        [Command::Disconnect],
-        "the session ends first, as from the tray"
-    );
+    assert_eq!(sent(&mut rx), GOODBYE, "the session ends first, as from the tray");
     assert!(
         started.elapsed() >= crate::SHUTDOWN_GRACE,
         "and gets its moment to release input"
@@ -316,7 +315,7 @@ fn disconnect_from_the_tray_ends_the_session_and_quit_ends_it_before_leaving() {
     assert_eq!(sent(&mut rx), [Command::Disconnect]);
     let started = std::time::Instant::now();
     let ran = run_with(|| host(&mut app, HostMsg::Tray(tray::Action::Quit)));
-    assert_eq!(sent(&mut rx), [Command::Disconnect]);
+    assert_eq!(sent(&mut rx), GOODBYE);
     assert!(ran.exited);
     assert!(
         started.elapsed() >= crate::SHUTDOWN_GRACE,
@@ -342,16 +341,12 @@ fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
     let ran = run_with(|| host(&mut app, HostMsg::Request(Request::Restart)));
     assert_eq!(
         sent(&mut rx),
-        [Command::Disconnect],
+        GOODBYE,
         "the session ends before the process is replaced"
     );
     assert!(matches!(ran.messages[..], [Message::Relaunch]));
     assert_eq!(host(&mut app, HostMsg::Request(Request::Disconnect)).units(), 0);
-    assert_eq!(
-        sent(&mut rx),
-        [Command::Disconnect],
-        "the goodbye alone, and the app stays"
-    );
+    assert_eq!(sent(&mut rx), GOODBYE, "the goodbye alone, and the app stays");
 }
 
 /// The saver the diagnostics task is given in place of the real one: it reports what it was asked.

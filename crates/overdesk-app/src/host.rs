@@ -174,9 +174,16 @@ impl App {
         }
     }
 
+    /// [`say_goodbye`](super::say_goodbye) to the running controller, if there is one.
+    fn leave(&self) {
+        if let Screen::Running { commands, .. } = &self.screen {
+            super::say_goodbye(commands);
+        }
+    }
+
     /// Ends the session, then the app: the controller gets a moment to say goodbye and release input before the process ends.
     fn quit(&self) -> Task<Message> {
-        self.send(Command::Disconnect);
+        self.leave();
         Task::perform(tokio::time::sleep(SHUTDOWN_GRACE), |()| ())
             .discard()
             .chain(iced::exit())
@@ -328,10 +335,10 @@ impl App {
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
             Request::Focus(id) => return crate::focus::to(id),
-            Request::Disconnect => self.send(Command::Disconnect),
+            Request::Disconnect => self.leave(),
             Request::Refresh => {} // handling any message redraws the window
             Request::Restart => {
-                self.send(Command::Disconnect);
+                self.leave();
                 // Let the controller send its goodbye before the process is replaced.
                 return Task::perform(tokio::time::sleep(SHUTDOWN_GRACE), |()| Message::Relaunch);
             }

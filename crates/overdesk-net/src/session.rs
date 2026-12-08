@@ -78,7 +78,7 @@ pub(crate) const PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// Only the user's confirmation after it gets the long limit.
 pub(crate) const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long a user who declined waits for the peer's answer, so the pairing slot frees quickly.
+/// How long a user who declined waits for the peer to hang up, so the pairing slot frees quickly.
 const DECLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Pause before a listener answers a stranger's commitment with its nonce, so a relay that only
@@ -106,8 +106,9 @@ pub struct Paired {
 
 /// Runs the 6-digit pairing. `confirm` shows the code and returns the user's answer.
 /// Returns the peer to pin (see [`Paired`]), only if both users confirmed. Protocol
-/// failures close the link. A clean decline leaves it open, because closing at once could
-/// discard our `Reject` before the peer reads it; the caller drops the link.
+/// failures close the link. A clean decline does not, because closing at once could discard our
+/// `Reject` before the peer reads it: it waits up to `DECLINE_WAIT` for the peer to hang up, and
+/// the caller drops the link.
 ///
 /// The link is not trusted by this call: the caller pins the returned fingerprint and
 /// then calls [`Link::trust`].
@@ -188,8 +189,9 @@ async fn pair_inner(
     link.send_pairing(&if ok { Pairing::Confirm } else { Pairing::Reject })
         .await?;
     if !ok {
-        // Only long enough for our `Reject` to be sent; the peer's user may take their time.
-        let _ = tokio::time::timeout(DECLINE_WAIT, link.recv_pairing()).await;
+        // The caller drops the link next, which discards a `Reject` not sent yet. A peer that read it hangs
+        // up; its `Confirm` proves nothing, as it may have been here before. Its user may take their time.
+        let _ = tokio::time::timeout(DECLINE_WAIT, link.gone()).await;
         return Err(SessionError::Declined);
     }
     let theirs = link.recv_pairing().await?;

@@ -5,11 +5,10 @@
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use super::super::keysym::{KeyMap, has_alt_gr_level};
-use super::super::x11::connect;
+use super::super::x11::{connect, key_map};
 use super::{group_and_num_lock, held_mods};
 use crate::text::OsMods;
 
@@ -104,18 +103,7 @@ impl Live {
     fn load_map(&mut self) -> Result<(), ()> {
         self.drain()?;
         if self.map.is_none() {
-            let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
-            let r = self
-                .conn
-                .get_keyboard_mapping(min, max - min + 1)
-                .map_err(|_| ())?
-                .reply()
-                .map_err(|_| ())?;
-            self.map = Some(KeyMap {
-                min,
-                per: usize::from(r.keysyms_per_keycode),
-                syms: r.keysyms,
-            });
+            self.map = Some(key_map(&self.conn).ok_or(())?);
         }
         Ok(())
     }

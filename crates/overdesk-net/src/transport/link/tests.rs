@@ -238,6 +238,38 @@ async fn gone_resolves_when_the_peer_leaves() {
         .expect("the closed connection ends the wait");
 }
 
+#[tokio::test]
+async fn a_decline_reaches_a_peer_that_confirmed_first() {
+    use crate::session::{SessionError, pair};
+    let (_, server) = node();
+    let addr = server.local_addr().unwrap();
+    let (_, client) = node();
+    let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+    let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
+    let (prompted, asked) = tokio::sync::oneshot::channel();
+    // Each side drops its link as soon as `pair` returns, as the callers do.
+    let confirms = async move {
+        // Only once the listener has read everything before it, so the `Confirm` has a frame of its own.
+        pair(&mut dialer, async |_| asked.await.is_ok()).await
+    };
+    let declines = async move {
+        let conn = listener.conn.clone();
+        pair(&mut listener, async move |_| {
+            let before = conn.stats().frame_rx.stream;
+            prompted.send(()).unwrap();
+            while conn.stats().frame_rx.stream == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            false // the `Confirm` is in the listener's buffer, unread
+        })
+        .await
+    };
+    let both = async { tokio::join!(confirms, declines) };
+    let (d, l) = tokio::time::timeout(Duration::from_secs(10), both).await.unwrap();
+    assert!(matches!(d, Err(SessionError::Declined)), "{d:?}");
+    assert!(matches!(l, Err(SessionError::Declined)), "{l:?}");
+}
+
 /// A dialer endpoint's raw QUIC connection to `server`, with no control stream opened, and the
 /// server's setup of it (which waits for that stream). The handshake is over on both sides.
 #[allow(clippy::async_yields_async)] // the spawned setup is the point: it runs while the dial waits

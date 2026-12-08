@@ -308,10 +308,17 @@ impl Placement {
     /// and slid flush with another of our monitors in the way there.
     /// `None` only if nothing fits (it cannot happen for blocks made by [`Block::new`]).
     pub fn snap(mine: &Block, theirs: &Block, want: (i32, i32)) -> Option<Placement> {
-        let sq = |a: i32, b: i32| (i64::from(a) - i64::from(b)).pow(2);
+        Self::snap_against(mine, mine.0.len(), theirs, want)
+    }
+
+    /// [`Placement::snap`] against one of the first `anchors` monitors of `mine` only, still clear of all
+    /// of them. `None` if nothing fits there: the others can cover every edge of the anchors.
+    pub fn snap_against(mine: &Block, anchors: usize, theirs: &Block, want: (i32, i32)) -> Option<Placement> {
+        // u128 of abs_diff: coordinates near i32::MIN/MAX would overflow the sum of two i64 squares.
+        let sq = |a: i32, b: i32| u128::from(a.abs_diff(b)).pow(2);
         let dist = |p: Placement| p.corner(mine, theirs).ok().map(|o| sq(o.0, want.0) + sq(o.1, want.1));
-        let mut best: Option<(i64, Placement)> = None;
-        for (mi, ti, side) in Self::all(mine, theirs) {
+        let mut best: Option<(u128, Placement)> = None;
+        for (mi, ti, side) in Self::all(mine, theirs).filter(|p| usize::from(p.0) < anchors) {
             let (m, t) = (&mine.0[usize::from(mi)], &theirs.0[usize::from(ti)]);
             let ((ms, ml), (ts, tl)) = (along(m, side), along(t, side));
             let want_along = if side.horizontal() { want.1 } else { want.0 };
@@ -324,7 +331,7 @@ impl Placement {
                 theirs: ti,
                 offset,
             };
-            let nearer = |d: i64, best: Option<(i64, Placement)>| best.is_none_or(|(b, _)| d < b);
+            let nearer = |d: u128, best: Option<(u128, Placement)>| best.is_none_or(|(b, _)| d < b);
             // Sliding only takes it further from `want`.
             if !dist(p).is_some_and(|d| nearer(d, best)) {
                 continue;

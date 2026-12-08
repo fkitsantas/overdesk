@@ -215,12 +215,20 @@ thread_local! {
     static COMMANDS: RefCell<Option<mpsc::WeakUnboundedSender<Command>>> = const { RefCell::new(None) };
 }
 
+/// Ends every session with a goodbye: what the app says before its process ends or is replaced. `false`: the
+/// controller is gone.
+fn say_goodbye(commands: &mpsc::UnboundedSender<Command>) -> bool {
+    // Twice: with several computers connected (Pro), the first may only close a page shown over them (an error, a
+    // pairing), as that page's own Cancel does. The second then ends the sessions; with none left it does nothing.
+    (0..2).all(|_| commands.send(Command::Disconnect).is_ok())
+}
+
 /// Cmd+Q, the Dock's Quit or a logout on a Mac: the process ends when this returns, and neither [`App::quit`] nor
 /// anything after the window's loop runs. So the same goodbyes are said here, and take no longer.
 #[cfg(target_os = "macos")]
 fn system_quit(ext: Option<&dyn Extension>) {
     let commands = COMMANDS.with_borrow(|c| c.as_ref()?.upgrade());
-    if commands.is_some_and(|c| c.send(Command::Disconnect).is_ok()) {
+    if commands.is_some_and(|c| say_goodbye(&c)) {
         std::thread::sleep(SHUTDOWN_GRACE); // the controller works on the runtime's own threads
     }
     end_runtime();
@@ -787,7 +795,9 @@ impl App {
             let heir = match key {
                 // Back to idle from a connecting, pairing, connected, lost or error page: the button that ended it (Disconnect,
                 // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
-                // The same after Try again, but not after a plain start, where nobody has pressed anything.
+                // The same after Try again, but not after a plain start, where nobody has pressed anything. Nor when a
+                // session ended under an extension's page: that page stays as it was, with the focus on it.
+                3 if matches!(self.key, 6 | 7) && self.on_ext_page() => None,
                 3 if retried || matches!(self.key, 4..=8) => Some(view::ADDRESS_TOGGLE),
                 2 if retried => Some(view::RETRY_BUTTON),
                 _ => None,

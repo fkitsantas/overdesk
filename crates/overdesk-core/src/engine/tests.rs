@@ -738,7 +738,12 @@ fn held_keys_and_buttons_are_released_on_every_way_out_of_driving() {
             };
             assert_eq!(releases(&out), want, "{held:?} via {exit}");
             assert!(!out.contains(&Action::Swallow(true)), "{held:?} via {exit}");
-            assert!(out.contains(&Action::Swallow(false)), "{held:?} via {exit}");
+            let first = out.iter().find(|a| matches!(a, Action::Swallow(_) | Action::Send(_)));
+            assert_eq!(
+                first,
+                Some(&Action::Swallow(false)),
+                "local input waits for no send: {held:?} via {exit}"
+            );
             assert!(
                 e.sent.keys.is_empty() && e.sent.buttons.is_empty(),
                 "{held:?} via {exit}"
