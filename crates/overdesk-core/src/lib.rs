@@ -147,33 +147,39 @@ pub fn walk<T>(
             && i64::from(b.y) <= a.bottom()
     };
     let landing = holding(target);
+    let start = holding(here);
+    // Where the straight path from `here` to the target first leaves `from`, through the side it
+    // reaches first.
+    let exit = |from: &Rect| {
+        let (dx, dy) = (i128::from(target.0 - here.0), i128::from(target.1 - here.1));
+        // Pixels to step on each axis to leave `from`; both are at least 1 here.
+        let gx = i128::from(if dx > 0 {
+            from.right() - here.0
+        } else {
+            here.0 - i64::from(from.x) + 1
+        });
+        let gy = i128::from(if dy > 0 {
+            from.bottom() - here.1
+        } else {
+            here.1 - i64::from(from.y) + 1
+        });
+        // i128: a step times a delta can pass `i64` at the far ends of the `i32` plane.
+        let out = if gx * dy.abs() <= gy * dx.abs() {
+            (gx * dx.signum(), dy * gx / dx.abs())
+        } else {
+            (dx * gy / dy.abs(), gy * dy.signum())
+        };
+        (here.0 + out.0 as i64, here.1 + out.1 as i64)
+    };
     // Further away, another computer may sit in between, and a flick must not jump over it.
     if let Some(to) = landing {
-        match holding(here) {
+        match start {
             Some(from) if !touch(from, to) => {}
             // Monitors that meet at a corner or along part of an edge leave a notch beside them: the
             // path leaves `from` through the side it reaches first, and another computer on that side
             // is entered as a slow push would.
             Some(from) if from != to => {
-                let (dx, dy) = (i128::from(target.0 - here.0), i128::from(target.1 - here.1));
-                // Pixels to step on each axis to leave `from`; both are at least 1 here.
-                let gx = i128::from(if dx > 0 {
-                    from.right() - here.0
-                } else {
-                    here.0 - i64::from(from.x) + 1
-                });
-                let gy = i128::from(if dy > 0 {
-                    from.bottom() - here.1
-                } else {
-                    here.1 - i64::from(from.y) + 1
-                });
-                // i128: a step times a delta can pass `i64` at the far ends of the `i32` plane.
-                let out = if gx * dy.abs() <= gy * dx.abs() {
-                    (gx * dx.signum(), dy * gx / dx.abs())
-                } else {
-                    (dx * gy / dy.abs(), gy * dy.signum())
-                };
-                let p = (here.0 + out.0 as i64, here.1 + out.1 as i64);
+                let p = exit(from);
                 if holding(p).is_none()
                     && let Some((who, m)) = across(p)
                 {
@@ -186,10 +192,10 @@ pub fn walk<T>(
     }
     // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
     // the target: a fast flick must not reach another computer past a wall a slow push stops at.
-    let Some(mut edge) = cur
-        .iter()
-        .find(|m| m.contains(here))
-        .map(|m| m.clamp(target))
+    // A flick that lands on a far monitor starts where its path leaves, so it meets what a slow push
+    // along the same path would.
+    let Some(mut edge) = start
+        .map(|from| from.clamp(if landing.is_some() { exit(from) } else { target }))
         .or_else(|| nearest(cur, target))
     else {
         return (pos, None);

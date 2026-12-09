@@ -2,7 +2,7 @@
 //! The desktop's displays: the bounding box every capture and injection coordinate is relative
 //! to, cached briefly.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::input::{Rect, Stamped, box_relative};
@@ -15,7 +15,7 @@ const BOUNDS_TTL: Duration = Duration::from_secs(1);
 static BOUNDS: Mutex<Stamped<Rect>> = Mutex::new(Stamped::new());
 
 /// The last [`displays`] reading.
-static DISPLAYS: Mutex<Stamped<Vec<Rect>>> = Mutex::new(Stamped::new());
+static DISPLAYS: Mutex<Stamped<Arc<[Rect]>>> = Mutex::new(Stamped::new());
 
 /// Bounding box of every active display in global points (main display at 0,0, y down;
 /// origins may be negative). Falls back to the main display if the list is unavailable.
@@ -46,9 +46,10 @@ fn display_rect(id: objc2_core_graphics::CGDirectDisplayID) -> Rect {
     }
 }
 
-/// [`read_displays`], cached for [`BOUNDS_TTL`] like [`desktop_bounds`].
-pub(super) fn displays() -> Vec<Rect> {
-    Stamped::cached(&DISPLAYS, BOUNDS_TTL, read_displays)
+/// [`read_displays`], cached for [`BOUNDS_TTL`] like [`desktop_bounds`]. Shared, so a cached
+/// reading costs no allocation on the motion path.
+pub(super) fn displays() -> Arc<[Rect]> {
+    Stamped::cached(&DISPLAYS, BOUNDS_TTL, || read_displays().into())
 }
 
 /// Every active display's bounds in global points; empty when CoreGraphics reports none.

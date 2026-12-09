@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use x11rb::connection::Connection;
-use x11rb::errors::ReplyError;
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
@@ -95,8 +95,7 @@ pub(super) fn key_map(conn: &RustConnection) -> Option<KeyMap> {
 /// of FreeBSD and OpenBSD) rather than `evdev`. `Some(false)` when the server answered that it has
 /// no XKB or no name; `None` when a request failed, so the caller asks again at the next connect.
 fn keycodes_are_xfree86(conn: &RustConnection) -> Option<bool> {
-    use x11rb::protocol::xkb::{self, ConnectionExt as _};
-    if !xkb::use_extension(conn, 1, 0).ok()?.reply().ok()?.supported {
+    if !has_xkb(conn)? {
         return Some(false);
     }
     let names = conn
@@ -109,6 +108,16 @@ fn keycodes_are_xfree86(conn: &RustConnection) -> Option<bool> {
     };
     let reply = conn.get_atom_name(atom).ok()?.reply().ok()?;
     Some(reply.name.starts_with(b"xfree86"))
+}
+
+/// Whether the server has XKB 1.0; `None` if a request failed. A server without the extension is
+/// `Some(false)`: x11rb reports it as an error before any XKB request is sent, not a lost connection.
+pub(super) fn has_xkb(conn: &RustConnection) -> Option<bool> {
+    match xkb::use_extension(conn, 1, 0) {
+        Ok(cookie) => cookie.reply().ok().map(|r| r.supported),
+        Err(ConnectionError::UnsupportedExtension) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// How long a [`layout`] reading is reused: callers ask from async workers, and each fresh
@@ -939,10 +948,7 @@ impl Injector {
     /// on Mod5) is in effect: held here, by a peer, latched or locked. `None` if the server does not answer.
     fn typing_state(&self) -> Option<(KeyMap, usize, bool, bool)> {
         let map = key_map(&self.conn)?;
-        let xkb_on = xkb::use_extension(&self.conn, 1, 0)
-            .ok()?
-            .reply()
-            .is_ok_and(|r| r.supported);
+        let xkb_on = has_xkb(&self.conn)?;
         let state = xkb_on
             .then(|| self.conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok())
             .flatten();
@@ -1026,8 +1032,18 @@ impl Injector {
         }
         settle(self.typed_at);
         let lent = std::mem::take(&mut self.lent);
-        // No answer: the connection is gone, and the keycodes with it.
         let Some(map) = key_map(&self.conn) else {
+            // The keymap is server state and outlives this connection: put the spares back over a
+            // fresh one, else they keep the lent keysyms until the next layout change.
+            if let Ok((conn, _)) = connect()
+                && let Some(map) = key_map(&conn)
+            {
+                for (first, count) in runs(&still_lent(&map, &lent)) {
+                    let syms = vec![0; usize::from(count) * map.per];
+                    let _ = conn.change_keyboard_mapping(count, first, map.per as u8, &syms);
+                }
+                let _ = conn.flush();
+            }
             return;
         };
         for (first, count) in runs(&still_lent(&map, &lent)) {

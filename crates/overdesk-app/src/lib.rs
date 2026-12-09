@@ -1037,8 +1037,8 @@ impl App {
     }
 
     /// Draws the page `zoom` steps larger than normal and saves that, if it is not so already. While the gesture
-    /// file could not be read, the zoom applies for this run only: saving it would write the defaults over the
-    /// user's gesture choices.
+    /// file could not be read, the zoom applies for this run only, and a notice says so: saving it would write the
+    /// defaults over the user's gesture choices.
     fn zoom_to(&mut self, zoom: u8) -> Task<Message> {
         if zoom == self.drawn && zoom == self.gestures.zoom {
             return Task::none();
@@ -1046,6 +1046,7 @@ impl App {
         self.gestures.zoom = zoom;
         let drawn = self.draw_at(zoom);
         let saved = if self.gestures_unread {
+            self.notice = Some("Couldn't read your settings file. This zoom applies until you quit.".into());
             Task::none()
         } else {
             self.save_gestures()

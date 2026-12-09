@@ -424,6 +424,17 @@ fn a_flick_past_part_of_a_shared_edge_crosses_into_the_notch_the_peer_fills() {
 }
 
 #[test]
+fn a_flick_to_a_far_monitor_crosses_into_the_peer_its_path_passes() {
+    // A and B do not touch; C joins them along the top, and the peer sits below C.
+    let mine = vec![r(0, 0, 1000, 1000), r(1000, 0, 1000, 500), r(2000, 0, 1000, 1000)];
+    let mut s = Switcher::new(mine, vec![r(1000, 500, 1000, 500)]).unwrap();
+    s.set_mine(990, 900);
+    assert_eq!(s.move_by(11, -8), switched(1, 392), "a slow push crosses");
+    s.set_mine(990, 900);
+    assert_eq!(s.move_by(1100, -800), switched(999, 0), "so does a flick onto B");
+}
+
+#[test]
 fn a_two_monitor_peer_is_entered_by_whichever_monitor_is_across() {
     // This laptop 1000x600; the peer's monitors: 800x300 high at y 0 and 800x300 low at y 300,
     // plus a third monitor beyond the peer's span.

@@ -8,7 +8,7 @@ use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use super::super::keysym::{KeyMap, has_alt_gr_level};
-use super::super::x11::{connect, key_map};
+use super::super::x11::{connect, has_xkb, key_map};
 use super::{group_and_num_lock, held_mods};
 use crate::text::OsMods;
 
@@ -32,7 +32,7 @@ impl Live {
         let (conn, _) = connect().ok()?;
         let (mut group, mut num) = (0, false);
         // Without XKB the first group is used and never changes.
-        if xkb::use_extension(&conn, 1, 0).ok()?.reply().is_ok_and(|r| r.supported) {
+        if has_xkb(&conn)? {
             // State changes only for the group and the locks: every modifier press would queue an
             // event that nothing reads between sessions.
             let read = xkb::StatePart::GROUP_STATE | xkb::StatePart::MODIFIER_LOCK;

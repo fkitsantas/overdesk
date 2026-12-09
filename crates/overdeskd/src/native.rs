@@ -281,6 +281,10 @@ fn queue_inject(q: &InjectQueue, action: Inject) -> bool {
         q.moves.fetch_sub(1, Ordering::AcqRel);
         return true;
     }
+    // A move changes nothing `Held` tracks, so it needs no lock.
+    if matches!(action, Inject::Move { .. } | Inject::MoveBy { .. }) {
+        return q.tx.send(action).is_ok();
+    }
     let mut held = q.held.relock();
     if !held.admit(&action) {
         if counted {

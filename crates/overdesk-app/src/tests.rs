@@ -1832,6 +1832,7 @@ fn a_zoom_is_not_saved_over_choices_that_could_not_be_read() {
     assert_eq!(app.gestures.zoom, 2, "it applies for this run");
     assert_eq!(app.save_seq, 0, "but the defaults are not written over the file");
     assert!(app.gestures_unread);
+    assert!(app.notice.is_some(), "and the user is told why it will not last");
 }
 
 #[test]

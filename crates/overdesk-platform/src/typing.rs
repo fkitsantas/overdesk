@@ -8,7 +8,8 @@ pub(crate) const MAX_CHARS: usize = 64;
 
 /// The part of `text` one call types: all of it when it has at most [`MAX_CHARS`] characters and
 /// each one passes the wire's `KeyText` rule ([`overdesk_proto::key_text_is_valid`]), else nothing.
-/// So no caller can type control keys, shortcuts or hidden characters.
+/// So no caller can type control keys or hidden characters; modifiers the peer holds still apply,
+/// as with its own key presses.
 pub(crate) fn typed(text: &str) -> &str {
     let ok = |c: char| overdesk_proto::key_text_is_valid(c.encode_utf8(&mut [0; 4]));
     if text.chars().count() <= MAX_CHARS && text.chars().all(ok) {

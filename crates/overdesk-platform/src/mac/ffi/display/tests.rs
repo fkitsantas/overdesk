@@ -27,7 +27,7 @@ fn the_main_display_sits_at_the_origin_of_the_global_plane() {
 
 #[test]
 fn the_cached_box_and_displays_match_a_fresh_reading() {
-    assert_eq!(displays(), read_displays());
+    assert_eq!(*displays(), *read_displays());
     assert_eq!(desktop_bounds(), read_desktop_bounds());
     assert_eq!(desktop_bounds(), desktop_bounds());
 }
