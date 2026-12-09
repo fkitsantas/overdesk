@@ -41,9 +41,10 @@ pub enum Ended {
 
 /// Leaves the platform safe when a session ends however it ends: a normal return, a panic
 /// or the future being dropped by an abort. Not swallowing, no edge guarded, nothing held.
-struct Cleanup(DynPlatform);
+/// The Pro hub holds one too, so both editions leave the same state behind.
+pub struct Cleanup<P: Platform + ?Sized>(pub Arc<P>);
 
-impl Drop for Cleanup {
+impl<P: Platform + ?Sized> Drop for Cleanup<P> {
     fn drop(&mut self) {
         self.0.set_move_filter(None);
         self.0.swallow(false);

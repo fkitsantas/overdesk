@@ -679,14 +679,21 @@ mod imp {
 
     /// Why [`via_child`] gave no reply.
     pub(super) enum ChildError {
-        /// The helper did not start or refused (it exited without a reply, as after an update
-        /// replaced the executable on disk): the caller may use the Keychain in-process.
+        /// The helper did not start, refused (it exited without a reply, as after an update
+        /// replaced the executable on disk) or is not our code: the caller may use the Keychain in-process.
         Unavailable(String),
         /// The helper ran and failed.
         Failed(String),
     }
 
     /// Runs one request in a child of `exe` (this executable) and returns its reply; a child silent for `timeout` fails.
+    ///
+    /// The child must be our own code ([`peer::is_our_code`]) once it has sent the challenge, while it waits for
+    /// the request; one that is not is ended, and the caller uses the Keychain in-process. That stops a plain
+    /// swapped executable from reading a secret being saved or feeding back one being loaded. It does not stop
+    /// one that sends the challenge, hands its socket to a forked process and then execs into Overdesk under the
+    /// same pid: the forked process reads the request. The helper's own check of us closes that by echoing a
+    /// challenge it sent; this side has no such step. Nor is the reply checked, as the helper has exited by then.
     pub(super) fn via_child(
         exe: &Path,
         req: &helper::Request,
@@ -721,6 +728,11 @@ mod imp {
                 ));
             }
             Err(_) => return Err(end(&mut child, ChildError::Failed("keychain helper: timed out".into()))),
+        }
+        // The request may carry a secret: only our own code gets it (see the limits above).
+        let ours = i32::try_from(child.id()).is_ok_and(|pid| peer::is_our_code(&mine, pid));
+        if !ours {
+            return Err(end(&mut child, unavailable(&"not our code")));
         }
         let _ = mine.set_read_timeout(None); // the reply has its own timeout below
         let mut frame = Zeroizing::new(nonce);

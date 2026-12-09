@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The one small file in the store folder that remembers each paired computer: its name, its OS,
 //! where its screen sits against this one's, its last monitors (so an offline computer can be drawn
-//! and moved) and when it was last connected.
+//! and moved), when it was last connected and where it was last reached.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddrV4;
 use std::path::Path;
 
 use overdesk_core::arrange::{Block, Placement};
@@ -17,14 +18,15 @@ use super::Side;
 use crate::Arrangement;
 
 /// The file in the store folder with one line per paired computer, tab-separated and in this order:
-/// hex id, name, OS id, side, placement, monitors, last. A field that is not known yet is empty.
+/// hex id, name, OS id, side, placement, monitors, last, address. A field that is not known yet is empty.
 ///
 /// Only the first four existed in the first format, and a reader takes the fields it knows and ignores
 /// any after them, so an older build still reads its side word from a newer file. The side is written
 /// from the placement; a line with a side and no placement is an old one, and is read as the side
 /// ([`Arrangement::Side`]) without being rewritten. The placement is `mine:side:theirs:offset` (see
 /// [`Placement`]) and the monitors are `x,y,w,h` each, `;` between, box-relative; `last` counts up
-/// from 1 with each computer that connects, so the highest is the most recent.
+/// from 1 with each computer that connects, so the highest is the most recent. The address is
+/// `a.b.c.d:port`.
 pub(super) const PEERS_FILE: &str = "peers.txt";
 
 /// What is remembered of one paired computer.
@@ -44,6 +46,9 @@ pub struct Known {
     pub monitors: Vec<Rect>,
     /// 0 if it never connected since this was kept; else a rank among the computers, higher is later.
     pub last: u32,
+    /// The address our last dial to it that started a session went to; tried first after a restart,
+    /// before any announced one, which anyone on the network can forge.
+    pub address: Option<SocketAddrV4>,
 }
 
 impl Known {
@@ -113,6 +118,7 @@ fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
             let placement = f.next().and_then(parse_placement);
             let monitors = f.next().map(parse_monitors).unwrap_or_default();
             let last = f.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let address = f.next().and_then(|s| s.trim().parse().ok());
             Some((
                 id,
                 Known {
@@ -122,6 +128,7 @@ fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
                     placement,
                     monitors,
                     last,
+                    address,
                 },
             ))
         })
@@ -146,8 +153,9 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
                 .map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
                 .collect::<Vec<_>>()
                 .join(";");
+            let address = k.address.map_or_else(String::new, |a| a.to_string());
             format!(
-                "{}\t{}\t{os}\t{side}\t{placement}\t{monitors}\t{}\n",
+                "{}\t{}\t{os}\t{side}\t{placement}\t{monitors}\t{}\t{address}\n",
                 id.to_hex(),
                 k.name,
                 k.last
@@ -196,7 +204,7 @@ pub fn load_names_oses(dir: &Path) -> Result<(BTreeMap<PeerId, String>, BTreeMap
 }
 
 /// Saves `names` and `oses` as the whole of what is known of each computer, keeping the rest
-/// already saved (side, placement, monitors), and drops a computer in neither. For Overdesk Pro, which keeps its own maps.
+/// already saved (side, placement, monitors, rank, address), and drops a computer in neither. For Overdesk Pro, which keeps its own maps.
 ///
 /// # Errors
 ///

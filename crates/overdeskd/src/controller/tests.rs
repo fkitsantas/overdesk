@@ -759,6 +759,32 @@ async fn with_no_address_known_to_work_each_failure_tries_the_next_announced_one
 }
 
 #[tokio::test]
+async fn an_address_that_worked_takes_turns_with_each_announced_one_in_turn() {
+    let (mut sup, _rx) = backing_off("turns-each", Phase::Idle);
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let (good, first, second) = (bind().await.unwrap(), bind().await.unwrap(), bind().await.unwrap());
+    let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
+    sup.shared.good.relock().insert(OTHER, at(&good));
+    sup.shared.state.send_modify(|s| s.nearby[0].address = at(&first));
+    let heard = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: at(&first),
+        addresses: vec![at(&first), at(&second)],
+        seen: 0,
+    };
+    sup.shared.found.relock().insert(OTHER, heard);
+    for (strikes, socket) in [(0, &good), (1, &first), (2, &good), (3, &second)] {
+        sup.shared.retry_after.relock().clear();
+        sup.shared.strikes.relock().insert(OTHER, strikes);
+        while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        sup.auto_dial(ME, Instant::now());
+        dialed(socket, "the dial after that many failures").await;
+    }
+}
+
+#[tokio::test]
 async fn announced_addresses_are_tried_without_a_wait_until_each_has_failed_once() {
     let (mut sup, _rx) = backing_off("cycling", Phase::Idle);
     // Port 0 cannot be dialed, so each attempt fails at once.

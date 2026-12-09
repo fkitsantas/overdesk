@@ -192,14 +192,16 @@ pub fn walk<T>(
     }
     // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
     // the target: a fast flick must not reach another computer past a wall a slow push stops at.
-    // A flick that lands on a far monitor starts, and goes on from each monitor it crosses, where its
-    // path leaves, so it meets what a slow push along the same path would.
+    // A flick starts, and goes on from each monitor it crosses, where its path leaves, so it meets
+    // what a slow push along the same path would, whether or not it lands on a monitor.
     let Some(mut edge) = start
-        .map(|from| from.clamp(if landing.is_some() { exit(from) } else { target }))
+        .map(|from| from.clamp(exit(from)))
         .or_else(|| nearest(cur, target))
     else {
         return (pos, None);
     };
+    // The monitor the cursor stops on at a wall.
+    let mut last = start;
     // Each hop crosses onto another monitor of this computer; a layout has at most this many.
     'hop: for _ in 0..MAX_MONITORS {
         // Exit direction per axis: -1, 0 or 1, from how far the target overshot the edge.
@@ -212,7 +214,9 @@ pub fn walk<T>(
             }
             let probe = (edge.0 + px, edge.1 + py);
             if let Some(next) = cur.iter().find(|m| m.contains(probe)) {
-                edge = next.clamp(if landing.is_some() { exit(next) } else { target });
+                // With no start there is no path to follow, only the target.
+                edge = next.clamp(if start.is_some() { exit(next) } else { target });
+                last = Some(next);
                 continue 'hop;
             }
             if let Some((to, m)) = across(probe) {
@@ -221,8 +225,10 @@ pub fn walk<T>(
         }
         break;
     }
-    // No other computer on the way: a gap between two monitors of this one is crossed.
-    (at(if landing.is_some() { target } else { edge }), None)
+    // No other computer on the way: a gap between two monitors of this one is crossed, and a wall
+    // stops the cursor at the point of its last monitor nearest the target, not where the path left.
+    let wall = last.map_or(edge, |m| m.clamp(target));
+    (at(if landing.is_some() { target } else { wall }), None)
 }
 
 /// Result of a relative cursor move. Coordinates are local to the screen that now holds the cursor.

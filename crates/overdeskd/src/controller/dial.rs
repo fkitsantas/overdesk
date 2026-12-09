@@ -29,8 +29,8 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 pub const RETRY_AFTER_UNEXPECTED: Duration = Duration::from_secs(60);
 
 /// How long the display and the device name may take to read while a session is set up. The peer waits
-/// [`SETUP_TIMEOUT`] for our `Hello`, so it must leave before that.
-const READ_TIMEOUT: Duration = SETUP_TIMEOUT.saturating_sub(Duration::from_secs(1));
+/// [`SETUP_TIMEOUT`] for our `Hello`, so it must leave before that. The Pro links use it too.
+pub const READ_TIMEOUT: Duration = SETUP_TIMEOUT.saturating_sub(Duration::from_secs(1));
 
 /// What the user reads when a VPN is up and a computer cannot be reached.
 pub const VPN_HINT: &str =

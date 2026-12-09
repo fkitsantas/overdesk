@@ -445,6 +445,33 @@ fn a_helper_that_answers_nonsense_or_never_is_a_failure_and_not_a_fallback() {
     assert!(matches!(silent, Err(ChildError::Failed(m)) if m.contains("timed out")));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_that_is_not_our_code_never_gets_the_request() {
+    use super::helper::{Op, Request};
+    use super::imp::{ChildError, TIMEOUT, via_child};
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::tempdir().unwrap();
+    let (exe, got) = (scratch.path().join("swapped"), scratch.path().join("got"));
+    // Echoes a challenge as the helper would, then keeps whatever it is sent.
+    let script = format!("#!/bin/sh\nprintf 0123456789abcdef\ncat > '{}'\n", got.display());
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let req = Request {
+        op: Op::Save,
+        service: super::SERVICE.into(),
+        account: "/overdesk-no-such-account".into(),
+        secret: Zeroizing::new(b"plaintext secret".to_vec()),
+    };
+    let r = via_child(&exe, &req, TIMEOUT);
+    assert!(
+        matches!(r, Err(ChildError::Unavailable(_))),
+        "falls back to the Keychain in-process"
+    );
+    let sent = std::fs::read(&got).unwrap_or_default();
+    assert!(!sent.windows(6).any(|w| w == b"secret"), "the secret was sent");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_named_secret_file_others_can_write_is_not_believed() {

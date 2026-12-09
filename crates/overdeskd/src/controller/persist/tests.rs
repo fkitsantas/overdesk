@@ -156,8 +156,8 @@ fn an_old_file_reads_as_its_side_and_is_not_rewritten_by_reading() {
     std::fs::write(dir.join(PEERS_FILE), &old).unwrap();
     let got = &load_peers(&dir).unwrap()[&a];
     assert_eq!(
-        (got.side, got.placement, got.monitors.is_empty(), got.last),
-        (Some(Side::Above), None, true, 0)
+        (got.side, got.placement, got.monitors.is_empty(), got.last, got.address),
+        (Some(Side::Above), None, true, 0, None)
     );
     assert_eq!(
         got.arrangement(),
@@ -191,12 +191,13 @@ fn a_new_line_round_trips_and_an_older_build_still_reads_its_side_word() {
         placement: Some(placement),
         monitors: vec![rect(0, 0, 1440, 900), rect(1440, 100, 800, 600)],
         last: 7,
+        address: Some("192.168.1.20:4711".parse().unwrap()),
     };
     let text = render_peers(&BTreeMap::from([(a, known.clone())]));
     assert_eq!(
         text,
         format!(
-            "{}\tStudio\tmacos\tbelow\t1:below:0:-120\t0,0,1440,900;1440,100,800,600\t7\n",
+            "{}\tStudio\tmacos\tbelow\t1:below:0:-120\t0,0,1440,900;1440,100,800,600\t7\t192.168.1.20:4711\n",
             a.to_hex()
         )
     );
@@ -272,6 +273,13 @@ fn bad_placements_and_monitors_read_as_nothing() {
             .is_empty(),
         "overlap"
     );
+    for bad in ["x", "1.2.3.4", "1.2.3.4:99999", "[::1]:5"] {
+        assert_eq!(
+            parse_peers(&format!("{}\t{bad}\n", line("", "", "1").trim_end()))[&a].address,
+            None,
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]

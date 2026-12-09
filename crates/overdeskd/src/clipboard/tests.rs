@@ -556,6 +556,42 @@ async fn a_copy_is_read_when_the_os_says_the_clipboard_changed() {
     assert_eq!(pump.next_reading().await, Some(Reading::Text(some("new"))));
 }
 
+#[tokio::test]
+async fn a_copy_read_before_the_baseline_is_taken_does_not_replace_it() {
+    let live = Arc::new(Live {
+        watched: true,
+        ..Live::default()
+    });
+    live.copy("old");
+    let mut pump = ClipboardPump::start(live.clone());
+    let r = pump.readings.clone();
+    let landed = |want: &str| r.slot.relock().as_ref() == Some(&Reading::Text(some(want)));
+    let wait = async |done: &dyn Fn() -> bool| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the watcher read it");
+    };
+    wait(&|| r.baseline.relock().is_some() || landed("old")).await;
+    // The session has not taken the baseline yet when the user copies.
+    live.copy("new");
+    (live.hook.lock().unwrap().as_ref().expect("the pump asked to be told"))();
+    wait(&|| landed("new")).await;
+    assert_eq!(
+        pump.next_reading().await,
+        Some(Reading::Text(some("old"))),
+        "the baseline"
+    );
+    assert_eq!(
+        pump.next_reading().await,
+        Some(Reading::Text(some("new"))),
+        "then the copy"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_watcher_that_has_ended_is_replaced_by_polling() {
     let live = Arc::new(Live {

@@ -83,6 +83,29 @@ fn fresh(
     (shared, rx, dir, store)
 }
 
+#[test]
+fn the_address_a_peer_was_reached_at_is_tried_first_after_a_restart() {
+    let (shared, _rx, dir, store) = fresh("good-saved");
+    let fp = [6; 32];
+    let id = peer_id(&fp);
+    store.pin(fp).unwrap();
+    let at: std::net::SocketAddrV4 = "192.168.1.20:4711".parse().unwrap();
+    shared.good.relock().insert(id, at);
+    shared.learn_peer(&fp, id, ("Desk", Os::Linux), vec![]);
+    let (state, _rx) = watch::channel(AppState::new("me".into(), Os::Linux));
+    let again = Shared::new(
+        dir.clone(),
+        state,
+        PinBook::new(dir.clone(), store),
+        load_peers(&dir),
+        (Me::new("me", Os::Linux, 1, 1), PeerId([0xee; 16])),
+        None,
+        Arc::new(crate::testing::Silent),
+    );
+    assert_eq!(again.good.relock().get(&id), Some(&at));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn heard(id: u8, name: &str, port: u16) -> Nearby {
     Nearby {
         id: PeerId([id; 16]),
@@ -353,7 +376,7 @@ async fn moving_an_offline_computer_saves_the_place_shows_it_and_is_offered_at_t
     }
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(
-        saved.contains("\tabove\t0:above:1:0\t0,0,100,50;100,0,100,50\t1\n"),
+        saved.contains("\tabove\t0:above:1:0\t0,0,100,50;100,0,100,50\t1\t\n"),
         "{saved:?}"
     );
     // What does not fit, or is nobody's, changes nothing.

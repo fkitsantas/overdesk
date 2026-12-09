@@ -59,9 +59,9 @@ Both computers must hold the same Desk before any input flows:
   when the gap ends). A Desk that was adopted is never sent back. While the cursor is on the other computer
   or driven by it, the new Desk is held and laid out once the cursor is home. A change of display size or
   monitors still ends the session, and the reconnect announces the new layout.
-- Each computer saves where the other sits, with the other's last monitors, in `peers.txt`; the next
-  session's first Desk is authored from it. A computer that is not connected is drawn dimmed at its saved
-  place and can still be moved there.
+- Each computer saves where the other sits, with the other's last monitors and the address it last reached
+  it at, in `peers.txt`; the next session's first Desk is authored from it. A computer that is not
+  connected is drawn dimmed at its saved place and can still be moved there.
 - There is no master configuration file, and the Desk carries layout only, never trust.
 
 Pro, with three or more devices, replicates the Desk as a versioned document that every peer keeps

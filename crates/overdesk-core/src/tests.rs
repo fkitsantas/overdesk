@@ -424,6 +424,17 @@ fn a_flick_past_part_of_a_shared_edge_crosses_into_the_notch_the_peer_fills() {
 }
 
 #[test]
+fn a_flick_that_lands_on_no_monitor_crosses_where_its_path_leaves() {
+    // The peer sits beside the upper half of our right edge; the flick ends below it, off every monitor.
+    let mut s = sw(r(0, 0, 1920, 1080), r(1920, 0, 1920, 540));
+    s.set_mine(1900, 500);
+    assert_eq!(s.move_by(40, 60), switched(20, 539), "the path leaves through the peer");
+    // Below the peer the same flick stops at the wall, nearest the target.
+    s.set_mine(1900, 700);
+    assert_eq!(s.move_by(40, 60), within(1919, 760));
+}
+
+#[test]
 fn a_flick_to_a_far_monitor_crosses_into_the_peer_its_path_passes() {
     // A and B do not touch; C joins them along the top, and the peer sits below C.
     let mine = vec![r(0, 0, 1000, 1000), r(1000, 0, 1000, 500), r(2000, 0, 1000, 1000)];

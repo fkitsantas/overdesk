@@ -29,6 +29,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_W
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 xkeysym = "0.2.1"
+# winit and arboard still pull in x11rb 0.13; the two merge once they move to 0.14 (kept latest on purpose).
 x11rb = { version = "0.14.0", default-features = false, features = ["xinput", "xtest", "xfixes", "randr", "xkb"] }
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "input_capture", "remote_desktop", "screencast", "settings"] }
 reis = { version = "0.7.1", features = ["tokio"] }

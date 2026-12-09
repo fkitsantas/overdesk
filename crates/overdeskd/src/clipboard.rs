@@ -293,11 +293,14 @@ fn key(r: &Reading) -> Key {
     }
 }
 
-/// The latest-wins slot between the watcher and the pump: at most one reading, taken (not cloned)
-/// by the reader, so a 1 MiB copy is held once.
+/// The latest-wins slot between the watcher and the pump: the baseline and at most one later
+/// reading, each taken (not cloned) by the reader, so a 1 MiB copy is held once.
 #[derive(Default)]
 struct Readings {
-    /// The newest reading not yet taken.
+    /// The session's first reading until taken: kept apart from `slot`, so a copy read right after
+    /// it cannot replace it and then be taken for the baseline (never sent).
+    baseline: Mutex<Option<Reading>>,
+    /// The newest later reading not yet taken.
     slot: Mutex<Option<Reading>>,
     /// Wakes the reader; a permit is kept if it was not waiting.
     wake: Notify,
@@ -450,7 +453,8 @@ async fn watch_clipboard(
         .flatten()
         .unwrap_or_else(|| (Reading::Unreadable, key(&Reading::Unreadable)));
     let mut published = Some(baseline.1);
-    readings.put(baseline.0);
+    *readings.baseline.relock() = Some(baseline.0);
+    readings.wake.notify_one();
     let mut pacer = Pacer::new(every, watch.is_none() && last.is_none());
     let mut watching = watch.is_some();
     loop {
@@ -694,7 +698,8 @@ impl ClipboardPump {
     pub(crate) async fn next_reading(&mut self) -> Option<Reading> {
         loop {
             let closed = self.readings.closed.load(Ordering::SeqCst);
-            if let Some(r) = self.readings.slot.relock().take() {
+            let first = self.readings.baseline.relock().take();
+            if let Some(r) = first.or_else(|| self.readings.slot.relock().take()) {
                 return Some(r);
             }
             if closed {

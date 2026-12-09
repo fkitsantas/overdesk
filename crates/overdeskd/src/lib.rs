@@ -38,6 +38,8 @@ pub use overdesk_platform::text::KeyChar;
 pub use platform::{Clipboard, Platform};
 pub use redact::redact_action;
 #[doc(hidden)]
+pub use run::Cleanup;
+#[doc(hidden)]
 pub use run::ended_by;
 #[doc(hidden)]
 pub use run::next_local;

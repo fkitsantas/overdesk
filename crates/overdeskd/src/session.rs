@@ -206,7 +206,8 @@ pub async fn introduce_with(
     };
     link.trust(pinned).map_err(SessionError::from)?;
     let mut peer = hello(link, &me).await?;
-    // Version, OS, screen and features only: nothing the peer typed or copied is ever in a Hello.
+    // Id, name, OS, screen, protocol and features: nothing the peer typed or copied is ever in a
+    // Hello. The name is the peer's own choice, so diagnostics files scrub it from this line.
     log::info(format_args!(
         "peer introduced: {} \"{}\", {}, screen {}x{}, protocol v{}, features {:#x}",
         log::short_id(&peer.id),

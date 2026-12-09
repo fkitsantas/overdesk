@@ -36,7 +36,7 @@ use shared::Shared;
 pub use shared::{pairing_timer, pins_or_warn, set_pairing};
 use trust::{Direction, PinBook};
 
-pub use dial::{RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};
+pub use dial::{READ_TIMEOUT, RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};
 pub use model::{
     AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
@@ -45,7 +45,8 @@ pub use nearby::{apply, kind_name, nearby_list, paired_list, pick};
 
 /// How long without a session before the higher id dials too, for the case where the lower one
 /// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
-const HIGHER_DIALS_AFTER: Duration = Duration::from_secs(30);
+/// The Pro links start from it too.
+pub const HIGHER_DIALS_AFTER: Duration = Duration::from_secs(30);
 
 /// How long an automatic dial that has started holds off another to the same peer, until it fails
 /// (which sets the real backoff) or the session starts (which clears it).
@@ -286,6 +287,9 @@ impl Supervisor {
                 .unwrap_or_default();
             let address = match good {
                 Some(at) if strikes % 2 == 0 => at,
+                // In between, each announced address in turn: one that worked may have gone stale (a new
+                // lease, or one saved before a restart), and forged ones sorted first must not hide the real one.
+                Some(_) if !announced.is_empty() => announced[(strikes / 2) as usize % announced.len()],
                 None if !announced.is_empty() => announced[strikes as usize % announced.len()],
                 _ => t.address,
             };

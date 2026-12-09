@@ -113,8 +113,9 @@ pub(super) struct Shared {
     pub(super) left: Mutex<BTreeSet<PeerId>>,
     /// The address each paired peer's last session was dialed at: tried first, since an
     /// announcement on the network is unauthenticated and may be forged, and the only one for a peer
-    /// that is not announced (a typed address on another network). A peer that left or was
-    /// disconnected has none, so it is not redialed.
+    /// that is not announced (a typed address on another network). Saved with the peer, and read back at
+    /// start, so a restart does not leave only the announced ones to try. A peer that left or was
+    /// disconnected has none, so it is not redialed until a restart reads its saved one back.
     pub(super) good: Mutex<BTreeMap<PeerId, std::net::SocketAddrV4>>,
     /// Earliest time an automatic dial to a peer may be retried after a failure.
     pub(super) retry_after: Mutex<BTreeMap<PeerId, Instant>>,
@@ -199,11 +200,16 @@ impl Shared {
             log::warn(format_args!("could not read the saved computers: {e}"));
         }
         let peers_unreadable = peers.is_err();
+        let good = peers
+            .iter()
+            .flatten()
+            .filter_map(|(id, k)| Some((*id, k.address?)))
+            .collect();
         let this = Self {
             dir,
             closer: Mutex::default(),
             left: Mutex::default(),
-            good: Mutex::default(),
+            good: Mutex::new(good),
             retry_after: Mutex::default(),
             strikes: Mutex::default(),
             backoff_set: Notify::new(),
@@ -323,9 +329,9 @@ impl Shared {
             .collect()
     }
 
-    /// Keeps what an authenticated peer said of itself, its monitors and where it sits (the newest
-    /// in `placed`), and ranks it the most recent, unless it was forgotten meanwhile (its pin is
-    /// gone): the check and the write share a lock with [`forget_files`](Self::forget_files). Blocks on the file.
+    /// Keeps what an authenticated peer said of itself, its monitors, where it sits (the newest in
+    /// `placed`) and the address it was reached at (in `good`), and ranks it the most recent, unless
+    /// it was forgotten meanwhile (its pin is gone): the check and the write share a lock with [`forget_files`](Self::forget_files). Blocks on the file.
     pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), monitors: Vec<Rect>) {
         let _files = self.files.relock();
         if !self.book.contains(fp) {
@@ -345,6 +351,8 @@ impl Shared {
         if !monitors.is_empty() {
             known.monitors = monitors;
         }
+        // Set before the session was served, when our own dial started it.
+        known.address = self.good.relock().get(&id).copied().or(old.address);
         known.last = if old.last == top && top > 0 {
             top
         } else {
