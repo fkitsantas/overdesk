@@ -388,6 +388,27 @@ fn a_diagonal_move_round_a_notch_stays_on_this_computer() {
 }
 
 #[test]
+fn a_diagonal_flick_through_a_notch_the_peer_fills_crosses_like_a_slow_push() {
+    // This computer's monitors meet only at a corner; the peer sits in the notch beside it.
+    let mut s = Switcher::new(
+        vec![r(0, 0, 100, 100), r(100, 100, 100, 100)],
+        vec![r(100, 0, 100, 100)],
+    )
+    .unwrap();
+    s.set_mine(99, 50);
+    assert_eq!(s.move_by(1, 0), switched(0, 50), "a slow push crosses");
+    s.set_mine(99, 50);
+    assert_eq!(
+        s.move_by(10, 55),
+        switched(9, 99),
+        "so does a flick whose path passes the peer"
+    );
+    // A one-pixel step through the corner itself stays on this computer.
+    s.set_mine(99, 99);
+    assert_eq!(s.move_by(1, 1), within(100, 100));
+}
+
+#[test]
 fn a_two_monitor_peer_is_entered_by_whichever_monitor_is_across() {
     // This laptop 1000x600; the peer's monitors: 800x300 high at y 0 and 800x300 low at y 300,
     // plus a third monitor beyond the peer's span.

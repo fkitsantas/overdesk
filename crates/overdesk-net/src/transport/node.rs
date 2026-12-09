@@ -133,8 +133,6 @@ pub struct Node {
     endpoint: Endpoint,
     /// This device's certificate fingerprint, copied into every [`Link`].
     local: Fingerprint,
-    /// The TLS pieces of the endpoint, kept for the client configuration of each dial to a paired device.
-    tls: (Arc<CryptoProvider>, Arc<SingleCertAndKey>),
     /// Who is served the real certificate (see [`Node::set_gate`]), and the server configuration of each connection.
     gate: (Arc<Gate>, Acceptor),
     /// Counts handshakes in flight, overall and per source address.
@@ -231,6 +229,10 @@ impl<K: Copy + Eq + std::hash::Hash> Admission<K> {
     /// stalled. A slot younger than `grace` is never evicted, so no flood of arrivals can push an
     /// honest handshake out before it has had `grace` to finish; when every slot is that young the
     /// newcomer is refused (the dialer retries). The per-key and `refuse` limits still refuse.
+    ///
+    /// Limit: a host with more source addresses than the total divided by the per-key cap (5 or more
+    /// for [`Node`]) can take nearly every slot that frees up and so keep newcomers out, and on a LAN
+    /// extra addresses are cheap. This bounds a flood; it does not stop one.
     pub fn enter_evicting(
         self: &Arc<Self>,
         key: K,
@@ -319,17 +321,6 @@ pub fn endpoint_configs_gated(
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig, Acceptor), NetError> {
     let provider = Arc::new(super::provider());
     let resolver = identity.resolver()?; // one signing key for both sides
-    configs(&provider, &resolver, transfers, gate)
-}
-
-/// [`endpoint_configs_gated`] over a provider and resolver the caller keeps, for the dials that need a
-/// client configuration of their own.
-fn configs(
-    provider: &Arc<CryptoProvider>,
-    resolver: &Arc<SingleCertAndKey>,
-    transfers: bool,
-    gate: Arc<Gate>,
-) -> Result<(quinn::ServerConfig, quinn::ClientConfig, Acceptor), NetError> {
     let verifier = Arc::new(PinLater(provider.clone()));
     let gated = Arc::new(Gated::new(resolver.clone(), gate));
     let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -354,16 +345,15 @@ fn configs(
         .incoming_buffer_size(INCOMING_BUFFER)
         .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
     // Chain validation is replaced by fingerprint pinning; see `PinLater`.
+    let client = client_config(&provider, verifier, &resolver, transfers)?;
     let acceptor = Acceptor {
         base: server.clone(),
         tls: tls_config,
         gated,
+        provider,
+        local: identity.fingerprint(),
     };
-    Ok((
-        server,
-        client_config(provider, verifier, resolver, transfers)?,
-        acceptor,
-    ))
+    Ok((server, client, acceptor))
 }
 
 /// The address of a connection whose destination is unknown, which no dial name is made for.
@@ -372,7 +362,9 @@ const NO_ADDRESS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UN
 /// Makes the server configuration of each accepted connection, whose certificate resolver knows the
 /// local address the connection arrived on, so the [`Gate`] can check that the dial name was made for
 /// it. A TLS resolver is given the ClientHello only, and quinn's `Incoming::accept_with` is the one
-/// place a per-connection configuration can be given.
+/// place a per-connection configuration can be given. It also keeps the endpoint's TLS pieces for the
+/// client configuration of each dial to a paired device ([`connect_paired_on`]), so a dial neither
+/// rebuilds the crypto provider nor parses the private key again.
 ///
 /// Not part of the stable API.
 #[doc(hidden)]
@@ -381,8 +373,12 @@ pub struct Acceptor {
     base: quinn::ServerConfig,
     /// Its TLS configuration, whose resolver each connection replaces.
     tls: rustls::ServerConfig,
-    /// The certificates to serve.
+    /// The certificates to serve; its real one also signs this device's paired dials.
     gated: Arc<Gated>,
+    /// The crypto provider of the endpoint's TLS.
+    provider: Arc<CryptoProvider>,
+    /// This device's certificate fingerprint.
+    local: Fingerprint,
 }
 
 impl Acceptor {
@@ -494,7 +490,8 @@ async fn dial_on(
 }
 
 /// [`Node::connect_paired`] on an endpoint of [`endpoint_configs_gated`]: dials the paired device with certificate
-/// fingerprint `peer` at `addr` (either family) as `identity`, checking its certificate before ours is sent.
+/// fingerprint `peer` at `addr` (either family) as the identity of the endpoint's `acceptor`, checking its
+/// certificate before ours is sent.
 ///
 /// Not part of the stable API.
 ///
@@ -505,31 +502,20 @@ async fn dial_on(
 #[doc(hidden)]
 pub async fn connect_paired_on(
     endpoint: &Endpoint,
-    identity: &Identity,
+    acceptor: &Acceptor,
     addr: SocketAddr,
     peer: Fingerprint,
     key: Option<PairKey>,
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
-    let provider = Arc::new(super::provider());
-    let resolver = identity.resolver()?;
     let to = Paired {
         addr,
         peer,
         key,
         day: today(),
     };
-    paired_on(
-        endpoint,
-        &provider,
-        &resolver,
-        to,
-        identity.fingerprint(),
-        transfers,
-        setup_timeout,
-    )
-    .await
+    paired_on(endpoint, acceptor, to, transfers, setup_timeout).await
 }
 
 /// Where a paired dial goes: the address, the device's fingerprint, the pairing's key, and the UTC day its name is for.
@@ -547,28 +533,34 @@ struct Paired {
 /// A paired dial: the [`Expect`] verifier and the keyed server name.
 async fn paired_on(
     endpoint: &Endpoint,
-    provider: &Arc<CryptoProvider>,
-    resolver: &Arc<SingleCertAndKey>,
+    acceptor: &Acceptor,
     to: Paired,
-    local: Fingerprint,
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
-    let verifier = Arc::new(Expect::new(provider.clone(), to.peer));
-    let client = client_config(provider, verifier.clone(), resolver, transfers)?;
+    let verifier = Arc::new(Expect::new(acceptor.provider.clone(), to.peer));
+    let client = client_config(&acceptor.provider, verifier.clone(), &acceptor.gated.real, transfers)?;
     let name = to.key.map_or_else(
         || SERVER_NAME.to_owned(),
         |key| dial_name(&key, &to.peer, to.addr, to.day),
     );
-    dial_on(endpoint, Some(client), &name, to.addr, local, transfers, setup_timeout)
-        .await
-        .map_err(|e| {
-            if verifier.refused() {
-                NetError::NotThePairedDevice
-            } else {
-                e
-            }
-        })
+    dial_on(
+        endpoint,
+        Some(client),
+        &name,
+        to.addr,
+        acceptor.local,
+        transfers,
+        setup_timeout,
+    )
+    .await
+    .map_err(|e| {
+        if verifier.refused() {
+            NetError::NotThePairedDevice
+        } else {
+            e
+        }
+    })
 }
 
 /// The next incoming connection of `endpoint` whose source address is validated (QUIC Retry, so
@@ -685,13 +677,10 @@ impl Node {
     /// Same as [`Node::bind`].
     pub fn bind_with_transfers(identity: &Identity, addr: SocketAddrV4, transfers: bool) -> Result<Self, NetError> {
         let socket = UdpSocket::bind(addr).map_err(io)?;
-        let provider = Arc::new(super::provider());
-        let resolver = identity.resolver()?;
         let gate = Arc::<Gate>::default();
-        let (server, client, acceptor) = configs(&provider, &resolver, transfers, gate.clone())?;
+        let (server, client, acceptor) = endpoint_configs_gated(identity, transfers, gate.clone())?;
         Ok(Self {
             endpoint: endpoint_with(server, client, socket)?,
-            tls: (provider, resolver),
             gate: (gate, acceptor),
             local: identity.fingerprint(),
             admission: Arc::default(),
@@ -757,23 +746,13 @@ impl Node {
         key: Option<PairKey>,
         day: u32,
     ) -> Result<Link, NetError> {
-        let (provider, resolver) = &self.tls;
         let to = Paired {
             addr: addr.into(),
             peer,
             key,
             day,
         };
-        paired_on(
-            &self.endpoint,
-            provider,
-            resolver,
-            to,
-            self.local,
-            self.transfers,
-            self.setup_timeout,
-        )
-        .await
+        paired_on(&self.endpoint, &self.gate.1, to, self.transfers, self.setup_timeout).await
     }
 
     /// Dials `addr` and opens the control stream.
@@ -807,7 +786,8 @@ impl Node {
     /// Setup is bounded by [`SETUP_TIMEOUT`], and its QUIC and TLS handshake alone by 4 s.
     /// At most 16 handshakes are in flight per node and 4 per source IP (no per-subnet limit: the user's own devices share the attacker's LAN subnet); when the node is full the oldest handshake
     /// older than 1 s (a stalled one) makes room for the newcomer, and if none is that old the newcomer is
-    /// refused; the slot is released as soon as the handshake ends. A peer `pinned` does not
+    /// refused (a LAN host with 5 or more source addresses can still keep newcomers out: see
+    /// [`Admission::enter_evicting`]); the slot is released as soon as the handshake ends. A peer `pinned` does not
     /// accept is then charged to one of 8 unpaired slots (2 per source IP), has one second to open its
     /// control stream, and holds the slot until [`Link::trust`] succeeds or it drops; the future is
     /// `Err` if none is free. A pinned peer is never charged, so strangers cannot refuse it. Spawn

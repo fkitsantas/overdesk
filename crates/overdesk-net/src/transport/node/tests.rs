@@ -237,9 +237,9 @@ async fn keyed_dial_shows_real_certificate(
     (server_fp, key): (Fingerprint, PairKey),
     (addr, named): (SocketAddr, SocketAddr),
 ) -> bool {
-    let (provider, resolver) = &client.tls;
-    let verifier = Arc::new(Expect::new(provider.clone(), server_fp));
-    let config = client_config(provider, verifier, resolver, false).unwrap();
+    let tls = &client.gate.1;
+    let verifier = Arc::new(Expect::new(tls.provider.clone(), server_fp));
+    let config = client_config(&tls.provider, verifier, &tls.gated.real, false).unwrap();
     let name = dial_name(&key, &server_fp, named, 100);
     let cfp = client_id.fingerprint();
     let (dialed, _) = tokio::join!(
@@ -468,12 +468,13 @@ async fn an_endpoint_on_a_socket_of_ours_dials_a_paired_device_and_checks_its_ce
     let (server_id, server) = node();
     let client_id = Identity::generate().unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let endpoint = endpoint_on(&client_id, socket, false).unwrap();
+    let (config, client, endpoint_acceptor) = endpoint_configs_gated(&client_id, false, Arc::default()).unwrap();
+    let endpoint = endpoint_with(config, client, socket).unwrap();
     let addr = SocketAddr::from(server.local_addr().unwrap());
     let (dialed, listened) = tokio::join!(
         connect_paired_on(
             &endpoint,
-            &client_id,
+            &endpoint_acceptor,
             addr,
             server_id.fingerprint(),
             None,
@@ -486,7 +487,15 @@ async fn an_endpoint_on_a_socket_of_ours_dials_a_paired_device_and_checks_its_ce
     assert_eq!(listened.unwrap().peer_fingerprint(), client_id.fingerprint());
     let someone_else = Identity::generate().unwrap().fingerprint();
     let (dialed, listened) = tokio::join!(
-        connect_paired_on(&endpoint, &client_id, addr, someone_else, None, false, SETUP_TIMEOUT),
+        connect_paired_on(
+            &endpoint,
+            &endpoint_acceptor,
+            addr,
+            someone_else,
+            None,
+            false,
+            SETUP_TIMEOUT
+        ),
         async { server.accept().await.unwrap().await }
     );
     assert!(dialed.is_err(), "a certificate other than the pinned one is refused");

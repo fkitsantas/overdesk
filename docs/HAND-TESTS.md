@@ -400,6 +400,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **32.13 A failed connection doesn't stop reconnects.** Steps: let a connection fail with an error screen, leave the window hidden. Expected: paired computers still reconnect by themselves when they come back.
 - [ ] **32.14 CLI listener.** Steps: run `overdeskd` listening, and have a stranger's pairing fail. Expected: the CLI prints the error and keeps listening. Then run `overdeskd listen --pair --headless </dev/null` and pair with it. Expected: the other computer is turned away at once, not after a minute.
 - [ ] **32.15 Settings left by a crash.** Steps: kill Overdesk during a save (or create a `cert.der.123.1.tmp` file in the settings folder), restart. Expected: the stray `.tmp` file is gone.
+- [ ] **32.16 The CLI names itself (macOS, Windows, a Linux and a BSD desktop).** Steps: in a new terminal run `overdeskd listen --pair` without `--name`, and look at it from another computer's "Pair a device". Expected: it is listed under this computer's host name (what `hostname` prints), not "overdesk".
 
 ## 33. App animation (added 2026-12-01)
 

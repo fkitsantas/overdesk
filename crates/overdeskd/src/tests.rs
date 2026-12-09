@@ -70,3 +70,9 @@ fn the_connected_line_is_said_once_per_connection() {
         "a mode change is not a new connection"
     );
 }
+
+#[test]
+fn the_default_name_is_the_computers_own() {
+    // Every system we build for has a host name, exported or not.
+    assert_ne!(default_name(), "overdesk");
+}

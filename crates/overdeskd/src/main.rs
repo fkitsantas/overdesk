@@ -284,6 +284,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// The name used when `--name` is missing: the computer's host name, or "overdesk" when none is
+/// found. A desktop session rarely exports HOSTNAME, so the `hostname` command (on every system we
+/// support) is asked next.
+fn default_name() -> String {
+    let found = |n: String| Some(n.trim().to_owned()).filter(|n| !n.is_empty());
+    let env = |key| std::env::var(key).ok().and_then(found);
+    env("HOSTNAME")
+        .or_else(|| env("COMPUTERNAME"))
+        .or_else(|| {
+            let out = std::process::Command::new("hostname").output().ok()?;
+            String::from_utf8(out.stdout).ok().and_then(found)
+        })
+        .unwrap_or_else(|| "overdesk".into())
+}
+
 /// Parses arguments and serves on the chosen platform.
 async fn run() -> ExitCode {
     let dir = match try_store_dir() {
@@ -294,7 +309,7 @@ async fn run() -> ExitCode {
         }
     };
     log::init(&dir);
-    let name = std::env::var("HOSTNAME").unwrap_or_else(|_| "overdesk".into());
+    let name = default_name();
     let args = match parse(std::env::args().skip(1), name) {
         Ok(a) => a,
         Err(e) => {
