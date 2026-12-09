@@ -251,6 +251,41 @@ fn the_peers_text_is_written_at_most_once_per_interval_and_the_newest_wins() {
 }
 
 #[test]
+fn a_draining_writer_applies_the_waiting_text_when_it_closes() {
+    use std::sync::mpsc::{Sender, channel};
+    // Writes "a", which the OS holds until "b" is waiting and the writer has closed.
+    let close_behind = |drain: bool, tx: Sender<String>| {
+        let (release, gate) = channel::<()>();
+        let mut writer = LatestWriter::paced("overdesk-clipboard", WRITE_EVERY, move |t: String| {
+            if t == "a" {
+                gate.recv().unwrap();
+            }
+            tx.send(t).unwrap();
+            true
+        });
+        if drain {
+            writer = writer.draining();
+        }
+        writer.write("a".into());
+        writer.write("b".into()); // replaces "a" if the thread has not taken it yet
+        drop(writer);
+        let _ = release.send(()); // gone with the thread if it never took "a"
+    };
+    let (tx, written) = channel();
+    close_behind(true, tx);
+    // The thread drops its sender when it ends, which ends these iterations.
+    assert_eq!(
+        written.iter().last().as_deref(),
+        Some("b"),
+        "the newest copy is not lost"
+    );
+    // Without it (the Pro cursor), a stale payload is dropped with the writer.
+    let (tx, written) = channel();
+    close_behind(false, tx);
+    assert!(written.iter().all(|t| t != "b"), "a stale payload was applied");
+}
+
+#[test]
 fn failed_write_does_not_send_the_old_text() {
     let mut c = ClipboardSync::new(some("old"));
     c.received("from peer");

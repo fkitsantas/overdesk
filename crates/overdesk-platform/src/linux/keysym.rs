@@ -229,6 +229,14 @@ pub struct Batch {
     pub skipped: usize,
 }
 
+impl Batch {
+    /// Whether this batch types all `len` characters of a text: if not, spares still lent are wanted back.
+    pub fn types_all(&self, len: usize) -> bool {
+        // With no spare, a character the layout lacks is counted as used and as skipped.
+        self.used == len && self.skipped == 0
+    }
+}
+
 /// The batch that types the start of `chars` (see [`locate`] for `group`, `caps` and `alt_gr`):
 /// it ends before the first character that needs one more spare than `spares` (see [`spares`]) has.
 /// With `spare_all`, every character borrows a spare, even one the layout has.

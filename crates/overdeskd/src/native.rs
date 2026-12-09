@@ -412,7 +412,19 @@ fn injector_loop(
     // wait on a consent dialog, and this loop must keep draining its queue meanwhile.
     #[cfg(free_unix)]
     let mut building: Option<std::sync::mpsc::Receiver<Injector>> = None;
-    while let Ok(first) = actions.recv() {
+    loop {
+        // Keys typing lent from the X11 keymap go back once typing pauses, without making input wait.
+        #[cfg(free_unix)]
+        let next = match injector.spares_back() {
+            Some(wait) => match actions.recv_timeout(wait) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                got => got.map_err(drop),
+            },
+            None => actions.recv().map_err(drop),
+        };
+        #[cfg(not(free_unix))]
+        let next = actions.recv();
+        let Ok(first) = next else { break };
         // A Wayland portal failure ended the injector for good: build a new one.
         #[cfg(free_unix)]
         if let Some(rx) = &building {

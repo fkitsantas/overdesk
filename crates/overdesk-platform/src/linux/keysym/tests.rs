@@ -273,6 +273,29 @@ fn a_spare_letter_under_caps_lock_holds_shift_for_lowercase() {
 }
 
 #[test]
+fn only_a_text_a_batch_cannot_finish_wants_the_lent_spares_back() {
+    let m = typing_map();
+    let all: Vec<char> = "q!€".chars().collect();
+    assert!(
+        batch(&m, 0, &all, false, true, false, &[]).types_all(all.len()),
+        "every key on the layout: no wait"
+    );
+    assert!(
+        !batch(&m, 0, &all, false, true, true, &[]).types_all(all.len()),
+        "Shift in effect and every spare lent: they are wanted back"
+    );
+    let more: Vec<char> = "éÉü".chars().collect();
+    assert!(
+        !batch(&m, 0, &more, false, true, false, &spares(&m)).types_all(more.len()),
+        "a third spare needed"
+    );
+    let missing: Vec<char> = "qé".chars().collect();
+    let b = batch(&m, 0, &missing, false, true, false, &[]);
+    assert_eq!(b.used, missing.len());
+    assert!(!b.types_all(missing.len()), "no spare: é would be skipped");
+}
+
+#[test]
 fn with_spare_all_a_character_on_the_layout_borrows_a_spare_too() {
     let m = typing_map();
     let text: Vec<char> = "q!q".chars().collect();

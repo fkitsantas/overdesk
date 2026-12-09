@@ -732,7 +732,7 @@ pub struct Injector {
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
     /// Spare keycodes holding borrowed characters, each with the keysyms last written to it: put back
-    /// at the end of the text that borrowed them, once their taps have settled.
+    /// by [`Injector::spares_back`] once their taps have settled, or sooner by a text that needs them.
     lent: Vec<(u8, Vec<u32>)>,
     /// When `text` last tapped keys.
     typed_at: Instant,
@@ -862,8 +862,9 @@ impl Injector {
     }
 
     /// Types `text` (see `typing::typed`). A character the keymap has is typed with its key and
-    /// Shift or AltGr; any other borrows a spare keycode until the text is typed, so the keymap is
-    /// left as it was even if the process is killed later. While Shift or AltGr is already in effect
+    /// Shift or AltGr; any other borrows a spare keycode, and a text soon after finds it there. The
+    /// daemon puts spares back with [`Injector::spares_back`] once typing pauses, so the keymap does
+    /// not stay changed while nothing is typed. While Shift or AltGr is already in effect
     /// every character borrows a spare, which gives it at every level. Characters that cannot be
     /// typed are skipped, and counted in the log. The text is never logged.
     pub fn text(&mut self, text: &str) {
@@ -871,7 +872,7 @@ impl Injector {
         if chars.is_empty() {
             return;
         }
-        let Some((map, group, caps, shifted)) = self.typing_state() else {
+        let Some((mut map, group, caps, shifted)) = self.typing_state() else {
             // No answer to a core request: the connection is gone, so let the daemon build a new injector.
             self.check(Err::<(), ()>(()));
             return;
@@ -880,6 +881,17 @@ impl Injector {
         let alt_gr = code_to_keycode(0xE6)
             .and_then(|k| map.of(k))
             .is_some_and(|s| s.contains(&0xFE03));
+        // Spares still lent count as taken, and a character already on one is typed with it. The last
+        // text holds spares this one needs: take them back once its taps have settled (at most one
+        // wait), rather than wait between many small batches or skip characters.
+        if !self.lent.is_empty()
+            && !batch(&map, group, &chars, caps, alt_gr, shifted, &spares(&map)).types_all(chars.len())
+        {
+            self.restore_spares();
+            if let Some((fresh, ..)) = self.typing_state() {
+                map = fresh;
+            }
+        }
         let spares = spares(&map);
         // shortcut: with no spare, a held Shift or AltGr still changes the level, and with Caps Lock
         // on a held Shift turns a borrowed capital to lowercase; upgrade to releasing the modifier
@@ -905,7 +917,6 @@ impl Injector {
         // Nothing else reads this connection's events, and each mapping change sends every client a
         // MappingNotify: drop them, or they pile up for the connection's life.
         while let Ok(Some(_)) = self.conn.poll_for_event() {}
-        self.restore_spares();
         if skipped > 0 {
             overdesk_proto::log::warn(format!("X11: {skipped} characters could not be typed"));
         }
@@ -978,6 +989,20 @@ impl Injector {
         self.check(self.conn.change_keyboard_mapping(count, first, per, syms));
         // The round trip makes the server apply it before the key events that follow.
         self.check(self.conn.get_input_focus().map(|c| c.reply()));
+    }
+
+    /// Puts the lent spare keycodes back if their taps have settled; else how long until they will
+    /// have. `None` once nothing is lent. Never waits, so input that follows is not held up.
+    pub fn spares_back(&mut self) -> Option<Duration> {
+        if self.lent.is_empty() {
+            return None;
+        }
+        let left = SETTLE.saturating_sub(self.typed_at.elapsed());
+        if !left.is_zero() {
+            return Some(left);
+        }
+        self.restore_spares();
+        None
     }
 
     /// Puts every lent spare keycode back to no keysym, once its last taps have settled. A keycode a

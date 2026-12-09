@@ -556,11 +556,14 @@ struct WriteSlot<W> {
     next: Option<W>,
     /// Set when the [`LatestWriter`] drops: the thread ends.
     closed: bool,
+    /// Whether a payload still waiting at the close is applied first; see [`LatestWriter::draining`].
+    drain: bool,
 }
 
 /// Applies payloads on a thread of its own through a latest-wins slot: a blocked apply holds at most one
 /// pending payload, and a pause after each apply bounds how fast they are applied. The thread ends
-/// when this drops. The clipboards (the open daemon's texts, Pro's payloads) and the Pro cursor use it.
+/// when this drops, throwing a waiting payload away unless it is [`draining`](Self::draining). The
+/// clipboards (the open daemon's texts, Pro's payloads) and the Pro cursor use it.
 pub struct LatestWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
 impl LatestWriter<String> {
@@ -570,6 +573,7 @@ impl LatestWriter<String> {
             platform.set_clipboard_text(&text);
             true
         })
+        .draining()
     }
 }
 
@@ -581,6 +585,7 @@ impl<W: Send + 'static> LatestWriter<W> {
             Mutex::new(WriteSlot {
                 next: None,
                 closed: false,
+                drain: false,
             }),
             Condvar::new(),
         ));
@@ -596,6 +601,11 @@ impl<W: Send + 'static> LatestWriter<W> {
                     state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
                 if state.closed {
+                    let last = if state.drain { state.next.take() } else { None };
+                    drop(state);
+                    if let Some(last) = last {
+                        apply(last);
+                    }
                     return;
                 }
                 let next = state.next.take();
@@ -613,6 +623,14 @@ impl<W: Send + 'static> LatestWriter<W> {
             overdesk_proto::log::warn(format_args!("the {name} thread did not start: {e}"));
         }
         Self(shared)
+    }
+
+    /// Makes the close apply a payload still waiting (at once, without the pause), so a session that
+    /// ends within the pause still leaves the peer's newest copy. Not for a payload that is stale once
+    /// its owner is gone, such as a cursor position.
+    pub fn draining(self) -> Self {
+        self.0.0.relock().drain = true;
+        self
     }
 
     /// Queues `next` to be applied, replacing one still waiting, which is returned: it will

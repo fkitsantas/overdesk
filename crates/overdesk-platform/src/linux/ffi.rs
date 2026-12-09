@@ -251,6 +251,14 @@ impl Injector {
     pub fn release_all(&mut self) {
         dispatch!(self, release_all())
     }
+    /// Puts back the keys typing lent from the keymap once its taps have settled (X11); else how long
+    /// until then. `None` when nothing is lent: then no call is needed until the next text.
+    pub fn spares_back(&mut self) -> Option<std::time::Duration> {
+        match self {
+            Self::X11(b) => b.spares_back(),
+            Self::Wayland(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
