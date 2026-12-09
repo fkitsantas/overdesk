@@ -756,6 +756,8 @@ pub struct Injector {
     typed_at: Instant,
     /// The server's pointer map (see [`pointer_map`]), reloaded by [`Injector::drain`] when it changes.
     button_map: Vec<u8>,
+    /// Whether the server has XKB, asked at the first text and kept for this connection.
+    xkb: Option<bool>,
 }
 
 /// How long an app may take to handle a typed key: GDK and Qt read the keymap when they handle the
@@ -785,6 +787,7 @@ impl Injector {
             lent: Vec::new(),
             typed_at: Instant::now(),
             button_map,
+            xkb: None,
         })
     }
 
@@ -946,9 +949,12 @@ impl Injector {
 
     /// The keyboard mapping, active group, whether Caps Lock is on, and whether Shift or Level3 (AltGr,
     /// on Mod5) is in effect: held here, by a peer, latched or locked. `None` if the server does not answer.
-    fn typing_state(&self) -> Option<(KeyMap, usize, bool, bool)> {
+    fn typing_state(&mut self) -> Option<(KeyMap, usize, bool, bool)> {
         let map = key_map(&self.conn)?;
-        let xkb_on = has_xkb(&self.conn)?;
+        let xkb_on = match self.xkb {
+            Some(on) => on,
+            None => *self.xkb.insert(has_xkb(&self.conn)?),
+        };
         let state = xkb_on
             .then(|| self.conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok())
             .flatten();

@@ -610,12 +610,9 @@ pub struct Advertiser {
 impl Advertiser {
     /// Starts advertising this device (certificate fingerprint `fp`) on `port`, with TXT records `id`,
     /// `os` and `v` (and `name` on the pairing instance). Addresses are taken from the host's
-    /// interfaces automatically. Nothing is announced until the [`Pairable`] says to.
-    ///
-    /// # Errors
-    ///
-    /// Never today; kept so a failing start can be reported without changing callers.
-    pub fn start(mdns: &Mdns, fp: &Fingerprint, name: &str, os: Os, port: u16) -> Result<Self, DiscoveryError> {
+    /// interfaces automatically. Nothing is announced until the [`Pairable`] says to; a registration
+    /// the daemon refuses is logged on the advertiser's thread.
+    pub fn start(mdns: &Mdns, fp: &Fingerprint, name: &str, os: Os, port: u16) -> Self {
         let mut live = Live {
             ann: Announcement {
                 fp: *fp,
@@ -656,10 +653,10 @@ impl Advertiser {
                 let _ = sent.recv_deadline(deadline);
             }
         });
-        Ok(Self {
+        Self {
             tx,
             thread: Some(thread),
-        })
+        }
     }
 
     /// A handle to say whether the pairing window is open and whom this device is paired with.

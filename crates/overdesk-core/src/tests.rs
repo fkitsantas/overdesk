@@ -435,6 +435,21 @@ fn a_flick_to_a_far_monitor_crosses_into_the_peer_its_path_passes() {
 }
 
 #[test]
+fn a_flick_across_two_monitors_crosses_into_the_peer_its_path_passes_after_the_first() {
+    // A and B meet; C is far to the right, and the peer sits in the gap below the path's start.
+    let mine = vec![r(0, 0, 100, 100), r(100, 0, 100, 100), r(400, 0, 100, 100)];
+    let mut s = Switcher::new(mine, vec![r(200, 50, 100, 50)]).unwrap();
+    s.set_mine(199, 60);
+    assert_eq!(
+        s.move_by(1, 0),
+        switched(0, 10),
+        "a slow push from where the path leaves B crosses"
+    );
+    s.set_mine(50, 90);
+    assert_eq!(s.move_by(400, -80), switched(99, 0), "so does a flick onto C");
+}
+
+#[test]
 fn a_two_monitor_peer_is_entered_by_whichever_monitor_is_across() {
     // This laptop 1000x600; the peer's monitors: 800x300 high at y 0 and 800x300 low at y 300,
     // plus a third monitor beyond the peer's span.

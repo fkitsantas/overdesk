@@ -23,29 +23,6 @@ fn the_address_to_type_uses_the_lan_ip_when_listening_everywhere() {
 }
 
 #[test]
-fn only_a_paired_device_is_called_by_name() {
-    let mut state = AppState::new("Mac".into(), overdesk_proto::Os::MacOs);
-    assert_eq!(who(&state, "192.168.1.5"), "the other computer (192.168.1.5)");
-    let mut ada = NearbyDevice {
-        name: "Ada's PC".into(),
-        os: overdesk_proto::Os::Windows,
-        address: "192.168.1.5:24801".parse().unwrap(),
-        id: overdesk_proto::PeerId([1; 16]),
-        paired: false,
-    };
-    state.nearby.push(ada.clone());
-    assert_eq!(
-        who(&state, "192.168.1.5"),
-        "the other computer (192.168.1.5)",
-        "an announced name is not trusted"
-    );
-    ada.paired = true;
-    state.nearby = vec![ada];
-    assert_eq!(who(&state, "192.168.1.5"), "Ada's PC");
-    assert_eq!(who(&state, "192.168.1.6"), "the other computer (192.168.1.6)");
-}
-
-#[test]
 fn forgetting_asks_by_name() {
     assert_eq!(forget_prompt("MacBook"), "Forget MacBook? You'll need to pair again.");
 }
@@ -479,7 +456,7 @@ fn pairing_shows_the_code_and_the_buttons_answer_it() {
 }
 
 #[test]
-fn connecting_names_a_paired_device_and_only_addresses_a_stranger() {
+fn connecting_shows_the_address_only() {
     let app = running(
         Phase::Connecting {
             host: "192.168.1.5".into(),
@@ -501,7 +478,10 @@ fn connecting_names_a_paired_device_and_only_addresses_a_stranger() {
         },
         |s| s.nearby = vec![device("Ada's PC", Os::Windows, 5, true)],
     );
-    assert!(has(&mut page(&known), "Connecting to Ada's PC…"));
+    // A stranger can announce a paired device's id with its own address, so the name is not borrowed.
+    let mut ui = page(&known);
+    assert!(has(&mut ui, "Connecting to the other computer (192.168.1.5)…"));
+    assert!(!has(&mut ui, "Connecting to Ada's PC…"));
 }
 
 #[test]

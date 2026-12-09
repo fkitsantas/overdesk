@@ -172,16 +172,10 @@ impl App {
         }
         match &state.phase {
             Phase::Idle => self.idle_view(state),
-            // Inbound by address only, for the reason Pairing gives below.
-            Phase::Connecting { host, inbound } => status_page(
-                format!(
-                    "Connecting to {}…",
-                    if *inbound {
-                        format!("the other computer ({host})")
-                    } else {
-                        who(state, host)
-                    }
-                ),
+            // By address only, for the reason Pairing gives below: a paired device's announced address is
+            // no proof either.
+            Phase::Connecting { host, .. } => status_page(
+                format!("Connecting to the other computer ({host})…"),
                 "Waiting for the other computer to answer.",
                 cancel(big("Cancel")),
             ),
@@ -999,16 +993,6 @@ pub(crate) fn gesture_id(t: Trigger) -> String {
 /// A pairing code as the screen and the tray show it: "123 456".
 pub(crate) fn code_text(code: u32) -> String {
     format!("{:03} {:03}", code / 1000, code % 1000)
-}
-
-/// How to call the device at `ip`: its name only if it is paired, since an announcement anyone on
-/// the network can make proves nothing; else "the other computer" and its address.
-fn who(state: &AppState, ip: &str) -> String {
-    state
-        .nearby
-        .iter()
-        .find(|d| d.paired && d.address.ip().to_string() == ip)
-        .map_or_else(|| format!("the other computer ({ip})"), |d| d.name.clone())
 }
 
 #[cfg(test)]

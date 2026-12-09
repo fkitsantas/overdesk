@@ -192,8 +192,8 @@ pub fn walk<T>(
     }
     // The exit is across the edge of the monitor that holds the cursor, not of the one nearest
     // the target: a fast flick must not reach another computer past a wall a slow push stops at.
-    // A flick that lands on a far monitor starts where its path leaves, so it meets what a slow push
-    // along the same path would.
+    // A flick that lands on a far monitor starts, and goes on from each monitor it crosses, where its
+    // path leaves, so it meets what a slow push along the same path would.
     let Some(mut edge) = start
         .map(|from| from.clamp(if landing.is_some() { exit(from) } else { target }))
         .or_else(|| nearest(cur, target))
@@ -212,7 +212,7 @@ pub fn walk<T>(
             }
             let probe = (edge.0 + px, edge.1 + py);
             if let Some(next) = cur.iter().find(|m| m.contains(probe)) {
-                edge = next.clamp(target);
+                edge = next.clamp(if landing.is_some() { exit(next) } else { target });
                 continue 'hop;
             }
             if let Some((to, m)) = across(probe) {

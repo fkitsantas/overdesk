@@ -225,7 +225,7 @@ fn an_advertiser_announces_one_instance_per_paired_peer_and_a_random_one_while_p
     let _one = ENGINE.relock();
     let (a, key) = ([1; 32], PairKey::from_bytes([9; 32]));
     let mdns = Mdns::start().expect("engine");
-    let adv = Advertiser::start(&mdns, &a, "Loopback Test", Os::Linux, 4433).expect("advertise");
+    let adv = Advertiser::start(&mdns, &a, "Loopback Test", Os::Linux, 4433);
     let own = |n: usize| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

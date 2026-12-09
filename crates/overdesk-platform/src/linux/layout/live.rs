@@ -24,6 +24,8 @@ pub(super) struct Live {
     pub(super) group: usize,
     /// Num Lock (Mod2) is locked on.
     pub(super) num: bool,
+    /// The server has XKB; without it an XKB request fails as unsupported, not as a lost connection.
+    xkb: bool,
 }
 
 impl Live {
@@ -32,7 +34,8 @@ impl Live {
         let (conn, _) = connect().ok()?;
         let (mut group, mut num) = (0, false);
         // Without XKB the first group is used and never changes.
-        if has_xkb(&conn)? {
+        let xkb = has_xkb(&conn)?;
+        if xkb {
             // State changes only for the group and the locks: every modifier press would queue an
             // event that nothing reads between sessions.
             let read = xkb::StatePart::GROUP_STATE | xkb::StatePart::MODIFIER_LOCK;
@@ -60,6 +63,7 @@ impl Live {
             map: None,
             group,
             num,
+            xkb,
         })
     }
 
@@ -110,6 +114,9 @@ impl Live {
 
     /// The modifier state the server holds; `Err` if the connection is broken.
     pub(super) fn os_mods(&mut self) -> Result<OsMods, ()> {
+        if !self.xkb {
+            return Ok(OsMods::default());
+        }
         let r = self
             .conn
             .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
