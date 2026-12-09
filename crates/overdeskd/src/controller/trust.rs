@@ -650,7 +650,7 @@ const CHECK_DATE: &str = " If the two computers are already paired, check that t
 
 /// Pairs with the device on `link` after the user confirms the code. An [`Inbound`](Direction::Inbound) stranger may
 /// pair only while the window is open, and only one pairing runs at a time. `show` puts a phase on
-/// screen (the code); `on_paired` runs as soon as the pairing succeeded, before it is saved (the
+/// screen (the code) and says whether it got there; `on_paired` runs as soon as the pairing succeeded, before it is saved (the
 /// inbound window closes there, but only if this pairing used it, so the caller checks the direction).
 ///
 /// # Errors
@@ -661,7 +661,7 @@ pub async fn pair_with_user(
     direction: Direction,
     book: &PinBook,
     window: &PairingWindow,
-    show: impl Fn(Phase),
+    show: impl Fn(Phase) -> bool,
     on_paired: impl FnOnce(),
 ) -> Result<(), Unpaired> {
     let inbound = direction == Direction::Inbound;
@@ -683,12 +683,18 @@ pub async fn pair_with_user(
     // the stranger chose to end it (declining, or just dropping the link).
     let prompted = std::sync::atomic::AtomicBool::new(false);
     let confirm = async |code: u32| {
-        prompted.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Ready before the code is on screen, so an answer as fast as the user can click is taken.
         let rx = window.prompt(code);
-        show(Phase::Pairing {
+        // The user has moved on (their own dial or a Cancel): nobody can answer, so the peer hears "no" at once,
+        // and a code the user never saw costs no backoff.
+        if !show(Phase::Pairing {
             peer: who.clone(),
             code,
-        });
+        }) {
+            window.drop_prompt();
+            return false;
+        }
+        prompted.store(true, std::sync::atomic::Ordering::Relaxed);
         rx.await.unwrap_or(false)
     };
     let paired = pair(link, confirm).await;

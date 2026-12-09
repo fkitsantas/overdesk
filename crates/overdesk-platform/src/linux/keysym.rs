@@ -229,20 +229,21 @@ pub struct Batch {
     pub skipped: usize,
 }
 
-impl Batch {
-    /// Whether this batch types all `len` characters of a text: if not, spares still lent are wanted back.
-    pub fn types_all(&self, len: usize) -> bool {
-        // With no spare, a character the layout lacks is counted as used and as skipped.
-        self.used == len && self.skipped == 0
-    }
-}
-
 /// The batch that types the start of `chars` (see [`locate`] for `group`, `caps` and `alt_gr`):
 /// it ends before the first character that needs one more spare than `spares` (see [`spares`]) has.
-pub fn batch(map: &KeyMap, group: usize, chars: &[char], caps: bool, alt_gr: bool, spares: &[u8]) -> Batch {
+/// With `spare_all`, every character borrows a spare, even one the layout has.
+pub fn batch(
+    map: &KeyMap,
+    group: usize,
+    chars: &[char],
+    caps: bool,
+    alt_gr: bool,
+    spare_all: bool,
+    spares: &[u8],
+) -> Batch {
     let mut b = Batch::default();
     for &c in chars {
-        if let Some(tap) = locate(map, group, c, caps, alt_gr) {
+        if let Some(tap) = locate(map, group, c, caps, alt_gr).filter(|_| !spare_all) {
             b.taps.push(tap);
         } else if !spares.is_empty() {
             let at = match b.borrowed.iter().position(|&x| x == c) {

@@ -33,6 +33,13 @@ pub trait Clipboard: Send + 'static {
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+    /// A hash of the image as the clipboard offers it, before it is decoded, where reading that costs far less
+    /// than [`Clipboard::clipboard_image`] (Wayland, which hands over the encoded PNG): a poller that sees the
+    /// same key again can skip the decode. `None` (the default, and every other clipboard) means no such key.
+    /// Pro plumbing, like above.
+    fn clipboard_image_key(&self) -> Option<u64> {
+        None
+    }
     /// Replaces the clipboard's contents with an RGBA image. Pro plumbing, like above.
     fn set_clipboard_image(&self, _width: u32, _height: u32, _rgba: Vec<u8>) {}
     /// The files currently copied in the file manager, or `None`. Pro plumbing, like above.

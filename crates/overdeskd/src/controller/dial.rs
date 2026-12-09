@@ -288,7 +288,12 @@ impl Dial {
             direction,
             &shared.book,
             &shared.window,
-            |p| self.set(p, None),
+            // shortcut: a code for a stale generation still counts as shown and waits out its time limit; have
+            // `Shared::set` report its generation check if that is ever seen.
+            |p| {
+                self.set(p, None);
+                true
+            },
             on_paired,
         )
         .await

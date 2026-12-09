@@ -26,12 +26,17 @@ version = "3.7.0"
 default-features = false
 features = ["wayland-data-control"]
 
+# Pro only: the clipboard's PNG read without decoding it, to tell an unchanged image cheaply (see `pro-clipboard`).
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies.wl-clipboard-rs]
+version = "0.9.5"
+optional = true
+
 [features]
 # Fake platforms (`overdeskd::testing`) for the tests of this crate and of crates built on it.
 testing = []
 # Image and file clipboard support (`Clipboard::clipboard_image` and friends on the native
 # platform), which only Pro uses. Off in the open build, which stays text-only.
-pro-clipboard = ["arboard/image-data"]
+pro-clipboard = ["arboard/image-data", "dep:wl-clipboard-rs"]
 
 [dev-dependencies]
 tempfile.workspace = true

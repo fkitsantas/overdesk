@@ -222,7 +222,7 @@ fn spares_are_mapped_one_run_at_a_time() {
 fn a_batch_maps_each_missing_character_once_in_order() {
     let m = typing_map();
     let text: Vec<char> = "éqéÉ!€ü".chars().collect();
-    let b = batch(&m, 0, &text, false, true, &spares(&m));
+    let b = batch(&m, 0, &text, false, true, false, &spares(&m));
     assert_eq!(b.borrowed, vec!['é', 'É']);
     assert_eq!(
         b.taps,
@@ -236,7 +236,7 @@ fn a_batch_maps_each_missing_character_once_in_order() {
         ]
     );
     assert_eq!((b.used, b.skipped), (6, 0), "ü needs a third spare: the next batch");
-    let rest = batch(&m, 0, &text[b.used..], false, true, &spares(&m));
+    let rest = batch(&m, 0, &text[b.used..], false, true, false, &spares(&m));
     assert_eq!(
         (rest.borrowed, rest.taps, rest.used),
         (vec!['ü'], vec![(13, false, false)], 1)
@@ -248,7 +248,7 @@ fn a_batch_borrows_across_every_run() {
     let mut m = typing_map();
     m.syms[6..12].fill(0); // 11 empty too: runs 13-14 and 11
     let text: Vec<char> = "éÉü".chars().collect();
-    let b = batch(&m, 0, &text, false, true, &spares(&m));
+    let b = batch(&m, 0, &text, false, true, false, &spares(&m));
     assert_eq!(b.borrowed, vec!['é', 'É', 'ü']);
     assert_eq!(b.taps, vec![(13, false, false), (14, false, false), (11, false, false)]);
     assert_eq!(b.used, 3, "one batch, so no wait for the spares to settle");
@@ -258,7 +258,7 @@ fn a_batch_borrows_across_every_run() {
 fn without_spares_a_missing_character_is_skipped() {
     let m = typing_map();
     let text: Vec<char> = "éqü".chars().collect();
-    let b = batch(&m, 0, &text, false, true, &[]);
+    let b = batch(&m, 0, &text, false, true, false, &[]);
     assert_eq!(
         (b.borrowed.len(), b.taps, b.used, b.skipped),
         (0, vec![(10, false, false)], 3, 2)
@@ -268,27 +268,17 @@ fn without_spares_a_missing_character_is_skipped() {
 #[test]
 fn a_spare_letter_under_caps_lock_holds_shift_for_lowercase() {
     let m = typing_map();
-    let b = batch(&m, 0, &['é'], true, true, &spares(&m));
+    let b = batch(&m, 0, &['é'], true, true, false, &spares(&m));
     assert_eq!(b.taps, vec![(13, true, false)]);
 }
 
 #[test]
-fn only_a_text_a_batch_cannot_finish_wants_the_lent_spares_back() {
+fn with_spare_all_a_character_on_the_layout_borrows_a_spare_too() {
     let m = typing_map();
-    let all: Vec<char> = "q!€".chars().collect();
-    assert!(
-        batch(&m, 0, &all, false, true, &[]).types_all(all.len()),
-        "every key on the layout: no wait"
-    );
-    let more: Vec<char> = "éÉü".chars().collect();
-    assert!(
-        !batch(&m, 0, &more, false, true, &spares(&m)).types_all(more.len()),
-        "a third spare needed"
-    );
-    let missing: Vec<char> = "qé".chars().collect();
-    let b = batch(&m, 0, &missing, false, true, &[]);
-    assert_eq!(b.used, missing.len());
-    assert!(!b.types_all(missing.len()), "no spare: é would be skipped");
+    let text: Vec<char> = "q!q".chars().collect();
+    let b = batch(&m, 0, &text, false, true, true, &spares(&m));
+    assert_eq!(b.borrowed, vec!['q', '!']);
+    assert_eq!(b.taps, vec![(13, false, false), (14, false, false), (13, false, false)]);
 }
 
 #[test]

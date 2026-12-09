@@ -537,8 +537,9 @@ struct Live {
 impl Live {
     /// Makes the registered instances the ones wanted now: new ones go out before the goodbye of the
     /// ones they replace, so a listener that knows this device never sees it gone. Returns what the
-    /// daemon answers on once it has sent each goodbye, for a caller that must not end before that.
-    fn sync(&mut self) -> Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>> {
+    /// daemon answers on once it has sent each goodbye, for a caller that must not end before that, and
+    /// whether the daemon's queue was full for any of it, so the caller tries again soon.
+    fn sync(&mut self) -> (Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>>, bool) {
         let day = rid::today();
         let mut want: BTreeMap<PeerId, bool> = self
             .keys
@@ -547,6 +548,7 @@ impl Live {
             .map(|key| (rid::rid(key, &self.ann.fp, day), false))
             .collect();
         want.extend(self.pairing.map(|id| (id, true)));
+        let mut again = false;
         for (id, named) in &want {
             if self.up.contains_key(id) {
                 continue;
@@ -558,6 +560,8 @@ impl Live {
                     self.up.insert(*id, full);
                 }
                 Err(e) => {
+                    // Only a full queue passes; any other refusal would fail again on each retry.
+                    again |= matches!(e, DiscoveryError::Mdns(mdns_sd::Error::Again));
                     self.mdns.0.own.relock().remove(id);
                     overdesk_proto::log::warn(format_args!("could not update the announcement: {e}"));
                 }
@@ -571,13 +575,16 @@ impl Live {
             match self.mdns.daemon().unregister(full) {
                 Ok(sent) => goodbyes.push(sent),
                 // A full queue took nothing: kept, so the next sync withdraws it. No other error passes with a retry.
-                Err(mdns_sd::Error::Again) => return true,
+                Err(mdns_sd::Error::Again) => {
+                    again = true;
+                    return true;
+                }
                 Err(_) => {}
             }
             self.mdns.withdraw(*id);
             false
         });
-        goodbyes
+        (goodbyes, again)
     }
 }
 
@@ -616,8 +623,9 @@ impl Advertiser {
         };
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
+            let mut wait = RECHECK;
             loop {
-                match rx.recv_timeout(RECHECK) {
+                match rx.recv_timeout(wait) {
                     Ok(Msg::Named(open)) if open != live.pairing.is_some() => {
                         // A fresh random id for the pairing instance; none if the RNG fails (never a weaker id).
                         live.pairing = if open {
@@ -631,12 +639,13 @@ impl Advertiser {
                     Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                live.sync();
+                // A full daemon queue is tried again soon, not at the next recheck.
+                wait = if live.sync().1 { ASK_GAP } else { RECHECK };
             }
             (live.keys, live.pairing) = (BTreeSet::new(), None);
             // The daemon has its own thread, and the process may end as soon as this one does.
             let deadline = Instant::now() + GOODBYE_WAIT;
-            for sent in live.sync() {
+            for sent in live.sync().0 {
                 let _ = sent.recv_deadline(deadline);
             }
         });

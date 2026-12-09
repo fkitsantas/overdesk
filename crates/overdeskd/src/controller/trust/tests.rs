@@ -668,6 +668,7 @@ async fn pair_agreeing(link: &mut Link, book: &PinBook, window: &PairingWindow) 
             if let Phase::Pairing { code, .. } = p {
                 window.answer_by_user(code, true);
             }
+            true
         },
         || {},
     )
@@ -703,6 +704,24 @@ async fn a_pairing_that_cannot_be_saved_fails_here_but_not_for_the_peer() {
     );
     assert_eq!(rb, Ok(()));
     assert_eq!(book_b.load().len(), 1, "the peer saved its side");
+    for d in [dir_a, dir_b] {
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_code_that_never_reached_the_screen_ends_the_pairing_without_a_backoff() {
+    let ((mut a, mut b), (book_a, dir_a), (book_b, dir_b)) = (linked().await, book("stale-a"), book("stale-b"));
+    let (wa, wb) = (PairingWindow::default(), PairingWindow::default());
+    wb.set(Some(Instant::now() + Duration::from_secs(60)));
+    // The user moved on before the code was shown, so `show` reports that it is not on screen.
+    let stale = pair_with_user(&mut b, Direction::Inbound, &book_b, &wb, |_| false, || {});
+    let (_, rb) = tokio::join!(pair_agreeing(&mut a, &book_a, &wa), stale);
+    assert!(matches!(rb, Err(Unpaired::Failed(_))), "{rb:?}");
+    assert!(
+        wb.backoff.relock().last.is_none(),
+        "nobody saw a code, so nothing was declined"
+    );
     for d in [dir_a, dir_b] {
         std::fs::remove_dir_all(d).unwrap();
     }

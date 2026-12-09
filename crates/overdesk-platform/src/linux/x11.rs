@@ -731,8 +731,8 @@ pub struct Injector {
     steps: Subpixel,
     /// Set when a request or flush failed: the X connection is gone and injection is dead.
     dead: AtomicBool,
-    /// Spare keycodes still holding borrowed characters, each with the keysyms last written to it: put
-    /// back when a later text needs them or by `release_all` and drop, once their taps have settled.
+    /// Spare keycodes holding borrowed characters, each with the keysyms last written to it: put back
+    /// at the end of the text that borrowed them, once their taps have settled.
     lent: Vec<(u8, Vec<u32>)>,
     /// When `text` last tapped keys.
     typed_at: Instant,
@@ -862,37 +862,32 @@ impl Injector {
     }
 
     /// Types `text` (see `typing::typed`). A character the keymap has is typed with its key and
-    /// Shift or AltGr; any other borrows a spare keycode, which keeps it until a later text needs the
-    /// spare or `release_all` runs. Characters that cannot be typed are skipped, and counted in the
-    /// log. The text is never logged.
+    /// Shift or AltGr; any other borrows a spare keycode until the text is typed, so the keymap is
+    /// left as it was even if the process is killed later. While Shift or AltGr is already in effect
+    /// every character borrows a spare, which gives it at every level. Characters that cannot be
+    /// typed are skipped, and counted in the log. The text is never logged.
     pub fn text(&mut self, text: &str) {
         let chars: Vec<char> = typed(text).chars().collect();
         if chars.is_empty() {
             return;
         }
-        // Spares still lent count as taken below, and a character already on one is typed with it.
-        let Some((mut map, group, caps)) = self.typing_state() else {
+        let Some((map, group, caps, shifted)) = self.typing_state() else {
             // No answer to a core request: the connection is gone, so let the daemon build a new injector.
             self.check(Err::<(), ()>(()));
             return;
         };
-        // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt. A lent
-        // spare never is that key (it had no keysym), so taking spares back below does not change this.
+        // Right Alt is AltGr only when its key gives ISO_Level3_Shift; else it is a plain Alt.
         let alt_gr = code_to_keycode(0xE6)
             .and_then(|k| map.of(k))
             .is_some_and(|s| s.contains(&0xFE03));
-        // The last text holds spares this one needs: take them back once its taps have settled (at most
-        // one wait), rather than wait between many small batches or skip characters.
-        if !self.lent.is_empty() && !batch(&map, group, &chars, caps, alt_gr, &spares(&map)).types_all(chars.len()) {
-            self.restore_spares();
-            if let Some((fresh, ..)) = self.typing_state() {
-                map = fresh;
-            }
-        }
         let spares = spares(&map);
+        // shortcut: with no spare, a held Shift or AltGr still changes the level, and with Caps Lock
+        // on a held Shift turns a borrowed capital to lowercase; upgrade to releasing the modifier
+        // keys around each tap if hand tests show either.
+        let spare_all = shifted && !spares.is_empty();
         let (mut rest, mut skipped, mut mapped_at) = (&chars[..], 0, None);
         while !rest.is_empty() {
-            let b = batch(&map, group, rest, caps, alt_gr, &spares);
+            let b = batch(&map, group, rest, caps, alt_gr, spare_all, &spares);
             rest = &rest[b.used..];
             skipped += b.skipped;
             // A later batch (more distinct characters than spares) reuses them: let the earlier taps settle first.
@@ -910,13 +905,15 @@ impl Injector {
         // Nothing else reads this connection's events, and each mapping change sends every client a
         // MappingNotify: drop them, or they pile up for the connection's life.
         while let Ok(Some(_)) = self.conn.poll_for_event() {}
+        self.restore_spares();
         if skipped > 0 {
             overdesk_proto::log::warn(format!("X11: {skipped} characters could not be typed"));
         }
     }
 
-    /// The keyboard mapping, active group and whether Caps Lock is on; `None` if the server does not answer.
-    fn typing_state(&self) -> Option<(KeyMap, usize, bool)> {
+    /// The keyboard mapping, active group, whether Caps Lock is on, and whether Shift or Level3 (AltGr,
+    /// on Mod5) is in effect: held here, by a peer, latched or locked. `None` if the server does not answer.
+    fn typing_state(&self) -> Option<(KeyMap, usize, bool, bool)> {
         let map = key_map(&self.conn)?;
         let xkb_on = xkb::use_extension(&self.conn, 1, 0)
             .ok()?
@@ -925,10 +922,14 @@ impl Injector {
         let state = xkb_on
             .then(|| self.conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok()?.reply().ok())
             .flatten();
-        let (group, caps) = state.map_or((0, false), |s| {
-            (usize::from(u8::from(s.group)), u16::from(s.locked_mods) & 0x02 != 0)
+        let (group, caps, shifted) = state.map_or((0, false, false), |s| {
+            (
+                usize::from(u8::from(s.group)),
+                u16::from(s.locked_mods) & 0x02 != 0,
+                u16::from(s.mods) & 0x81 != 0, // Shift or Mod5, in effect from any source
+            )
         });
-        Some((map, group, caps))
+        Some((map, group, caps, shifted))
     }
 
     /// Presses and releases `keycode`, holding Shift and AltGr around it as asked.

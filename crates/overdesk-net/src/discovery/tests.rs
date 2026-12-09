@@ -503,7 +503,8 @@ fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
         pairing: crate::secrets::random().map(PeerId),
         up: BTreeMap::new(),
     };
-    live.sync();
+    let (_, again) = live.sync();
+    assert!(!again, "a daemon that is gone is not asked again every second");
     assert!(live.up.is_empty());
     assert!(
         mdns.0.own.relock().is_empty(),
@@ -952,7 +953,7 @@ fn a_withdrawn_announcement_is_still_ours_until_its_goodbye_has_looped_back() {
         up: BTreeMap::from([(gone, "not.registered".into())]),
     };
     mdns.0.own.relock().insert(gone, None);
-    let goodbyes = live.sync();
+    let (goodbyes, _) = live.sync();
     assert_eq!(goodbyes.len(), 1, "the one who ends waits for it");
     assert!(
         goodbyes[0].recv_timeout(Duration::from_secs(5)).is_ok(),

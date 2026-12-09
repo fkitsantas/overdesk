@@ -623,6 +623,33 @@ impl NativePlatform {
     }
 }
 
+/// Hashes the PNG the Wayland clipboard offers (what arboard would decode), streamed off the pipe, so nothing
+/// the size of the image is kept. `None` outside Wayland, with no PNG on offer, or on a failed read.
+#[cfg(all(feature = "pro-clipboard", free_unix))]
+fn wayland_png_key() -> Option<u64> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
+    std::env::var_os("WAYLAND_DISPLAY")?;
+    let (mut pipe, _) = get_contents(
+        ClipboardType::Regular,
+        Seat::Unspecified,
+        MimeType::Specific("image/png"),
+    )
+    .ok()?;
+    // Byte writes hash the same however the reads split the stream.
+    let mut key = std::hash::DefaultHasher::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return Some(key.finish()),
+            Ok(n) => key.write(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 impl Clipboard for NativePlatform {
     // The loop in `run` checks privacy around this read, so it does not repeat it here.
     fn try_clipboard_text(&self) -> Option<Option<String>> {
@@ -642,6 +669,11 @@ impl Clipboard for NativePlatform {
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.board(|c| c.get_image()).ok()?;
         Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
+    }
+
+    #[cfg(all(feature = "pro-clipboard", free_unix))]
+    fn clipboard_image_key(&self) -> Option<u64> {
+        wayland_png_key()
     }
 
     #[cfg(feature = "pro-clipboard")]
