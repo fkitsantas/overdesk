@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Choosing the keysym a key gives under the X server's keyboard mapping, and what it is.
-//! Pure, so it is tested on every OS; the X11 requests live in `layout`.
+//! Pure, so it is tested on every OS; the X11 requests live in `layout` (lookup) and `x11` (typing).
 //!
 //! The core protocol's mapping lists, per keycode: group 1 levels 1-2, group 2 levels 1-2,
 //! then group 1 levels 3 and up (the AltGr levels). `shortcut:` keys of more than two
@@ -10,7 +10,7 @@ use xkeysym::Keysym;
 
 use crate::text::OsMods;
 
-/// The whole core keyboard mapping, fetched once and used until the server says it changed.
+/// The whole core keyboard mapping, as one read of the server returned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMap {
     /// The keycode of the first entry.

@@ -52,6 +52,9 @@ pub struct Store {
 /// Something the key store coped with that its user may want to know about: a legacy `key.der`
 /// that could not be cleaned up, or an import that was not completed. The store carries on (the
 /// key is never lost), so these are reported through [`Store::take_warnings`], not as errors.
+/// [`StoreWarning::PinsOpenToOthers`] and [`StoreWarning::PinsOwnedByOther`] are the exception:
+/// they are never warnings, only the text of the [`NetError::Io`] that [`Store::identity`],
+/// [`Store::pin_map`] and the store lock return when they refuse the folder.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreWarning {
     /// A `key.der` that only duplicates the key in the OS store could not be deleted; the next
@@ -74,8 +77,9 @@ pub enum StoreWarning {
     /// The system keyring could not be used, so a secret is kept in a private file instead.
     #[error("The system keyring could not be reached, so a secret is kept in a private file instead.")]
     KeptInFile,
-    /// The store folder or `pins.txt` can be written by other users, so nobody there can be trusted
-    /// to have left the pins alone: none are loaded. Remove their write permission to pair again.
+    /// The store folder or a file in it (`pins.txt`, `cert.der`, `key.der`) can be written by other
+    /// users, so nobody there can be trusted to have left the pins or the device identity alone:
+    /// none are loaded. Remove their write permission to pair again.
     #[error(
         "Other users on this computer can change Overdesk's settings folder, so Overdesk won't trust it or its paired devices. Run: chmod -R go-w '{}'",
         .0.display().to_string().replace('\'', r"'\''")

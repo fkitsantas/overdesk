@@ -162,15 +162,13 @@ pub(super) fn primary_screen() -> Rect {
 
 /// Desktop size in logical units: the box around all monitors, this PC's screen on the Desk.
 pub fn main_display_size() -> (u32, u32) {
-    let _ = ensure_dpi_aware(); // see `screens`
-    // Fresh, like `monitors`, so the two always describe the same layout.
-    read_screens().map.size()
+    // Cached, like `monitors`, so a layout read asks the OS once and both describe one reading.
+    screens().map.size()
 }
 
 /// Each monitor's rectangle in logical units, relative to the desktop box (see [`main_display_size`]).
 pub fn monitors() -> Vec<Rect> {
-    let _ = ensure_dpi_aware(); // see `screens`
-    read_screens().map.rects().collect()
+    screens().map.rects().collect()
 }
 
 /// The system cursor in global pixels.

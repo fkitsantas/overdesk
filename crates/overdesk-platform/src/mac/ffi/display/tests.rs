@@ -2,10 +2,10 @@ use super::*;
 
 #[test]
 fn the_desktop_box_encloses_every_display_the_system_lists() {
-    let displays = read_displays();
-    let bounds = read_desktop_bounds();
+    let displays = displays();
+    let bounds = desktop_bounds();
     assert!(bounds.w > 0 && bounds.h > 0, "{bounds:?}");
-    for d in &displays {
+    for d in displays.iter() {
         assert!(d.x >= bounds.x && d.y >= bounds.y, "{d:?} in {bounds:?}");
         assert!(
             d.right() <= bounds.right() && d.bottom() <= bounds.bottom(),
@@ -28,13 +28,14 @@ fn the_main_display_sits_at_the_origin_of_the_global_plane() {
 #[test]
 fn the_cached_box_and_displays_match_a_fresh_reading() {
     assert_eq!(*displays(), *read_displays());
-    assert_eq!(desktop_bounds(), read_desktop_bounds());
+    let fresh = Rect::bounding(&read_displays()).unwrap_or_else(main_display_rect);
+    assert_eq!(desktop_bounds(), fresh);
     assert_eq!(desktop_bounds(), desktop_bounds());
 }
 
 #[test]
 fn the_size_is_the_box_and_the_monitors_are_relative_to_its_corner() {
-    let bounds = read_desktop_bounds();
+    let bounds = desktop_bounds();
     assert_eq!(main_display_size(), (bounds.w, bounds.h));
     let monitors = monitors();
     assert!(monitors.is_empty() || monitors.iter().map(|m| m.x).min() == Some(0));

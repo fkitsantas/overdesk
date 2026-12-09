@@ -278,7 +278,8 @@ pub enum Control {
     },
     /// Replicated Desk layout (ARCHITECTURE §3).
     Desk(Desk),
-    /// Interim: plain text. Replaced by lazy offer/request clipboard (ARCHITECTURE §6).
+    /// Copied text, sent inline on the control lane (ARCHITECTURE §6); images and files use
+    /// [`Control::ClipOffer`].
     Clipboard {
         /// Clipboard contents as UTF-8 text; bounded by [`MAX_FRAME_LEN`].
         text: String,

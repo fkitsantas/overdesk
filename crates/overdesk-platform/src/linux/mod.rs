@@ -9,7 +9,8 @@
 pub mod events;
 /// Evdev-based X11 keycode table.
 pub mod keymap;
-/// Pure keysym choice (level, group, dead keys) for the X11 character lookup.
+/// Pure keysym choice (level, group, dead keys) for the X11 character lookup, and the spare
+/// keycodes typing borrows.
 #[cfg(any(free_unix, test))]
 pub mod keysym;
 /// Pure Wayland logic: capture state machine, barriers, pointer and scroll translation.
