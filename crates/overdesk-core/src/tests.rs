@@ -409,6 +409,21 @@ fn a_diagonal_flick_through_a_notch_the_peer_fills_crosses_like_a_slow_push() {
 }
 
 #[test]
+fn a_flick_past_part_of_a_shared_edge_crosses_into_the_notch_the_peer_fills() {
+    // This computer's monitors share the lower half of an edge; the peer sits beside the upper half.
+    let mut s = Switcher::new(
+        vec![r(0, 0, 100, 100), r(100, 50, 100, 100)],
+        vec![r(100, -50, 100, 100)],
+    )
+    .unwrap();
+    s.set_mine(90, 30);
+    assert_eq!(s.move_by(20, 30), switched(10, 99), "the path leaves through the peer");
+    // Straight across the shared part stays on this computer.
+    s.set_mine(90, 80);
+    assert_eq!(s.move_by(20, 0), within(110, 80));
+}
+
+#[test]
 fn a_two_monitor_peer_is_entered_by_whichever_monitor_is_across() {
     // This laptop 1000x600; the peer's monitors: 800x300 high at y 0 and 800x300 low at y 300,
     // plus a third monitor beyond the peer's span.

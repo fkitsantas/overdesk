@@ -151,12 +151,10 @@ pub fn walk<T>(
     if let Some(to) = landing {
         match holding(here) {
             Some(from) if !touch(from, to) => {}
-            // Meeting only at a corner leaves a notch beside it: the path leaves `from` through the
-            // side it reaches first, and another computer on that side is entered as a slow push would.
-            Some(from)
-                if i64::from(from.x.max(to.x)) >= from.right().min(to.right())
-                    && i64::from(from.y.max(to.y)) >= from.bottom().min(to.bottom()) =>
-            {
+            // Monitors that meet at a corner or along part of an edge leave a notch beside them: the
+            // path leaves `from` through the side it reaches first, and another computer on that side
+            // is entered as a slow push would.
+            Some(from) if from != to => {
                 let (dx, dy) = (i128::from(target.0 - here.0), i128::from(target.1 - here.1));
                 // Pixels to step on each axis to leave `from`; both are at least 1 here.
                 let gx = i128::from(if dx > 0 {

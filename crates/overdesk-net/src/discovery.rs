@@ -59,6 +59,9 @@ pub struct Nearby {
     /// Where to dial it: an address on a subnet of one of our own non-tunnel interfaces if it
     /// has one, else a routable IPv4 address, then a link-local one. Only IPv4 is listened for.
     pub address: SocketAddrV4,
+    /// Every address worth dialing, best first, so `address` is the first. Anyone on the network can
+    /// add a forged address to a device's announcement, so an automatic dial that fails tries the next.
+    pub addresses: Vec<SocketAddrV4>,
     /// When the listener first heard this device, as a count the caller sets (discovery leaves 0),
     /// so the oldest can be dropped first when too many are remembered.
     pub seen: u64,
@@ -376,12 +379,12 @@ pub fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
     }
 }
 
-/// The address to dial: routable IPv4, then link-local, the lowest address first so the choice does
-/// not change between announcements. `None` for an empty list.
-///
-/// shortcut: one address per device; returning all candidates needs a new `Nearby` field.
-fn best_address(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
-    addrs.iter().copied().min_by_key(|a| (a.is_link_local(), *a))
+/// `addrs` in the order to dial them: routable IPv4, then link-local, the lowest address first so the
+/// order does not change between announcements. Each address once.
+fn by_preference(mut addrs: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    addrs.sort_unstable_by_key(|a| (a.is_link_local(), *a));
+    addrs.dedup();
+    addrs
 }
 
 /// Longest device name advertised, in bytes: a TXT `name=` entry must fit in 255 bytes.
@@ -436,17 +439,21 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
     if port == 0 {
         return None;
     }
-    let usable: Vec<Ipv4Addr> = addrs
+    let usable = addrs
         .iter()
         .copied()
         .filter(|a| !(a.is_loopback() || a.is_unspecified() || a.is_multicast()))
         .collect();
-    let ip = best_address(&usable)?;
+    let addresses: Vec<SocketAddrV4> = by_preference(usable)
+        .into_iter()
+        .map(|ip| SocketAddrV4::new(ip, port))
+        .collect();
     Some(Nearby {
         id,
         name,
         os,
-        address: SocketAddrV4::new(ip, port),
+        address: *addresses.first()?,
+        addresses,
         seen: 0,
     })
 }

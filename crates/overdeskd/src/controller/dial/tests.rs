@@ -745,6 +745,7 @@ async fn a_peer_that_leaves_on_purpose_is_not_redialed_and_says_goodbye_in_words
                 name: String::new(),
                 os: Os::Linux,
                 address: "127.0.0.1:9".parse().unwrap(),
+                addresses: Vec::new(),
                 seen: 0,
             })
         };

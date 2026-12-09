@@ -1825,6 +1825,16 @@ fn choices_that_could_not_be_read_are_not_saved_over_until_the_user_makes_one() 
 }
 
 #[test]
+fn a_zoom_is_not_saved_over_choices_that_could_not_be_read() {
+    let (mut app, _rx) = running("unread-zoom");
+    app.gestures_unread = true;
+    let _ = run(app.zoom_to(2));
+    assert_eq!(app.gestures.zoom, 2, "it applies for this run");
+    assert_eq!(app.save_seq, 0, "but the defaults are not written over the file");
+    assert!(app.gestures_unread);
+}
+
+#[test]
 fn the_page_that_follows_try_again_takes_the_focus_and_a_plain_start_does_not() {
     let started = || {
         let (tx, _) = mpsc::unbounded_channel();

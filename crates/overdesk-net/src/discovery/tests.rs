@@ -24,8 +24,15 @@ fn valid_input_parses() {
 #[test]
 fn the_dialed_address_does_not_depend_on_announcement_order() {
     let (a, b, ll) = (V4, Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(169, 254, 1, 1));
-    for order in [[a, b, ll], [ll, b, a], [b, ll, a]] {
-        assert_eq!(best_address(&order), Some(b));
+    let at = |ip| SocketAddrV4::new(ip, 9);
+    for order in [[a, b, ll, b], [ll, b, a, a], [b, ll, a, ll]] {
+        let n = parse(&good(), &order, 9).unwrap();
+        assert_eq!(n.address, at(b));
+        assert_eq!(
+            n.addresses,
+            [at(b), at(a), at(ll)],
+            "every one, once, in the order to dial"
+        );
     }
 }
 

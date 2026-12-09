@@ -320,6 +320,7 @@ async fn a_strangers_new_address_leaves_no_forgiven_entry() {
         name: "x".into(),
         os: Os::Linux,
         address: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        addresses: Vec::new(),
         seen: 0,
     };
     sup.shared.hear(Change::Found(at(1)));
@@ -396,6 +397,7 @@ async fn a_new_announced_address_ends_that_peers_backoff_only() {
             name: "peer".into(),
             os: Os::Linux,
             address: SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port),
+            addresses: Vec::new(),
             seen: 0,
         })
     };
@@ -729,6 +731,31 @@ async fn the_address_that_worked_last_and_the_announced_one_take_turns() {
     }
 }
 
+#[tokio::test]
+async fn with_no_address_known_to_work_each_failure_tries_the_next_announced_one() {
+    let (mut sup, _rx) = backing_off("rotates", Phase::Idle);
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let (first, second) = (bind().await.unwrap(), bind().await.unwrap());
+    let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
+    sup.shared.state.send_modify(|s| s.nearby[0].address = at(&first));
+    let heard = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: at(&first),
+        addresses: vec![at(&first), at(&second)],
+        seen: 0,
+    };
+    sup.shared.found.relock().insert(OTHER, heard);
+    for (strikes, socket) in [(0, &first), (1, &second), (2, &first)] {
+        sup.shared.retry_after.relock().clear();
+        sup.shared.strikes.relock().insert(OTHER, strikes);
+        while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        sup.auto_dial(ME, Instant::now());
+        dialed(socket, "the dial after that many failures").await;
+    }
+}
+
 /// [`backing_off`], but `OTHER` is free to be dialed and not announced: it was lost after a session at a typed address.
 async fn by_address(name: &str) -> Supervisor {
     let (sup, _rx) = backing_off(name, Phase::Lost { peer: "peer".into() });
@@ -836,6 +863,7 @@ async fn a_vpn_hint_is_shown_once_for_automatic_dials_until_a_session_connects()
         name: "peer".into(),
         os: Os::Linux,
         address: "127.0.0.1:9".parse().unwrap(),
+        addresses: Vec::new(),
         seen: 0,
     };
     sh.found.relock().insert(OTHER, nearby);
@@ -1133,6 +1161,7 @@ async fn a_computer_whose_goodbye_was_ignored_is_dropped_when_its_announced_addr
         name: String::new(),
         os: Os::Linux,
         address: "127.0.0.1:9".parse().unwrap(),
+        addresses: Vec::new(),
         seen: 0,
     });
     sh.hear(found);

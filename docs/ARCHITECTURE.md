@@ -134,7 +134,10 @@ window is open, a device also announces its name, under a fresh random id. A dev
 in its announcement and not paired is not listed, since it cannot be paired with anyway. Dialing
 the announced port tells a stranger no more: unless pairing is open, a dialer that cannot prove it
 holds a pairing secret is shown a throwaway certificate. The real id appears only inside the
-encrypted connection, and trust still rests on the pinned certificate fingerprint.
+encrypted connection, and trust still rests on the pinned certificate fingerprint. The addresses
+in an announcement are not trusted either: anyone on the network can add one, so a paired device
+is redialed first at the address that worked last, and otherwise at each announced address in
+turn, until one answers with the pinned certificate.
 
 1. The devices connect over mutual TLS 1.3. Certificate *chains* are not checked, but the
    handshake signature always is, so a device must hold the private key of the

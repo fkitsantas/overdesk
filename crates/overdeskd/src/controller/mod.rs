@@ -273,15 +273,28 @@ impl Supervisor {
             }
             self.shared.retry_after.relock().insert(t.id, now + DIAL_HOLD);
             // The address that worked last, and the announced one after each time it failed.
-            let failed = self.shared.strikes.relock().get(&t.id).is_some_and(|n| n % 2 == 1);
-            let good = self.shared.good.relock().get(&t.id).copied().filter(|_| !failed);
-            let address = good.unwrap_or(t.address);
+            let strikes = self.shared.strikes.relock().get(&t.id).copied().unwrap_or(0);
+            let good = self.shared.good.relock().get(&t.id).copied();
+            // Anyone on the network can add an address to an announcement: with none known to work,
+            // each failure moves on to the next one announced.
+            let announced = self
+                .shared
+                .found
+                .relock()
+                .get(&t.id)
+                .map(|n| n.addresses.clone())
+                .unwrap_or_default();
+            let address = match good {
+                Some(at) if strikes % 2 == 0 => at,
+                None if !announced.is_empty() => announced[strikes as usize % announced.len()],
+                _ => t.address,
+            };
             self.aimed = Some(t.id);
             self.stranger = false;
             let auto = Auto {
                 peer: t.id,
                 restore,
-                stale: address != t.address,
+                stale: address != t.address && !announced.contains(&address),
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,

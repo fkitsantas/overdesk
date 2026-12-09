@@ -10,6 +10,7 @@ fn seen(n: u8, name: &str) -> Nearby {
         name: name.into(),
         os: Os::Windows,
         address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 24801),
+        addresses: Vec::new(),
         seen: 0,
     }
 }

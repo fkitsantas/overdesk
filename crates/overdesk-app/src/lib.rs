@@ -839,6 +839,8 @@ impl App {
                 self.answered = None;
                 self.picking = None;
                 self.moves = moves::Moves::default();
+                // The controller's start reads the gesture file again; the injector follows what the page shows.
+                overdeskd::gestures::set_live(self.gestures.map);
                 let _ = self.sync_nearby(false);
             }
             Message::Started(Err(e)) if self.late_start => {
@@ -1034,14 +1036,21 @@ impl App {
         Task::none()
     }
 
-    /// Draws the page `zoom` steps larger than normal and saves that, if it is not so already.
+    /// Draws the page `zoom` steps larger than normal and saves that, if it is not so already. While the gesture
+    /// file could not be read, the zoom applies for this run only: saving it would write the defaults over the
+    /// user's gesture choices.
     fn zoom_to(&mut self, zoom: u8) -> Task<Message> {
         if zoom == self.drawn && zoom == self.gestures.zoom {
             return Task::none();
         }
         self.gestures.zoom = zoom;
         let drawn = self.draw_at(zoom);
-        Task::batch([self.save_gestures(), drawn])
+        let saved = if self.gestures_unread {
+            Task::none()
+        } else {
+            self.save_gestures()
+        };
+        Task::batch([saved, drawn])
     }
 
     /// Draws the page `zoom` steps larger than normal, in a window wide enough for it.

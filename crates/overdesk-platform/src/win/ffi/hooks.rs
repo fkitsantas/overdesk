@@ -146,7 +146,9 @@ thread_local! {
 const WM_SWALLOW_CHANGED: u32 = WM_APP;
 
 /// Asks the capture thread `thread` (a Win32 thread id) to bring the mouse hook in line with the
-/// swallow flag. A failed post is harmless: the periodic check does the same within a second.
+/// swallow flag. A post fails only on a full queue (10,000 messages), which this thread's own
+/// loop never lets build up; while listeners run, the periodic check would also catch up within
+/// a second.
 fn wake(thread: u32) {
     // SAFETY: posting a thread message with no pointer in it to a thread id is always allowed.
     unsafe { PostThreadMessageW(thread, WM_SWALLOW_CHANGED, 0, 0) };

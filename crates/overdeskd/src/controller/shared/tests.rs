@@ -89,6 +89,7 @@ fn heard(id: u8, name: &str, port: u16) -> Nearby {
         name: name.into(),
         os: Os::Windows,
         address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port),
+        addresses: Vec::new(),
         seen: 0,
     }
 }

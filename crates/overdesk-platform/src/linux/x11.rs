@@ -284,6 +284,7 @@ impl Capture {
             warned: false,
             quitting: false,
             listen,
+            button_map: pointer_map(&conn),
         };
         let thread = std::thread::Builder::new()
             .name("overdesk-x11-capture".into())
@@ -329,8 +330,9 @@ impl Capture {
 }
 
 /// The server's pointer map, for [`mapped_button`] and [`unmapped_button`]; empty if it does not answer.
-/// Read for every button, so a change counts at once. A press and its release always agree: the server
-/// refuses to change a button that is down, and no two buttons may mean the same.
+/// Read once per connection, then again on each pointer MappingNotify: the server sends that to every
+/// client before any later input, so a change still counts at once. A press and its release always
+/// agree: the server refuses to change a button that is down, and no two buttons may mean the same.
 ///
 /// shortcut: a map of one device only (`xinput set-button-map`) is not read. Read it by source
 /// device if someone drives from a mouse set up that way.
@@ -436,6 +438,8 @@ struct Thread {
     quitting: bool,
     /// Whether raw input events are selected now: only while a session listens or input is swallowed.
     listen: bool,
+    /// The server's pointer map (see [`pointer_map`]), reloaded when it changes.
+    button_map: Vec<u8>,
 }
 
 impl Thread {
@@ -478,6 +482,11 @@ impl Thread {
                     if let Some(g) = self.conn.get_geometry(self.root).ok().and_then(|c| c.reply().ok()) {
                         self.raw.set_screen((f64::from(g.width), f64::from(g.height)));
                     }
+                    true
+                }
+                // Every client gets this, unasked, before any input that follows the change.
+                Event::MappingNotify(e) if e.request == xproto::Mapping::POINTER => {
+                    self.button_map = pointer_map(&self.conn);
                     true
                 }
                 Event::XinputRawButtonPress(e) if !self.ignore.contains(&e.sourceid) => self.button(e.detail, true),
@@ -680,7 +689,7 @@ impl Thread {
 
     /// Reports what a raw edge of button `n` means (see [`mapped_button`] and [`button_event`]).
     fn button(&mut self, n: u32, pressed: bool) -> bool {
-        let n = mapped_button(&pointer_map(&self.conn), n);
+        let n = mapped_button(&self.button_map, n);
         button_event(n, pressed, self.frozen.is_some()).is_none_or(|c| self.send(c))
     }
 
@@ -736,6 +745,8 @@ pub struct Injector {
     lent: Vec<(u8, Vec<u32>)>,
     /// When `text` last tapped keys.
     typed_at: Instant,
+    /// The server's pointer map (see [`pointer_map`]), reloaded by [`Injector::drain`] when it changes.
+    button_map: Vec<u8>,
 }
 
 /// How long an app may take to handle a typed key: GDK and Qt read the keymap when they handle the
@@ -752,6 +763,7 @@ impl Injector {
     pub fn new() -> Result<Self, LinuxError> {
         let (conn, root) = connect()?;
         conn.xtest_get_version(2, 2).map_err(x11)?.reply().map_err(x11)?;
+        let button_map = pointer_map(&conn);
         Ok(Self {
             conn,
             root,
@@ -763,6 +775,7 @@ impl Injector {
             dead: AtomicBool::new(false),
             lent: Vec::new(),
             typed_at: Instant::now(),
+            button_map,
         })
     }
 
@@ -823,8 +836,9 @@ impl Injector {
     }
 
     /// One press or release of what apps see as X11 button `n`.
-    fn click(&self, n: u8, pressed: bool) {
-        let n = unmapped_button(&pointer_map(&self.conn), n);
+    fn click(&mut self, n: u8, pressed: bool) {
+        self.drain();
+        let n = unmapped_button(&self.button_map, n);
         let kind = if pressed {
             xproto::BUTTON_PRESS_EVENT
         } else {
@@ -834,11 +848,12 @@ impl Injector {
     }
 
     /// `count` press-release pairs of what apps see as wheel button `n`, sent in one flush.
-    fn wheel_clicks(&self, n: u8, count: i32) {
+    fn wheel_clicks(&mut self, n: u8, count: i32) {
         if count == 0 {
-            return; // most trackpad steps: do not ask the server for its map
+            return; // most trackpad steps
         }
-        let n = unmapped_button(&pointer_map(&self.conn), n);
+        self.drain();
+        let n = unmapped_button(&self.button_map, n);
         for _ in 0..count.abs() {
             self.queue_fake(xproto::BUTTON_PRESS_EVENT, n, 0, 0);
             self.queue_fake(xproto::BUTTON_RELEASE_EVENT, n, 0, 0);
@@ -914,9 +929,7 @@ impl Injector {
             }
         }
         self.typed_at = Instant::now();
-        // Nothing else reads this connection's events, and each mapping change sends every client a
-        // MappingNotify: drop them, or they pile up for the connection's life.
-        while let Ok(Some(_)) = self.conn.poll_for_event() {}
+        self.drain();
         if skipped > 0 {
             overdesk_proto::log::warn(format!("X11: {skipped} characters could not be typed"));
         }
@@ -1020,7 +1033,20 @@ impl Injector {
         for (first, count) in runs(&still_lent(&map, &lent)) {
             self.set_mapping(count, first, map.per as u8, &vec![0; usize::from(count) * map.per]);
         }
-        while let Ok(Some(_)) = self.conn.poll_for_event() {}
+        self.drain();
+    }
+
+    /// Reads the events this connection got, which are only the MappingNotify each mapping change
+    /// sends every client, and reloads the pointer map if it changed. Without the read they would
+    /// pile up for the connection's life. It does not wait, unlike asking the server for its map.
+    fn drain(&mut self) {
+        let mut stale = false;
+        while let Ok(Some(e)) = self.conn.poll_for_event() {
+            stale |= matches!(e, Event::MappingNotify(m) if m.request == xproto::Mapping::POINTER);
+        }
+        if stale {
+            self.button_map = pointer_map(&self.conn);
+        }
     }
 
     /// Scrolls by `dx`, `dy` in `unit`s as wheel clicks (buttons 4/5 vertical, 6/7
