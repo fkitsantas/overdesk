@@ -46,6 +46,10 @@ pub(super) struct Auto {
     /// Whether the address dialed is a remembered one that differs from every announced one: its
     /// failure says nothing about the announced address, which is tried at once.
     pub(super) stale: bool,
+    /// Whether the address dialed is one of the announced ones, with none known to work, before every
+    /// one of them has been tried: the next is tried at once, so addresses a forger sorted first cost
+    /// one handshake each, not a growing wait. The wait applies after a full pass.
+    pub(super) cycling: bool,
 }
 
 /// What a person should read for a failed dial, in place of the transport's wording. Every
@@ -184,8 +188,8 @@ impl Dial {
                     *n = n.saturating_add(1);
                     *n
                 };
-                if a.stale {
-                    // The dial's own hold goes: the announced address is tried at once.
+                if a.stale || a.cycling {
+                    // The dial's own hold goes: the next announced address is tried at once.
                     self.shared.retry_after.relock().remove(&a.peer);
                 } else {
                     let until = Instant::now() + backoff(strikes, wait);

@@ -3,7 +3,7 @@
 //!
 //! - macOS: a Keychain generic password, service [`SERVICE`], account = store directory.
 //! - Windows: a DPAPI blob (current user) in `key.dpapi` inside the store directory.
-//! - Linux: the freedesktop Secret Service (GNOME Keyring, KWallet) item
+//! - Linux, FreeBSD and OpenBSD: the freedesktop Secret Service (GNOME Keyring, KWallet) item
 //!   `service = SERVICE, store = <store directory>`. When no Secret Service is usable
 //!   (headless, no session bus, keyring locked) the 0600 `key.der` file is used instead,
 //!   and a `key.der` from such a run is moved into the Secret Service on the next load
@@ -86,7 +86,7 @@ pub(super) fn finish_import(
 // Each backend (`imp`) provides the same three functions. `name` is `None` for the device
 // key and `Some(secret name)` for a named secret (already checked by `Store::save_secret`).
 //
-// - `load(dir, name, w)`: reads it; `Ok(None)` if none is stored (or, on Linux, none is
+// - `load(dir, name, w)`: reads it; `Ok(None)` if none is stored (or, on Linux, FreeBSD and OpenBSD, none is
 //   reachable: a locked or absent Secret Service with no file). The caller must therefore
 //   never treat `None` as licence to replace an existing certificate; see `Store::identity`.
 //   Errors are `NetError::Io`: the store cannot be read or (Windows) the blob cannot be
@@ -1036,7 +1036,7 @@ fn secret_file_is_ours(dir: &Path, name: &str) -> bool {
     super::shared_with_others(&[dir.to_path_buf(), path], super::effective_uid()).is_none()
 }
 
-/// Linux: Secret Service, with the 0600 `key.der` file as the fallback.
+/// Linux, FreeBSD and OpenBSD: Secret Service, with the 0600 `key.der` file as the fallback.
 #[cfg(free_unix)]
 mod imp {
     use super::{

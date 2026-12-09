@@ -3,9 +3,9 @@
 //!
 //! The directory is 0700 on Unix. The certificate (`cert.der`) and the pins
 //! (`pins.txt`) are plain files; the private key is held by the OS where it can be: the
-//! macOS Keychain, or a Windows DPAPI blob (`key.dpapi`). Other platforms keep `key.der`
-//! with mode 0600. On Linux a `key.der` kept while no Secret Service was reachable is moved into
-//! it later, and kept if that fails.
+//! macOS Keychain, a Windows DPAPI blob (`key.dpapi`), or the Secret Service on Linux, FreeBSD and OpenBSD.
+//! Other platforms keep `key.der` with mode 0600. On Linux, FreeBSD and OpenBSD a `key.der` kept while no
+//! Secret Service was reachable is moved into it later, and kept if that fails.
 //!
 //! `pins.txt` also holds each paired device's pairing key (the secret behind its rotating discovery
 //! id and dial name) in plain hex, 0600 like the rest of the folder, not in the OS key store and not
@@ -416,7 +416,7 @@ impl Store {
     /// is never overwritten: regenerating would change this device's fingerprint, force
     /// every peer to pair again, and leave a key that no longer matches the old pins.
     ///
-    /// This does blocking file and OS key store I/O (on Linux it talks to the Secret
+    /// This does blocking file and OS key store I/O (on Linux, FreeBSD and OpenBSD it talks to the Secret
     /// Service on a helper thread); call it at startup or from `spawn_blocking`, not on
     /// a runtime worker.
     ///
@@ -489,7 +489,7 @@ impl Store {
     }
 
     /// Keeps `secret` under `name` in the same protected place as the device key: the macOS
-    /// Keychain, a Windows DPAPI blob, the Linux Secret Service, else a 0600 file. It replaces
+    /// Keychain, a Windows DPAPI blob, the Secret Service on Linux, FreeBSD and OpenBSD, else a 0600 file. It replaces
     /// any earlier secret of that name. For small secrets other Overdesk modules own (a key seed);
     /// the device key itself is [`Store::identity`]'s.
     ///
@@ -509,7 +509,7 @@ impl Store {
     }
 
     /// The secret kept under `name`, or `None` if there is none (including a locked or
-    /// unreachable Linux keyring with no file). Blocking I/O.
+    /// unreachable Linux, FreeBSD or OpenBSD keyring with no file). Blocking I/O.
     ///
     /// # Errors
     ///

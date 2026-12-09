@@ -234,6 +234,7 @@ fn auto(restore: Phase) -> Option<Auto> {
         peer: PeerId([5; 16]),
         restore,
         stale: false,
+        cycling: false,
     })
 }
 

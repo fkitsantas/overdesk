@@ -126,6 +126,25 @@ fn a_refused_rotation_drops_the_old_lines_and_logging_goes_on() {
     assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "bbbb\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_that_can_be_neither_moved_nor_deleted_still_takes_the_line() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let mut sink = Sink::default();
+    append(&mut sink, dir, "aaaa\n", 8).unwrap();
+    // A folder without write access refuses both the rename and the delete, as a handle opened
+    // without delete sharing does on Windows.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let second = append(&mut sink, dir, "bbbb\n", 8);
+    let third = append(&mut sink, dir, "cccc\n", 8);
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    second.unwrap();
+    third.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "aaaa\nbbbb\ncccc\n");
+}
+
 #[test]
 fn identical_lines_in_a_row_are_written_once_then_counted() {
     let mut c = Collapse::default();

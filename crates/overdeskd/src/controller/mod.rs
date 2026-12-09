@@ -295,6 +295,7 @@ impl Supervisor {
                 peer: t.id,
                 restore,
                 stale: address != t.address && !announced.contains(&address),
+                cycling: good.is_none() && (strikes as usize).saturating_add(1) < announced.len(),
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,

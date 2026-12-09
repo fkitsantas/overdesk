@@ -60,7 +60,7 @@ pub struct Nearby {
     /// has one, else a routable IPv4 address, then a link-local one. Only IPv4 is listened for.
     pub address: SocketAddrV4,
     /// Every address worth dialing, best first, so `address` is the first. Anyone on the network can
-    /// add a forged address to a device's announcement, so an automatic dial that fails tries the next.
+    /// add a forged address to a device's announcement, so an automatic dial that fails tries the next at once.
     pub addresses: Vec<SocketAddrV4>,
     /// When the listener first heard this device, as a count the caller sets (discovery leaves 0),
     /// so the oldest can be dropped first when too many are remembered.

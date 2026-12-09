@@ -272,7 +272,9 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
             let _ = l.unlock();
         }
         sink.lock = lock;
-        rotated?;
+        // A file that can be neither moved nor deleted (held open by another program) takes the
+        // line anyway and grows past the limit; the next line tries the rotation again.
+        let _ = rotated;
         return append(sink, dir, text, u64::MAX);
     }
     let file = sink.file.as_mut().expect("opened above");

@@ -336,6 +336,7 @@ async fn an_automatic_dial_that_meets_busy_leaves_no_notice_and_no_error() {
         peer: OTHER,
         restore: Phase::Idle,
         stale: false,
+        cycling: false,
     };
     Dial::new(sup.shared.clone(), generation, sup.shared.book.generation(), Some(auto))
         .run(
@@ -671,6 +672,7 @@ async fn failed_dial_stale(shared: &Arc<Shared>, auto: bool, stale: bool) {
         peer: OTHER,
         restore: Phase::Idle,
         stale,
+        cycling: false,
     });
     let dial = Dial::new(
         shared.clone(),
@@ -753,6 +755,37 @@ async fn with_no_address_known_to_work_each_failure_tries_the_next_announced_one
         while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
         sup.auto_dial(ME, Instant::now());
         dialed(socket, "the dial after that many failures").await;
+    }
+}
+
+#[tokio::test]
+async fn announced_addresses_are_tried_without_a_wait_until_each_has_failed_once() {
+    let (mut sup, _rx) = backing_off("cycling", Phase::Idle);
+    // Port 0 cannot be dialed, so each attempt fails at once.
+    let addresses: Vec<SocketAddrV4> = (1..=3)
+        .map(|n| SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 0))
+        .collect();
+    let heard = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: addresses[0],
+        addresses: addresses.clone(),
+        seen: 0,
+    };
+    sup.shared.found.relock().insert(OTHER, heard);
+    for (strikes, waits) in [(0, false), (1, false), (2, true), (3, true)] {
+        sup.shared.retry_after.relock().clear();
+        sup.shared.strikes.relock().insert(OTHER, strikes);
+        sup.auto_dial(ME, Instant::now());
+        (&mut sup.active.as_mut().expect("a dial").0).await.unwrap();
+        assert_eq!(sup.shared.strikes.relock()[&OTHER], strikes + 1, "the dial failed");
+        assert_eq!(
+            sup.shared.retry_after.relock().contains_key(&OTHER),
+            waits,
+            "a wait after {} failures",
+            strikes + 1
+        );
     }
 }
 
