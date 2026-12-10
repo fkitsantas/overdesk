@@ -32,7 +32,7 @@ pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) -> bo
     match std::fs::remove_file(dir.join("key.der")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             w.push(StoreWarning::StaleKeyFile(e.to_string()));
-            empty_plain_file(&dir.join("key.der"));
+            let _ = empty_plain_file(&dir.join("key.der"));
             false
         }
         _ => true,
@@ -42,24 +42,22 @@ pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) -> bo
 /// Empties `path` only when it is a plain file: a link, a FIFO or a missing file is left alone (the
 /// warning is already given). It is seen by lstat, opened without creating, and seen again; the same
 /// inode both times means the descriptor is that plain file and not a link swapped in meanwhile.
+/// Gives whether the file was emptied.
 #[cfg(all(unix, any(free_unix, test)))]
-fn empty_plain_file(path: &Path) {
+fn empty_plain_file(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(before) = std::fs::symlink_metadata(path) else {
-        return;
+        return false;
     };
     if !before.is_file() {
-        return;
+        return false;
     }
     let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
-        return;
+        return false;
     };
-    if file
-        .metadata()
+    file.metadata()
         .is_ok_and(|m| (m.dev(), m.ino()) == (before.dev(), before.ino()))
-    {
-        let _ = file.set_len(0);
-    }
+        && file.set_len(0).is_ok()
 }
 
 /// Ends the move of a legacy `key.der` into the OS store. `read_back` is what reading the
@@ -1052,8 +1050,8 @@ fn secret_file_is_ours(dir: &Path, name: &str) -> bool {
 #[cfg(free_unix)]
 mod imp {
     use super::{
-        NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, file, file_may_replace, finish_import, plan,
-        remove_stale_key_file, secret_file_is_ours, settle_key_file, ss_cleared, within,
+        NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, empty_plain_file, file, file_may_replace,
+        finish_import, plan, remove_stale_key_file, secret_file_is_ours, settle_key_file, ss_cleared, within,
     };
     use crate::transport::io;
     use secret_service::EncryptionType;
@@ -1159,9 +1157,10 @@ mod imp {
         if name.is_some() {
             // A file means the secret was saved while the keyring was out of reach, so it is newer
             // than any Secret Service copy: use it, and move it in (then drop it) once that works.
-            // ... unless someone else could have written it: then the keyring's copy stands.
+            // ... unless someone else could have written it, or it is empty (a save that could not
+            // delete it emptied it): then the keyring's copy stands.
             if let Some(secret) =
-                file::load(dir, name, w)?.filter(|_| name.is_some_and(|n| secret_file_is_ours(dir, n)))
+                file::load(dir, name, w)?.filter(|s| !s.is_empty() && name.is_some_and(|n| secret_file_is_ours(dir, n)))
             {
                 if ss_set(dir, name, &secret) {
                     let _ = file::delete(dir, name); // a file left behind is retried on the next load
@@ -1212,9 +1211,16 @@ mod imp {
         w: &mut Vec<StoreWarning>,
     ) -> Result<(), NetError> {
         if ss_set(dir, name, secret) {
-            // The file would only hold a stale copy of the secret now.
+            // The file would only hold a stale copy of the secret now, and a load would take it for
+            // a newer one. One that cannot go is emptied instead, which a load passes over.
             if name.is_some() {
-                return file::delete(dir, name);
+                if let Err(e) = file::delete(dir, name) {
+                    if !empty_plain_file(&file::path(dir, name)) {
+                        return Err(e);
+                    }
+                    w.push(StoreWarning::StaleKeyFile(e.to_string()));
+                }
+                return Ok(());
             }
             // The keyring holds the key now; a key.der that cannot go is only a warning.
             remove_stale_key_file(dir, w);
@@ -1249,7 +1255,7 @@ mod file {
     use crate::transport::io;
 
     /// The 0600 file of the device key or of a named secret.
-    fn path(dir: &Path, name: Option<&str>) -> std::path::PathBuf {
+    pub(super) fn path(dir: &Path, name: Option<&str>) -> std::path::PathBuf {
         dir.join(name.map_or_else(|| "key.der".to_owned(), |n| format!("secret-{n}.bin")))
     }
 

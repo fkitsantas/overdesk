@@ -39,6 +39,10 @@ fn lines_reach_the_file_in_the_logs_folder_with_a_utc_time_and_a_level() {
     );
     log::flush();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "owed once");
+    // After the count line, the same line again is written in full, not counted against it.
+    log::warn(format_args!("careful {}", 7));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().last().unwrap().ends_with("WARN careful 7"), "{text}");
     // A second init changes nothing.
     log::init(&store.join("elsewhere"));
     assert_eq!(log::dir(), Some(store.join("logs").as_path()));

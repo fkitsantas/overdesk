@@ -146,13 +146,13 @@ fn emptying_a_key_file_never_follows_a_link_or_creates_one() {
     let (target, link) = (scratch.path().join("target"), scratch.path().join("key.der"));
     std::fs::write(&target, b"precious").unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    super::empty_plain_file(&link);
+    assert!(!super::empty_plain_file(&link));
     assert_eq!(std::fs::read(&target).unwrap(), b"precious");
     std::fs::remove_file(&link).unwrap();
-    super::empty_plain_file(&link);
+    assert!(!super::empty_plain_file(&link));
     assert!(!link.exists(), "a missing file is not created");
     std::fs::write(&link, b"key").unwrap();
-    super::empty_plain_file(&link);
+    assert!(super::empty_plain_file(&link), "a plain file is emptied");
     assert_eq!(std::fs::read(&link).unwrap(), b"");
 }
 

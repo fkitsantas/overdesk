@@ -255,8 +255,8 @@ impl MacLayout {
     /// "no character"); the current layout is read lazily from the main-queue cache.
     ///
     /// A named source blocks the caller for that wait, so call it from a plain thread or
-    /// `spawn_blocking`, never from an async worker. Only tests and the Android TV driving example use a named
-    /// source; [`Source::Current`] never blocks.
+    /// `spawn_blocking`, never from an async worker. Only tests use a named source;
+    /// [`Source::Current`] never blocks.
     pub fn new(source: Source) -> Self {
         match source {
             Source::Current => Self::default(),

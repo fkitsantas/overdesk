@@ -185,7 +185,12 @@ pub fn flush() {
     let late = {
         let mut st = LAST.lock().unwrap_or_else(PoisonError::into_inner);
         let State { collapse, sink } = &mut *st;
-        collapse.take().and_then(|what| emit(sink, "INFO", &what))
+        let owed = collapse.take();
+        if owed.is_some() {
+            // The count line is now the file's last line, so the next line must be written in full.
+            collapse.last = None;
+        }
+        owed.and_then(|what| emit(sink, "INFO", &what))
     };
     to_stderr(late);
 }
