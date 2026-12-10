@@ -330,6 +330,17 @@ fn an_extension_asking_for_a_redraw_is_handled_and_starts_nothing() {
 }
 
 #[test]
+fn an_extension_focus_this_page_cannot_take_lands_on_the_pages_main_action() {
+    use crate::{testing::run_typing, view};
+    let (mut app, _rx) = running("host-focus-fallback");
+    let mut ask = |id: &str| host(&mut app, HostMsg::Request(Request::Focus(id.into())));
+    // The test page has none of the named controls, as a status page under a closing strip lacks the way to the phones.
+    assert_eq!(run(ask("open-phones")).focused, [view::STATUS_ACTION]);
+    // A control that holds the focus after the request keeps it.
+    assert_eq!(run_typing(ask(view::ADDRESS_TOGGLE)).focused, [view::ADDRESS_TOGGLE]);
+}
+
+#[test]
 fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
     let (mut app, mut rx) = running("host-requests");
     let ran = run(host(&mut app, HostMsg::Request(Request::ShowWindow)));
@@ -337,7 +348,7 @@ fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
         ran.messages[..],
         [Message::Host(HostMsg::Tray(tray::Action::Show))]
     ));
-    assert_eq!(host(&mut app, HostMsg::Request(Request::Focus("go".into()))).units(), 2);
+    assert_eq!(host(&mut app, HostMsg::Request(Request::Focus("go".into()))).units(), 3);
     let ran = run_with(|| host(&mut app, HostMsg::Request(Request::Restart)));
     assert_eq!(
         sent(&mut rx),

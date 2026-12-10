@@ -3,8 +3,9 @@
 //! every OS. The adapters only send the keystrokes.
 
 /// Most characters one call types. A peer's `KeyText` carries far fewer (the engine checks
-/// its own cap), but other callers type longer pieces through the same injector.
-pub(crate) const MAX_CHARS: usize = 64;
+/// its own cap), but other callers type longer pieces through the same injector. The number lives
+/// in the wire crate so those callers can size their pieces to it.
+pub(crate) const MAX_CHARS: usize = overdesk_proto::MAX_TYPED_CHARS;
 
 /// The part of `text` one call types: all of it when it has at most [`MAX_CHARS`] characters and
 /// each one passes the wire's `KeyText` rule ([`overdesk_proto::key_text_is_valid`]), else nothing.

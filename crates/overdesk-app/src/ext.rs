@@ -105,6 +105,7 @@ impl Host {
 
     /// Puts the keyboard focus on the [`kit`](crate::kit) button given this `id` (`Button::id`). Call it when a
     /// control is swapped for another (a Forget button for its confirmation), or Tab restarts from the page's top.
+    /// When this page has no such button, the page's main action takes the focus.
     pub fn focus(&self, id: impl Into<String>) {
         let _ = self.0.send(Request::Focus(id.into()));
     }

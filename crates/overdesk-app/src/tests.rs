@@ -730,7 +730,7 @@ fn answering_a_match_hands_the_focus_to_the_waiting_cancel() {
     assert_eq!(app.apply(no).units(), 0, "a no leaves the page as it is");
     assert_eq!(
         run(app.apply(yes())).focused,
-        [view::PAIRING_CANCEL],
+        [view::STATUS_ACTION],
         "Codes match is gone: Cancel takes the focus"
     );
     app.focused = false;

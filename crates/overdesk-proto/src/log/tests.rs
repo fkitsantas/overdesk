@@ -75,7 +75,7 @@ fn a_rotation_waits_for_the_other_process_and_never_replaces_its_fresh_file() {
     let dir = scratch.path().to_owned();
     let mut sink = Sink::default();
     append(&mut sink, &dir, "app 1\n", 8).unwrap();
-    // The other process holds the lock, mid-rotation: the app's next line passes the length check, then waits.
+    // The other process holds the lock, mid-rotation: the app's next line passes the same-file check, then waits.
     let other = open(&dir.join(LOCK)).unwrap();
     other.lock().unwrap();
     let app = std::thread::spawn({
@@ -114,6 +114,21 @@ fn a_rotation_by_the_other_process_is_not_undone() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+#[test]
+fn a_fresh_file_as_long_as_the_old_one_is_not_taken_for_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let mut app = Sink::default();
+    append(&mut app, dir, "app 1\n", 1024).unwrap();
+    // The other process rotates, then its fresh file grows to exactly the old one's length.
+    std::fs::rename(dir.join(FILE), dir.join(OLD)).unwrap();
+    std::fs::write(dir.join(FILE), "dmn 1\n").unwrap();
+    append(&mut app, dir, "app 2\n", 1024).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "app 1\n");
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn 1\napp 2\n");
+}
+
 #[test]
 fn a_refused_rotation_drops_the_old_lines_and_logging_goes_on() {
     let scratch = tempfile::tempdir().unwrap();

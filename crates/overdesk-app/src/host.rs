@@ -334,7 +334,7 @@ impl App {
             Request::Notice(text) => self.notice = Some(text),
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
-            Request::Focus(id) => return crate::focus::to(id),
+            Request::Focus(id) => return crate::focus::to_or_status(id),
             Request::Disconnect => self.leave(),
             Request::Refresh => {} // handling any message redraws the window
             Request::Restart => {

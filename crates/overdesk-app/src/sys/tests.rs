@@ -429,7 +429,7 @@ fn a_relaunch_starts_this_program_except_from_a_linux_appimage() {
     let this = std::env::current_exe().unwrap();
     assert_eq!(relaunch_exe(None).unwrap(), this);
     let image = std::path::PathBuf::from("/home/a/Overdesk.AppImage");
-    let chosen = relaunch_exe(Some(image.clone().into())).unwrap();
+    let chosen = relaunch_exe(Some(image.clone())).unwrap();
     assert_eq!(chosen, if cfg!(target_os = "linux") { image } else { this });
 }
 

@@ -177,7 +177,7 @@ impl App {
             Phase::Connecting { host, .. } => status_page(
                 format!("Connecting to the other computer ({host})…"),
                 "Waiting for the other computer to answer.",
-                cancel(big("Cancel")),
+                cancel(big("Cancel").id(STATUS_ACTION)),
             ),
             // By address only: a stranger can announce a paired device's address, so no name is matched to it.
             Phase::Pairing { peer, code } => self.pairing_view(&format!("the other computer ({peer})"), *code),
@@ -185,12 +185,13 @@ impl App {
             Phase::Lost { peer } => status_page(
                 format!("Lost connection to {peer}"),
                 format!("Your keyboard and mouse are back on {me}. Overdesk will keep trying."),
-                cancel(big("Done")),
+                cancel(big("Done").id(STATUS_ACTION)),
             ),
             Phase::Error(message) => status_page(
                 "That didn't work",
                 message.as_str(),
                 big("OK")
+                    .id(STATUS_ACTION)
                     .style(style::primary)
                     .on_press(Message::Send(Command::Disconnect)),
             ),
@@ -239,7 +240,7 @@ impl App {
                 Element::from(
                     column![
                         live(subtitle(format!("Waiting for {peer} to confirm…"))),
-                        cancel(wide("Cancel").id(PAIRING_CANCEL)),
+                        cancel(wide("Cancel").id(STATUS_ACTION)),
                     ]
                     .spacing(10)
                     .align_x(Alignment::Center),
@@ -247,7 +248,10 @@ impl App {
             } else {
                 row![
                     wide("Codes match").style(style::primary).on_press(answer(true)),
-                    wide("Cancel").style(style::secondary).on_press(answer(false)),
+                    wide("Cancel")
+                        .id(STATUS_ACTION)
+                        .style(style::secondary)
+                        .on_press(answer(false)),
                 ]
                 .spacing(10)
                 .into()
@@ -976,8 +980,10 @@ fn address_line(bound: Option<SocketAddrV4>, lan: Option<Ipv4Addr>) -> Option<St
 pub const LICENCE_BUTTON: &str = "licence-button";
 /// The id of Try again on the page for a start that failed, so a second failure hands the focus to the new one.
 pub(crate) const RETRY_BUTTON: &str = "retry";
-/// The id of the Cancel that waits for the other side's answer to the pairing code.
-pub const PAIRING_CANCEL: &str = "pairing-cancel";
+/// The id of the main way on from each status page: Cancel while connecting or pairing (also the Cancel that
+/// waits for the other side's answer to the code), Done once a link is lost, OK on an error. The focus lands
+/// here when an extension's strip above the page goes and the control it named is not on this page.
+pub const STATUS_ACTION: &str = "status-action";
 
 /// The id of the button that shows or hides the paired devices: where the focus goes when a Forget removes the row it was on.
 pub(crate) const PAIRED_TOGGLE: &str = "paired-toggle";

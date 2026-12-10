@@ -146,8 +146,8 @@ impl Collapse {
 
 /// The open log file and its size, so a line costs one write and two stats, not an open and close.
 /// A second process on the same folder (the app and its daemon) writes to the file too, so
-/// before each line [`append`] compares the handle's length with the file's at the log's path:
-/// if they differ, the other process has rotated, and the line goes to its fresh file instead
+/// before each line [`append`] compares the handle's file with the one at the log's path (see
+/// [`same_file`]): if they differ, the other process has rotated, and the line goes to its fresh file instead
 /// of the old one, which the next rotation would delete. A rotation itself runs under a lock on
 /// [`LOCK`] shared by both processes, so two never cross.
 #[derive(Default)]
@@ -251,9 +251,9 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
     let path = dir.join(FILE);
     let over = |size: u64| size > 0 && size + text.len() as u64 > limit;
     if let Some(file) = &sink.file {
-        // Same file, same length; a different length means the other process rotated, leaving this handle on the old file.
+        // Not the same file means the other process rotated, leaving this handle on the old file.
         match (file.metadata(), std::fs::metadata(&path)) {
-            (Ok(ours), Ok(current)) if ours.len() == current.len() => sink.size = ours.len(),
+            (Ok(ours), Ok(current)) if same_file(&ours, &current) => sink.size = ours.len(),
             _ => sink.file = None,
         }
     }
@@ -283,6 +283,20 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
     Ok(())
 }
 
+/// Whether `a` and `b` describe one file: the same length and, on Unix, the same device and inode, so a
+/// fresh file that has grown to the old one's length is not taken for it. Windows has no index in
+/// [`std::fs::Metadata`] yet, so there an equal length is the test.
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    #[cfg(not(unix))]
+    let same = true;
+    same && a.len() == b.len()
+}
+
 /// Opens `path` to append, creating it private to the user: the log names devices and addresses.
 fn open(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -299,7 +313,7 @@ fn rotate(sink: &mut Sink, dir: &Path, path: &Path) -> std::io::Result<()> {
     let ours = sink.file.take().and_then(|f| f.metadata().ok());
     // Re-read under the lock: the check in [`append`] ran before it was held.
     let current = std::fs::metadata(path).ok();
-    if !ours.zip(current).is_some_and(|(a, b)| a.len() == b.len()) {
+    if !ours.zip(current).is_some_and(|(a, b)| same_file(&a, &b)) {
         return Ok(());
     }
     // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.

@@ -441,6 +441,10 @@ fn capped<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usiz
 /// Most characters one [`Control::KeyText`] may carry (a base letter plus combining marks).
 pub const MAX_KEY_TEXT_CHARS: usize = 8;
 
+/// Most characters one call of the platform injector types; it types nothing of a longer text.
+/// Callers that split text into pieces (the phone remote) size them to this, so no piece is lost.
+pub const MAX_TYPED_CHARS: usize = 64;
+
 /// This executable's path, like [`std::env::current_exe`], except that a trailing ` (deleted)` is dropped when
 /// the path without it exists. Linux reports that suffix after a package upgrade replaced the running binary
 /// on disk; the new file sits at the plain path, which a restart or a login item must use.

@@ -1122,7 +1122,7 @@ impl App {
         // "Codes match" is replaced by the waiting line's Cancel: it takes the focus (only a window the
         // user is in: the tray can answer too).
         if waits && self.focused {
-            return focus::to(view::PAIRING_CANCEL);
+            return focus::to(view::STATUS_ACTION);
         }
         // The controller's notice goes with its Dismiss button, as in `Message::DismissNotice`.
         if dismissed {

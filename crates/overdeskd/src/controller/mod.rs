@@ -285,26 +285,33 @@ impl Supervisor {
                 .get(&t.id)
                 .map(|n| n.addresses.clone())
                 .unwrap_or_default();
-            let address = match good {
-                Some(at) if strikes % 2 == 0 => at,
+            let addresses = match good {
+                Some(at) if strikes % 2 == 0 => vec![at],
                 // In between, each announced address in turn: one that worked may have gone stale (a new
                 // lease, or one saved before a restart), and forged ones sorted first must not hide the real one.
-                Some(_) if !announced.is_empty() => announced[(strikes / 2) as usize % announced.len()],
-                None if !announced.is_empty() => announced[strikes as usize % announced.len()],
-                _ => t.address,
+                Some(_) if !announced.is_empty() => vec![announced[(strikes / 2) as usize % announced.len()]],
+                // The next batch, all at once, so each forged address costs a fraction of a handshake.
+                None if !announced.is_empty() => {
+                    let start = (strikes as usize).saturating_mul(ANNOUNCED_AT_ONCE) % announced.len();
+                    let batch = ANNOUNCED_AT_ONCE.min(announced.len());
+                    announced.iter().copied().cycle().skip(start).take(batch).collect()
+                }
+                _ => vec![t.address],
             };
+            let address = addresses[0];
             self.aimed = Some(t.id);
             self.stranger = false;
             let auto = Auto {
                 peer: t.id,
                 restore,
                 stale: address != t.address && !announced.contains(&address),
-                cycling: good.is_none() && (strikes as usize).saturating_add(1) < announced.len(),
+                cycling: good.is_none()
+                    && (strikes as usize).saturating_add(1).saturating_mul(ANNOUNCED_AT_ONCE) < announced.len(),
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,
                 &self.shared,
-                address,
+                addresses,
                 None, // read from the store inside the dial, off the controller loop
                 Some(t.id),
                 Some(auto),
@@ -332,7 +339,7 @@ impl Supervisor {
                 shared.reset_backoff(expect);
                 self.aimed = expect;
                 self.stranger = false;
-                self.active = Some(AbortOnDrop(dial(&self.node, shared, address, side, expect, None)));
+                self.active = Some(AbortOnDrop(dial(&self.node, shared, vec![address], side, expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
@@ -631,17 +638,23 @@ fn disconnect(shared: &Shared, active: &mut Option<AbortOnDrop>, suppressed: &mu
 }
 
 /// Starts a dial in its own task, so a slow peer never blocks Disconnect. `auto` marks
-/// an automatic reconnect, whose failures are silent.
+/// an automatic reconnect, whose failures are silent. A paired device is dialed at every one of
+/// `addresses` at once (see [`first_link`]); any other at the first only. `addresses` is never empty.
 fn dial(
     node: &Arc<Node>,
     shared: &Arc<Shared>,
-    address: SocketAddrV4,
+    addresses: Vec<SocketAddrV4>,
     side: Option<Side>,
     expect: Option<PeerId>,
     auto: Option<Auto>,
 ) -> JoinHandle<()> {
+    let address = addresses[0];
     log::info(format_args!(
-        "dialing {address} ({})",
+        "dialing {address}{} ({})",
+        match addresses.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        },
         if auto.is_some() { "automatic" } else { "manual" }
     ));
     let host = address.ip().to_string();
@@ -649,10 +662,7 @@ fn dial(
     // the window.
     let generation = shared.begin(match &auto {
         Some(a) => a.restore.clone(),
-        None => Phase::Connecting {
-            host: host.clone(),
-            inbound: false,
-        },
+        None => Phase::Connecting { host, inbound: false },
     });
     // Before connecting: a Forget during the connect must make this attempt stale.
     let trust = shared.book.generation();
@@ -660,7 +670,13 @@ fn dial(
     spawn_session(shared, generation, async move {
         // A paired device's certificate is checked in the handshake, before ours is sent.
         let link = match expect.and_then(|id| task_shared.pin_of(id)) {
-            Some((peer, key)) => node.connect_paired(address, peer, key).await,
+            Some((peer, key)) => {
+                first_link(addresses.into_iter().map(|at| {
+                    let node = node.clone();
+                    async move { node.connect_paired(at, peer, key).await }
+                }))
+                .await
+            }
             None => typed(&node, &task_shared, address).await,
         };
         // `None`: what is saved for the peer (the right for one never connected). Read once the link is up, as
@@ -670,13 +686,41 @@ fn dial(
             (None, Some(id)) => task_shared.arrangement(id),
             (side, _) => Arrangement::Side(side.unwrap_or(Side::Right)),
         };
-        if auto.is_some() && link.is_ok() {
+        if let (Some(_), Ok(l)) = (&auto, &link) {
+            // The address that answered, of all those dialed.
+            let host = l.remote_address().ip().to_string();
             task_shared.set(generation, Phase::Connecting { host, inbound: false }, None);
         }
         Dial::new(task_shared, generation, trust, auto)
             .run(link, place, Direction::Outbound, expect)
             .await;
     })
+}
+
+/// How many announced addresses of a paired device with none known to work are dialed at once. Anyone
+/// on the network can add addresses to an announcement, so they are raced in batches: each forged one
+/// that stays silent costs a fraction of a handshake, and none is dropped.
+const ANNOUNCED_AT_ONCE: usize = 8;
+
+/// The first of `dials` to connect, all run at once; the rest are dropped, which aborts them. The
+/// last error to come back when none connects.
+async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Link, NetError>
+where
+    Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
+{
+    let mut tries = tokio::task::JoinSet::new();
+    for dial in dials {
+        tries.spawn(dial);
+    }
+    let mut failed = NetError::Io("no address to dial".into());
+    while let Some(tried) = tries.join_next().await {
+        match tried {
+            Ok(Ok(link)) => return Ok(link),
+            Ok(Err(e)) => failed = e,
+            Err(e) => log::warn(format_args!("a dial's task failed: {e}")),
+        }
+    }
+    Err(failed)
 }
 
 /// Dials an address with no device in mind (typed, or from the command line). A paired device only shows

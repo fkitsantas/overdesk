@@ -1352,6 +1352,39 @@ fn the_address_button_carries_the_id_a_lost_focus_falls_back_to() {
 }
 
 #[test]
+fn each_status_page_gives_its_main_action_the_id_a_lost_focus_falls_back_to() {
+    let pairing = || Phase::Pairing {
+        peer: "192.168.1.9".into(),
+        code: 7,
+    };
+    let mut answered = running(pairing(), |_| {});
+    answered.answered = Some(7);
+    let pages = [
+        running(
+            Phase::Connecting {
+                host: "192.168.1.5".into(),
+                inbound: false,
+            },
+            |_| {},
+        ),
+        running(pairing(), |_| {}),
+        answered,
+        running(
+            Phase::Lost {
+                peer: "Ada's PC".into(),
+            },
+            |_| {},
+        ),
+        running(Phase::Error("x".into()), |_| {}),
+    ];
+    let id = Some(iced::advanced::widget::Id::new(STATUS_ACTION));
+    for (n, app) in pages.iter().enumerate() {
+        let ids = crate::motion::tests::focus_ids(app.view());
+        assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "page {n}");
+    }
+}
+
+#[test]
 fn accessible_names_contain_the_visible_text_and_a_forget_is_said() {
     use crate::a11y::{Kind, tests::walked};
     let away = PairedDevice {

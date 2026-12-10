@@ -203,6 +203,37 @@ pub fn load_names_oses(dir: &Path) -> Result<(BTreeMap<PeerId, String>, BTreeMap
     Ok((names, oses))
 }
 
+/// The address each computer was last reached at, for Overdesk Pro to dial first after a restart: an
+/// announcement may be forged, and a computer reached by a typed address is announced by nobody.
+///
+/// # Errors
+///
+/// As [`load_peers`].
+#[doc(hidden)]
+pub fn load_addresses(dir: &Path) -> Result<BTreeMap<PeerId, SocketAddrV4>, NetError> {
+    Ok(load_peers(dir)?
+        .into_iter()
+        .filter_map(|(id, k)| Some((id, k.address?)))
+        .collect())
+}
+
+/// Saves `address` as where `id` was last reached, keeping every other field and line. A computer
+/// with no line (not learned yet, or forgotten meanwhile) is not brought back, and an unchanged
+/// address writes nothing. For Overdesk Pro.
+///
+/// # Errors
+///
+/// As [`write_names_oses`].
+#[doc(hidden)]
+pub fn save_address(dir: &Path, id: PeerId, address: SocketAddrV4) -> Result<(), NetError> {
+    let mut peers = load_peers(dir)?;
+    match peers.get_mut(&id) {
+        Some(k) if k.address != Some(address) => k.address = Some(address),
+        _ => return Ok(()),
+    }
+    write_peers(dir, &peers)
+}
+
 /// Saves `names` and `oses` as the whole of what is known of each computer, keeping the rest
 /// already saved (side, placement, monitors, rank, address), and drops a computer in neither. For Overdesk Pro, which keeps its own maps.
 ///

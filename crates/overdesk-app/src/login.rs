@@ -9,6 +9,7 @@
 //! works for an ad-hoc-signed app. The AppleScript mode would trigger an Automation
 //! permission prompt for System Events, and SMAppService needs a signed, notarised bundle.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 mod os;
@@ -26,7 +27,7 @@ const MARKER: &str = "login-default-applied";
 
 /// Whether `exe` is an installed copy rather than a development build: inside a macOS
 /// `.app` bundle, under `local_app_data\Programs` on Windows, under `/usr/bin`, `/usr/local/bin`
-/// or `/opt` on Linux (a .deb), or an AppImage (`appimage` is the `APPIMAGE` path).
+/// or `/opt` on Linux (a .deb), or an AppImage (`appimage`, from [`running_appimage`]).
 /// Deliberately conservative: anything under a `target` directory (a `cargo run` or a
 /// freshly packaged build) is not, nor is a Mac app opened from its disk image or run by Gatekeeper
 /// from a temporary copy (App Translocation), whose paths are gone by the next login.
@@ -50,6 +51,25 @@ pub(super) fn is_packaged(exe: &Path, local_app_data: Option<&Path>, appimage: O
             .iter()
             .any(|d| lower.starts_with(d));
     lower.contains(".app/contents/macos/") || installed_windows || installed_linux
+}
+
+/// The AppImage file this program runs from, or `None`. The AppImage runtime sets `APPIMAGE` (the file)
+/// and `APPDIR` (its temporary mount) for its program, and every child process inherits both, so they
+/// count only while `exe` lies inside that mount: a .deb install started from a terminal that is itself an
+/// AppImage must not register or restart the terminal.
+pub(crate) fn running_appimage(exe: &Path) -> Option<PathBuf> {
+    appimage_of(exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
+}
+
+/// [`running_appimage`] given the two variables' values.
+fn appimage_of(exe: &Path, appimage: Option<OsString>, appdir: Option<OsString>) -> Option<PathBuf> {
+    let image = PathBuf::from(appimage?);
+    let dir = PathBuf::from(appdir?);
+    // has_root keeps an empty or relative APPDIR from matching every path; the mount sits under TMPDIR,
+    // which may be a symlink, while the executable's own path is already resolved.
+    let inside =
+        dir.has_root() && (exe.starts_with(&dir) || std::fs::canonicalize(&dir).is_ok_and(|d| exe.starts_with(d)));
+    (image.has_root() && inside).then_some(image)
 }
 
 /// What to register for login: the AppImage file itself when running from one (the
@@ -121,7 +141,7 @@ fn item() -> Result<AutoLaunch, String> {
 /// The login item for the program at `exe`.
 #[cfg(not(free_unix))]
 fn item_for(exe: &Path) -> Result<AutoLaunch, String> {
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appimage = running_appimage(exe);
     let path = launch_path(exe, appimage.as_deref()).to_string_lossy();
     #[cfg(windows)]
     let path = quoted(&path);
@@ -188,8 +208,8 @@ fn stale(program: &Path) -> bool {
 /// has moved and whose setting is on, so turning it off sticks. Does nothing for development builds.
 pub fn apply_default(store: &Path) {
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     if let Ok(exe) = overdesk_proto::current_exe()
+        && let appimage = running_appimage(&exe)
         && is_packaged(&exe, local.as_deref(), appimage.as_deref())
     {
         apply_default_with(store, launch_path(&exe, appimage.as_deref()), &stale, &mut set);

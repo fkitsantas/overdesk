@@ -734,27 +734,37 @@ async fn the_address_that_worked_last_and_the_announced_one_take_turns() {
 }
 
 #[tokio::test]
-async fn with_no_address_known_to_work_each_failure_tries_the_next_announced_one() {
-    let (mut sup, _rx) = backing_off("rotates", Phase::Idle);
-    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
-    let (first, second) = (bind().await.unwrap(), bind().await.unwrap());
+async fn with_no_address_known_to_work_the_announced_ones_are_dialed_a_batch_at_a_time() {
+    let (mut sup, _rx) = backing_off("batches", Phase::Idle);
+    // Paired, so each address gets a dial that checks it is this computer.
+    sup.shared.book.pin_blocking([2; 32], None).await.unwrap();
+    let mut sockets = Vec::new();
+    for _ in 0..ANNOUNCED_AT_ONCE + 2 {
+        sockets.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    }
     let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
-    sup.shared.state.send_modify(|s| s.nearby[0].address = at(&first));
+    let addresses: Vec<SocketAddrV4> = sockets.iter().map(at).collect();
+    sup.shared.state.send_modify(|s| s.nearby[0].address = addresses[0]);
     let heard = overdesk_net::discovery::Nearby {
         id: OTHER,
         name: "peer".into(),
         os: Os::Linux,
-        address: at(&first),
-        addresses: vec![at(&first), at(&second)],
+        address: addresses[0],
+        addresses,
         seen: 0,
     };
     sup.shared.found.relock().insert(OTHER, heard);
-    for (strikes, socket) in [(0, &first), (1, &second), (2, &first)] {
+    // The first batch at once, then the rest after one failure, so no address waits behind the others.
+    for (strikes, batch) in [(0, &sockets[..ANNOUNCED_AT_ONCE]), (1, &sockets[ANNOUNCED_AT_ONCE..])] {
         sup.shared.retry_after.relock().clear();
         sup.shared.strikes.relock().insert(OTHER, strikes);
-        while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        for socket in &sockets {
+            while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        }
         sup.auto_dial(ME, Instant::now());
-        dialed(socket, "the dial after that many failures").await;
+        for socket in batch {
+            dialed(socket, "every address of the batch").await;
+        }
     }
 }
 
@@ -787,8 +797,8 @@ async fn an_address_that_worked_takes_turns_with_each_announced_one_in_turn() {
 #[tokio::test]
 async fn announced_addresses_are_tried_without_a_wait_until_each_has_failed_once() {
     let (mut sup, _rx) = backing_off("cycling", Phase::Idle);
-    // Port 0 cannot be dialed, so each attempt fails at once.
-    let addresses: Vec<SocketAddrV4> = (1..=3)
+    // Port 0 cannot be dialed, so each attempt fails at once. Three batches, the last not full.
+    let addresses: Vec<SocketAddrV4> = (1..=2 * ANNOUNCED_AT_ONCE as u8 + 1)
         .map(|n| SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 0))
         .collect();
     let heard = overdesk_net::discovery::Nearby {

@@ -417,10 +417,9 @@ fn select_arg(file: &std::path::Path) -> String {
 
 /// The program a relaunch starts: the AppImage file `appimage` names, on Linux (this run is inside a
 /// temporary mount that vanishes), else this executable.
-fn relaunch_exe(appimage: Option<std::ffi::OsString>) -> std::io::Result<std::path::PathBuf> {
+fn relaunch_exe(appimage: Option<std::path::PathBuf>) -> std::io::Result<std::path::PathBuf> {
     appimage
         .filter(|_| cfg!(target_os = "linux"))
-        .map(std::path::PathBuf::from)
         .map_or_else(overdesk_proto::current_exe, Ok)
 }
 

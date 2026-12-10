@@ -9,7 +9,7 @@ use super::item;
 #[cfg(free_unix)]
 use super::{autostart_file, desktop_entry, launch_path};
 #[cfg(free_unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Registers or removes the login item.
 #[cfg(free_unix)]
@@ -22,7 +22,7 @@ pub fn set(on: bool) -> Result<(), String> {
         };
     }
     let exe = overdesk_proto::current_exe().map_err(|e| e.to_string())?;
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appimage = super::running_appimage(&exe);
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     let entry = desktop_entry(launch_path(&exe, appimage.as_deref()))?;
     overdesk_net::store::write_private(&file, entry.as_bytes()).map_err(|e| e.to_string())

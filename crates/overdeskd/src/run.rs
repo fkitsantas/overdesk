@@ -405,6 +405,7 @@ impl Sources {
     /// Waits for the next thing to act on. Local input comes first: it is the latency-critical
     /// path and the engine decides the rest.
     async fn next(&mut self, clip: &mut ClipboardPump) -> Step {
+        let due = self.desk_due;
         tokio::select! {
             biased;
             e = local_event(&mut self.local, &mut self.carry, &mut self.local_open) => Step::Event(e),
@@ -423,7 +424,13 @@ impl Sources {
                 },
                 Step::Arrange,
             ),
-            () = tokio::time::sleep_until(self.desk_due.unwrap_or_else(tokio::time::Instant::now)), if self.desk_due.is_some() => {
+            // Built lazily: select! makes every branch's future on each call, and this runs once per input event.
+            () = async move {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 self.desk_due = None;
                 Step::DeskDue
             }

@@ -102,11 +102,11 @@ pub(crate) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
 /// Starts a fresh process, since permissions take effect for a new process only. Inside a
 /// macOS `.app` bundle it goes through `open -n`, so LaunchServices attributes the
 /// permissions to the bundle rather than to the terminal or parent that started it. An
-/// AppImage runs from a temporary mount, so it restarts the file `$APPIMAGE` names instead
+/// AppImage runs from a temporary mount, so it restarts the AppImage file instead
 /// (which may just have been replaced). On success the caller ends this process with
 /// [`exit_after_relaunch`]; on failure this one must stay. With `background` the new copy starts in the tray.
 pub(crate) fn relaunch(background: bool) -> std::io::Result<()> {
-    let exe = relaunch_exe(std::env::var_os("APPIMAGE"))?;
+    let exe = relaunch_exe(crate::login::running_appimage(&overdesk_proto::current_exe()?))?;
     relaunch_command(&exe, background, cfg!(target_os = "macos"))
         .spawn()
         .map(drop)

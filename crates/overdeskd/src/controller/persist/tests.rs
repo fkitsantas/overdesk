@@ -46,6 +46,7 @@ fn one_write_round_trips() {
             name: "Desk".into(),
             os: Some(Os::Linux),
             side: Some(Side::Left),
+            address: Some("192.168.1.7:4433".parse().unwrap()),
             ..Known::default()
         },
     )]);
@@ -54,6 +55,10 @@ fn one_write_round_trips() {
     assert_eq!(
         load_names_oses(&dir).unwrap(),
         (BTreeMap::from([(a, "Desk".into())]), BTreeMap::from([(a, Os::Linux)]))
+    );
+    assert_eq!(
+        load_addresses(&dir).unwrap(),
+        BTreeMap::from([(a, "192.168.1.7:4433".parse().unwrap())])
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -95,6 +100,7 @@ fn a_missing_file_is_empty_but_an_unreadable_one_is_an_error_and_is_never_writte
     std::fs::create_dir(dir.join(PEERS_FILE)).unwrap();
     assert!(load_peers(&dir).is_err());
     assert!(load_names_oses(&dir).is_err());
+    assert!(load_addresses(&dir).is_err());
     let named = BTreeMap::from([(PeerId([1; 16]), "Desk".to_owned())]);
     assert!(write_names_oses(&dir, &named, &BTreeMap::new()).is_err());
     std::fs::remove_dir(dir.join(PEERS_FILE)).unwrap();
@@ -307,5 +313,33 @@ fn a_pro_write_keeps_the_placement_monitors_and_rank() {
         (got.placement, &got.monitors, got.last),
         (known.placement, &known.monitors, 2)
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_pro_address_save_keeps_the_rest_and_brings_no_one_back() {
+    let dir = scratch("peers-pro-address");
+    let (a, b, gone) = (PeerId([6; 16]), PeerId([7; 16]), PeerId([8; 16]));
+    let known = Known {
+        name: "Desk".into(),
+        os: Some(Os::Linux),
+        monitors: vec![rect(0, 0, 100, 100)],
+        last: 3,
+        address: Some("10.0.0.1:4433".parse().unwrap()),
+        ..Known::default()
+    };
+    let other = Known {
+        name: "Other".into(),
+        ..Known::default()
+    };
+    write_peers(&dir, &BTreeMap::from([(a, known.clone()), (b, other.clone())])).unwrap();
+    let at: SocketAddrV4 = "10.0.0.2:4433".parse().unwrap();
+    save_address(&dir, a, at).unwrap();
+    save_address(&dir, gone, at).unwrap();
+    let want = Known {
+        address: Some(at),
+        ..known
+    };
+    assert_eq!(load_peers(&dir).unwrap(), BTreeMap::from([(a, want), (b, other)]));
     std::fs::remove_dir_all(&dir).unwrap();
 }

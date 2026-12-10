@@ -50,6 +50,19 @@ pub fn to(id: impl Into<Id>) -> Task<Message> {
     crate::a11y::after(focus(id.into()).chain(reveal()))
 }
 
+/// [`to`] for the extension, whose strips sit above pages it does not draw: when no control named `id` is on
+/// this page, the page's main action ([`crate::view::STATUS_ACTION`]) takes the focus instead of none.
+pub fn to_or_status(id: String) -> Task<Message> {
+    let fallback = operate(AnyFocused(false)).then(|any| {
+        if any {
+            Task::none()
+        } else {
+            focus(Id::new(crate::view::STATUS_ACTION))
+        }
+    });
+    crate::a11y::after(focus(Id::from(id)).chain(fallback).chain(reveal()))
+}
+
 /// [`to`], unless a control has the focus: for a change that comes on its own, while the user may be typing somewhere else.
 pub fn to_if_lost(id: &'static str) -> Task<Message> {
     operate(AnyFocused(false)).then(move |any| if any { Task::none() } else { to(id) })

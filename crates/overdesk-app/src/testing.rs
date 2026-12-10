@@ -21,7 +21,7 @@ pub(crate) struct Ran {
 fn probed() -> Vec<String> {
     let cancels = (0..10).map(|n| kit::forget_cancel_id(&PeerId([n; 16])));
     [
-        view::PAIRING_CANCEL,
+        view::STATUS_ACTION,
         view::LICENCE_BUTTON,
         view::MOVE_BUTTON,
         view::ADDRESS_TOGGLE,
