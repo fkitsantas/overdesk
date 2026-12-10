@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn asking_twice_gives_the_same_answer_in_bounded_time() {
-    // The setting does not change within a test; the Linux D-Bus path is capped at one second.
+    // The setting does not change within a test; the D-Bus path on Linux and the BSDs is capped at one second.
     let started = std::time::Instant::now();
     let first = reduce_motion();
     assert_eq!(reduce_motion(), first);
@@ -18,7 +18,7 @@ fn macos_answers_from_the_workspace_setting() {
     assert_eq!(reduce_motion(), asked);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(free_unix)]
 #[test]
 fn reading_the_setting_leaves_the_shared_portal_connection_open() {
     let rt = tokio::runtime::Builder::new_current_thread()

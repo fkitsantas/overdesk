@@ -936,6 +936,7 @@ async fn a_computer_lost_at_a_typed_address_is_redialed_there_until_it_left_or_w
     let redials = |sup: &mut Supervisor| {
         sup.shared.left.relock().clear(); // as a later Connect to another computer, or a loss on the network, does
         sup.suppressed = false; // as any later session does
+        sup.aimed = None; // only a new dial aims again
         sup.auto_dial(PeerId([9; 16]), Instant::now());
         sup.aimed == Some(OTHER)
     };
@@ -946,8 +947,18 @@ async fn a_computer_lost_at_a_typed_address_is_redialed_there_until_it_left_or_w
     );
 
     let mut sup = by_address("typed-done").await;
+    // A reconnect runs behind the Lost screen, and holds the computer while it does.
+    sup.aimed = Some(OTHER);
+    sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
+    sup.shared
+        .retry_after
+        .relock()
+        .insert(OTHER, Instant::now() + DIAL_HOLD);
     sup.command(Command::Disconnect);
-    assert!(redials(&mut sup), "closing the Lost screen is no goodbye");
+    assert!(
+        redials(&mut sup),
+        "closing the Lost screen is no goodbye, and the reconnect it ended is not waited out"
+    );
 
     let mut sup = by_address("typed-wait").await;
     sup.shared

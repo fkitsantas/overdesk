@@ -3,8 +3,8 @@
 
 /// `true` when the OS says to cut animation (macOS "Reduce motion", Windows "Animation effects"
 /// off, the desktop portal's reduced-motion or GNOME's `enable-animations` off). `false` when it
-/// does not say, or the question cannot be asked. Read-only; may block briefly on Linux (D-Bus,
-/// at most one second), so call it off the UI thread.
+/// does not say, or the question cannot be asked. Read-only; may block briefly on Linux and the BSDs
+/// (D-Bus, at most one second), so call it off the UI thread.
 pub fn reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     return objc2::rc::autoreleasepool(|_| {
@@ -12,9 +12,9 @@ pub fn reduce_motion() -> bool {
     });
     #[cfg(windows)]
     return windows();
-    #[cfg(target_os = "linux")]
-    return linux();
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    #[cfg(free_unix)]
+    return portal();
+    #[cfg(not(any(target_os = "macos", windows, free_unix)))]
     false
 }
 
@@ -31,8 +31,8 @@ fn windows() -> bool {
 
 /// The desktop portal's `reduced-motion`, or GNOME's `enable-animations` switched off. Both are asked:
 /// GNOME's portal answers "no preference" to the first whatever the second says.
-#[cfg(target_os = "linux")]
-fn linux() -> bool {
+#[cfg(free_unix)]
+fn portal() -> bool {
     use ashpd::desktop::settings::{ReducedMotion, Settings};
     use std::time::Duration;
     let ask = async {

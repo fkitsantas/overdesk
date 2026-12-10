@@ -405,7 +405,13 @@ impl Supervisor {
                     Phase::Connecting { inbound, .. } => self.stranger || (!inbound && self.aimed.is_none()),
                     _ => false,
                 };
+                // Read before the abort: closing a Lost or Error screen also ends the reconnect behind it.
+                let auto = self.auto_dialing().then_some(self.aimed).flatten();
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
+                // That dial never reaches its own end, which lifts or resets its hold; so redial at once.
+                if let Some(peer) = auto {
+                    shared.retry_after.relock().remove(&peer);
+                }
                 // Quit and Restart send this and end the process before a placement's timer runs out.
                 drop(tokio::spawn(shared.clone().flush_now()));
                 // Cancelling a pairing is not "leave me alone" for the computers already paired.

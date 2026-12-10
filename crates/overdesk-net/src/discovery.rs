@@ -657,7 +657,9 @@ impl Advertiser {
                         };
                     }
                     Ok(Msg::Keys(keys)) if keys != live.keys => live.keys = keys,
-                    Ok(Msg::Named(_) | Msg::Keys(_)) => continue,
+                    // Nothing changed, but the sync still looks at the clock: steady messages must not
+                    // hold off the day's new ids by restarting the wait.
+                    Ok(Msg::Named(_) | Msg::Keys(_)) => {}
                     Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
