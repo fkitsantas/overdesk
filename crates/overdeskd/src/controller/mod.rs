@@ -289,8 +289,9 @@ impl Supervisor {
             // next batch, and the list starts again once every batch has had one.
             let batches = announced.len().div_ceil(ANNOUNCED_AT_ONCE).max(1);
             let turn = if good.is_some() { strikes / 2 } else { strikes } as usize % batches;
+            let good_turn = good.is_some() && strikes % 2 == 0;
             let addresses = match good {
-                Some(at) if strikes % 2 == 0 => vec![at],
+                Some(at) if good_turn => vec![at],
                 // Otherwise the next batch of announced ones, raced, so each forged address costs a
                 // fraction of a handshake: one that worked may have gone stale (a new lease, or one saved
                 // before a restart), and forged ones sorted first must not hide the real one.
@@ -309,7 +310,13 @@ impl Supervisor {
                 peer: t.id,
                 restore,
                 stale: address != t.address && !announced.contains(&address),
-                cycling: (good.is_none() || strikes % 2 == 1) && turn + 1 < batches,
+                // The address that worked is tried between announced batches, so its failure never
+                // waits while one follows, even when it is announced too.
+                cycling: if good_turn {
+                    !announced.is_empty()
+                } else {
+                    turn + 1 < batches
+                },
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,

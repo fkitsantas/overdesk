@@ -689,12 +689,15 @@ pub enum FrameError {
     /// Payload length in bytes exceeds [`MAX_FRAME_LEN`].
     #[error("frame length {0} exceeds limit {MAX_FRAME_LEN}")]
     TooLarge(usize),
-    /// Bytes are not a valid postcard message, or trailing bytes follow it; carries detail.
+    /// postcard refused the message on encode or decode (a cap hook, a bad value or an unknown
+    /// variant), or trailing bytes follow it. postcard drops serde's custom texts, so a broken
+    /// cap shows only as a generic serde error.
     #[error("malformed message: {0}")]
     Malformed(String),
 }
 
-/// Maps a postcard error to [`FrameError::Malformed`], keeping its description.
+/// Maps a postcard error to [`FrameError::Malformed`], keeping postcard's own description
+/// (for a cap hook that is only the generic serde error, as postcard drops custom texts).
 fn malformed(e: postcard::Error) -> FrameError {
     FrameError::Malformed(e.to_string())
 }

@@ -46,8 +46,8 @@ pub(super) struct Auto {
     /// Whether the address dialed is a remembered one that differs from every announced one: its
     /// failure says nothing about the announced address, which is tried at once.
     pub(super) stale: bool,
-    /// Whether the addresses dialed are a batch of the announced ones, before every one of them has been
-    /// tried in this pass: the next batch (or the address that worked last, between batches) is tried at
+    /// Whether the dial is the address that worked last, between announced batches, or a batch of the
+    /// announced ones before every one of them has been tried in this pass: what follows is tried at
     /// once, so addresses a forger sorted first cost a share of one handshake each, not a growing wait.
     /// The wait applies after a full pass.
     pub(super) cycling: bool,

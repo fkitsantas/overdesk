@@ -839,10 +839,6 @@ async fn with_an_address_that_worked_the_announced_turns_also_go_a_batch_at_a_ti
     let addresses: Vec<SocketAddrV4> = (1..=2 * ANNOUNCED_AT_ONCE as u8 + 1)
         .map(|n| SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 0))
         .collect();
-    sup.shared
-        .good
-        .relock()
-        .insert(OTHER, SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 0));
     let heard = overdesk_net::discovery::Nearby {
         id: OTHER,
         name: "peer".into(),
@@ -852,19 +848,24 @@ async fn with_an_address_that_worked_the_announced_turns_also_go_a_batch_at_a_ti
         seen: 0,
     };
     sup.shared.found.relock().insert(OTHER, heard);
-    // Only the announced turns: a pass of three batches takes strikes 1, 3 and 5, the next 7, 9 and 11.
-    for (strikes, waits) in [(1, false), (3, false), (5, true), (7, false), (9, false), (11, true)] {
-        sup.shared.retry_after.relock().clear();
-        sup.shared.strikes.relock().insert(OTHER, strikes);
-        sup.auto_dial(ME, Instant::now());
-        (&mut sup.active.as_mut().expect("a dial").0).await.unwrap();
-        assert_eq!(sup.shared.strikes.relock()[&OTHER], strikes + 1, "the dial failed");
-        assert_eq!(
-            sup.shared.retry_after.relock().contains_key(&OTHER),
-            waits,
-            "a wait after {} failures",
-            strikes + 1
-        );
+    // The address that worked, outside the announced list and then inside it: either way its turns
+    // (even strikes) never wait. A pass of three batches takes strikes 1, 3 and 5, the next 7, 9 and 11,
+    // and only the last batch of each pass waits.
+    for good in [SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 0), addresses[0]] {
+        sup.shared.good.relock().insert(OTHER, good);
+        for strikes in 0..12 {
+            sup.shared.retry_after.relock().clear();
+            sup.shared.strikes.relock().insert(OTHER, strikes);
+            sup.auto_dial(ME, Instant::now());
+            (&mut sup.active.as_mut().expect("a dial").0).await.unwrap();
+            assert_eq!(sup.shared.strikes.relock()[&OTHER], strikes + 1, "the dial failed");
+            assert_eq!(
+                sup.shared.retry_after.relock().contains_key(&OTHER),
+                strikes % 6 == 5,
+                "a wait after {} failures with {good} as the address that worked",
+                strikes + 1
+            );
+        }
     }
 }
 
