@@ -22,6 +22,21 @@ fn valid_input_parses() {
 }
 
 #[test]
+fn a_flood_of_addresses_is_cut_to_a_fresh_random_choice_each_time() {
+    let flood: Vec<Ipv4Addr> = (0..200u8).map(|n| Ipv4Addr::new(10, 0, 0, n)).collect();
+    let real = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 199), 9);
+    let mut real_kept = false;
+    // The highest is never among the lowest 64; with a fresh choice it is missed 50 times in about 1 in 10^8 runs.
+    for _ in 0..50 {
+        let n = parse(&good(), &flood, 9).unwrap();
+        assert_eq!(n.addresses.len(), MAX_ANNOUNCED_ADDRESSES);
+        assert!(n.addresses.is_sorted(), "still in the order to dial");
+        real_kept |= n.addresses.contains(&real);
+    }
+    assert!(real_kept, "no fixed order decides which addresses stay");
+}
+
+#[test]
 fn the_dialed_address_does_not_depend_on_announcement_order() {
     let (a, b, ll) = (V4, Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(169, 254, 1, 1));
     let at = |ip| SocketAddrV4::new(ip, 9);

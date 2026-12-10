@@ -285,14 +285,15 @@ impl Supervisor {
                 .get(&t.id)
                 .map(|n| n.addresses.clone())
                 .unwrap_or_default();
+            // With an address that worked, the announced ones get every second turn.
+            let pass = if good.is_some() { strikes / 2 } else { strikes } as usize;
             let addresses = match good {
                 Some(at) if strikes % 2 == 0 => vec![at],
-                // In between, each announced address in turn: one that worked may have gone stale (a new
-                // lease, or one saved before a restart), and forged ones sorted first must not hide the real one.
-                Some(_) if !announced.is_empty() => vec![announced[(strikes / 2) as usize % announced.len()]],
-                // The next batch, all at once, so each forged address costs a fraction of a handshake.
-                None if !announced.is_empty() => {
-                    let start = (strikes as usize).saturating_mul(ANNOUNCED_AT_ONCE) % announced.len();
+                // Otherwise the next batch of announced ones, all at once, so each forged address costs a
+                // fraction of a handshake: one that worked may have gone stale (a new lease, or one saved
+                // before a restart), and forged ones sorted first must not hide the real one.
+                _ if !announced.is_empty() => {
+                    let start = pass.saturating_mul(ANNOUNCED_AT_ONCE) % announced.len();
                     let batch = ANNOUNCED_AT_ONCE.min(announced.len());
                     announced.iter().copied().cycle().skip(start).take(batch).collect()
                 }
@@ -305,8 +306,8 @@ impl Supervisor {
                 peer: t.id,
                 restore,
                 stale: address != t.address && !announced.contains(&address),
-                cycling: good.is_none()
-                    && (strikes as usize).saturating_add(1).saturating_mul(ANNOUNCED_AT_ONCE) < announced.len(),
+                cycling: (good.is_none() || strikes % 2 == 1)
+                    && pass.saturating_add(1).saturating_mul(ANNOUNCED_AT_ONCE) < announced.len(),
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,
@@ -697,14 +698,20 @@ fn dial(
     })
 }
 
-/// How many announced addresses of a paired device with none known to work are dialed at once. Anyone
-/// on the network can add addresses to an announcement, so they are raced in batches: each forged one
-/// that stays silent costs a fraction of a handshake, and none is dropped.
-const ANNOUNCED_AT_ONCE: usize = 8;
+/// How many announced addresses of a paired device are dialed at once, on each turn that is not the
+/// address that worked last. Anyone on the network can add addresses to an announcement, so they are
+/// raced in batches: each forged one that stays silent costs a fraction of a handshake, and none is dropped.
+///
+/// Not part of the stable API: Overdesk Pro's controller dials in batches of the same size.
+#[doc(hidden)]
+pub const ANNOUNCED_AT_ONCE: usize = 8;
 
 /// The first of `dials` to connect, all run at once; the rest are dropped, which aborts them. The
 /// last error to come back when none connects.
-async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Link, NetError>
+///
+/// Not part of the stable API: Overdesk Pro's controller races its dials the same way.
+#[doc(hidden)]
+pub async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Link, NetError>
 where
     Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
 {

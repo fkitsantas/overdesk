@@ -428,8 +428,13 @@ pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
     Some(Announced { id, name, os })
 }
 
+/// Most addresses kept from one announcement. Anyone on the network can add addresses to it, so
+/// this caps the memory and work each one costs.
+const MAX_ANNOUNCED_ADDRESSES: usize = 64;
+
 /// Validates one announcement. `txt` holds the TXT key/value pairs, `addrs` the resolved
-/// addresses and `port` the service port.
+/// addresses and `port` the service port. Over [`MAX_ANNOUNCED_ADDRESSES`], a random choice of
+/// that many is kept, drawn again for each announcement.
 ///
 /// Returns `None` when [`parse_txt`] does, or there is no usable address (loopback, unspecified
 /// and multicast ones are ignored) or the port is 0.
@@ -444,10 +449,16 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
         .copied()
         .filter(|a| !(a.is_loopback() || a.is_unspecified() || a.is_multicast()))
         .collect();
-    let addresses: Vec<SocketAddrV4> = by_preference(usable)
-        .into_iter()
-        .map(|ip| SocketAddrV4::new(ip, port))
-        .collect();
+    let mut ips = by_preference(usable);
+    if ips.len() > MAX_ANNOUNCED_ADDRESSES {
+        // A fresh key each time: a forger cannot choose which addresses stay, and the real one, if
+        // dropped, has the same chance again at the next announcement.
+        let key = std::hash::RandomState::new();
+        ips.sort_unstable_by_key(|a| std::hash::BuildHasher::hash_one(&key, a));
+        ips.truncate(MAX_ANNOUNCED_ADDRESSES);
+        ips = by_preference(ips);
+    }
+    let addresses: Vec<SocketAddrV4> = ips.into_iter().map(|ip| SocketAddrV4::new(ip, port)).collect();
     Some(Nearby {
         id,
         name,

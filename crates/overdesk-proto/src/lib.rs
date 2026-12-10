@@ -648,7 +648,7 @@ impl Desk {
 pub enum Pairing {
     /// Dialer commits to its nonce before seeing the listener's.
     Commit {
-        /// `SHA-256(dialer fingerprint || dialer nonce)`.
+        /// `SHA-256("overdesk-pair-commit-v1" || dialer fingerprint || dialer nonce)`.
         digest: [u8; 32],
     },
     /// Listener's reply to [`Pairing::Commit`]: its own fresh nonce.

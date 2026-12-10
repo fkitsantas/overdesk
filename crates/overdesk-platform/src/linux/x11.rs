@@ -291,7 +291,8 @@ impl Capture {
             held: Pressed::default(),
             frozen: None,
             warned: false,
-            quitting: false,
+            // Cleared when `run` starts: a thread that never spawned had no capture to end.
+            quitting: true,
             listen,
             button_map: pointer_map(&conn),
         };
@@ -443,7 +444,8 @@ struct Thread {
     frozen: Option<(i16, i16)>,
     /// Whether a refused grab was already reported as a warning.
     warned: bool,
-    /// Set once [`Capture`] asked the thread to quit, so its end sends no [`Captured::Escape`].
+    /// Set once [`Capture`] asked the thread to quit, or until `run` starts, so its end sends no
+    /// [`Captured::Escape`].
     quitting: bool,
     /// Whether raw input events are selected now: only while a session listens or input is swallowed.
     listen: bool,
@@ -455,6 +457,7 @@ impl Thread {
     /// Handles events until told to quit or the connection dies. Dropping `self` closes the
     /// last strong reference held here; the grabs end with the connection at the latest.
     fn run(&mut self) {
+        self.quitting = false;
         // The event that ended a run of motions, handled before waiting for another.
         let mut carried = None;
         while let Some(event) = carried.take().or_else(|| self.conn.wait_for_event().ok()) {

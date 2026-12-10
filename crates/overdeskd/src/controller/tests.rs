@@ -769,8 +769,10 @@ async fn with_no_address_known_to_work_the_announced_ones_are_dialed_a_batch_at_
 }
 
 #[tokio::test]
-async fn an_address_that_worked_takes_turns_with_each_announced_one_in_turn() {
+async fn an_address_that_worked_takes_turns_with_the_announced_ones_all_at_once() {
     let (mut sup, _rx) = backing_off("turns-each", Phase::Idle);
+    // Paired, so each address gets a dial that checks it is this computer.
+    sup.shared.book.pin_blocking([2; 32], None).await.unwrap();
     let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
     let (good, first, second) = (bind().await.unwrap(), bind().await.unwrap(), bind().await.unwrap());
     let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
@@ -785,12 +787,16 @@ async fn an_address_that_worked_takes_turns_with_each_announced_one_in_turn() {
         seen: 0,
     };
     sup.shared.found.relock().insert(OTHER, heard);
-    for (strikes, socket) in [(0, &good), (1, &first), (2, &good), (3, &second)] {
+    for (strikes, turn) in [(0, &[&good][..]), (1, &[&first, &second]), (2, &[&good])] {
         sup.shared.retry_after.relock().clear();
         sup.shared.strikes.relock().insert(OTHER, strikes);
-        while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        for socket in [&good, &first, &second] {
+            while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
+        }
         sup.auto_dial(ME, Instant::now());
-        dialed(socket, "the dial after that many failures").await;
+        for socket in turn {
+            dialed(socket, "the dial after that many failures").await;
+        }
     }
 }
 
@@ -811,6 +817,42 @@ async fn announced_addresses_are_tried_without_a_wait_until_each_has_failed_once
     };
     sup.shared.found.relock().insert(OTHER, heard);
     for (strikes, waits) in [(0, false), (1, false), (2, true), (3, true)] {
+        sup.shared.retry_after.relock().clear();
+        sup.shared.strikes.relock().insert(OTHER, strikes);
+        sup.auto_dial(ME, Instant::now());
+        (&mut sup.active.as_mut().expect("a dial").0).await.unwrap();
+        assert_eq!(sup.shared.strikes.relock()[&OTHER], strikes + 1, "the dial failed");
+        assert_eq!(
+            sup.shared.retry_after.relock().contains_key(&OTHER),
+            waits,
+            "a wait after {} failures",
+            strikes + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn with_an_address_that_worked_the_announced_turns_also_go_a_batch_at_a_time_without_a_wait() {
+    let (mut sup, _rx) = backing_off("cycling-good", Phase::Idle);
+    // Port 0 cannot be dialed, so each attempt fails at once. Three batches, the last not full.
+    let addresses: Vec<SocketAddrV4> = (1..=2 * ANNOUNCED_AT_ONCE as u8 + 1)
+        .map(|n| SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 0))
+        .collect();
+    sup.shared
+        .good
+        .relock()
+        .insert(OTHER, SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 0));
+    let heard = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: addresses[0],
+        addresses: addresses.clone(),
+        seen: 0,
+    };
+    sup.shared.found.relock().insert(OTHER, heard);
+    // Only the announced turns: a pass of three batches takes strikes 1, 3 and 5.
+    for (strikes, waits) in [(1, false), (3, false), (5, true)] {
         sup.shared.retry_after.relock().clear();
         sup.shared.strikes.relock().insert(OTHER, strikes);
         sup.auto_dial(ME, Instant::now());
