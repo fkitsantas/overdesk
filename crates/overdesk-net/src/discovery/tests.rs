@@ -41,7 +41,7 @@ fn the_dialed_address_does_not_depend_on_announcement_order() {
     let (a, b, ll) = (V4, Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(169, 254, 1, 1));
     let at = |ip| SocketAddrV4::new(ip, 9);
     for order in [[a, b, ll, b], [ll, b, a, a], [b, ll, a, ll]] {
-        let n = parse(&good(), &order, 9).unwrap();
+        let n = parse(&good(), &on_our_lan(&order, &[]), 9).unwrap();
         assert_eq!(n.address, at(b));
         assert_eq!(
             n.addresses,
@@ -370,14 +370,40 @@ fn lan() -> Vec<Subnet> {
 
 #[test]
 fn a_tunnel_address_loses_to_one_on_our_lan() {
+    // Dialed second, the tunnel address starts only after the LAN one has had its head start.
     let tunnel = Ipv4Addr::new(10, 8, 0, 3);
-    assert_eq!(on_our_lan(&[tunnel, V4], &lan()), vec![V4]);
+    assert_eq!(on_our_lan(&[tunnel, V4], &lan()), vec![V4, tunnel]);
+    let n = parse(&good(), &on_our_lan(&[tunnel, V4], &lan()), 9).unwrap();
+    assert_eq!(n.addresses, [SocketAddrV4::new(V4, 9), SocketAddrV4::new(tunnel, 9)]);
+}
+
+#[test]
+fn a_forged_address_on_our_subnet_does_not_hide_a_relayed_one() {
+    let (forged, relayed) = (Ipv4Addr::new(192, 168, 1, 66), Ipv4Addr::new(10, 0, 2, 5));
+    let ll = Ipv4Addr::new(169, 254, 0, 1);
+    let n = parse(&good(), &on_our_lan(&[ll, relayed, forged], &lan()), 9).unwrap();
+    let at = |ip| SocketAddrV4::new(ip, 9);
     assert_eq!(
-        *parse(&good(), &on_our_lan(&[tunnel, V4], &lan()), 9)
-            .unwrap()
-            .address
-            .ip(),
-        V4
+        n.addresses,
+        [at(forged), at(relayed), at(ll)],
+        "a forged one costs one dial"
+    );
+}
+
+#[test]
+fn a_flood_keeps_the_addresses_on_our_subnet_first() {
+    let near = (0..100u8).map(|n| Ipv4Addr::new(192, 168, 1, n + 100));
+    let flood: Vec<Ipv4Addr> = near.chain((0..100u8).map(|n| Ipv4Addr::new(10, 0, 0, n))).collect();
+    let n = parse(&good(), &on_our_lan(&flood, &lan()), 9).unwrap();
+    let is_near = |a: &SocketAddrV4| same_subnet(*a.ip(), lan()[0]);
+    let far = n
+        .addresses
+        .iter()
+        .position(|a| !is_near(a))
+        .expect("about half are off our subnet");
+    assert!(
+        far > 0 && !n.addresses[far..].iter().any(is_near),
+        "the near ones kept still come first"
     );
 }
 
@@ -420,8 +446,8 @@ fn our_own_tunnel_address_is_never_dialed_and_makes_nothing_near() {
     let (peer, other) = (Ipv4Addr::new(100, 101, 2, 4), Ipv4Addr::new(10, 9, 9, 9));
     assert_eq!(
         on_our_lan(&[tunnel, peer, other], &own),
-        vec![peer, other],
-        "only the local-range fallback"
+        vec![other, peer],
+        "only the local-range ones, lowest first"
     );
 }
 

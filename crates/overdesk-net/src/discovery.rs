@@ -211,7 +211,7 @@ fn windows_tunnel(index: u32) -> bool {
 ///
 /// On Windows the adapter list is read once a second at most, however many interfaces ask. Linux and macOS have
 /// only the name and the point-to-point flag, so a renamed WireGuard or Tailscale interface
-/// there is missed (the same-subnet rule in [`on_our_lan`] still avoids dialing it).
+/// there is missed (the same-subnet rule in [`on_our_lan`] still dials its address only after the near ones).
 ///
 /// Not part of the stable API: a browser of another address family (Overdesk Pro's) judges
 /// interfaces the same way. It reads no address.
@@ -361,29 +361,33 @@ pub fn local_range(a: Ipv4Addr) -> bool {
     a.is_private() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64)
 }
 
-/// The announced addresses worth dialing: only those on a subnet of `own` if any is (a tunnel
-/// address never is), else local-range ones (private, link-local, carrier NAT), which keeps
-/// networks that relay announcements between subnets working. Never one of our own addresses: a
-/// forged announcement could aim a dial at this device. Never a public address off our subnets.
+/// The announced addresses worth dialing: those on a subnet of `own` first (a tunnel address never
+/// is), then local-range ones (private, link-local, carrier NAT), which keeps networks that relay
+/// announcements between subnets working; the lowest first within each, so the order does not change
+/// between announcements. A forged address on our subnet then costs one failed dial and never hides
+/// the real relayed one. Never one of our own addresses: a forged announcement could aim a dial at
+/// this device. Never a public address off our subnets.
 ///
 /// Not part of the stable API: Overdesk Pro's phone app hears announcements through its own system's
 /// browser and picks where to dial by the same rule.
 #[doc(hidden)]
 pub fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {
-    let others = || addrs.iter().copied().filter(|a| own.iter().all(|(ip, _)| ip != a));
-    let near: Vec<Ipv4Addr> = others().filter(|a| own.iter().any(|s| same_subnet(*a, *s))).collect();
-    if near.is_empty() {
-        others().filter(|a| local_range(*a)).collect()
-    } else {
-        near
-    }
+    let near = |a: &Ipv4Addr| own.iter().any(|s| same_subnet(*a, *s));
+    let mut lan: Vec<Ipv4Addr> = addrs
+        .iter()
+        .copied()
+        .filter(|a| own.iter().all(|(ip, _)| ip != a) && (near(a) || local_range(*a)))
+        .collect();
+    lan.sort_unstable_by_key(|a| (!near(a), *a));
+    lan
 }
 
-/// `addrs` in the order to dial them: routable IPv4, then link-local, the lowest address first so the
-/// order does not change between announcements. Each address once.
+/// `addrs` in the order to dial them: link-local ones last, otherwise in the order given (the order
+/// [`on_our_lan`] chose). Each address once.
 fn by_preference(mut addrs: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
-    addrs.sort_unstable_by_key(|a| (a.is_link_local(), *a));
-    addrs.dedup();
+    let mut seen = std::collections::HashSet::new();
+    addrs.retain(|a| seen.insert(*a));
+    addrs.sort_by_key(Ipv4Addr::is_link_local);
     addrs
 }
 
@@ -454,9 +458,12 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
         // A fresh key each time: a forger cannot choose which addresses stay, and the real one, if
         // dropped, has the same chance again at the next announcement.
         let key = std::hash::RandomState::new();
-        ips.sort_unstable_by_key(|a| std::hash::BuildHasher::hash_one(&key, a));
-        ips.truncate(MAX_ANNOUNCED_ADDRESSES);
-        ips = by_preference(ips);
+        let mut kept: Vec<(usize, Ipv4Addr)> = ips.into_iter().enumerate().collect();
+        kept.sort_unstable_by_key(|(_, a)| std::hash::BuildHasher::hash_one(&key, a));
+        kept.truncate(MAX_ANNOUNCED_ADDRESSES);
+        // Back in the order to dial, so the same-subnet ones kept still come first.
+        kept.sort_unstable_by_key(|(i, _)| *i);
+        ips = kept.into_iter().map(|(_, a)| a).collect();
     }
     let addresses: Vec<SocketAddrV4> = ips.into_iter().map(|ip| SocketAddrV4::new(ip, port)).collect();
     Some(Nearby {
