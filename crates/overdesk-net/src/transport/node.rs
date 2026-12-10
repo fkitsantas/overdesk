@@ -28,13 +28,19 @@ use crate::sync::Relock;
 /// value, so a connection from any other QUIC application fails during the handshake
 /// instead of reaching the Overdesk framing layer.
 pub(crate) const ALPN: &[u8] = b"overdesk/1";
-/// Interval between QUIC keep-alive packets, so an idle but healthy link never reaches
-/// [`IDLE_TIMEOUT`].
+/// Interval between the QUIC keep-alive packets a computer's dials send, so an idle but healthy
+/// link never reaches [`IDLE_TIMEOUT`]. Only the dialer pings: the listener's ACKs keep its own end
+/// alive, so a link carries one ping stream, not two.
 const KEEP_ALIVE: Duration = Duration::from_millis(1500);
-/// Time without any packet from the peer after which the connection is declared lost: a
-/// vanished peer (crash, sleep, cable) is noticed within ~5 s (a Wi-Fi roam or power-save stall shorter than that keeps the session), so its held keys are
-/// released and swallowed input comes back quickly.
+/// Time without any packet from the peer after which a computer's dial is declared lost: a
+/// vanished peer (crash, sleep, cable) is noticed within ~5 s on both ends (a Wi-Fi roam or
+/// power-save stall shorter than that keeps the session), so its held keys are released and
+/// swallowed input comes back quickly. QUIC takes the smaller of the two sides'
+/// values, so this is what a link between computers uses.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The idle timeout a listener offers: long, so the dialer's own value decides, and a dialer that
+/// pings rarely to save a battery ([`Node::with_link_timers`]) is not dropped between its pings.
+const LISTENER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// First byte on the control stream. QUIC only announces a stream to the peer once data
 /// is written, so the dialer sends this immediately; it doubles as a stream-format version.
 pub(super) const STREAM_PREAMBLE: u8 = 1;
@@ -81,16 +87,14 @@ pub const MAX_UNPAIRED: usize = 8;
 pub const MAX_UNPAIRED_PER_IP: usize = 2;
 /// One control frame with its length prefix: the unit of every flow-control window.
 const FRAME_BYTES: u32 = (MAX_FRAME_LEN + LEN_PREFIX) as u32;
-/// QUIC transport settings shared by the server and client sides: liveness timers,
-/// tight flow-control windows and small datagram buffers, sized for one control stream
-/// and a trickle of motion datagrams. With `transfers`, the peer may also open one
+/// QUIC transport settings shared by the server and client sides (see [`listener_transport`] and
+/// [`dialer_transport`] for their liveness timers): tight flow-control windows and small datagram
+/// buffers, sized for one control stream and a trickle of motion datagrams. With `transfers`, the peer may also open one
 /// inbound uni stream (see [`TransferOpener::open_transfer`]) and the connection window grows to
 /// four frames, so a bulk transfer filling its own two-frame stream window still leaves
 /// room for control frames.
-fn transport(transfers: bool) -> Arc<TransportConfig> {
+fn transport(transfers: bool) -> TransportConfig {
     let mut t = TransportConfig::default();
-    t.keep_alive_interval(Some(KEEP_ALIVE));
-    t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("5 s fits a QUIC varint")));
     // One control stream per connection and windows just above one frame: quinn's
     // defaults (100+100 streams, unbounded connection window) let any peer that merely
     // completes TLS make us buffer hundreds of megabytes.
@@ -106,7 +110,31 @@ fn transport(transfers: bool) -> Arc<TransportConfig> {
     t.datagram_receive_buffer_size(Some(16 * 1024));
     // Small on purpose: a queued motion sample older than the next one is worse than none.
     t.datagram_send_buffer_size(512);
+    t
+}
+
+/// The server side's transport: it never pings, and offers [`LISTENER_IDLE_TIMEOUT`].
+fn listener_transport(transfers: bool) -> Arc<TransportConfig> {
+    let mut t = transport(transfers);
+    t.keep_alive_interval(None);
+    t.max_idle_timeout(Some(LISTENER_IDLE_TIMEOUT.try_into().expect("60 s fits a QUIC varint")));
     Arc::new(t)
+}
+
+/// The client side's transport: it pings every `keep_alive` and offers `idle` as the idle timeout.
+fn dialer_transport(transfers: bool, (keep_alive, idle): Timers) -> Arc<TransportConfig> {
+    let mut t = transport(transfers);
+    t.keep_alive_interval(Some(keep_alive));
+    t.max_idle_timeout(Some(idle));
+    Arc::new(t)
+}
+
+/// A dialer's keep-alive interval and the idle timeout it offers.
+type Timers = (Duration, quinn::IdleTimeout);
+
+/// A computer's dial timers: [`KEEP_ALIVE`] and [`IDLE_TIMEOUT`].
+fn computer_timers() -> Timers {
+    (KEEP_ALIVE, IDLE_TIMEOUT.try_into().expect("5 s fits a QUIC varint"))
 }
 
 /// The connection receive window until the peer is trusted: room for pairing messages (at most
@@ -335,7 +363,7 @@ pub fn endpoint_configs_gated(
     server.send_tls13_tickets = 0;
     let tls_config = server.clone();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).map_err(tls)?));
-    server.transport_config(transport(transfers));
+    server.transport_config(listener_transport(transfers));
     // A desk has a handful of devices; bound the queue of not-yet-accepted connections
     // here and the accepted handshakes in `Node::accept`.
     server.max_incoming(MAX_INCOMING);
@@ -345,13 +373,15 @@ pub fn endpoint_configs_gated(
         .incoming_buffer_size(INCOMING_BUFFER)
         .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
     // Chain validation is replaced by fingerprint pinning; see `PinLater`.
-    let client = client_config(&provider, verifier, &resolver, transfers)?;
+    let timers = computer_timers();
+    let client = client_config(&provider, verifier, &resolver, (transfers, timers))?;
     let acceptor = Acceptor {
         base: server.clone(),
         tls: tls_config,
         gated,
         provider,
         local: identity.fingerprint(),
+        timers,
     };
     Ok((server, client, acceptor))
 }
@@ -379,6 +409,8 @@ pub struct Acceptor {
     provider: Arc<CryptoProvider>,
     /// This device's certificate fingerprint.
     local: Fingerprint,
+    /// The liveness timers of this device's dials.
+    timers: Timers,
 }
 
 impl Acceptor {
@@ -406,7 +438,7 @@ fn client_config(
     provider: &Arc<CryptoProvider>,
     verifier: Arc<dyn ServerCertVerifier>,
     resolver: &Arc<SingleCertAndKey>,
-    transfers: bool,
+    (transfers, timers): (bool, Timers),
 ) -> Result<quinn::ClientConfig, NetError> {
     let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -417,7 +449,7 @@ fn client_config(
     client.alpn_protocols = vec![ALPN.to_vec()];
     client.resumption = rustls::client::Resumption::disabled();
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(tls)?));
-    client.transport_config(transport(transfers));
+    client.transport_config(dialer_transport(transfers, timers));
     Ok(client)
 }
 
@@ -539,7 +571,12 @@ async fn paired_on(
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
     let verifier = Arc::new(Expect::new(acceptor.provider.clone(), to.peer));
-    let client = client_config(&acceptor.provider, verifier.clone(), &acceptor.gated.real, transfers)?;
+    let client = client_config(
+        &acceptor.provider,
+        verifier.clone(),
+        &acceptor.gated.real,
+        (transfers, acceptor.timers),
+    )?;
     let name = to.key.map_or_else(
         || SERVER_NAME.to_owned(),
         |key| dial_name(&key, &to.peer, to.addr, to.day),
@@ -689,6 +726,33 @@ impl Node {
             setup_timeout: SETUP_TIMEOUT,
             handshake_timeout: HANDSHAKE_TIMEOUT,
         })
+    }
+
+    /// This node's dials ping every `keep_alive` and offer `idle` as the idle timeout, instead of a
+    /// computer's 1.5 s and 5 s. A link takes the smaller idle timeout of its two ends and a
+    /// listener offers 60 s, so a device that must save its battery (a phone) dials with a rare
+    /// ping and a long timeout, and its peers never ping it on their own. The price is that a
+    /// vanished peer is noticed only after `idle`.
+    ///
+    /// Not part of the stable API.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::Io`] if `idle` does not fit a QUIC idle timeout, and [`NetError::Tls`] as in
+    /// [`Node::bind`].
+    #[doc(hidden)]
+    pub fn with_link_timers(mut self, keep_alive: Duration, idle: Duration) -> Result<Self, NetError> {
+        let acceptor = &mut self.gate.1;
+        acceptor.timers = (keep_alive, idle.try_into().map_err(io)?);
+        let verifier = Arc::new(PinLater(acceptor.provider.clone()));
+        let client = client_config(
+            &acceptor.provider,
+            verifier,
+            &acceptor.gated.real,
+            (self.transfers, acceptor.timers),
+        )?;
+        self.endpoint.set_default_client_config(client);
+        Ok(self)
     }
 
     /// The socket address the endpoint is bound to, including the port the OS chose

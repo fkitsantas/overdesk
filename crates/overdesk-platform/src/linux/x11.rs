@@ -550,8 +550,9 @@ impl Thread {
     }
 
     /// Selects or deselects the raw events to match who listens: a session (or a swallow) wants
-    /// them, otherwise nothing the user does reaches this program. `false` only when they are
-    /// wanted for a swallow and cannot be selected (the engine is told, like a refused grab).
+    /// them, otherwise nothing the user does reaches this program. `false` only when the engine
+    /// is gone: a wanted selection that is refused sends [`Captured::Escape`], like a refused
+    /// grab, and the thread carries on.
     fn sync_raw(&mut self) -> bool {
         let want = self.frozen.is_some() || !self.tx.filter().is_idle();
         if want != self.listen {

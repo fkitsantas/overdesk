@@ -138,6 +138,10 @@ pub enum ScrollUnit {
 
 /// Logical pixels one wheel notch scrolls when a notched delta is replayed as pixels.
 pub const PX_PER_NOTCH: i32 = 240;
+const _: () = assert!(
+    PX_PER_NOTCH % 120 == 0,
+    "ScrollUnit::pixels needs whole pixels per 1/120 notch"
+);
 
 impl ScrollUnit {
     /// `v` of this unit in pixels: pixels as they are, a [`ScrollUnit::Notch120`] delta at
@@ -145,7 +149,8 @@ impl ScrollUnit {
     pub const fn pixels(self, v: i32) -> i32 {
         match self {
             Self::Pixel => v,
-            Self::Notch120 => v.saturating_mul(PX_PER_NOTCH) / 120,
+            // Exact while PX_PER_NOTCH is a whole multiple of 120, and it saturates at the end.
+            Self::Notch120 => v.saturating_mul(PX_PER_NOTCH / 120),
         }
     }
 }

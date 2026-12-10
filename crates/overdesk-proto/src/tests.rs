@@ -803,8 +803,13 @@ fn scroll_units_become_pixels_and_waits_double_to_a_cap() {
     assert_eq!(ScrollUnit::Notch120.pixels(-60), -PX_PER_NOTCH / 2);
     assert_eq!(
         ScrollUnit::Notch120.pixels(i32::MAX),
-        i32::MAX / 120,
+        i32::MAX,
         "saturates, never wraps"
+    );
+    assert_eq!(
+        ScrollUnit::Notch120.pixels(-12_000_000),
+        -100_000 * PX_PER_NOTCH,
+        "exact while it fits"
     );
     let (s, cap) = (std::time::Duration::from_secs, std::time::Duration::from_secs(60));
     assert_eq!(

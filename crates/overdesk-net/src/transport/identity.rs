@@ -43,11 +43,15 @@ impl Identity {
     /// Returns [`NetError::Tls`] if key or certificate generation fails.
     pub fn generate() -> Result<Self, NetError> {
         // Named, as rcgen's default changes between versions and every Overdesk takes only this one (see `schemes`).
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(tls)?;
         let params = rcgen::CertificateParams::new(vec![SERVER_NAME.into()]).map_err(tls)?;
+        let mut key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(tls)?;
+        let cert = params.self_signed(&key).map(|c| c.der().clone());
+        let der = Zeroizing::new(key.serialize_der());
+        // serialize_der hands out a copy: rcgen's own buffer is freed unwiped unless wiped here, on every path.
+        zeroize::Zeroize::zeroize(&mut key);
         Ok(Self {
-            cert: params.self_signed(&key).map_err(tls)?.der().clone(),
-            key: Zeroizing::new(key.serialize_der()),
+            cert: cert.map_err(tls)?,
+            key: der,
         })
     }
 

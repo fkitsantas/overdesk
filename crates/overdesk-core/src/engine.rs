@@ -25,6 +25,10 @@ pub const TAKEOVER_HOLD_MS: u64 = 300;
 /// naming this device is refused (and the peer told) for this long, so a peer cannot re-grab focus
 /// right after the user takes it back.
 pub(crate) const REFOCUS_COOLDOWN_MS: u64 = 1000;
+/// A held local button refuses a peer's `Focus` only while the user did something here within
+/// this long, so a release the capture hook lost cannot refuse every hand-off until someone
+/// clicks on this device. A drag in motion keeps it fresh.
+pub(crate) const HELD_REFUSE_MS: u64 = 10_000;
 /// Ceiling of the refocus cooldown once the peer keeps re-grabbing focus inside it.
 pub(crate) const REFOCUS_COOLDOWN_MAX_MS: u64 = 5000;
 /// Local motion smaller than this (|dx| + |dy|) within [`TAKEOVER_WINDOW_MS`] is jitter: not a

@@ -239,7 +239,7 @@ async fn keyed_dial_shows_real_certificate(
 ) -> bool {
     let tls = &client.gate.1;
     let verifier = Arc::new(Expect::new(tls.provider.clone(), server_fp));
-    let config = client_config(&tls.provider, verifier, &tls.gated.real, false).unwrap();
+    let config = client_config(&tls.provider, verifier, &tls.gated.real, (false, tls.timers)).unwrap();
     let name = dial_name(&key, &server_fp, named, 100);
     let cfp = client_id.fingerprint();
     let (dialed, _) = tokio::join!(
@@ -543,5 +543,112 @@ async fn a_control_stream_of_an_unknown_format_is_refused_and_the_link_closed() 
         tokio::time::timeout(Duration::from_secs(2), conn.closed())
             .await
             .is_ok()
+    );
+}
+
+/// A UDP relay to `to` that can go silent, as a peer that vanishes (crash, sleep, cable) does.
+fn silenceable_relay(to: SocketAddr) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quiet = silent.clone();
+    std::thread::spawn(move || {
+        let (mut buf, mut dialer) = ([0u8; 2048], None);
+        // Ends once silent: nothing more is relayed either way.
+        while !quiet.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                continue;
+            };
+            if from != to {
+                dialer = Some(from);
+            }
+            if let Some(dest) = if from == to { dialer } else { Some(to) } {
+                let _ = socket.send_to(&buf[..n], dest);
+            }
+        }
+    });
+    (addr, silent)
+}
+
+#[tokio::test]
+async fn a_link_between_computers_stays_up_while_idle_and_both_ends_notice_a_vanished_peer() {
+    let (_, server) = node();
+    let (_, client) = node();
+    let (relay, silent) = silenceable_relay(server.local_addr().unwrap().into());
+    let SocketAddr::V4(relay) = relay else { unreachable!() };
+    let (accepted, dialed) = tokio::join!(spawn_next_setup(&server), client.connect(relay));
+    let (mut listened, mut dialed) = (accepted.await.unwrap().unwrap(), dialed.unwrap());
+    listened.trust(|_| true).unwrap();
+    dialed.trust(|_| true).unwrap();
+    // Longer than the idle timeout with nothing to send: only the dialer's pings keep both ends up.
+    let idle = IDLE_TIMEOUT + Duration::from_secs(1);
+    assert!(
+        tokio::time::timeout(idle, listened.recv_control()).await.is_err(),
+        "the listener kept the link"
+    );
+    assert!(
+        tokio::time::timeout(Duration::ZERO, dialed.recv_control())
+            .await
+            .is_err(),
+        "the dialer kept the link"
+    );
+    silent.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Each end hears nothing more, so each notices within the idle timeout (plus a margin for a loaded machine).
+    let bound = IDLE_TIMEOUT + Duration::from_secs(2);
+    let (l, d) = tokio::join!(
+        tokio::time::timeout(bound, listened.recv_control()),
+        tokio::time::timeout(bound, dialed.recv_control())
+    );
+    assert!(matches!(l, Ok(Err(NetError::Closed(_)))), "listener: {l:?}");
+    assert!(matches!(d, Ok(Err(NetError::Closed(_)))), "dialer: {d:?}");
+}
+
+#[tokio::test]
+async fn a_dialer_with_long_link_timers_is_not_dropped_between_its_rare_pings() {
+    let (server_id, server) = node();
+    let (_, client) = node();
+    let client = client
+        .with_link_timers(Duration::from_secs(20), Duration::from_secs(60))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (accepted, dialed) = tokio::join!(
+        spawn_next_pinned(&server),
+        client.connect_paired(addr, server_id.fingerprint(), None)
+    );
+    let (mut listened, mut dialed) = (accepted.await.unwrap().unwrap(), dialed.unwrap());
+    listened.trust(|_| true).unwrap();
+    dialed.trust(|_| true).unwrap();
+    assert_eq!(
+        client.gate.1.timers.0,
+        Duration::from_secs(20),
+        "paired dials take the timers"
+    );
+    // A plain dial (as pairing makes) takes them too: no ping within two of a computer's intervals.
+    let (_raw_setup, pings) = tokio::join!(spawn_next_pinned(&server), async {
+        let conn = client
+            .endpoint
+            .connect(addr.into(), SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        // Path MTU probes are PINGs too, sent just after the handshake: count from after them.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = conn.stats().frame_tx.ping;
+        tokio::time::sleep(2 * KEEP_ALIVE).await;
+        conn.stats().frame_tx.ping - before
+    });
+    assert_eq!(pings, 0);
+    // Past a computer's idle timeout with no packet either way: the link took the dialer's long one.
+    let idle = IDLE_TIMEOUT + Duration::from_secs(1);
+    assert!(
+        tokio::time::timeout(idle, listened.recv_control()).await.is_err(),
+        "the listener kept the link"
+    );
+    assert!(
+        tokio::time::timeout(Duration::ZERO, dialed.recv_control())
+            .await
+            .is_err(),
+        "the dialer kept the link"
     );
 }

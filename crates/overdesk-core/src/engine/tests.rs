@@ -631,11 +631,12 @@ fn sparse_sensor_noise_never_takes_over_but_a_small_push_does() {
 fn a_lost_button_release_blocks_a_refocus_until_a_click_or_escape() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 1000); // the release never arrives
-    e.handle(focus(PC, 0, 450, 1), 1000 + LONG);
-    assert_eq!(e.mode(), Mode::Local, "a hold is never guessed away");
-    e.handle(btn(Button::Left, true), 2000 + LONG); // the next click clears it
-    e.handle(btn(Button::Left, false), 2001 + LONG);
-    e.handle(focus(PC, 0, 450, 2), 2001 + LONG + REFOCUS_COOLDOWN_MS);
+    let late = 1000 + HELD_REFUSE_MS - 1;
+    e.handle(focus(PC, 0, 450, 1), late);
+    assert_eq!(e.mode(), Mode::Local, "a fresh hold is never guessed away");
+    e.handle(btn(Button::Left, true), late + 1); // the next click clears it
+    e.handle(btn(Button::Left, false), late + 2);
+    e.handle(focus(PC, 0, 450, 2), late + 2 + REFOCUS_COOLDOWN_MS);
     assert_eq!(e.mode(), Mode::Driven, "a click ends the lost hold");
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 1000);
@@ -1049,10 +1050,19 @@ fn the_users_own_crossings_back_and_forth_never_grow_the_cooldown() {
 fn a_held_local_button_refuses_a_refocus_until_it_is_released() {
     let mut e = engine(PC);
     e.handle(btn(Button::Left, true), 0);
-    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), LONG)).is_some());
+    assert!(focus_of(&e.handle(focus(PC, 0, 450, 1), HELD_REFUSE_MS - 1)).is_some());
     assert_eq!(e.mode(), Mode::Local);
-    e.handle(btn(Button::Left, false), LONG);
-    e.handle(focus(PC, 0, 450, 2), 70_000);
+    e.handle(btn(Button::Left, false), HELD_REFUSE_MS - 1);
+    e.handle(focus(PC, 0, 450, 2), HELD_REFUSE_MS + 5000);
+    assert_eq!(e.mode(), Mode::Driven);
+}
+
+#[test]
+fn a_lost_button_release_stops_refusing_a_refocus_once_stale() {
+    let mut e = engine(PC);
+    e.handle(btn(Button::Left, true), 0);
+    // The release never arrives: past the bound, the peer's hand-off is accepted.
+    e.handle(focus(PC, 0, 450, 1), HELD_REFUSE_MS);
     assert_eq!(e.mode(), Mode::Driven);
 }
 
