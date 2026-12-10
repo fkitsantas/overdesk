@@ -214,6 +214,10 @@ pub fn walk<T>(
             }
             let probe = (edge.0 + px, edge.1 + py);
             if let Some(next) = cur.iter().find(|m| m.contains(probe)) {
+                // Still on the monitor that holds the edge: the path leaves along the other axis.
+                if Some(next) == last {
+                    continue;
+                }
                 // With no start there is no path to follow, only the target.
                 edge = next.clamp(if start.is_some() { exit(next) } else { target });
                 last = Some(next);

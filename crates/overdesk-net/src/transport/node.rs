@@ -711,7 +711,7 @@ impl Node {
     }
 
     /// Limits the real certificate to the dialers `allows` accepts, given the TLS server name each sent
-    /// (a [`dial_name`] of a paired device, made for the address it dialed, or the plain name of a first
+    /// (a keyed `dial_name` of a paired device, made for the address it dialed, or the plain name of a first
     /// pairing) and the local address its connection reached; every other dialer is
     /// served a throwaway certificate, so it learns nothing of this device and cannot pair. `allows`
     /// runs for each handshake, so it must be cheap: the embedder opens it for a paired device's

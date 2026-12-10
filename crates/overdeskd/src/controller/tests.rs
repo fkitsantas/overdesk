@@ -816,7 +816,8 @@ async fn announced_addresses_are_tried_without_a_wait_until_each_has_failed_once
         seen: 0,
     };
     sup.shared.found.relock().insert(OTHER, heard);
-    for (strikes, waits) in [(0, false), (1, false), (2, true), (3, true)] {
+    // Each pass waits only after its last batch, the second pass as the first.
+    for (strikes, waits) in [(0, false), (1, false), (2, true), (3, false), (4, false), (5, true)] {
         sup.shared.retry_after.relock().clear();
         sup.shared.strikes.relock().insert(OTHER, strikes);
         sup.auto_dial(ME, Instant::now());
@@ -851,8 +852,8 @@ async fn with_an_address_that_worked_the_announced_turns_also_go_a_batch_at_a_ti
         seen: 0,
     };
     sup.shared.found.relock().insert(OTHER, heard);
-    // Only the announced turns: a pass of three batches takes strikes 1, 3 and 5.
-    for (strikes, waits) in [(1, false), (3, false), (5, true)] {
+    // Only the announced turns: a pass of three batches takes strikes 1, 3 and 5, the next 7, 9 and 11.
+    for (strikes, waits) in [(1, false), (3, false), (5, true), (7, false), (9, false), (11, true)] {
         sup.shared.retry_after.relock().clear();
         sup.shared.strikes.relock().insert(OTHER, strikes);
         sup.auto_dial(ME, Instant::now());
@@ -865,6 +866,58 @@ async fn with_an_address_that_worked_the_announced_turns_also_go_a_batch_at_a_ti
             strikes + 1
         );
     }
+}
+
+#[tokio::test]
+async fn a_manual_connect_to_a_paired_computer_races_the_address_that_worked_and_the_announced_ones() {
+    let (mut sup, _rx) = backing_off("manual-race", Phase::Idle);
+    // Paired, so each address gets a dial that checks it is this computer.
+    sup.shared.book.pin_blocking([2; 32], None).await.unwrap();
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let (good, chosen, other) = (bind().await.unwrap(), bind().await.unwrap(), bind().await.unwrap());
+    let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
+    sup.shared.good.relock().insert(OTHER, at(&good));
+    let heard = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: at(&chosen),
+        addresses: vec![at(&chosen), at(&other)],
+        seen: 0,
+    };
+    sup.shared.found.relock().insert(OTHER, heard);
+    sup.command(Command::Connect {
+        address: at(&chosen),
+        side: None,
+        expect: Some(OTHER),
+    });
+    for socket in [&good, &chosen, &other] {
+        dialed(socket, "every address the computer is known by").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn racing_dials_start_one_after_another_or_at_once_when_one_fails() {
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let begin = tokio::time::Instant::now();
+    // The second fails at once; the others never answer.
+    let dials = (0..4).map(|n| {
+        let started = started.clone();
+        async move {
+            started.relock().push(begin.elapsed());
+            if n == 1 {
+                return Err(NetError::Io("refused".into()));
+            }
+            std::future::pending().await
+        }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), first_link(dials))
+            .await
+            .is_err()
+    );
+    let ms = |n| Duration::from_millis(n);
+    assert_eq!(*started.relock(), [ms(0), ms(250), ms(250), ms(500)]);
 }
 
 /// [`backing_off`], but `OTHER` is free to be dialed and not announced: it was lost after a session at a typed address.

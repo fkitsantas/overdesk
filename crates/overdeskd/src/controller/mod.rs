@@ -285,18 +285,21 @@ impl Supervisor {
                 .get(&t.id)
                 .map(|n| n.addresses.clone())
                 .unwrap_or_default();
-            // With an address that worked, the announced ones get every second turn.
-            let pass = if good.is_some() { strikes / 2 } else { strikes } as usize;
+            // With an address that worked, the announced ones get every second turn. Each turn takes the
+            // next batch, and the list starts again once every batch has had one.
+            let batches = announced.len().div_ceil(ANNOUNCED_AT_ONCE).max(1);
+            let turn = if good.is_some() { strikes / 2 } else { strikes } as usize % batches;
             let addresses = match good {
                 Some(at) if strikes % 2 == 0 => vec![at],
-                // Otherwise the next batch of announced ones, all at once, so each forged address costs a
+                // Otherwise the next batch of announced ones, raced, so each forged address costs a
                 // fraction of a handshake: one that worked may have gone stale (a new lease, or one saved
                 // before a restart), and forged ones sorted first must not hide the real one.
-                _ if !announced.is_empty() => {
-                    let start = pass.saturating_mul(ANNOUNCED_AT_ONCE) % announced.len();
-                    let batch = ANNOUNCED_AT_ONCE.min(announced.len());
-                    announced.iter().copied().cycle().skip(start).take(batch).collect()
-                }
+                _ if !announced.is_empty() => announced
+                    .iter()
+                    .copied()
+                    .skip(turn * ANNOUNCED_AT_ONCE)
+                    .take(ANNOUNCED_AT_ONCE)
+                    .collect(),
                 _ => vec![t.address],
             };
             let address = addresses[0];
@@ -306,8 +309,7 @@ impl Supervisor {
                 peer: t.id,
                 restore,
                 stale: address != t.address && !announced.contains(&address),
-                cycling: (good.is_none() || strikes % 2 == 1)
-                    && pass.saturating_add(1).saturating_mul(ANNOUNCED_AT_ONCE) < announced.len(),
+                cycling: (good.is_none() || strikes % 2 == 1) && turn + 1 < batches,
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,
@@ -340,7 +342,25 @@ impl Supervisor {
                 shared.reset_backoff(expect);
                 self.aimed = expect;
                 self.stranger = false;
-                self.active = Some(AbortOnDrop(dial(&self.node, shared, vec![address], side, expect, None)));
+                // A paired device: the address that worked last, the one chosen, then the first announced
+                // batch, raced, so a forged address sorted first cannot make the user's Connect fail.
+                let mut addresses = vec![address];
+                if let Some(id) = expect {
+                    let good = shared.good.relock().get(&id).copied();
+                    let found = shared.found.relock();
+                    let announced = found.get(&id).map(|n| &n.addresses[..]).unwrap_or_default();
+                    addresses.clear();
+                    for at in good
+                        .into_iter()
+                        .chain([address])
+                        .chain(announced.iter().copied().take(ANNOUNCED_AT_ONCE))
+                    {
+                        if !addresses.contains(&at) {
+                            addresses.push(at);
+                        }
+                    }
+                }
+                self.active = Some(AbortOnDrop(dial(&self.node, shared, addresses, side, expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
             // replacing a live session's screen with an error would hide it.
@@ -640,7 +660,7 @@ fn disconnect(shared: &Shared, active: &mut Option<AbortOnDrop>, suppressed: &mu
 
 /// Starts a dial in its own task, so a slow peer never blocks Disconnect. `auto` marks
 /// an automatic reconnect, whose failures are silent. A paired device is dialed at every one of
-/// `addresses` at once (see [`first_link`]); any other at the first only. `addresses` is never empty.
+/// `addresses`, raced in that order (see [`first_link`]); any other at the first only. `addresses` is never empty.
 fn dial(
     node: &Arc<Node>,
     shared: &Arc<Shared>,
@@ -659,6 +679,8 @@ fn dial(
         if auto.is_some() { "automatic" } else { "manual" }
     ));
     let host = address.ip().to_string();
+    // Which one answers is known only once the link is up; an automatic dial shows nothing before then.
+    let raced = auto.is_some() || addresses.len() > 1;
     // An automatic dial shows nothing until it reaches the peer, so an unreachable one never flickers
     // the window.
     let generation = shared.begin(match &auto {
@@ -687,7 +709,7 @@ fn dial(
             (None, Some(id)) => task_shared.arrangement(id),
             (side, _) => Arrangement::Side(side.unwrap_or(Side::Right)),
         };
-        if let (Some(_), Ok(l)) = (&auto, &link) {
+        if let (true, Ok(l)) = (raced, &link) {
             // The address that answered, of all those dialed.
             let host = l.remote_address().ip().to_string();
             task_shared.set(generation, Phase::Connecting { host, inbound: false }, None);
@@ -698,16 +720,23 @@ fn dial(
     })
 }
 
-/// How many announced addresses of a paired device are dialed at once, on each turn that is not the
+/// How many announced addresses of a paired device are raced together, on each turn that is not the
 /// address that worked last. Anyone on the network can add addresses to an announcement, so they are
-/// raced in batches: each forged one that stays silent costs a fraction of a handshake, and none is dropped.
+/// raced in batches: each forged one that stays silent costs a quarter of a second (`RACE_STAGGER`), and
+/// none is dropped.
 ///
 /// Not part of the stable API: Overdesk Pro's controller dials in batches of the same size.
 #[doc(hidden)]
 pub const ANNOUNCED_AT_ONCE: usize = 8;
 
-/// The first of `dials` to connect, all run at once; the rest are dropped, which aborts them. The
-/// last error to come back when none connects.
+/// How long [`first_link`] gives a dial to its peer before it starts the next. Two addresses of one computer
+/// (Ethernet and Wi-Fi) both answer, and two handshakes at once could leave each side keeping a different
+/// link; a dial that has not answered by then is most likely to a silent address.
+const RACE_STAGGER: Duration = Duration::from_millis(250);
+
+/// The first of `dials` to connect. They start in order, the next one `RACE_STAGGER` after the last or at once
+/// when one fails, and run side by side; the rest are dropped, which aborts them. The last error to come back
+/// when none connects.
 ///
 /// Not part of the stable API: Overdesk Pro's controller races its dials the same way.
 #[doc(hidden)]
@@ -715,19 +744,26 @@ pub async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Lin
 where
     Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
 {
+    let mut dials = dials.into_iter().peekable();
     let mut tries = tokio::task::JoinSet::new();
-    for dial in dials {
-        tries.spawn(dial);
-    }
     let mut failed = NetError::Io("no address to dial".into());
-    while let Some(tried) = tries.join_next().await {
-        match tried {
-            Ok(Ok(link)) => return Ok(link),
-            Ok(Err(e)) => failed = e,
-            Err(e) => log::warn(format_args!("a dial's task failed: {e}")),
+    loop {
+        match dials.next() {
+            Some(dial) => {
+                tries.spawn(dial);
+            }
+            None if tries.is_empty() => return Err(failed),
+            None => {}
+        }
+        tokio::select! {
+            Some(tried) = tries.join_next() => match tried {
+                Ok(Ok(link)) => return Ok(link),
+                Ok(Err(e)) => failed = e,
+                Err(e) => log::warn(format_args!("a dial's task failed: {e}")),
+            },
+            () = tokio::time::sleep(RACE_STAGGER), if dials.peek().is_some() => {}
         }
     }
-    Err(failed)
 }
 
 /// Dials an address with no device in mind (typed, or from the command line). A paired device only shows

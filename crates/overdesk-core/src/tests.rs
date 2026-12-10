@@ -130,6 +130,16 @@ fn a_monitor_meeting_ours_only_at_a_corner_is_not_crossed_into() {
     assert_eq!(s.move_by(5, -5), within(99, 0));
 }
 
+#[test]
+fn a_diagonal_move_out_through_a_bottom_edge_crosses() {
+    // The path leaves through the bottom, so the sideways probe stays on our own monitor.
+    let mut s = sw(r(0, 0, 100, 100), r(0, 100, 100, 100));
+    s.set_mine(50, 90);
+    assert_eq!(s.move_by(20, 30), switched(70, 20));
+    s.set_mine(50, 99);
+    assert_eq!(s.move_by(1, 3), switched(51, 2));
+}
+
 const L_CTRL: u32 = 0xE0;
 const L_ALT: u32 = 0xE2;
 const L_GUI: u32 = 0xE3;

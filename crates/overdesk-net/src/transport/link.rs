@@ -87,16 +87,14 @@ impl Link {
     /// certificate TLS verified the handshake signature with. The link starts untrusted; `transfers`
     /// is what the node that made `conn` was bound with.
     ///
-    /// Not part of the stable API: it is how an endpoint of another address family (Overdesk Pro's)
-    /// makes [`Link`]s. It knows no address and has no timeout of its own; callers bound it with
+    /// It knows no address and has no timeout of its own; callers bound it with
     /// [`SETUP_TIMEOUT`](super::SETUP_TIMEOUT).
     ///
     /// # Errors
     ///
     /// Returns [`NetError::Closed`] if the stream cannot be set up and [`NetError::Tls`] if the peer
     /// presented no certificate.
-    #[doc(hidden)]
-    pub async fn from_connection(
+    pub(crate) async fn from_connection(
         conn: Connection,
         local: Fingerprint,
         role: Role,

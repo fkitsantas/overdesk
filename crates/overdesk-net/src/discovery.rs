@@ -785,9 +785,8 @@ impl Holds {
 /// Serialises starting a new browse with stopping one. mdns-sd keeps one querier per service type, so a
 /// browse started by an old browser's thread after the browser dropped (and a new one began) would take
 /// the new one's events: the thread browses, and the drop stops, only while holding the lock.
-#[doc(hidden)]
 #[derive(Default)]
-pub struct BrowseGate {
+pub(crate) struct BrowseGate {
     /// Set once the browser dropped; also ends the network watch.
     stop: Arc<AtomicBool>,
     /// Held across the check of `stop` and the browse, and across setting it and stopping the browse.
@@ -796,7 +795,7 @@ pub struct BrowseGate {
 
 impl BrowseGate {
     /// The flag [`watch_network`] ends on.
-    pub fn flag(&self) -> Arc<AtomicBool> {
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
         self.stop.clone()
     }
 
@@ -841,7 +840,7 @@ impl BrowseGate {
     }
 
     /// Marks the browser dropped and stops the browse; no later [`Self::rebrowse`] starts one.
-    pub fn close(&self, daemon: &ServiceDaemon) {
+    pub(crate) fn close(&self, daemon: &ServiceDaemon) {
         let _held = self.lock.relock();
         self.stop.store(true, SeqCst);
         let _ = daemon.stop_browse(SERVICE);
@@ -1104,13 +1103,12 @@ pub fn forward_with<T>(tx: &mpsc::SyncSender<T>, change: T, lossy: bool) -> bool
 
 /// Starts a thread that sends `changed()` on `tx` whenever an address of this computer comes or goes
 /// (the daemon rescans interfaces itself, every 5 s). It ends at the first event after
-/// `stop` is set, when the receiver drops, or when the daemon shuts down (a blocking wait: no idle wakeups). Shared with the Pro browsers.
+/// `stop` is set, when the receiver drops, or when the daemon shuts down (a blocking wait: no idle wakeups).
 ///
 /// # Errors
 ///
 /// [`mdns_sd::Error`] if the daemon refuses to be monitored.
-#[doc(hidden)]
-pub fn watch_network<T: Send + 'static>(
+pub(crate) fn watch_network<T: Send + 'static>(
     daemon: &ServiceDaemon,
     tx: mpsc::SyncSender<T>,
     changed: fn() -> T,

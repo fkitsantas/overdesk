@@ -23,6 +23,10 @@ use crate::style::{PANEL, PILL};
 /// The id Pro focuses: the always-present address toggle that takes focus when a row vanishes.
 #[doc(hidden)]
 pub use crate::view::ADDRESS_TOGGLE;
+/// The id of a status page's main action, which takes the focus when the control that had it goes. A page Pro
+/// draws in place of the host's gives its main action this id.
+#[doc(hidden)]
+pub use crate::view::STATUS_ACTION;
 
 /// A button's look at rest, shared between the widget and the wash.
 type Look<'a> = std::rc::Rc<dyn Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a>;
