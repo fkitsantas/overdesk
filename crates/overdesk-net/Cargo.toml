@@ -27,7 +27,7 @@ security-framework = "3.7.0"
 secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
