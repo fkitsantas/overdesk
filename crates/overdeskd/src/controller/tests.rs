@@ -259,9 +259,20 @@ async fn an_invisible_automatic_dial_yields_unless_aimed_at_the_caller_and_a_str
     });
     keep.push(d.unwrap());
     sup.aimed = Some(OTHER);
+    let hold_other = |sup: &Supervisor| {
+        sup.shared
+            .retry_after
+            .relock()
+            .insert(OTHER, Instant::now() + DIAL_HOLD)
+    };
+    hold_other(&sup);
     sup.claim(inbound.unwrap(), PeerId([255; 16]));
     tokio::task::yield_now().await;
     assert!(old.is_finished(), "an invisible dial does not turn a caller away");
+    assert!(
+        !sup.shared.retry_after.relock().contains_key(&OTHER),
+        "the dial that gave way is not waited out"
+    );
     assert!(sup.stranger, "the new link is a stranger's attempt");
     // A stranger stalling at the code is not displaced by another stranger.
     sup.shared.state.send_modify(|s| s.phase = connecting());
@@ -277,13 +288,20 @@ async fn an_invisible_automatic_dial_yields_unless_aimed_at_the_caller_and_a_str
     sup.shared.state.send_modify(|s| s.phase = Phase::Idle);
     sup.stranger = false;
     let old = running(&mut sup);
+    sup.aimed = Some(OTHER);
+    hold_other(&sup);
     sup.command(Command::Connect {
         address: "127.0.0.1:9".parse().unwrap(),
         side: Some(Side::Right),
-        expect: None,
+        // Aimed at another computer, so it clears only that one's backoff itself.
+        expect: Some(PeerId([7; 16])),
     });
     tokio::task::yield_now().await;
     assert!(old.is_finished(), "Connect replaces an invisible automatic dial");
+    assert!(
+        !sup.shared.retry_after.relock().contains_key(&OTHER),
+        "nor is the one the user's Connect replaced"
+    );
 }
 
 #[tokio::test]

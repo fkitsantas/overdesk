@@ -288,18 +288,20 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
     Ok(())
 }
 
-/// Whether `a` and `b` describe one file: the same length and, on Unix, the same device and inode, so a
-/// fresh file that has grown to the old one's length is not taken for it. Windows has no index in
-/// [`std::fs::Metadata`] yet, so there an equal length is the test.
+/// Whether `a` and `b` describe one file. On Unix that is the same device and inode, so neither a
+/// fresh file that has grown to the old one's length nor a line the other process appends between
+/// the two reads changes the answer. Windows has no file index in [`std::fs::Metadata`] yet, so
+/// there an equal length is the test, and such a line delays a rotation by one line.
 fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
-    let same = {
+    {
         use std::os::unix::fs::MetadataExt;
         a.dev() == b.dev() && a.ino() == b.ino()
-    };
+    }
     #[cfg(not(unix))]
-    let same = true;
-    same && a.len() == b.len()
+    {
+        a.len() == b.len()
+    }
 }
 
 /// Opens `path` to append, creating it private to the user: the log names devices and addresses.

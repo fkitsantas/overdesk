@@ -25,17 +25,16 @@ const SERVICE: &str = "org.overdesk.Overdesk.device-key";
 const SECRETS: &str = "org.overdesk.Overdesk.secret";
 
 /// Deletes the `key.der` of `dir`, which only duplicates the key the OS store holds. A failed
-/// delete (a missing file is fine) is a warning and gives `false`; the next load retries. The file
-/// is then emptied, so a later load never takes its old key for a newer one (an empty one is no key).
+/// delete (a missing file is fine) is a warning, and the file is emptied instead. An emptied file
+/// stays in place: loads pass over it as no key, so its old key is never taken for a newer one,
+/// and only the next save of the device key tries to delete it again.
 #[cfg(all(unix, any(free_unix, test)))]
-pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) -> bool {
-    match std::fs::remove_file(dir.join("key.der")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            w.push(StoreWarning::StaleKeyFile(e.to_string()));
-            let _ = empty_plain_file(&dir.join("key.der"));
-            false
-        }
-        _ => true,
+pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) {
+    if let Err(e) = std::fs::remove_file(dir.join("key.der"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        w.push(StoreWarning::StaleKeyFile(e.to_string()));
+        let _ = empty_plain_file(&dir.join("key.der"));
     }
 }
 
@@ -1015,8 +1014,8 @@ fn within<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> T +
 }
 
 /// The `key.der` found next to a Secret Service key `held`. One identical to it is a leftover of an
-/// interrupted migration: removed, and a failed delete is retried on the next load. A different one
-/// that was not trusted is left alone, and said so.
+/// interrupted migration: removed, or emptied if that fails, after which loads pass over it. A
+/// different one that was not trusted is left alone, and said so.
 #[cfg(all(unix, any(free_unix, test)))]
 fn settle_key_file(dir: &Path, file: Option<&[u8]>, held: Option<&[u8]>, w: &mut Vec<StoreWarning>) {
     match file {

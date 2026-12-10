@@ -233,3 +233,17 @@ fn after_init_lines_land_in_the_logs_folder_and_a_repeat_is_counted_at_flush() {
     assert!(text.contains("INFO tick"), "{text}");
     assert!(text.contains("repeated"), "the second tick is told at flush: {text}");
 }
+
+/// A line the other process appends between our two reads leaves the file the same one, so it
+/// neither delays a rotation nor reopens a good handle.
+#[cfg(unix)]
+#[test]
+fn a_file_that_grows_between_two_reads_is_still_the_same_file() {
+    use std::io::Write;
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join(FILE);
+    let mut ours = open(&path).unwrap();
+    let before = ours.metadata().unwrap();
+    ours.write_all(b"line\n").unwrap();
+    assert!(same_file(&before, &std::fs::metadata(&path).unwrap()));
+}

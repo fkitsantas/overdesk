@@ -92,13 +92,12 @@ fn a_key_file_replaces_the_keyring_key_only_when_it_is_ours_and_private() {
 fn a_key_file_that_cannot_be_removed_is_reported() {
     let (scratch, _) = store_with_key();
     let mut w = Vec::new();
-    assert!(super::remove_stale_key_file(scratch.path(), &mut w) && w.is_empty());
-    assert!(
-        super::remove_stale_key_file(scratch.path(), &mut w),
-        "already gone is fine"
-    );
+    super::remove_stale_key_file(scratch.path(), &mut w);
+    assert!(!scratch.path().join("key.der").exists() && w.is_empty());
+    super::remove_stale_key_file(scratch.path(), &mut w);
+    assert!(w.is_empty(), "already gone is fine");
     std::fs::create_dir(scratch.path().join("key.der")).unwrap(); // remove_file fails on a folder
-    assert!(!super::remove_stale_key_file(scratch.path(), &mut w));
+    super::remove_stale_key_file(scratch.path(), &mut w);
     assert!(matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
 }
 
@@ -132,9 +131,9 @@ fn a_key_file_that_cannot_be_removed_is_emptied() {
     let mode = |m| std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o500); // a read-only folder: the file cannot go, but it can be written
     let mut w = Vec::new();
-    let removed = super::remove_stale_key_file(scratch.path(), &mut w);
+    super::remove_stale_key_file(scratch.path(), &mut w);
     mode(0o700);
-    assert!(!removed && matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
+    assert!(matches!(w[..], [StoreWarning::StaleKeyFile(_)]));
     assert_eq!(std::fs::read(scratch.path().join("key.der")).unwrap(), b"");
 }
 

@@ -250,6 +250,16 @@ impl Supervisor {
         self.busy() && !ends_attempt(&self.shared.state.borrow().phase)
     }
 
+    /// Ends a running automatic dial before something replaces it. Aborted, it never reaches its own
+    /// end, which lifts or resets its hold; so its peer is redialed at once instead of waiting it out.
+    /// Call it before the phase changes, which would hide the dial.
+    fn end_auto_dial(&mut self) {
+        if let Some(peer) = self.auto_dialing().then_some(self.aimed).flatten() {
+            drop(self.active.take());
+            self.shared.retry_after.relock().remove(&peer);
+        }
+    }
+
     /// Dials the paired device that should be reconnected to, if any. Does nothing while a
     /// session runs or pairing or connecting is under way, or after the user disconnected; it also dials from Idle, Lost and Error.
     /// `now` is the caller's, which sets its timer by the same reading.
@@ -344,6 +354,8 @@ impl Supervisor {
             Command::Arrange { peer, placement } => shared.arrange(peer, placement),
             Command::ShowDesk(peer) => shared.show(peer),
             Command::Connect { address, side, expect } if !self.busy() || self.displaceable() => {
+                self.end_auto_dial();
+                let shared = &self.shared;
                 self.suppressed = false;
                 shared.left.relock().clear();
                 shared.reset_backoff(expect);
@@ -405,13 +417,10 @@ impl Supervisor {
                     Phase::Connecting { inbound, .. } => self.stranger || (!inbound && self.aimed.is_none()),
                     _ => false,
                 };
-                // Read before the abort: closing a Lost or Error screen also ends the reconnect behind it.
-                let auto = self.auto_dialing().then_some(self.aimed).flatten();
+                // Closing a Lost or Error screen also ends the reconnect behind it.
+                self.end_auto_dial();
+                let shared = &self.shared;
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
-                // That dial never reaches its own end, which lifts or resets its hold; so redial at once.
-                if let Some(peer) = auto {
-                    shared.retry_after.relock().remove(&peer);
-                }
                 // Quit and Restart send this and end the process before a placement's timer runs out.
                 drop(tokio::spawn(shared.clone().flush_now()));
                 // Cancelling a pairing is not "leave me alone" for the computers already paired.
@@ -464,6 +473,7 @@ impl Supervisor {
             link.close(CloseReason::Busy);
             return;
         }
+        self.end_auto_dial();
         // Show the attempt right away, so a stalled inbound setup is not invisible.
         self.aimed = None;
         self.stranger = !pinned;

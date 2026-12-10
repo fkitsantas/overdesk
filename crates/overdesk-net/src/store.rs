@@ -58,7 +58,8 @@ pub struct Store {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreWarning {
     /// A file (`key.der` or a named secret's) that only duplicates what the OS store holds could not
-    /// be deleted, so it was emptied; the next load (`key.der`) or save (a named secret) tries again.
+    /// be deleted, so it was emptied. Loads pass over an emptied file; the next save of the same key
+    /// or secret tries to delete it again.
     #[error("stale key file emptied but not removed, will retry: {0}")]
     StaleKeyFile(String),
     /// The key was moved into the OS store but the old `key.der` could not be deleted.
