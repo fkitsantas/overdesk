@@ -1125,27 +1125,30 @@ struct Probe {
     clipboard: u32,
     /// The `TARGETS` atom.
     targets: u32,
-    /// The `x-kde-passwordManagerHint` atom; 0 until some client on this server has used it.
+    /// The `x-kde-passwordManagerHint` atom, created at connect so it has its id before any owner
+    /// names it: an owner that creates it only while answering then still names this id.
     hint: u32,
 }
 
 impl Probe {
-    /// Connects, creates the answer window and interns the atoms (two requests in flight).
+    /// Connects, creates the answer window and interns the atoms (three requests in flight).
     fn new() -> Result<Self, LinuxError> {
         let (conn, root) = connect()?;
         let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(x11)?;
         let targets = conn.intern_atom(false, b"TARGETS").map_err(x11)?;
+        let hint = conn.intern_atom(false, b"x-kde-passwordManagerHint").map_err(x11)?;
         let win = conn.generate_id().map_err(x11)?;
         input_only_window(&conn, win, root)?;
         let clipboard = clipboard.reply().map_err(x11)?.atom;
         let targets = targets.reply().map_err(x11)?.atom;
+        let hint = hint.reply().map_err(x11)?.atom;
         Ok(Self {
             conn,
             root,
             win,
             clipboard,
             targets,
-            hint: 0,
+            hint,
         })
     }
 
@@ -1165,11 +1168,6 @@ impl Probe {
     /// `x-kde-passwordManagerHint`; `None` when the owner did not answer in time or refused.
     fn query(&mut self) -> Result<Option<bool>, ReplyError> {
         let (conn, win) = (&self.conn, self.win);
-        // Absent atom (0) means nobody on this server ever used the hint, so nothing is private;
-        // look again each time until it exists, then keep it.
-        if self.hint == 0 {
-            self.hint = conn.intern_atom(true, b"x-kde-passwordManagerHint")?.reply()?.atom;
-        }
         let (clipboard, targets, hint) = (self.clipboard, self.targets, self.hint);
         if conn.get_selection_owner(clipboard)?.reply()?.owner == NONE {
             return Ok(Some(false));

@@ -114,7 +114,6 @@ fn a_rotation_by_the_other_process_is_not_undone() {
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 #[test]
 fn a_fresh_file_as_long_as_the_old_one_is_not_taken_for_it() {
     let scratch = tempfile::tempdir().unwrap();
@@ -127,6 +126,15 @@ fn a_fresh_file_as_long_as_the_old_one_is_not_taken_for_it() {
     append(&mut app, dir, "app 2\n", 1024).unwrap();
     assert_eq!(std::fs::read_to_string(dir.join(OLD)).unwrap(), "app 1\n");
     assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn 1\napp 2\n");
+}
+
+#[test]
+fn a_handle_left_on_the_old_file_is_not_taken_for_a_fresh_file_as_long() {
+    // The other process rotated, so our handle is on the old file, and its fresh file has grown to that length.
+    assert!(!same_length(1024, 1024, Some(1024)));
+    assert!(same_length(1024, 1024, Some(900)));
+    assert!(same_length(1024, 1024, None));
+    assert!(!same_length(1024, 900, None));
 }
 
 #[test]
@@ -245,5 +253,5 @@ fn a_file_that_grows_between_two_reads_is_still_the_same_file() {
     let mut ours = open(&path).unwrap();
     let before = ours.metadata().unwrap();
     ours.write_all(b"line\n").unwrap();
-    assert!(same_file(&before, &std::fs::metadata(&path).unwrap()));
+    assert!(same_file(&before, &std::fs::metadata(&path).unwrap(), scratch.path()));
 }

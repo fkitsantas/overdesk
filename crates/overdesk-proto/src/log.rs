@@ -258,7 +258,7 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
     if let Some(file) = &sink.file {
         // Not the same file means the other process rotated, leaving this handle on the old file.
         match (file.metadata(), std::fs::metadata(&path)) {
-            (Ok(ours), Ok(current)) if same_file(&ours, &current) => sink.size = ours.len(),
+            (Ok(ours), Ok(current)) if same_file(&ours, &current, dir) => sink.size = ours.len(),
             _ => sink.file = None,
         }
     }
@@ -291,17 +291,30 @@ fn append(sink: &mut Sink, dir: &Path, text: &str, limit: u64) -> std::io::Resul
 /// Whether `a` and `b` describe one file. On Unix that is the same device and inode, so neither a
 /// fresh file that has grown to the old one's length nor a line the other process appends between
 /// the two reads changes the answer. Windows has no file index in [`std::fs::Metadata`] yet, so
-/// there an equal length is the test, and such a line delays a rotation by one line.
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+/// there the test is `same_length`, against the old file in the log's folder `dir`.
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata, dir: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = dir;
         a.dev() == b.dev() && a.ino() == b.ino()
     }
     #[cfg(not(unix))]
     {
-        a.len() == b.len()
+        same_length(a.len(), b.len(), std::fs::metadata(dir.join(OLD)).ok().map(|o| o.len()))
     }
+}
+
+/// The Windows stand-in for a file index: our handle's file (`ours` bytes) is the one at the log's
+/// path (`current` bytes) when the lengths match and the old file (`old` bytes, if any) is not as
+/// long. A handle the other process's rotation left behind is on the old file, so it has exactly
+/// the old length, even when the fresh file has since grown to it; without that second test such a
+/// rotation would move the fresh file over the old one. A wrong "different" costs little: the log
+/// is reopened, or a rotation waits for the next line. A line the other process appends between
+/// the two reads still delays a rotation by one line.
+#[cfg(any(not(unix), test))]
+fn same_length(ours: u64, current: u64, old: Option<u64>) -> bool {
+    ours == current && old != Some(ours)
 }
 
 /// Opens `path` to append, creating it private to the user: the log names devices and addresses.
@@ -320,7 +333,7 @@ fn rotate(sink: &mut Sink, dir: &Path, path: &Path) -> std::io::Result<()> {
     let ours = sink.file.take().and_then(|f| f.metadata().ok());
     // Re-read under the lock: the check in [`append`] ran before it was held.
     let current = std::fs::metadata(path).ok();
-    if !ours.zip(current).is_some_and(|(a, b)| same_file(&a, &b)) {
+    if !ours.zip(current).is_some_and(|(a, b)| same_file(&a, &b, dir)) {
         return Ok(());
     }
     // Where the rename is refused (Windows, with a virus scanner holding the file) the old lines are dropped, so logging goes on.
