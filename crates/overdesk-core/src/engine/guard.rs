@@ -4,7 +4,9 @@
 
 use overdesk_proto::{Button, Control};
 
-use super::{HELD_REFUSE_MS, REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS};
+use super::{
+    Event, HELD_REFUSE_MS, Local, REFOCUS_COOLDOWN_MAX_MS, REFOCUS_COOLDOWN_MS, TAKEOVER_MIN_MOVE, TAKEOVER_WINDOW_MS,
+};
 
 /// Records a change of `item` in `held`, in press order; a repeated press adds no duplicate.
 fn toggle<T: PartialEq>(held: &mut Vec<T>, item: T, pressed: bool) {
@@ -98,6 +100,21 @@ impl Default for LocalGuard {
 }
 
 impl LocalGuard {
+    /// Notes what an event says about the user at this device. `local` is whether the device is in
+    /// its own user's hands (the engine's `Local` mode): motion then counts with the jitter rule of a
+    /// takeover, so a user at the mouse is never grabbed from within the cooldown. Held buttons count
+    /// in every mode, so a button pressed while driven still holds the drag guard until released.
+    pub fn note(&mut self, event: &Event, local: bool, now_ms: u64) {
+        match *event {
+            Event::Local(Local::Button { button, pressed }) => self.note_button(button, pressed, now_ms),
+            Event::Local(Local::Move { dx, dy, .. }) => self.note_move(now_ms, local.then_some((dx, dy))),
+            Event::Local(Local::Key { pressed: true, .. }) => self.note_key(now_ms),
+            // The failsafe chord is the way out of a stuck state, such as a release the hook lost.
+            Event::Escape => self.escape(),
+            _ => {}
+        }
+    }
+
     /// A local button changed: held buttons are tracked in every mode (the toggle is idempotent),
     /// so a button pressed while driven, which takes over, still guards a drag until released.
     /// A press also counts as the user being at the device.

@@ -350,7 +350,7 @@ pub const RETRY_AFTER: Duration = Duration::from_millis(200);
 /// after the read. A text whose key is `last` is returned without the second read, since the caller
 /// will not publish it again. The reading comes with its [`Key`], so this read digests the text once;
 /// [`ClipboardSync::local_changed`] digests it again, but only for a real change, not on every poll.
-async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<(Reading, Key), bool> {
+async fn read_clean(p: Arc<dyn Clipboard>, last: Option<Key>) -> Result<(Reading, Key), bool> {
     tokio::task::spawn_blocking(move || {
         // A read that failed at all makes the copy "failed", not "changing": with no change counter
         // a failed half and a good half differ, and that must not end the retries.
@@ -359,7 +359,7 @@ async fn read_clean(p: Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Result<(
         let seen = std::cell::Cell::new(None);
         match read_checked_unless(
             &*p,
-            |q: &(dyn Clipboard + Sync)| {
+            |q: &dyn Clipboard| {
                 let r = q.try_clipboard_text();
                 failed.set(failed.get() || r.is_none());
                 r
@@ -424,7 +424,7 @@ pub async fn baseline<T, F: Future<Output = Option<T>>>(
 
 /// The clipboard's change counter, read on the blocking pool: on macOS it takes the clipboard lock,
 /// which a slow read elsewhere may hold, and that must not park an async worker.
-pub async fn change_count(p: &Arc<dyn Clipboard + Sync>) -> Option<i64> {
+pub async fn change_count(p: &Arc<dyn Clipboard>) -> Option<i64> {
     let p = p.clone();
     tokio::task::spawn_blocking(move || p.clipboard_change_count())
         .await
@@ -437,7 +437,7 @@ pub async fn change_count(p: &Arc<dyn Clipboard + Sync>) -> Option<i64> {
 /// ones follow whenever it may have changed: on the watcher's notification (`watch` is held here so
 /// it stops with the task), else by polling.
 async fn watch_clipboard(
-    platform: Arc<dyn Clipboard + Sync>,
+    platform: Arc<dyn Clipboard>,
     watch: Option<Box<dyn Send>>,
     wake: Arc<Notify>,
     readings: Arc<Readings>,
@@ -495,12 +495,12 @@ async fn watch_clipboard(
 
 /// The session's first reading: "no text" is looked at twice (see [`baseline`]), so only a second
 /// empty reading counts as empty; a text found then becomes the baseline.
-async fn baseline_reading(p: &Arc<dyn Clipboard + Sync>) -> Option<(Reading, Key)> {
+async fn baseline_reading(p: &Arc<dyn Clipboard>) -> Option<(Reading, Key)> {
     baseline(|| read_retrying(p, None), |r| r.0 == Reading::Text(None)).await
 }
 
 /// [`read_clean`], made again while the read failed (see [`retrying`]).
-async fn read_retrying(p: &Arc<dyn Clipboard + Sync>, last: Option<Key>) -> Option<(Reading, Key)> {
+async fn read_retrying(p: &Arc<dyn Clipboard>, last: Option<Key>) -> Option<(Reading, Key)> {
     retrying(|| read_clean(p.clone(), last)).await
 }
 
@@ -572,7 +572,7 @@ pub struct LatestWriter<W>(Arc<(Mutex<WriteSlot<W>>, Condvar)>);
 
 impl LatestWriter<String> {
     /// Starts a writer of texts for `platform`.
-    fn spawn(platform: Arc<dyn Clipboard + Sync>) -> Self {
+    fn spawn(platform: Arc<dyn Clipboard>) -> Self {
         Self::paced("overdesk-clipboard", WRITE_EVERY, move |text: String| {
             platform.set_clipboard_text(&text);
             true
@@ -672,7 +672,7 @@ pub(crate) struct ClipboardPump {
 impl ClipboardPump {
     /// Starts watching the clipboard of `platform`. Its first reading, taken in the watcher so
     /// the session does not wait for it, is the baseline (never sent).
-    pub(crate) fn start(platform: Arc<dyn Clipboard + Sync>) -> Self {
+    pub(crate) fn start(platform: Arc<dyn Clipboard>) -> Self {
         // Watch before the baseline read, so a copy landing between the two is not missed.
         let wake = Arc::new(Notify::new());
         let notify = wake.clone();

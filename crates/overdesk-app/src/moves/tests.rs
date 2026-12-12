@@ -341,3 +341,14 @@ fn any_other_computer_that_moved_by_itself_is_said_and_ends_the_pick_up() {
         "Move cancelled. Studio was moved on the other computer. It is now left of Den's monitor 7."
     );
 }
+
+#[test]
+fn origins_too_far_apart_to_subtract_give_no_placement_and_no_panic() {
+    let mut d = desk(Some(other_at((4160, 0), true)));
+    d.me.monitors = vec![r(2_000_000_000, 0, 1600, 900)];
+    d.me.placement = None;
+    let other = d.other.as_mut().unwrap();
+    other.monitors = vec![r(-2_100_000_000, 0, 1280, 720)];
+    other.placement = None;
+    assert_eq!(d.placement(OTHER), None);
+}

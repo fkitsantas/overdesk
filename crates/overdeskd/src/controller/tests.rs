@@ -1396,3 +1396,19 @@ async fn disconnecting_saves_a_new_place_without_waiting_for_its_timer() {
     }
     assert_eq!(saved(), Some(left));
 }
+
+#[test]
+fn auto_addresses_rotates_over_any_address_type() {
+    let all: Vec<u32> = (1..=ANNOUNCED_AT_ONCE as u32 + 2).collect();
+    let (first, rest) = all.split_at(ANNOUNCED_AT_ONCE);
+    // Nothing worked: a batch per failure, the list starting again after the last, and the fallback when none is announced.
+    assert_eq!(auto_addresses(0, None, &all, 0), (first.to_vec(), true));
+    assert_eq!(auto_addresses(1, None, &all, 0), (rest.to_vec(), false));
+    assert_eq!(auto_addresses(2, None, &all, 0), (first.to_vec(), true));
+    assert_eq!(auto_addresses(5, None, &[], 9), (vec![9], false));
+    // One worked: it takes every second turn, and the batches the turns between.
+    assert_eq!(auto_addresses(0, Some(7), &all, 0), (vec![7], true));
+    assert_eq!(auto_addresses(1, Some(7), &all, 0), (first.to_vec(), true));
+    assert_eq!(auto_addresses(3, Some(7), &all, 0), (rest.to_vec(), false));
+    assert_eq!(auto_addresses(2, Some(7), &[], 9), (vec![7], false));
+}

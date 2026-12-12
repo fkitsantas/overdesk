@@ -136,7 +136,7 @@ impl Link {
 
     /// Keeps `guard` (an endpoint's admission slot) alive until [`Link::trust`] succeeds or the
     /// link drops, so authenticated-but-unpaired links still count against the endpoint's caps.
-    /// Not part of the stable API; Overdesk Pro's endpoint uses it too.
+    /// Extension API used by Overdesk Pro; Overdesk Pro's endpoint uses it too.
     #[doc(hidden)]
     #[must_use]
     pub fn hold(mut self, guard: impl Send + 'static) -> Self {

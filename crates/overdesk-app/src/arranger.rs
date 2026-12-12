@@ -139,8 +139,8 @@ pub(crate) fn boxed(b: &BlockView) -> Option<(Block, (i32, i32))> {
 pub(crate) fn snap_drag(me: &BlockView, other: &BlockView, delta: (f32, f32)) -> Option<Placement> {
     let ((mine, mo), (theirs, to)) = (boxed(me)?, boxed(other)?);
     let want = (
-        (to.0 - mo.0).saturating_add(delta.0.round() as i32),
-        (to.1 - mo.1).saturating_add(delta.1.round() as i32),
+        to.0.saturating_sub(mo.0).saturating_add(delta.0.round() as i32),
+        to.1.saturating_sub(mo.1).saturating_add(delta.1.round() as i32),
     );
     Placement::snap(&mine, &theirs, want)
 }

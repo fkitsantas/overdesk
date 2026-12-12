@@ -62,7 +62,7 @@ impl Identity {
 
     /// This device's certificate in DER form, as peers see it.
     ///
-    /// Not part of the stable API: sent with a [`sign`](Self::sign) signature, it proves which
+    /// Extension API used by Overdesk Pro: sent with a [`sign`](Self::sign) signature, it proves which
     /// device holds the key.
     #[doc(hidden)]
     pub fn cert_der(&self) -> &[u8] {
@@ -71,7 +71,7 @@ impl Identity {
 
     /// Signs `msg` with this device's key: ECDSA P-256 over SHA-256, as 64 bytes `r || s`.
     ///
-    /// Not part of the stable API: it proves that its caller holds this device's key.
+    /// Extension API used by Overdesk Pro: it proves that its caller holds this device's key.
     ///
     /// # Errors
     ///

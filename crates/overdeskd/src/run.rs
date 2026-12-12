@@ -109,7 +109,7 @@ impl Layout {
 
     /// [`Layout::read_now`] of a platform held as the controller holds it, on the blocking pool.
     #[doc(hidden)]
-    pub async fn read_dyn(platform: Arc<dyn Platform + Sync>) -> Self {
+    pub async fn read_dyn(platform: Arc<dyn Platform>) -> Self {
         static PANICKED: log::Latch = log::Latch::new();
         tokio::task::spawn_blocking(move || Self::read_now(&*platform))
             .await
@@ -210,7 +210,7 @@ fn step(
     epoch: Instant,
     scratch: &mut Vec<Action>,
     on_mode: &mut dyn FnMut(Mode),
-    platform: &(dyn Platform + Sync),
+    platform: &dyn Platform,
 ) -> Mode {
     let (before, laid) = (engine.mode(), engine.laid());
     scratch.clear();
@@ -228,7 +228,7 @@ fn step(
 /// everything else (Swallow, Inject) runs now, so a stalled send never delays handing input
 /// back to this device or taking it. Only the newest motion stays queued: a position is absolute, so
 /// an older one is worth nothing once a send that stalled recovers (it would be a burst of stale places).
-fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &(dyn Platform + Sync)) {
+fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &dyn Platform) {
     for action in made {
         match action {
             Action::Send(_) => queue.push_back(action),
@@ -256,7 +256,7 @@ fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, p
 async fn perform(
     actions: &mut VecDeque<Action>,
     tx: &mut LinkTx,
-    platform: &(dyn Platform + Sync),
+    platform: &dyn Platform,
     feed: &mut Feed<'_>,
 ) -> Option<Ended> {
     let mut link_down = None;
@@ -460,7 +460,7 @@ fn trace(on: bool, line: impl FnOnce() -> String) {
 pub async fn run_with(
     session: Session,
     local: UnboundedReceiver<Captured>,
-    platform: impl Platform + Send + Sync + 'static,
+    platform: impl Platform + 'static,
     layout: Layout,
     mut hear_mode: impl FnMut(Mode) + Send,
     mut on_notice: impl FnMut(String) + Send,
@@ -494,7 +494,7 @@ pub(crate) struct Live<'a> {
 /// Puts `desk` in place on the engine and platform, and tells `on_desk`. `false` when the engine
 /// cannot lay it out: the two computers would then disagree, so the session ends (and the reconnect
 /// agrees afresh) instead of carrying on.
-fn lay(engine: &mut Engine, platform: &(dyn Platform + Sync), desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) -> bool {
+fn lay(engine: &mut Engine, platform: &dyn Platform, desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) -> bool {
     let laid = engine.laid();
     if let Err(e) = engine.set_desk(desk) {
         log::warn(format_args!("a Desk could not be laid out, so the session ends: {e}"));

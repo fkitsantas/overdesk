@@ -355,20 +355,7 @@ impl Engine {
 
     /// [`Engine::handle_into`] without the held Desk.
     fn dispatch(&mut self, event: Event, now_ms: u64, out: &mut Vec<Action>) {
-        // Held local buttons are tracked in every mode (toggle is idempotent), so a button pressed
-        // while driven, which takes over, still holds the drag guard until it is released.
-        match event {
-            Event::Local(Local::Button { button, pressed }) => self.guard.note_button(button, pressed, now_ms),
-            // Motion in Local mode counts too, with the same jitter rule as a takeover (driving is
-            // the user leaving), so a user at the mouse is never grabbed from within the cooldown.
-            Event::Local(Local::Move { dx, dy, .. }) => self
-                .guard
-                .note_move(now_ms, (self.mode == Mode::Local).then_some((dx, dy))),
-            Event::Local(Local::Key { pressed: true, .. }) => self.guard.note_key(now_ms),
-            // The failsafe chord is the way out of a stuck state, such as a release the hook lost.
-            Event::Escape => self.guard.escape(),
-            _ => {}
-        }
+        self.guard.note(&event, self.mode == Mode::Local, now_ms);
         match self.mode {
             Mode::Local => self.local(event, now_ms, out),
             Mode::Driving => self.driving(event, now_ms, out),

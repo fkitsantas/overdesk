@@ -688,3 +688,10 @@ fn a_ribbon_is_not_drawn_through_a_third_block() {
     let pairs: Vec<_> = ribbons(&row, &laid(&row).1).into_iter().map(|r| r.1).collect();
     assert!(!pairs.contains(&[PeerId([1; 16]), PeerId([2; 16])]), "{pairs:?}");
 }
+
+#[test]
+fn a_drag_between_origins_too_far_apart_to_subtract_does_not_panic() {
+    let me = block(1, "Studio", vec![r(2_000_000_000, 0, 1600, 900)], true);
+    let other = block(2, "Laptop", vec![r(-2_100_000_000, 0, 1280, 720)], true);
+    let _ = snap_drag(&me, &other, (1.0, 1.0));
+}

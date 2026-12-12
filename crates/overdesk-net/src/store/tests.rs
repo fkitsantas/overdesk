@@ -676,3 +676,19 @@ fn pins_that_belong_to_another_user_are_refused_by_name() {
     ));
     cleanup(dir);
 }
+
+/// A private file is created once: a second create finds it and fails, and on Unix it is 0600.
+#[test]
+fn a_private_file_is_new_and_closed_to_others() {
+    let dir = temp_dir("create-private");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("f");
+    drop(super::create_private(&file).unwrap());
+    assert!(super::create_private(&file).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    cleanup(dir);
+}

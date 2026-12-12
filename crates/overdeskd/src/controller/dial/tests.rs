@@ -114,7 +114,7 @@ async fn linked() -> (Link, Link) {
 }
 
 /// A [`Shared`] on a fresh folder, and a receiver of what it publishes.
-fn shared(name: &str, platform: impl Platform + Sync) -> (Arc<Shared>, watch::Receiver<AppState>, std::path::PathBuf) {
+fn shared(name: &str, platform: impl Platform) -> (Arc<Shared>, watch::Receiver<AppState>, std::path::PathBuf) {
     let dir = crate::testing::scratch(&format!("dial-{name}"));
     let store = Store::open(&dir).unwrap();
     let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
@@ -208,7 +208,7 @@ async fn attempt(name: &str, direction: Direction, auto: Option<Auto>, peer: Pee
 /// returns the state it ended with, the shared state and the `Hello` the far end heard, if it was asked to.
 async fn attempt_on(
     name: &str,
-    platform: impl Platform + Sync,
+    platform: impl Platform,
     direction: Direction,
     auto: Option<Auto>,
     peer: Peer,

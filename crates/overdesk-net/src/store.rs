@@ -192,6 +192,20 @@ fn tighten_own_store(dir: &Path) {
     }
 }
 
+/// Creates `path`, which must not exist, for writing; on Unix with mode 0600, so the contents are
+/// never briefly readable by others.
+///
+/// # Errors
+///
+/// Returns [`NetError::Io`] if the file exists or cannot be created.
+pub fn create_private(path: &Path) -> Result<std::fs::File, NetError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path).map_err(io)
+}
+
 /// Writes via a uniquely named temp file and rename, so a crash mid-write never leaves a
 /// half file and concurrent writers never share a temp file. On Unix the file is created
 /// with mode 0600, so the key is never briefly readable by others, and the directory is
@@ -208,11 +222,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
     name.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     let written = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts.open(&tmp).map_err(io)?;
+        let mut f = create_private(&tmp)?;
         std::io::Write::write_all(&mut f, bytes).map_err(io)?;
         f.sync_all().map_err(io)?;
         rename_retrying(&tmp, path)

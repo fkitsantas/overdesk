@@ -13,7 +13,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 /// The local clipboard. Every method has a default that touches nothing (tests, headless), so an
 /// implementation overrides only what its OS offers. [`Platform`] requires it, and code that only
 /// reads or writes the clipboard (the clipboard pump, `read_checked`) asks for just this.
-pub trait Clipboard: Send + 'static {
+pub trait Clipboard: Send + Sync + 'static {
     /// The clipboard's current text. `Some(None)` is a clipboard with no text (empty or holding
     /// something else); `None` is a read that failed (held by another app), which must never be
     /// taken for "the user cleared it". May block; `run` calls it off the async threads. The
@@ -121,7 +121,7 @@ pub trait Platform: Clipboard {
 
 /// The adapter as the controller and the session loop hold it: one type, however many platforms exist,
 /// so each of them is compiled once.
-pub(crate) type DynPlatform = std::sync::Arc<dyn Platform + Sync>;
+pub(crate) type DynPlatform = std::sync::Arc<dyn Platform>;
 
 #[cfg(test)]
 mod tests;

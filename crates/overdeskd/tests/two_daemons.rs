@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 async fn run(
     session: Session,
     local: UnboundedReceiver<Captured>,
-    platform: impl Platform + Send + Sync + 'static,
+    platform: impl Platform + 'static,
     on_mode: impl FnMut(Mode) + Send,
 ) -> Ended {
     let layout = Layout::read_now(&platform);

@@ -213,7 +213,7 @@ fn windows_tunnel(index: u32) -> bool {
 /// only the name and the point-to-point flag, so a renamed WireGuard or Tailscale interface
 /// there is missed (the same-subnet rule in [`on_our_lan`] still dials its address only after the near ones).
 ///
-/// Not part of the stable API: a browser of another address family (Overdesk Pro's) judges
+/// Extension API used by Overdesk Pro: a browser of another address family (Overdesk Pro's) judges
 /// interfaces the same way. It reads no address.
 #[doc(hidden)]
 pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
@@ -368,7 +368,7 @@ pub fn local_range(a: Ipv4Addr) -> bool {
 /// the real relayed one. Never one of our own addresses: a forged announcement could aim a dial at
 /// this device. Never a public address off our subnets.
 ///
-/// Not part of the stable API: Overdesk Pro's phone app hears announcements through its own system's
+/// Extension API used by Overdesk Pro: Overdesk Pro's phone app hears announcements through its own system's
 /// browser and picks where to dial by the same rule.
 #[doc(hidden)]
 pub fn on_our_lan(addrs: &[Ipv4Addr], own: &[Subnet]) -> Vec<Ipv4Addr> {

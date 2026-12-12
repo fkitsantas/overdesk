@@ -45,7 +45,7 @@ impl Seats for DeskView {
         let other = self.other.as_ref().filter(|b| b.id == peer)?;
         other.placement.or_else(|| {
             let ((mine, mo), (theirs, to)) = (boxed(&self.me)?, boxed(other)?);
-            Placement::of(&mine, &theirs, (to.0 - mo.0, to.1 - mo.1))
+            Placement::of(&mine, &theirs, (to.0.checked_sub(mo.0)?, to.1.checked_sub(mo.1)?))
         })
     }
 

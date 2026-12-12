@@ -179,7 +179,7 @@ pub struct Node {
 /// core keys by IPv4 address; Overdesk Pro's endpoint keys by a wider address and adds its own
 /// limits through [`Admission::enter_unless`].
 ///
-/// Not part of the stable API.
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub struct Admission<K> {
     /// Slots held, by key and by age.
@@ -334,7 +334,7 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
 /// endpoint's default, which knows no address, so it gives the real certificate to no gated dialer:
 /// the connections to accept come through the [`Acceptor`] ([`accept_admitted`]).
 ///
-/// Not part of the stable API: it is the one piece of TLS and transport setup that an endpoint of
+/// Extension API used by Overdesk Pro: it is the one piece of TLS and transport setup that an endpoint of
 /// another address family (Overdesk Pro's) shares with [`Node`], and it chooses no address.
 ///
 /// # Errors
@@ -396,7 +396,7 @@ const NO_ADDRESS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UN
 /// client configuration of each dial to a paired device ([`connect_paired_on`]), so a dial neither
 /// rebuilds the crypto provider nor parses the private key again.
 ///
-/// Not part of the stable API.
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub struct Acceptor {
     /// The endpoint's server configuration: transport settings, token key and bounds are shared.
@@ -525,7 +525,7 @@ async fn dial_on(
 /// fingerprint `peer` at `addr` (either family) as the identity of the endpoint's `acceptor`, checking its
 /// certificate before ours is sent.
 ///
-/// Not part of the stable API.
+/// Extension API used by Overdesk Pro.
 ///
 /// # Errors
 ///
@@ -642,7 +642,7 @@ pub async fn accept_admitted<S>(
 /// `local` is this device's fingerprint and `transfers` as in [`Node::bind_with_transfers`]. An unpaired link stays charged until trusted or
 /// dropped.
 ///
-/// Not part of the stable API: [`Node`] and Overdesk Pro's endpoint share it, each with its own
+/// Extension API used by Overdesk Pro: [`Node`] and Overdesk Pro's endpoint share it, each with its own
 /// source key and `charge` (usually [`Admission::enter`] on its unpaired pool with `MAX_UNPAIRED`
 /// and `MAX_UNPAIRED_PER_IP`).
 ///
@@ -734,7 +734,7 @@ impl Node {
     /// ping and a long timeout, and its peers never ping it on their own. The price is that a
     /// vanished peer is noticed only after `idle`.
     ///
-    /// Not part of the stable API.
+    /// Extension API used by Overdesk Pro.
     ///
     /// # Errors
     ///

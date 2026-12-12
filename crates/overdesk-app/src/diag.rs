@@ -140,7 +140,15 @@ pub(crate) fn build(header: &[String], logs: &str, cap: usize) -> String {
 
 /// The old log then the current one, whole, however damaged (a bad byte becomes U+FFFD).
 fn read_logs(dir: &Path) -> String {
-    let read = |name| String::from_utf8_lossy(&std::fs::read(dir.join(name)).unwrap_or_default()).into_owned();
+    // A missing log is normal; any other failure is named in the file, so a log-less report says why.
+    let read = |name| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            log::warn(format_args!("could not read a log for the diagnostics: {e}"));
+            format!("# log unreadable: {:?}\n", e.kind())
+        }
+    };
     let mut text = read(log::OLD);
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');

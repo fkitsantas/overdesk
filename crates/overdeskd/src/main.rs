@@ -125,7 +125,7 @@ fn me_of(args: &Args, os: Os, (width, height): (u32, u32)) -> Me {
 
 /// Runs the app's controller on this command line and reports what it does on the terminal: a
 /// pairing code is answered with `y` or anything else on stdin; `connect` ends with its session.
-async fn serve(args: Args, platform: impl Platform + Clone + Sync, me: Me, store_dir: PathBuf) -> Result<(), String> {
+async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: PathBuf) -> Result<(), String> {
     let config = Config {
         store_dir,
         listen: args

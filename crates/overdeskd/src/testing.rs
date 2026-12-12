@@ -22,12 +22,39 @@ pub async fn wait_for(what: &str, cond: impl Fn() -> bool) {
 }
 
 /// A fresh, empty folder for one test, named `name` and this process. Names must differ between the
-/// tests of one binary: they run in parallel.
+/// tests of one binary: they run in parallel. The folder is removed when the test's thread ends
+/// (see [`remove_when_test_ends`]).
 pub fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("overdesk-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    remove_when_test_ends(&dir);
     dir
+}
+
+/// Removes `dir` when the calling thread ends, which for a test is when it has finished (the test
+/// harness runs each test on a thread of its own). Remembers each folder once, passed or not.
+pub fn remove_when_test_ends(dir: &std::path::Path) {
+    /// The folders to remove; dropping it at the thread's end does so.
+    #[derive(Default)]
+    struct Tidy(std::cell::RefCell<Vec<std::path::PathBuf>>);
+    impl Drop for Tidy {
+        fn drop(&mut self) {
+            for dir in self.0.take() {
+                // A test may leave a file where the folder should be.
+                if std::fs::remove_dir_all(&dir).is_err() {
+                    let _ = std::fs::remove_file(dir);
+                }
+            }
+        }
+    }
+    thread_local!(static TIDY: Tidy = Tidy::default());
+    TIDY.with(|t| {
+        let mut left = t.0.borrow_mut();
+        if !left.iter().any(|d| d == dir) {
+            left.push(dir.to_path_buf());
+        }
+    });
 }
 
 /// A platform that does nothing, for tests that only watch what the controller publishes.
@@ -114,5 +141,20 @@ impl Platform for Recording {
     }
     fn set_move_filter(&self, monitors: Option<&[overdesk_core::Rect]>) {
         *self.move_filter.lock().unwrap() = monitors.map(<[_]>::to_vec);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_scratch_folder_is_removed_when_the_thread_that_made_it_ends() {
+        let dir = std::thread::spawn(|| {
+            let dir = super::scratch("testing-tidy");
+            assert!(dir.is_dir());
+            dir
+        })
+        .join()
+        .unwrap();
+        assert!(!dir.exists());
     }
 }

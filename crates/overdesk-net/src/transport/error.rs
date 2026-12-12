@@ -58,7 +58,7 @@ pub(super) fn tls(e: impl std::fmt::Display) -> NetError {
 
 /// Wraps any displayable error as [`NetError::Io`], for use with `map_err`.
 ///
-/// Not part of the stable API; Overdesk Pro's endpoint shares it.
+/// Extension API used by Overdesk Pro; Overdesk Pro's endpoint shares it.
 #[doc(hidden)]
 pub fn io(e: impl std::fmt::Display) -> NetError {
     NetError::Io(e.to_string())
@@ -68,7 +68,7 @@ pub fn io(e: impl std::fmt::Display) -> NetError {
 /// carry a reason the peer chose, so it is made safe to show like a peer's device name, but
 /// keeps up to 200 characters so quinn's diagnostics survive.
 ///
-/// Not part of the stable API; Overdesk Pro's endpoint shares it.
+/// Extension API used by Overdesk Pro; Overdesk Pro's endpoint shares it.
 #[doc(hidden)]
 pub fn closed(e: impl std::fmt::Display) -> NetError {
     NetError::Closed(crate::text::sanitize(&e.to_string(), 200))

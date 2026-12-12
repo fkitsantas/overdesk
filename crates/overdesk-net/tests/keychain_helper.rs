@@ -27,8 +27,8 @@ mod macos {
     /// whose name contains the first argument (all of them without one).
     pub fn main() {
         keychain_helper_main();
-        let filter = std::env::args().nth(1).unwrap_or_default();
-        if filter == WRITER {
+        let arg = std::env::args().nth(1).unwrap_or_default();
+        if arg == WRITER {
             // Like the app's first warning: stderr, then "go" on stdout, then wait for stdin to close.
             eprintln!("a line our code writes to stderr");
             // Like a log file planted as a link to an inherited descriptor: nothing may arrive.
@@ -39,10 +39,13 @@ mod macos {
             let _ = std::io::stdin().read_to_end(&mut Vec::new());
             return;
         }
+        // A flag of the test runner (`--nocapture`) is no name: it runs every check.
+        let filter = if arg.starts_with("--") { String::new() } else { arg };
         // With the `test-keystore` feature (a workspace test run turns it on) the store is a file; these
         // checks are about the Keychain itself.
         #[cfg(feature = "test-keystore")]
         overdesk_net::store::use_real_keystore();
+        let mut ran = 0;
         for (name, check) in [
             (
                 "the_app_reaches_the_keychain_through_its_own_helper_child",
@@ -74,8 +77,10 @@ mod macos {
                 continue;
             }
             check();
+            ran += 1;
             println!("test {name} ... ok");
         }
+        assert!(ran > 0, "no check matches {filter:?}");
     }
 
     /// A secret saved, read, replaced and deleted through the child, on a scratch store folder.

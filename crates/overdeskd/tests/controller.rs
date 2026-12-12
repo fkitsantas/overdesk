@@ -21,7 +21,7 @@ use overdesk_proto::Rect;
 use overdesk_proto::{Os, PeerId};
 use overdeskd::controller::trust::UnexpectedPeer;
 use overdeskd::controller::{AppState, Command, Config, DeskView, PeerView, Phase, StartError, spawn};
-use overdeskd::testing::{Display, Silent, wait_for};
+use overdeskd::testing::{Display, Silent, remove_when_test_ends, wait_for};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, PeerHello, Platform, Side};
 use tokio::sync::watch;
 
@@ -275,9 +275,12 @@ async fn connect_pair(
     wait(b, "B connected", |p| matches!(p, Phase::Connected { .. })).await;
 }
 
-/// The store folder of the device `name` (see [`config`]), without wiping it.
+/// The store folder of the device `name` (see [`config`]), without wiping it. It is removed when
+/// the test ends.
 fn id_dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()))
+    let dir = std::env::temp_dir().join(format!("overdesk-ctl-{name}-{}", std::process::id()));
+    remove_when_test_ends(&dir);
+    dir
 }
 
 /// The id a device announces and is pinned under, read from its store folder. On the blocking pool:

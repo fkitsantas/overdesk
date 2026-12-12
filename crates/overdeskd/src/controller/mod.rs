@@ -41,6 +41,8 @@ pub use model::{
     AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
 };
+#[doc(hidden)]
+pub use nearby::recognise;
 pub use nearby::{apply, kind_name, nearby_list, paired_list, pick};
 
 /// How long without a session before the higher id dials too, for the case where the lower one
@@ -58,7 +60,7 @@ const CLAIMS_QUEUED: usize = 8;
 /// Starts the controller. Returns its command sender and live state.
 pub async fn spawn(
     config: Config,
-    platform: impl Platform + Sync,
+    platform: impl Platform,
 ) -> Result<(mpsc::UnboundedSender<Command>, watch::Receiver<AppState>), StartError> {
     spawn_dyn(config, Arc::new(platform)).await
 }
@@ -295,24 +297,7 @@ impl Supervisor {
                 .get(&t.id)
                 .map(|n| n.addresses.clone())
                 .unwrap_or_default();
-            // With an address that worked, the announced ones get every second turn. Each turn takes the
-            // next batch, and the list starts again once every batch has had one.
-            let batches = announced.len().div_ceil(ANNOUNCED_AT_ONCE).max(1);
-            let turn = if good.is_some() { strikes / 2 } else { strikes } as usize % batches;
-            let good_turn = good.is_some() && strikes % 2 == 0;
-            let addresses = match good {
-                Some(at) if good_turn => vec![at],
-                // Otherwise the next batch of announced ones, raced, so each forged address costs a
-                // fraction of a handshake: one that worked may have gone stale (a new lease, or one saved
-                // before a restart), and forged ones sorted first must not hide the real one.
-                _ if !announced.is_empty() => announced
-                    .iter()
-                    .copied()
-                    .skip(turn * ANNOUNCED_AT_ONCE)
-                    .take(ANNOUNCED_AT_ONCE)
-                    .collect(),
-                _ => vec![t.address],
-            };
+            let (addresses, cycling) = auto_addresses(strikes, good, &announced, t.address);
             let address = addresses[0];
             self.aimed = Some(t.id);
             self.stranger = false;
@@ -322,11 +307,7 @@ impl Supervisor {
                 stale: address != t.address && !announced.contains(&address),
                 // The address that worked is tried between announced batches, so its failure never
                 // waits while one follows, even when it is announced too.
-                cycling: if good_turn {
-                    !announced.is_empty()
-                } else {
-                    turn + 1 < batches
-                },
+                cycling,
             };
             self.active = Some(AbortOnDrop(dial(
                 &self.node,
@@ -751,6 +732,43 @@ fn dial(
 /// Not part of the stable API: Overdesk Pro's controller dials in batches of the same size.
 #[doc(hidden)]
 pub const ANNOUNCED_AT_ONCE: usize = 8;
+
+/// The addresses one automatic dial to a device tries, and whether the list goes on after them
+/// (`cycling`): the one that worked last (`good`) on every second turn, and otherwise the next batch
+/// of the announced ones, starting again once every batch has had a turn. `strikes` is how many
+/// dials have failed since one worked; `fallback` is used when nothing is announced.
+///
+/// Overdesk Pro's controller calls this too, so the rotation is the same in both.
+pub fn auto_addresses<A: Copy + Eq>(strikes: u32, good: Option<A>, announced: &[A], fallback: A) -> (Vec<A>, bool) {
+    // With an address that worked, the announced ones get every second turn. Each turn takes the
+    // next batch, and the list starts again once every batch has had one.
+    let batches = announced.len().div_ceil(ANNOUNCED_AT_ONCE).max(1);
+    let turn = if good.is_some() { strikes / 2 } else { strikes } as usize % batches;
+    let good_turn = good.is_some() && strikes.is_multiple_of(2);
+    let addresses = match good {
+        Some(at) if good_turn => vec![at],
+        // Otherwise the next batch of announced ones, raced, so each forged address costs a
+        // fraction of a handshake: one that worked may have gone stale (a new lease, or one saved
+        // before a restart), and forged ones sorted first must not hide the real one.
+        _ if !announced.is_empty() => announced
+            .iter()
+            .copied()
+            .skip(turn * ANNOUNCED_AT_ONCE)
+            .take(ANNOUNCED_AT_ONCE)
+            .collect(),
+        _ => vec![fallback],
+    };
+    // The address that worked is tried between announced batches, so its failure never waits while
+    // one follows, even when it is announced too.
+    (
+        addresses,
+        if good_turn {
+            !announced.is_empty()
+        } else {
+            turn + 1 < batches
+        },
+    )
+}
 
 /// How long [`first_link`] gives a dial to its peer before it starts the next. Two addresses of one computer
 /// (Ethernet and Wi-Fi) both answer, and two handshakes at once could leave each side keeping a different

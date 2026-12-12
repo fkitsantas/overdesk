@@ -575,3 +575,13 @@ fn saving_without_a_report_shows_the_file_in_the_file_manager() {
 fn the_downloads_folder_is_one_that_exists_or_none() {
     assert!(downloads().is_none_or(|d| d.is_absolute() && d.is_dir()));
 }
+
+#[test]
+fn a_log_that_cannot_be_read_is_named_not_left_out() {
+    let dir = crate::scratch("diag-unreadable");
+    // A directory where the log file belongs: reading it fails, and it is not NotFound.
+    std::fs::create_dir(dir.join(log::FILE)).unwrap();
+    let text = read_logs(&dir);
+    assert!(text.starts_with("# log unreadable: "), "{text}");
+    assert!(!text.contains(dir.to_str().unwrap()));
+}

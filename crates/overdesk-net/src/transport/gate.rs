@@ -64,7 +64,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 /// Until a hook is set (once, by the embedder that knows the pins and the pairing window) every
 /// dialer does, which is what a node in a test wants.
 ///
-/// Not part of the stable API.
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Gate(OnceLock<Hook>);

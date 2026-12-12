@@ -492,3 +492,27 @@ fn a_named_secret_file_others_can_write_is_not_believed() {
         "group-writable folder"
     );
 }
+
+/// The real DPAPI backend (the other tests run on the in-memory stand-in): a secret comes back,
+/// a damaged blob is an error and never "no key", and a missing one is not an error.
+#[cfg(windows)]
+#[test]
+fn the_dpapi_backend_round_trips_and_refuses_a_damaged_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Vec::new();
+    for name in [None, Some("seed")] {
+        assert!(super::imp::load(dir.path(), name, &mut w).unwrap().is_none());
+        super::imp::delete(dir.path(), name).unwrap();
+        super::imp::save(dir.path(), name, b"secret bytes", &mut w).unwrap();
+        let got = super::imp::load(dir.path(), name, &mut w).unwrap();
+        assert_eq!(got.as_deref().map(Vec::as_slice), Some(&b"secret bytes"[..]));
+        let file = dir
+            .path()
+            .join(name.map_or_else(|| "key.dpapi".to_owned(), |n| format!("secret-{n}.dpapi")));
+        assert_ne!(std::fs::read(&file).unwrap(), b"secret bytes", "stored in the clear");
+        std::fs::write(&file, b"not a dpapi blob").unwrap();
+        assert!(super::imp::load(dir.path(), name, &mut w).is_err());
+        super::imp::delete(dir.path(), name).unwrap();
+        assert!(super::imp::load(dir.path(), name, &mut w).unwrap().is_none());
+    }
+}
