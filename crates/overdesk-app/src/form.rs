@@ -71,6 +71,11 @@ pub(super) enum Activation {
 impl Activation {
     /// Waits for the licence of an Activate Pro that `started`: opens the browser page first.
     pub(super) fn start(&mut self, started: ActivationStart) -> Task<Message> {
+        // No code means no page: the activation could not start, and its reason is already on the way.
+        if started.code.is_empty() {
+            *self = Self::Idle;
+            return Task::perform(started.done, Message::Activated);
+        }
         let unopened = super::sys::open(&started.url).is_err().then_some(started.url);
         let (task, handle) = Task::perform(started.done, Message::Activated).abortable();
         // Replacing a wait drops it, which aborts it.

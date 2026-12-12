@@ -75,3 +75,14 @@ fn starting_activation_waits_with_the_code_and_says_when_the_browser_would_not_o
     form.cancel();
     assert!(matches!(form, Activation::Idle), "cancelling a wait goes back to idle");
 }
+
+#[test]
+fn an_activation_that_could_not_start_opens_nothing_and_shows_no_wait() {
+    let mut form = Activation::default();
+    let _task = form.start(crate::ActivationStart {
+        url: "http://activate.invalid/x".into(),
+        code: String::new(),
+        done: Box::pin(async { Err("no keychain".into()) }),
+    });
+    assert!(matches!(form, Activation::Idle), "no code, no page and no Waiting row");
+}

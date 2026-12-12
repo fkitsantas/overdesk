@@ -10,6 +10,11 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/fkitsantas/overdesk"
 
 [workspace.dependencies]
+tokio = "1.54.1"
+windows-sys = "0.101.0"
+objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.2", default-features = false }
+criterion = { version = "0.8.2", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 thiserror = "2.0.21"

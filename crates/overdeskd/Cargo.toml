@@ -13,7 +13,7 @@ overdesk-net = { path = "../overdesk-net" }
 overdesk-platform = { path = "../overdesk-platform" }
 overdesk-proto.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal"] }
 
 # Text only here; the image clipboard (arboard's `image-data`, which pulls in the `image` crate)
 # is the `pro-clipboard` feature below.
@@ -44,7 +44,7 @@ tempfile.workspace = true
 overdesk-net = { path = "../overdesk-net", features = ["test-keystore"] }
 overdeskd = { path = ".", features = ["testing"] }
 # A paused clock (`start_paused`, `time::advance`) for the timers; already a dependency, no new crate.
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

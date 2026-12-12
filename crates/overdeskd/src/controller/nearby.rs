@@ -42,8 +42,7 @@ pub fn pick(
 /// listed under its permanent id (its announced id rotates daily), one from a stranger under the
 /// id it announced, and only if it carries a name, which it does only while its pairing window is
 /// open. `None` for a stranger without a name, and for the goodbye of a paired device's older id.
-#[doc(hidden)]
-pub fn recognise(rids: &mut Rids, pins: &PinMap, change: Change) -> Option<Change> {
+pub(super) fn recognise(rids: &mut Rids, pins: &PinMap, change: Change) -> Option<Change> {
     let day = today();
     match change {
         Change::Found(n) => {

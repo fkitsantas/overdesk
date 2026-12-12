@@ -41,8 +41,6 @@ pub use model::{
     AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
 };
-#[doc(hidden)]
-pub use nearby::recognise;
 pub use nearby::{apply, kind_name, nearby_list, paired_list, pick};
 
 /// How long without a session before the higher id dials too, for the case where the lower one

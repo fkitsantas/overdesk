@@ -21,11 +21,11 @@ workspace = true
 objc2 = "0.6.5"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSEvent", "NSWorkspace", "NSAccessibility", "objc2-core-graphics", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSPasteboard", "NSEvent", "NSWorkspace", "NSAccessibility", "objc2-core-graphics", "objc2-core-foundation"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_StationsAndDesktops"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 xkeysym = "0.2.1"
@@ -33,6 +33,6 @@ xkeysym = "0.2.1"
 x11rb = { version = "0.14.0", default-features = false, features = ["xinput", "xtest", "xfixes", "randr", "xkb"] }
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "input_capture", "remote_desktop", "screencast", "settings"] }
 reis = { version = "0.7.1", features = ["tokio"] }
-tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 futures-util = { version = "0.3", default-features = false }
 wl-clipboard-rs = "0.9.5"

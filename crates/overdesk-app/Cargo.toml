@@ -22,7 +22,7 @@ overdesk-net = { path = "../overdesk-net" }
 overdesk-proto.workspace = true
 overdeskd = { path = "../overdeskd" }
 overdesk-platform = { path = "../overdesk-platform" }
-tokio = { version = "1.54.1", features = ["sync", "time", "rt", "net"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "net"] }
 png = "0.18.1"
 # What a screen reader is told: roles, names, bounds and actions (src/a11y.rs).
 accesskit = "0.25.2"
@@ -35,13 +35,13 @@ tray-icon = "0.28.0"
 accesskit_macos = "0.27.2"
 # The system's own quit (src/sys/os.rs); all three are in the tree already, at these versions.
 block2 = "0.6.2"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSResponder"] }
+objc2-foundation = { workspace = true, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = "0.35.2"
 # The user's SID names the single-instance pipe (src/sys/os.rs); already in the build through the platform crates.
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies.accesskit_unix]
 version = "0.24.1"
