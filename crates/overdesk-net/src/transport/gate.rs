@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Who is served this device's real certificate: a dialer that proves it holds a [`PairKey`] of
 //! ours, or anyone while pairing is open. A listener answers everybody else with a throwaway
-//! certificate, so a host on the network that dials the announced port learns nothing of the
-//! permanent id that rotating discovery hides.
+//! certificate, so a host on the network that has not seen a paired dial to this address learns
+//! nothing of the permanent id that rotating discovery hides.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};

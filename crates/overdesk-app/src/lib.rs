@@ -162,7 +162,10 @@ impl Hash for Feed {
 
 /// Makes a panic on any thread leave its place and message in the log (and so in the diagnostics
 /// file), then lets the previous hook print as before. Once only.
-fn log_panics() {
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn log_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let previous = std::panic::take_hook();

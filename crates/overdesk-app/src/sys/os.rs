@@ -71,10 +71,10 @@ pub(crate) fn exit_after_relaunch() -> ! {
 /// is winit's own. `center` keeps it for as long as the process runs.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn on_system_quit(center: &objc2_foundation::NSNotificationCenter, quit: impl Fn() + Send + 'static) {
+pub(crate) fn on_system_quit(center: &objc2_foundation::NSNotificationCenter, quit: impl Fn() + Send + Sync + 'static) {
     let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| quit());
     // SAFETY: the name is AppKit's own constant, no object and no queue are given, so nothing can have the wrong type and
-    // the block runs on the thread that posts; what it captures is `Send`, as the block must be. `center` copies the block.
+    // the block runs on the thread that posts; what it captures is `Send + Sync`, as a block that any posting thread may run must be. `center` copies the block.
     drop(unsafe {
         center.addObserverForName_object_queue_usingBlock(
             Some(objc2_app_kit::NSApplicationWillTerminateNotification),
@@ -109,7 +109,7 @@ pub(crate) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
 /// (which may just have been replaced). On success the caller ends this process with
 /// [`exit_after_relaunch`]; on failure this one must stay. With `background` the new copy starts in the tray.
 pub(crate) fn relaunch(background: bool) -> std::io::Result<()> {
-    let exe = relaunch_exe(crate::login::running_appimage(&overdesk_proto::current_exe()?))?;
+    let exe = relaunch_exe(overdesk_proto::running_appimage(&overdesk_proto::current_exe()?))?;
     relaunch_command(&exe, background, cfg!(target_os = "macos"))
         .spawn()
         .map(drop)

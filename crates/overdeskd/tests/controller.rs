@@ -1023,6 +1023,7 @@ fn discovering(name: &str) -> Config {
 }
 
 #[tokio::test]
+#[ignore = "announces on the real LAN"]
 async fn without_discovery_the_user_is_told_and_with_it_the_browser_is_freed_at_the_end() {
     // Someone else holds the process's one browser, so this controller cannot browse.
     let mdns = Mdns::start().expect("mDNS engine");

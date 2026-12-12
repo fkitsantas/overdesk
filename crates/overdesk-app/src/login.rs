@@ -9,8 +9,7 @@
 //! works for an ad-hoc-signed app. The AppleScript mode would trigger an Automation
 //! permission prompt for System Events, and SMAppService needs a signed, notarised bundle.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod os;
 pub use os::{change, set};
@@ -27,7 +26,7 @@ const MARKER: &str = "login-default-applied";
 
 /// Whether `exe` is an installed copy rather than a development build: inside a macOS
 /// `.app` bundle, under `local_app_data\Programs` on Windows, under `/usr/bin`, `/usr/local/bin`
-/// or `/opt` on Linux (a .deb), or an AppImage (`appimage`, from [`running_appimage`]).
+/// or `/opt` on Linux (a .deb), or an AppImage (`appimage`, from [`overdesk_proto::running_appimage`]).
 /// Deliberately conservative: anything under a `target` directory (a `cargo run` or a
 /// freshly packaged build) is not, nor is a Mac app opened from its disk image or run by Gatekeeper
 /// from a temporary copy (App Translocation), whose paths are gone by the next login.
@@ -51,25 +50,6 @@ pub(super) fn is_packaged(exe: &Path, local_app_data: Option<&Path>, appimage: O
             .iter()
             .any(|d| lower.starts_with(d));
     lower.contains(".app/contents/macos/") || installed_windows || installed_linux
-}
-
-/// The AppImage file this program runs from, or `None`. The AppImage runtime sets `APPIMAGE` (the file)
-/// and `APPDIR` (its temporary mount) for its program, and every child process inherits both, so they
-/// count only while `exe` lies inside that mount: a .deb install started from a terminal that is itself an
-/// AppImage must not register or restart the terminal.
-pub(crate) fn running_appimage(exe: &Path) -> Option<PathBuf> {
-    appimage_of(exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
-}
-
-/// [`running_appimage`] given the two variables' values.
-fn appimage_of(exe: &Path, appimage: Option<OsString>, appdir: Option<OsString>) -> Option<PathBuf> {
-    let image = PathBuf::from(appimage?);
-    let dir = PathBuf::from(appdir?);
-    // has_root keeps an empty or relative APPDIR from matching every path; the mount sits under TMPDIR,
-    // which may be a symlink, while the executable's own path is already resolved.
-    let inside =
-        dir.has_root() && (exe.starts_with(&dir) || std::fs::canonicalize(&dir).is_ok_and(|d| exe.starts_with(d)));
-    (image.has_root() && inside).then_some(image)
 }
 
 /// What to register for login: the AppImage file itself when running from one (the
@@ -108,11 +88,11 @@ fn desktop_entry(path: &Path) -> Result<String, String> {
 
 /// The XDG autostart file, `$XDG_CONFIG_HOME/autostart/<NAME>.desktop` (else under `~/.config`).
 #[cfg(free_unix)]
-fn autostart_file() -> Result<PathBuf, String> {
+fn autostart_file() -> Result<std::path::PathBuf, String> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+        .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
         .ok_or("no home folder")?;
     Ok(config.join("autostart").join(format!("{NAME}.desktop")))
 }
@@ -141,7 +121,7 @@ fn item() -> Result<AutoLaunch, String> {
 /// The login item for the program at `exe`.
 #[cfg(not(free_unix))]
 fn item_for(exe: &Path) -> Result<AutoLaunch, String> {
-    let appimage = running_appimage(exe);
+    let appimage = overdesk_proto::running_appimage(exe);
     let path = launch_path(exe, appimage.as_deref()).to_string_lossy();
     #[cfg(windows)]
     let path = quoted(&path);
@@ -193,7 +173,7 @@ fn stale(program: &Path) -> bool {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME")
         && let Ok(plist) =
-            std::fs::read_to_string(PathBuf::from(home).join(format!("Library/LaunchAgents/{NAME}.plist")))
+            std::fs::read_to_string(std::path::PathBuf::from(home).join(format!("Library/LaunchAgents/{NAME}.plist")))
         && names(&plist, program)
     {
         return false;
@@ -209,7 +189,7 @@ fn stale(program: &Path) -> bool {
 pub fn apply_default(store: &Path) {
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     if let Ok(exe) = overdesk_proto::current_exe()
-        && let appimage = running_appimage(&exe)
+        && let appimage = overdesk_proto::running_appimage(&exe)
         && is_packaged(&exe, local.as_deref(), appimage.as_deref())
     {
         apply_default_with(store, launch_path(&exe, appimage.as_deref()), &stale, &mut set);

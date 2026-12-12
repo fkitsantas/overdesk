@@ -708,7 +708,7 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     assert!(has(&mut waiting, "Finish in your browser: sign in and type the code "));
     assert!(has(
         &mut waiting,
-        "Couldn't open the browser. Open http://activate.invalid/x to activate."
+        "If the browser did not open, open http://activate.invalid/x to activate."
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Copy link").as_slice(),
@@ -817,7 +817,7 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
         let mut app = idle(|_| {});
         app.licence = Activation::Waiting {
             code: "AB12-CD34".into(),
-            unopened: Some(url),
+            link: url,
             copied: None,
             _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
         };
@@ -853,7 +853,7 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
     let stop = |code: &str| {
         let waiting = Activation::Waiting {
             code: code.into(),
-            unopened: None,
+            link: String::new(),
             copied: None,
             _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
         };

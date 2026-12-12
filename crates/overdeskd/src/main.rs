@@ -14,6 +14,7 @@
 //! `OVERDESK_HOME` overrides where the identity and pinned peers are stored.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
+use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -100,7 +101,6 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
 /// Prints a line to standard output like `println!`, but a closed pipe (`| head -1`) is ignored, not a panic.
 macro_rules! say {
     ($($t:tt)*) => {{
-        use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), $($t)*);
     }};
 }
@@ -286,7 +286,7 @@ fn main() -> ExitCode {
             code
         }
         Err(e) => {
-            eprintln!("Couldn't start: {e}");
+            let _ = writeln!(std::io::stderr(), "Couldn't start: {e}");
             ExitCode::FAILURE
         }
     }
@@ -321,7 +321,7 @@ async fn run() -> ExitCode {
     let dir = match try_store_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("{e}");
+            let _ = writeln!(std::io::stderr(), "{e}");
             return ExitCode::FAILURE;
         }
     };

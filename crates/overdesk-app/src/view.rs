@@ -662,7 +662,7 @@ impl App {
         };
         // An address is one long word, which breaks between any two letters.
         let licensee = |email: &str| aside(format!("Pro, licensed to {email}")).wrapping(text::Wrapping::WordOrGlyph);
-        let (waiting, failed, unopened, copied) = match &self.licence {
+        let (waiting, failed, link, copied) = match &self.licence {
             Activation::Activated(email) => {
                 return pair(
                     live(licensee(email)),
@@ -674,9 +674,7 @@ impl App {
                         .into(),
                 );
             }
-            Activation::Waiting {
-                code, unopened, copied, ..
-            } => (Some(code), None, unopened.as_deref(), *copied),
+            Activation::Waiting { code, link, copied, .. } => (Some(code), None, Some(link.as_str()), *copied),
             Activation::Failed(e) => (None, Some(e.as_str()), None, None),
             Activation::Idle => (None, None, None, None),
         };
@@ -722,11 +720,11 @@ impl App {
         // Always a column, so a failed activation does not swap the row's kind and drop its focus.
         let lines: Vec<Element<'a, Message>> = [
             failed.map(|e| live(aside(e))),
-            unopened.map(|url| {
+            link.map(|url| {
                 row![
                     // What the button leaves; a link is one long word, which breaks between any two letters.
                     live(
-                        aside(format!("Couldn't open the browser. Open {url} to activate."))
+                        aside(format!("If the browser did not open, open {url} to activate."))
                             .width(Fill)
                             .wrapping(text::Wrapping::WordOrGlyph)
                     ),

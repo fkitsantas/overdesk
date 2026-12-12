@@ -55,8 +55,9 @@ pub(super) enum Activation {
     Waiting {
         /// The code the page shows.
         code: String,
-        /// The page's address when the browser would not open (shown, with a way to copy it); the wait goes on.
-        unopened: Option<String>,
+        /// The page's address, always shown with a way to copy it: a browser that starts and then cannot open it
+        /// (no default handler) reports nothing back, and the wait goes on.
+        link: String,
         /// What a live line says of the last copy, the code or the link: each in its own words, so the second is said too.
         copied: Option<&'static str>,
         /// Aborts the wait when dropped.
@@ -76,12 +77,14 @@ impl Activation {
             *self = Self::Idle;
             return Task::perform(started.done, Message::Activated);
         }
-        let unopened = super::sys::open(&started.url).is_err().then_some(started.url);
+        if let Err(e) = super::sys::open(&started.url) {
+            overdesk_proto::log::warn(format_args!("the browser could not be opened: {e}"));
+        }
         let (task, handle) = Task::perform(started.done, Message::Activated).abortable();
         // Replacing a wait drops it, which aborts it.
         *self = Self::Waiting {
             code: started.code,
-            unopened,
+            link: started.url,
             copied: None,
             _wait: handle.abort_on_drop(),
         };

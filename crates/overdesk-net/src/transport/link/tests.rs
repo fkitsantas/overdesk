@@ -94,6 +94,42 @@ async fn a_bad_transfer_stream_is_skipped_and_the_next_one_arrives() {
 }
 
 #[tokio::test]
+async fn a_transfer_stream_that_stays_silent_is_stopped_and_the_next_one_arrives() {
+    let id = crate::transport::Identity::generate().unwrap();
+    let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (_, client) = node();
+    let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
+    let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
+    listener.trust(|_| true).unwrap();
+    dialer.trust(|_| true).unwrap();
+    let (dtx, _drx) = dialer.split().unwrap();
+    let (_ltx, lrx) = listener.split().unwrap();
+    let incoming = lrx.transfers();
+    // A stream that sends part of its id and then holds it open: only the timeout frees the slot.
+    let mut silent = dtx.conn.open_uni().await.unwrap();
+    silent.write_all(&[1, 2, 3]).await.unwrap();
+    // The real clock: the sockets are real. The good transfer waits for the one stream credit,
+    // which the listener returns once its timeout has stopped the silent stream and this side,
+    // told of the stop, resets it as a QUIC stack does for an application that gave up.
+    let both = async {
+        tokio::join!(
+            async {
+                let mut w = dtx.transfer_opener().open_transfer([6; 16]).await.unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut w).await.unwrap();
+            },
+            async {
+                silent.stopped().await.unwrap();
+                silent.reset(0u8.into()).unwrap();
+            },
+            incoming.accept(),
+        )
+    };
+    let ((), (), accepted) = tokio::time::timeout(Duration::from_secs(20), both).await.unwrap();
+    assert_eq!(accepted.unwrap().0, [6; 16]);
+}
+
+#[tokio::test]
 async fn peer_cannot_open_extra_streams() {
     let (_, server) = node();
     let addr = server.local_addr().unwrap();

@@ -87,16 +87,22 @@ Apple fidelity lives in the macOS adapter. The wire format never throws that inf
 
 ```mermaid
 flowchart TB
-    UI["overdesk-app<br/>iced, pure Rust"] --> CORE
-    D["overdesk daemon"] --> CORE
-    CORE["overdesk-core<br/>pure logic: layout · switch · remap · held keys"] --> PROTO["overdesk-proto<br/>wire types"]
-    CORE -. trait .- PLAT["overdesk-platform<br/>macOS · Windows · Linux/BSD adapters"]
-    CORE -. trait .- NET["overdesk-net<br/>QUIC lanes · pairing · discovery"]
+    UI["overdesk-app<br/>iced, pure Rust"] --> D
+    D["overdeskd<br/>controller · daemon"] --> CORE["overdesk-core<br/>pure logic: layout · switch · remap · held keys"]
+    D --> NET["overdesk-net<br/>QUIC lanes · pairing · discovery"]
+    D --> PLAT["overdesk-platform<br/>macOS · Windows · Linux/BSD adapters"]
+    CORE --> PROTO["overdesk-proto<br/>wire types"]
+    NET --> PROTO
+    PLAT --> PROTO
+    UI --> NET
+    UI --> PLAT
+    UI --> PROTO
 ```
 
 - `core` is pure logic and never touches the OS or the network. `proto` holds the wire types, plus two
   small helpers every binary shares: the log file and the path of the executable. Both crates are unit-tested.
-- Platform and network code are adapters behind traits, each with a fake implementation for tests.
+- `overdeskd` joins the crates: it uses `core` and `net` directly. Only the platform (`Platform`) and the
+  clipboard (`Clipboard`) are traits, each with a fake for tests.
 
 ## 6. Lazy clipboard
 

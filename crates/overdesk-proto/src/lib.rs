@@ -457,6 +457,41 @@ pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
     std::env::current_exe().map(without_deleted)
 }
 
+/// The AppImage file this program runs from, or `None`. The AppImage runtime sets `APPIMAGE` (the file)
+/// and `APPDIR` (its temporary mount) for its program, and every child process inherits both, so they
+/// count only while `exe` lies inside that mount: a .deb install started from a terminal that is itself an
+/// AppImage must not register or restart the terminal. The file, with links resolved, must be called
+/// `Overdesk*.AppImage`.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+#[must_use]
+pub fn running_appimage(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    appimage_of(
+        exe,
+        std::env::var_os("APPIMAGE")?.as_ref(),
+        std::env::var_os("APPDIR")?.as_ref(),
+    )
+}
+
+/// [`running_appimage`] given the two variables' values.
+fn appimage_of(
+    exe: &std::path::Path,
+    appimage: &std::path::Path,
+    appdir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    // has_root keeps an empty or relative APPDIR from matching every path; the mount sits under TMPDIR,
+    // which may be a link, while the executable's own path is already resolved.
+    if !appdir.has_root()
+        || !(exe.starts_with(appdir) || std::fs::canonicalize(appdir).is_ok_and(|d| exe.starts_with(d)))
+    {
+        return None;
+    }
+    let real = std::fs::canonicalize(appimage).ok()?;
+    let name = real.file_name()?.to_str()?;
+    (name.starts_with("Overdesk") && name.ends_with(".AppImage")).then_some(real)
+}
+
 /// `path` without a trailing ` (deleted)` when what is left exists, else `path` unchanged.
 fn without_deleted(path: std::path::PathBuf) -> std::path::PathBuf {
     match path.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {

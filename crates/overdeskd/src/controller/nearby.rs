@@ -141,13 +141,7 @@ pub fn nearby_list<'a>(
         .values()
         .map(|n| NearbyDevice {
             // What a paired device told us over the authenticated link beats what it announced.
-            name: saved(&n.id).map(str::to_owned).unwrap_or_else(|| {
-                if n.name.is_empty() {
-                    kind_name(Some(n.os))
-                } else {
-                    n.name.clone()
-                }
-            }),
+            name: display_name(saved(&n.id), &n.name, n.os),
             os: n.os,
             address: n.address,
             id: n.id,
@@ -183,6 +177,19 @@ pub fn paired_list<'a>(
         .collect();
     list.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     list
+}
+
+/// What a device is called: the `saved` name, else the `announced` one, else its kind.
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn display_name(saved: Option<&str>, announced: &str, os: Os) -> String {
+    saved.map(str::to_owned).unwrap_or_else(|| {
+        if announced.is_empty() {
+            kind_name(Some(os))
+        } else {
+            announced.to_owned()
+        }
+    })
 }
 
 /// What to call a paired computer nothing is known of but its kind.

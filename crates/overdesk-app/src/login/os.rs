@@ -22,7 +22,7 @@ pub fn set(on: bool) -> Result<(), String> {
         };
     }
     let exe = overdesk_proto::current_exe().map_err(|e| e.to_string())?;
-    let appimage = super::running_appimage(&exe);
+    let appimage = overdesk_proto::running_appimage(&exe);
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     let entry = desktop_entry(launch_path(&exe, appimage.as_deref()))?;
     overdesk_net::store::write_private(&file, entry.as_bytes()).map_err(|e| e.to_string())

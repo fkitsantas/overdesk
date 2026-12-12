@@ -906,3 +906,30 @@ fn an_old_shape_hello_is_unaffected_by_the_phone_bit() {
     );
     assert_eq!(decode_frame::<Control>(&new).unwrap().unwrap().0, hello(192));
 }
+
+#[test]
+fn an_appimage_counts_only_for_a_program_inside_its_mount_and_named_overdesk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let inside = mount.join("overdesk");
+    let image = dir.path().join("Overdesk-1.2.AppImage");
+    std::fs::write(&image, b"").unwrap();
+    let real = std::fs::canonicalize(&image).unwrap();
+    assert_eq!(appimage_of(&inside, &image, &mount), Some(real));
+    // A .deb install started from a terminal that is an AppImage sees the terminal's values.
+    assert_eq!(
+        appimage_of(std::path::Path::new("/usr/bin/overdesk"), &image, &mount),
+        None
+    );
+    assert_eq!(appimage_of(&inside, &image, std::path::Path::new("")), None);
+    assert_eq!(appimage_of(&inside, &image, std::path::Path::new("mount")), None);
+    // Another program's AppImage, a missing file, or a link to one, is not ours.
+    let other = dir.path().join("Terminal.AppImage");
+    std::fs::write(&other, b"").unwrap();
+    assert_eq!(appimage_of(&inside, &other, &mount), None);
+    assert_eq!(
+        appimage_of(&inside, &dir.path().join("Overdesk-9.AppImage"), &mount),
+        None
+    );
+}

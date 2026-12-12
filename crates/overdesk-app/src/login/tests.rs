@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 #[test]
 fn packaged_only_when_installed() {
@@ -93,21 +94,6 @@ fn linux_installs_and_appimage() {
     assert_eq!(launch_path(mount, None), mount);
 }
 
-#[test]
-fn an_inherited_appimage_counts_only_for_a_program_inside_its_mount() {
-    let image = || Some("/home/a/Apps/Overdesk.AppImage".into());
-    let mount = || Some("/tmp/.mount_OverdeXYZ".into());
-    let inside = Path::new("/tmp/.mount_OverdeXYZ/usr/bin/overdesk");
-    assert_eq!(
-        appimage_of(inside, image(), mount()).as_deref(),
-        Some(Path::new("/home/a/Apps/Overdesk.AppImage"))
-    );
-    // A .deb install started from a terminal that is an AppImage sees the terminal's values.
-    assert_eq!(appimage_of(Path::new("/usr/bin/overdesk"), image(), mount()), None);
-    assert_eq!(appimage_of(inside, image(), None), None);
-    assert_eq!(appimage_of(inside, image(), Some("".into())), None);
-    assert_eq!(appimage_of(inside, Some("relative.AppImage".into()), mount()), None);
-}
 #[test]
 fn the_first_packaged_run_turns_login_on_once_and_remembers_it() {
     let store = crate::scratch("login-default").join("new");
@@ -235,7 +221,7 @@ fn a_development_build_never_registers_itself_at_login() {
     // inputs `apply_default` reads: calling it for real would register a login item if the judgement erred.
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let exe = std::env::current_exe().unwrap();
-    let appimage = running_appimage(&exe);
+    let appimage = overdesk_proto::running_appimage(&exe);
     assert!(!is_packaged(&exe, local.as_deref(), appimage.as_deref()), "{exe:?}");
 }
 

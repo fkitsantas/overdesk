@@ -68,7 +68,7 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
         app.view()
     }
     // A daemon, not an application: it lives on with no window (the tray), and the app opens and closes the window itself.
-    iced::daemon(move || App::boot(&launch), App::update, view)
+    let result = iced::daemon(move || App::boot(&launch), App::update, view)
         .executor::<Executor>()
         .title(|_: &App, _| "Overdesk".to_owned())
         .subscription(App::subscription)
@@ -77,5 +77,10 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
         .font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .default_font(INTER)
-        .run()
+        .run();
+    // A window or graphics failure would otherwise reach only stderr, which a release build on Windows does not have.
+    if let Err(e) = &result {
+        overdesk_proto::log::warn(format_args!("the window could not run: {e}"));
+    }
+    result
 }

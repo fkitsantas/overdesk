@@ -97,6 +97,8 @@ impl Tray {
         #[cfg(not(target_os = "macos"))]
         let builder = builder.with_icon(icon);
         let icon = builder.build().map_err(|e| e.to_string())?;
+        // Nothing reads pointer events over the icon, and without a handler each one waits in an unbounded queue for good.
+        tray_icon::TrayIconEvent::set_event_handler(Some(|_| {}));
         let tray = Self {
             icon,
             menu,
