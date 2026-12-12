@@ -3,6 +3,7 @@
 //! the Desk engine and carries out what it decides.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -447,7 +448,8 @@ impl Sources {
 /// log file: these lines carry every pointer move, which the log must never hold.
 fn trace(on: bool, line: impl FnOnce() -> String) {
     if on {
-        eprintln!("[debug] {}", line());
+        // Not eprintln!: it panics on a closed stderr (a broken pipe), which would end the session.
+        let _ = writeln!(std::io::stderr(), "[debug] {}", line());
     }
 }
 

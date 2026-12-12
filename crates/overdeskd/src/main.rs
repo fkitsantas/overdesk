@@ -288,14 +288,23 @@ fn main() -> ExitCode {
 /// found. A desktop session rarely exports HOSTNAME, so the `hostname` command (on every system we
 /// support) is asked next.
 fn default_name() -> String {
-    let found = |n: String| Some(n.trim().to_owned()).filter(|n| !n.is_empty());
-    let env = |key| std::env::var(key).ok().and_then(found);
-    env("HOSTNAME")
-        .or_else(|| env("COMPUTERNAME"))
-        .or_else(|| {
+    pick_name(
+        |key| std::env::var(key).ok(),
+        || {
             let out = std::process::Command::new("hostname").output().ok()?;
-            String::from_utf8(out.stdout).ok().and_then(found)
-        })
+            String::from_utf8(out.stdout).ok()
+        },
+    )
+}
+
+/// The first non-blank, trimmed name among `HOSTNAME`, `COMPUTERNAME` and the `hostname` command's
+/// output, or "overdesk". The sources are passed in so the order can be tested.
+fn pick_name(env: impl Fn(&str) -> Option<String>, command: impl FnOnce() -> Option<String>) -> String {
+    let found = |n: String| Some(n.trim().to_owned()).filter(|n| !n.is_empty());
+    env("HOSTNAME")
+        .and_then(found)
+        .or_else(|| env("COMPUTERNAME").and_then(found))
+        .or_else(|| command().and_then(found))
         .unwrap_or_else(|| "overdesk".into())
 }
 

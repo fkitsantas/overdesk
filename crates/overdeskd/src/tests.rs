@@ -72,7 +72,19 @@ fn the_connected_line_is_said_once_per_connection() {
 }
 
 #[test]
-fn the_default_name_is_the_computers_own() {
-    // Every system we build for has a host name, exported or not.
-    assert_ne!(default_name(), "overdesk");
+fn the_name_comes_from_hostname_then_computername_then_the_command_then_overdesk() {
+    let env = |pairs: &'static [(&str, &str)]| {
+        move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
+    };
+    let cmd = || Some(" cmd-host\n".to_owned());
+    let both = env(&[("HOSTNAME", " a \n"), ("COMPUTERNAME", "b")]);
+    assert_eq!(pick_name(both, cmd), "a");
+    assert_eq!(pick_name(env(&[("COMPUTERNAME", "b")]), cmd), "b");
+    // A blank value is skipped, not taken.
+    assert_eq!(
+        pick_name(env(&[("HOSTNAME", "  "), ("COMPUTERNAME", "")]), cmd),
+        "cmd-host"
+    );
+    assert_eq!(pick_name(env(&[]), || Some("\n".into())), "overdesk");
+    assert_eq!(pick_name(env(&[]), || None), "overdesk");
 }

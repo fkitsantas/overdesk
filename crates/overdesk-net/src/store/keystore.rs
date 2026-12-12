@@ -863,19 +863,19 @@ mod imp {
     ///
     /// `out` must be a blob filled in by a successful DPAPI call, not yet freed.
     unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
-        // An empty or null result has nothing to read (a null slice pointer is undefined even for length 0).
-        if out.pbData.is_null() || out.cbData == 0 {
+        // A null pointer has nothing to read or free (a null slice pointer is undefined even for length 0).
+        if out.pbData.is_null() {
             return Zeroizing::new(Vec::new());
         }
         let len = out.cbData as usize;
-        // SAFETY: per the contract, pbData points to cbData readable bytes.
+        // SAFETY: per the contract, pbData points to cbData readable bytes (none when empty).
         let v = Zeroizing::new(unsafe { std::slice::from_raw_parts(out.pbData, len) }.to_vec());
         // The buffer may hold a plaintext key: wipe it (volatile, so the compiler keeps the writes).
         for i in 0..len {
             // SAFETY: `i < len` bytes of the DPAPI allocation, which this function owns until freed below.
             unsafe { out.pbData.add(i).write_volatile(0) };
         }
-        // SAFETY: DPAPI allocates the output with LocalAlloc; freed exactly once here.
+        // SAFETY: DPAPI allocates the output with LocalAlloc, even when empty; freed exactly once here.
         unsafe { LocalFree(out.pbData.cast()) };
         v
     }
