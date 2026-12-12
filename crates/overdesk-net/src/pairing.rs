@@ -67,6 +67,16 @@ pub fn peer_id(fp: &Fingerprint) -> PeerId {
     PeerId(fp[..16].try_into().expect("16 of 32 bytes"))
 }
 
+/// The pinned peer with permanent id `id` and its pairing key (none for a pin from before keys).
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn pin_of(pins: &crate::store::PinMap, id: PeerId) -> Option<(Fingerprint, Option<PairKey>)> {
+    pins.iter()
+        .find(|(fp, _)| peer_id(fp) == id)
+        .map(|(fp, key)| (*fp, *key))
+}
+
 /// The code both users compare, `0..1_000_000`; display with `{:06}`.
 pub fn code(dialer_nonce: &Nonce, listener_nonce: &Nonce, dialer_fp: &Fingerprint, listener_fp: &Fingerprint) -> u32 {
     let h = sha256(&[

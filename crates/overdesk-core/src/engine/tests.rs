@@ -852,8 +852,9 @@ fn escape_chord_with_key_repeat_releases_each_key_once() {
 }
 
 /// The alphabet of the exhaustive run: edge push, key down, key up, focus to them, focus to me,
-/// the escape chord, peer lost, and a takeover-sized local move.
-fn alphabet() -> [Event; 8] {
+/// the escape chord, peer lost, a takeover-sized local move, and the peer's key, text, button and
+/// scroll (which may only ever be injected while driven).
+fn alphabet() -> [Event; 12] {
     [
         mv(5, 0, 1439, 450),
         Event::Local(Local::Key { code: 4, pressed: true }),
@@ -866,6 +867,23 @@ fn alphabet() -> [Event; 8] {
         Event::Escape,
         Event::PeerLost,
         mv(10, 0, 5, 5),
+        Event::Peer(Control::Key { code: 4, pressed: true }),
+        Event::Peer(Control::KeyText {
+            code: 4,
+            text: "a".into(),
+        }),
+        Event::Peer(Control::Button {
+            button: Button::Left,
+            pressed: true,
+            x: 30,
+            y: 40,
+        }),
+        Event::Peer(Control::Scroll {
+            dx: 0,
+            dy: 120,
+            unit: ScrollUnit::Notch120,
+            phase: Phase::None,
+        }),
     ]
 }
 

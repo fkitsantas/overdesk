@@ -16,7 +16,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 criterion = { version = "0.8.2", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
-postcard = { version = "1.2.0", features = ["use-std"] }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 thiserror = "2.0.21"
 # Scratch folders in tests only (dev-dependencies); removed on drop.
 tempfile = "3.27.0"

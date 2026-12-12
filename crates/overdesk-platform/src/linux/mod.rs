@@ -6,15 +6,22 @@
 //! every OS; only the display-server I/O is `free_unix`-only (OpenBSD: X11 only).
 
 /// Pure X11 input semantics (buttons, scroll clicks).
-pub mod events;
+#[cfg(any(free_unix, test))]
+#[cfg_attr(not(free_unix), allow(dead_code))] // tested here, used only by its own OS
+pub(crate) mod events;
 /// Evdev-based X11 keycode table.
-pub mod keymap;
+#[cfg(any(free_unix, test))]
+#[cfg_attr(not(free_unix), allow(dead_code))] // tested here, used only by its own OS
+pub(crate) mod keymap;
 /// Pure keysym choice (level, group, dead keys) for the X11 character lookup, and the spare
 /// keycodes typing borrows.
 #[cfg(any(free_unix, test))]
-pub mod keysym;
+#[cfg_attr(not(free_unix), allow(dead_code))] // tested here, used only by its own OS
+pub(crate) mod keysym;
 /// Pure Wayland logic: capture state machine, barriers, pointer and scroll translation.
-pub mod wayland_core;
+#[cfg(any(free_unix, test))]
+#[cfg_attr(not(free_unix), allow(dead_code))] // tested here, used only by its own OS
+pub(crate) mod wayland_core;
 
 #[cfg(free_unix)]
 pub mod ffi;

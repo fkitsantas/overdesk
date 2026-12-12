@@ -783,6 +783,14 @@ async fn with_no_address_known_to_work_the_announced_ones_are_dialed_a_batch_at_
         for socket in batch {
             dialed(socket, "every address of the batch").await;
         }
+        if strikes == 0 {
+            // A further dial would start one stagger later. (Later turns are not checked: the
+            // first batch's dials are still retrying.)
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            for socket in &sockets[ANNOUNCED_AT_ONCE..] {
+                assert!(socket.try_recv_from(&mut [0; 2048]).is_err(), "outside the first batch");
+            }
+        }
     }
 }
 
@@ -912,6 +920,42 @@ async fn a_manual_connect_to_a_paired_computer_races_the_address_that_worked_and
     });
     for socket in [&good, &chosen, &other] {
         dialed(socket, "every address the computer is known by").await;
+    }
+}
+
+#[tokio::test]
+async fn a_manual_connect_races_only_the_first_batch_of_a_flood_of_announced_addresses() {
+    let (mut sup, _rx) = backing_off("manual-flood", Phase::Idle);
+    sup.shared.book.pin_blocking([2; 32], None).await.unwrap();
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let (good, chosen) = (bind().await.unwrap(), bind().await.unwrap());
+    let mut announced = Vec::new();
+    for _ in 0..ANNOUNCED_AT_ONCE + 3 {
+        announced.push(bind().await.unwrap());
+    }
+    let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
+    sup.shared.good.relock().insert(OTHER, at(&good));
+    let heard = overdesk_net::discovery::Nearby {
+        id: OTHER,
+        name: "peer".into(),
+        os: Os::Linux,
+        address: at(&announced[0]),
+        addresses: announced.iter().map(at).collect(),
+        seen: 0,
+    };
+    sup.shared.found.relock().insert(OTHER, heard);
+    sup.command(Command::Connect {
+        address: at(&chosen),
+        side: None,
+        expect: Some(OTHER),
+    });
+    for socket in [&good, &chosen].into_iter().chain(&announced[..ANNOUNCED_AT_ONCE]) {
+        dialed(socket, "the address that worked, the chosen one and the first batch").await;
+    }
+    // A further dial would start one stagger after the last of the batch.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for socket in &announced[ANNOUNCED_AT_ONCE..] {
+        assert!(socket.try_recv_from(&mut [0; 2048]).is_err(), "beyond the first batch");
     }
 }
 

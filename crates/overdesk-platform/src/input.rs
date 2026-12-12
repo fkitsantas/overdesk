@@ -128,6 +128,7 @@ impl Subpixel {
 /// box is a device's "screen" on the Desk: capture reports positions relative to its origin and
 /// injection adds the origin back, so OS origins may be negative. The monitors need not fill it;
 /// these rectangles give the engine the holes.
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
     let (ox, oy) = Rect::bounding(rects).map_or((0, 0), |b| (b.x, b.y));
     rects
@@ -141,6 +142,7 @@ pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
 }
 
 /// Global OS coordinates to box-relative ones (`origin` is the box's top-left).
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn to_local(global: i32, origin: i32) -> i32 {
     global.saturating_sub(origin)
 }
@@ -200,22 +202,26 @@ pub(crate) fn cursor_after<P>(posted: Option<(P, Instant)>, now: Instant, cursor
 }
 
 /// Whether the pixel at `p` is inside `z`.
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn contains(z: &Rect, p: (f64, f64)) -> bool {
     p.0 >= f64::from(z.x) && p.0 < z.right() as f64 && p.1 >= f64::from(z.y) && p.1 < z.bottom() as f64
 }
 
 /// The nearest point inside `z`; its edge if it has no pixel, as that must not panic the injector thread.
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn clamp(z: &Rect, p: (f64, f64)) -> (f64, f64) {
     let within = |v: f64, lo: i32, end: i64| v.clamp(lo.into(), (end - 1).max(lo.into()) as f64);
     (within(p.0, z.x, z.right()), within(p.1, z.y, z.bottom()))
 }
 
 /// The square of the distance from `p` to `q`, enough to compare two distances.
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn distance(p: (f64, f64), q: (f64, f64)) -> f64 {
     (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
 }
 
 /// Nearest point of any zone to `p`: `p` itself when inside one.
+#[cfg(any(target_os = "macos", free_unix, test))]
 pub(crate) fn clamp_to_zones(zones: &[Rect], p: (f64, f64)) -> (f64, f64) {
     if zones.iter().any(|z| contains(z, p)) {
         return p;
@@ -591,6 +597,7 @@ impl Sink {
 
 /// The consumer-page twin of a keyboard-page media key a Mac sends (mute, volume up, volume down),
 /// which PC keymaps hold on the consumer page. For injection only: capture reports the consumer page.
+#[cfg(any(windows, free_unix, test))]
 pub(crate) fn consumer_twin(code: u32) -> Option<u32> {
     Some(
         overdesk_proto::PAGE_CONSUMER

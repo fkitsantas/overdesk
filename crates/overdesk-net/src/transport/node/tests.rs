@@ -272,6 +272,7 @@ async fn a_name_made_for_one_address_is_refused_at_another_the_same_day() {
 }
 
 #[tokio::test]
+#[ignore = "binds a wildcard socket reachable from the LAN"]
 async fn a_wildcard_bound_listener_checks_the_name_against_the_ip_the_packet_was_sent_to() {
     let id = Identity::generate().unwrap();
     let server = Node::bind(&id, "0.0.0.0:0".parse().unwrap()).unwrap();

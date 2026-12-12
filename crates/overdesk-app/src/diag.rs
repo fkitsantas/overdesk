@@ -497,7 +497,11 @@ fn run_with(
         }
         (saved.opened, saved.url) = (opened.is_ok(), Some(url));
     } else {
-        saved.opened = reveal(&saved.path).is_ok();
+        let shown = reveal(&saved.path);
+        if let Err(e) = &shown {
+            log::warn(format_args!("could not show the diagnostics file: {e}"));
+        }
+        saved.opened = shown.is_ok();
     }
     Ok(saved)
 }

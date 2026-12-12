@@ -228,6 +228,7 @@ fn advertised_name_is_clamped_on_a_char_boundary() {
 }
 
 #[test]
+#[ignore = "starts the shared engine on the real LAN"]
 fn two_starts_share_one_engine() {
     let _one = ENGINE.relock();
     let (a, b) = (Mdns::start().expect("engine"), Mdns::start().expect("engine"));
@@ -533,7 +534,7 @@ fn windows_adapters_are_tunnels_by_type_or_description() {
 #[test]
 fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     mdns.daemon()
         .shutdown()
         .unwrap()
@@ -563,7 +564,7 @@ fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
 #[test]
 fn a_browser_cannot_start_on_a_daemon_that_is_shut_down_and_frees_its_slot() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     mdns.daemon()
         .shutdown()
         .unwrap()
@@ -681,7 +682,7 @@ fn a_query_that_could_not_be_sent_is_asked_again_before_the_goodbye_falls_due() 
 #[test]
 fn a_browser_that_dropped_never_browses_again() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     let gate = BrowseGate::default();
     assert!(
         matches!(gate.rebrowse(mdns.daemon()), Ok(Some(_))),
@@ -711,7 +712,7 @@ fn forwarded(
 #[test]
 fn a_stream_the_daemon_closed_is_browsed_again_until_the_browser_drops_or_the_daemon_ends() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     let started = |e| matches!(e, ServiceEvent::SearchStarted(_)).then(|| "started".to_owned());
     let wait = Duration::from_secs(10);
     let ended = Err(mpsc::RecvTimeoutError::Disconnected);
@@ -746,7 +747,7 @@ fn a_browse_started_over_gives_every_held_goodbye_its_full_grace_again() {
 #[test]
 fn a_device_is_found_and_lost_by_one_id_or_not_at_all() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     let (tx, events) = flume::unbounded();
     let resolved = |e| match e {
         ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
@@ -783,7 +784,7 @@ fn a_device_is_found_and_lost_by_one_id_or_not_at_all() {
 #[test]
 fn a_device_heard_while_the_queue_is_full_is_still_reported() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     let (tx, events) = flume::unbounded();
     let (gate, rx) = forwarded(&mdns, events, |e| match e {
         ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
@@ -987,7 +988,7 @@ fn a_forged_goodbye_does_not_remove_a_device_that_is_still_there() {
 #[test]
 fn a_withdrawn_announcement_is_still_ours_until_its_goodbye_has_looped_back() {
     let _one = ENGINE.relock();
-    let (mdns, gone) = (Mdns::start().expect("engine"), PeerId([0x3c; 16]));
+    let (mdns, gone) = (loopback_engine().0, PeerId([0x3c; 16]));
     let mut live = Live {
         ann: Announcement {
             fp: [1; 32],

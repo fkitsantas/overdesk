@@ -18,9 +18,26 @@ allow = [
 # A yanked release fails the check instead of scrolling past as a warning.
 [advisories]
 yanked = "deny"
+# Transitive crates count too, so an upstream that is abandoned shows up here.
+unmaintained = "all"
+# Upstream-only: we cannot upgrade these ourselves. Recheck when iced, accesskit and ksni next release (2027-03-01).
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: pulled by iced's fontdb; no replacement upstream yet" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: pulled by accesskit_unix, atspi and ksni (zbus 5); our own zbus is 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: same zbus 5 chain as zvariant" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: same zbus 5 chain as zvariant" },
+]
 
 [bans]
 multiple-versions = "allow"
+# Pure-Rust TLS only (rustls + ring): a feature must not pull in a system or C TLS stack.
+deny = [
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+]
 
 [sources]
 unknown-registry = "deny"

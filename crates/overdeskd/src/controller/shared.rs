@@ -276,11 +276,7 @@ impl Shared {
 
     /// The pinned peer with permanent id `id` and its pairing key (none for a pin from before keys).
     pub(super) fn pin_of(&self, id: PeerId) -> Option<(Fingerprint, Option<overdesk_net::pairing::PairKey>)> {
-        let (_, keyed) = self.pins_and_keys();
-        keyed
-            .iter()
-            .find(|(fp, _)| peer_id(fp) == id)
-            .map(|(fp, key)| (*fp, *key))
+        overdesk_net::pairing::pin_of(&self.pins_and_keys().1, id)
     }
 
     /// Drops the dial backoff of `id`, or of every peer with `None`: what failed before says
