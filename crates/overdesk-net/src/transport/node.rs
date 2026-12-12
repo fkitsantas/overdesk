@@ -210,6 +210,8 @@ impl<K> Default for Admission<K> {
 }
 
 /// One admitted slot; released on drop, whether setup finished, failed or was never polled.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub struct Slot<K: Copy + Eq + std::hash::Hash> {
     /// Where the slots are counted.
@@ -474,6 +476,8 @@ fn endpoint_with(
 }
 
 /// Closes `endpoint` as [`Node::close`] does.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn close_endpoint(endpoint: &Endpoint) {
     // The leave reason, so a quitting app reads as "left" on the other side, not as a lost link.
@@ -485,6 +489,8 @@ pub fn close_endpoint(endpoint: &Endpoint) {
 /// # Errors
 ///
 /// As [`Node::connect`].
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub async fn connect_on(
     endpoint: &Endpoint,
@@ -604,6 +610,8 @@ async fn paired_on(
 /// spoofed floods cost a stateless packet, not a handshake) and that `admit` takes: the caller's
 /// admission policy, whose slot comes back with it. Refused otherwise. The connection is accepted
 /// with the configuration `acceptor` makes for the address it reached. `None` once the endpoint is closed.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub async fn accept_admitted<S>(
     endpoint: &Endpoint,

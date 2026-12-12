@@ -97,6 +97,14 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
     Ok(args)
 }
 
+/// Prints a line to standard output like `println!`, but a closed pipe (`| head -1`) is ignored, not a panic.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
 /// A [`Platform`] that prints what it would do, for testing without real input.
 #[derive(Clone)]
 struct Headless;
@@ -105,10 +113,10 @@ impl Clipboard for Headless {}
 
 impl Platform for Headless {
     fn swallow(&self, on: bool) {
-        println!("[headless] swallow {on}");
+        say!("[headless] swallow {on}");
     }
     fn inject(&self, action: Inject) {
-        println!("[headless] {:?}", redact_action(&Action::Inject(action)));
+        say!("[headless] {:?}", redact_action(&Action::Inject(action)));
     }
 }
 
@@ -166,7 +174,7 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
             said = &mut exit => {
                 send(Command::Disconnect);
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                println!("{said}");
+                say!("{said}");
                 return Ok(());
             }
             _ = reopen.tick(), if args.pair => send(Command::AllowPairing(true)),
@@ -179,7 +187,7 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
                     (s.phase.clone(), s.notice.clone())
                 };
                 if let Some(text) = notice {
-                    println!("{text}");
+                    say!("{text}");
                     send(Command::DismissNotice);
                 }
                 if phase == shown {
@@ -187,7 +195,7 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
                 }
                 match &phase {
                     Phase::Pairing { peer, code: c } => {
-                        println!(
+                        say!(
                             "Pairing request from {peer}. Code: {:03} {:03}. Does the other screen show the same? [y/N]",
                             c / 1000,
                             c % 1000
@@ -202,20 +210,20 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
                     Phase::Connected { peer, .. } => {
                         connected = true;
                         if let Some(line) = connected_line(&shown, &peer.name) {
-                            println!("{line}");
+                            say!("{line}");
                         }
                     }
                     Phase::Error(e) if args.connect.is_some() => return Err(e.clone()),
                     // A listener outlives a failed inbound attempt: say so and clear the screen.
                     Phase::Error(e) => {
-                        println!("{e}");
+                        say!("{e}");
                         send(Command::Disconnect);
                     }
                     Phase::Lost { .. } | Phase::Idle if started && args.connect.is_some() => {
                         if !connected {
                             return Err("Couldn't connect.".into());
                         }
-                        println!("Disconnected.");
+                        say!("Disconnected.");
                         return Ok(());
                     }
                     _ => {}

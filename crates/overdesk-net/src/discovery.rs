@@ -304,11 +304,15 @@ impl Mdns {
 const SUBNET_TTL: Duration = Duration::from_secs(5);
 
 /// An address and prefix length of one of our own LAN interfaces.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub type Subnet = (Ipv4Addr, u8);
 
 /// Our own IPv4 interface subnets right now; empty when they cannot be read. A VPN tunnel is
 /// kept as its address alone (/32), so [`on_our_lan`] never dials it yet nothing counts as near it.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn own_subnets() -> Vec<Subnet> {
     if_addrs::get_if_addrs()
@@ -356,6 +360,8 @@ pub fn vpn_active() -> bool {
 }
 
 /// Private, link-local or carrier-grade NAT (100.64/10): addresses a LAN peer can have. Shared with the Pro browsers.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn local_range(a: Ipv4Addr) -> bool {
     a.is_private() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64)
@@ -405,6 +411,8 @@ fn clamp_name(name: &str) -> &str {
 
 /// What an announcement says about a device, before any address is chosen: the checked part of
 /// [`parse_txt`], for builds that pick addresses their own way.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announced {
@@ -420,6 +428,8 @@ pub struct Announced {
 /// the protocol version [`PROTOCOL_VERSION`], and any name sanitised (control and direction
 /// characters dropped, cut to 64 characters), so a hostile name cannot disturb the UI. `None` when
 /// a check fails; a name may be absent.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
     let get = |key: &str| txt.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
@@ -1101,6 +1111,8 @@ impl Browser {
 /// change, which only makes a redial come sooner) is dropped on a full queue. Any other waits for room:
 /// the daemon reports a removal once, and an announcement not again until it changes. Shared with the
 /// Pro adapters.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn forward_with<T>(tx: &mpsc::SyncSender<T>, change: T, lossy: bool) -> bool {
     if lossy {

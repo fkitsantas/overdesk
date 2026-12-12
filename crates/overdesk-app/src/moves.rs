@@ -13,6 +13,8 @@ use crate::arranger::{boxed, offset_words, place_words, placed_at, sits};
 /// What [`Moves`] asks of a desk: this computer, the others that can be picked up, and where a placement puts one.
 /// A [`DeskView`] answers against this computer; a build that places a computer against any other answers its own way,
 /// so [`Moves`] holds no rule about how many computers there are or which one a placement is against.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub trait Seats {
     /// This computer.

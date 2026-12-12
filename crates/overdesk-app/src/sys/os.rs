@@ -35,7 +35,10 @@ pub(crate) async fn start(
             "Overdesk couldn't set up keyboard and mouse sharing on this computer.".to_owned()
         })?
         .map_err(|e| start_error_text(&StartError::Input(e)))?;
-    let (name, size, monitors) = quick.unwrap_or_default();
+    let (name, size, monitors) = quick.unwrap_or_else(|e| {
+        overdesk_proto::log::warn(format_args!("display probe failed: {e}"));
+        Default::default()
+    });
     overdesk_proto::log::info(format_args!("displays: {}", super::displays_text(&monitors)));
     let config = controller_config(name, size);
     let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;

@@ -421,6 +421,16 @@ impl Placement {
     }
 }
 
+/// The name of `peer`'s `i`th screen in a [`Desk`]: the plain id for the first, `id:index` for later ones.
+#[must_use]
+pub fn screen_name(peer: PeerId, i: usize) -> String {
+    if i == 0 {
+        peer.to_hex()
+    } else {
+        format!("{}:{i}", peer.to_hex())
+    }
+}
+
 /// The Desk for `p`: our monitors where they are, the other computer's placed by `p`. Screens are
 /// named by id, the first of a computer's by the plain id and later ones with `:index` after it. The
 /// version is one past `prev`'s, authored by `me`.
@@ -441,11 +451,7 @@ pub fn desk_for(
         .flat_map(|(id, rects)| {
             rects.iter().enumerate().map(move |(i, r)| DeskScreen {
                 peer: id,
-                name: if i == 0 {
-                    id.to_hex()
-                } else {
-                    format!("{}:{i}", id.to_hex())
-                },
+                name: screen_name(id, i),
                 x: r.x,
                 y: r.y,
                 w: r.w,

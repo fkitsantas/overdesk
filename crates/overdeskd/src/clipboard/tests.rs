@@ -927,3 +927,42 @@ async fn a_text_the_peer_sent_before_the_baseline_is_still_not_echoed_back() {
         assert_eq!(pump.on_reading(Reading::Text(some("mine")), &mut notice), some("mine"));
     }
 }
+
+/// A clipboard owner that never answers a read until released.
+struct Parked {
+    /// Open while reads may return.
+    open: (Mutex<bool>, Condvar),
+}
+impl Clipboard for Parked {
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        let (m, c) = &self.open;
+        drop(c.wait_while(m.lock().unwrap(), |open| !*open).unwrap());
+        Some(Some("late".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_clipboard_owner_that_never_answers_gives_an_unreadable_baseline() {
+    let p = Arc::new(Parked {
+        open: (Mutex::new(false), Condvar::new()),
+    });
+    // Lets the parked read end however the test ends, so the runtime can shut down.
+    struct Release(Arc<Parked>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *self.0.open.0.lock().unwrap() = true;
+            self.0.open.1.notify_all();
+        }
+    }
+    let _release = Release(p.clone());
+    let pump = ClipboardPump::start(p);
+    let r = pump.readings.clone();
+    tokio::time::timeout(BASELINE_TIMEOUT * 3, async {
+        while r.baseline.relock().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the session start does not wait for the owner");
+    assert_eq!(*r.baseline.relock(), Some(Reading::Unreadable));
+}

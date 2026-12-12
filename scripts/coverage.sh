@@ -2,7 +2,8 @@
 # Line coverage of the workspace's tests on this OS; fails under COVERAGE_FLOOR (97). Needs cargo-llvm-cov
 # (`cargo install cargo-llvm-cov`, `rustup component add llvm-tools-preview`). Files no test can run are
 # listed, with the reason, in coverage-exclude.txt. Arguments go to cargo llvm-cov. A whole-workspace run also
-# runs the `#[ignore]`d tests that announce on the LAN, so it needs a host on one.
+# runs the `#[ignore]`d tests that announce on the LAN (the discovery tests and the overdeskd CLI tests), so it
+# needs a host on one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ignore=$(grep -v '^[[:space:]]*#' coverage-exclude.txt | awk 'NF{print $1}' | paste -sd'|' - || true)
@@ -14,5 +15,6 @@ cargo llvm-cov clean --workspace
 cargo llvm-cov ${scope[@]+"${scope[@]}"} --no-report "$@"
 if [[ $# -eq 0 ]]; then
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored discovery::
+  cargo llvm-cov -p overdeskd --test cli --no-report -- --ignored
 fi
 cargo llvm-cov report --ignore-filename-regex "${ignore:-^$}" --fail-under-lines "${COVERAGE_FLOOR:-97}"

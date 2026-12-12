@@ -190,6 +190,8 @@ pub(super) fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result
 /// # Errors
 ///
 /// As [`load_peers`]: a caller that goes on without them must not save over the file.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 #[expect(clippy::type_complexity, reason = "the two maps `write_names_oses` takes")]
 pub fn load_names_oses(dir: &Path) -> Result<(BTreeMap<PeerId, String>, BTreeMap<PeerId, Os>), NetError> {
@@ -209,6 +211,8 @@ pub fn load_names_oses(dir: &Path) -> Result<(BTreeMap<PeerId, String>, BTreeMap
 /// # Errors
 ///
 /// As [`load_peers`].
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn load_addresses(dir: &Path) -> Result<BTreeMap<PeerId, SocketAddrV4>, NetError> {
     Ok(load_peers(dir)?
@@ -224,6 +228,8 @@ pub fn load_addresses(dir: &Path) -> Result<BTreeMap<PeerId, SocketAddrV4>, NetE
 /// # Errors
 ///
 /// As [`write_names_oses`].
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn save_address(dir: &Path, id: PeerId, address: SocketAddrV4) -> Result<(), NetError> {
     let mut peers = load_peers(dir)?;
@@ -241,6 +247,8 @@ pub fn save_address(dir: &Path, id: PeerId, address: SocketAddrV4) -> Result<(),
 ///
 /// [`NetError::Io`] if it cannot be written, or if the saved sides cannot be read (nothing is
 /// written then, so they are not lost).
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub fn write_names_oses(
     dir: &Path,

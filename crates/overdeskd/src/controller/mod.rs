@@ -728,6 +728,8 @@ fn dial(
 /// none is dropped.
 ///
 /// Not part of the stable API: Overdesk Pro's controller dials in batches of the same size.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub const ANNOUNCED_AT_ONCE: usize = 8;
 
@@ -778,6 +780,8 @@ const RACE_STAGGER: Duration = Duration::from_millis(250);
 /// when none connects.
 ///
 /// Not part of the stable API: Overdesk Pro's controller races its dials the same way.
+///
+/// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Link, NetError>
 where
