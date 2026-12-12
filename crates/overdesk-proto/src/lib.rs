@@ -600,7 +600,8 @@ pub struct ClipItem {
 pub struct DeskScreen {
     /// Device that owns and displays this screen.
     pub peer: PeerId,
-    /// Screen name, unique within the Desk; at most [`MAX_SCREEN_NAME_LEN`] bytes.
+    /// Screen name, at most [`MAX_SCREEN_NAME_LEN`] bytes. Pro's hub requires the canonical,
+    /// unique name; the open daemon does not look at it.
     #[serde(deserialize_with = "screen_name", serialize_with = "check_screen_name")]
     pub name: String,
     /// Left edge in global logical coordinates.

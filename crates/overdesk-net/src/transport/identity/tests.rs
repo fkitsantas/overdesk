@@ -50,8 +50,14 @@ fn a_damaged_key_signs_nothing_and_says_so() {
 
 /// A handshake signature as it comes off the wire: scheme ECDSA P-256 SHA-256, two bytes of signature.
 fn wire_signature() -> DigitallySignedStruct {
+    wire_signature_of([0x04, 0x03])
+}
+
+/// The same, with the given two scheme bytes.
+fn wire_signature_of(scheme: [u8; 2]) -> DigitallySignedStruct {
     use rustls::internal::msgs::codec::{Codec, Reader};
-    DigitallySignedStruct::read(&mut Reader::init(&[0x04, 0x03, 0x00, 0x02, 0xAB, 0xCD])).unwrap()
+    let [a, b] = scheme;
+    DigitallySignedStruct::read(&mut Reader::init(&[a, b, 0x00, 0x02, 0xAB, 0xCD])).unwrap()
 }
 
 #[test]
@@ -74,5 +80,23 @@ fn tls_12_is_never_accepted_and_a_forged_tls_13_signature_fails_on_both_sides() 
     assert_eq!(
         Server::supported_verify_schemes(&pin),
         [SignatureScheme::ECDSA_NISTP256_SHA256]
+    );
+}
+
+#[test]
+fn a_signature_scheme_we_never_advertised_is_refused_before_it_is_parsed() {
+    use rustls::client::danger::ServerCertVerifier as Server;
+    use rustls::server::danger::ClientCertVerifier as Client;
+    let pin = PinLater(Arc::new(crate::transport::provider()));
+    let cert = CertificateDer::from(Identity::generate().unwrap().cert_der().to_vec());
+    let ed25519 = wire_signature_of([0x08, 0x07]);
+    let unadvertised = rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme);
+    assert_eq!(
+        Server::verify_tls13_signature(&pin, b"msg", &cert, &ed25519).unwrap_err(),
+        unadvertised
+    );
+    assert_eq!(
+        Client::verify_tls13_signature(&pin, b"msg", &cert, &ed25519).unwrap_err(),
+        unadvertised
     );
 }

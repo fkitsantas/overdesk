@@ -20,6 +20,7 @@ pub use overdesk_platform::linux::ffi::{Capture, Injector, main_display_size, mo
 pub use overdesk_platform::mac::ffi::{
     Capture, Injector, main_display_size, monitors, permissions, request_permissions,
 };
+#[cfg(feature = "pro-typing")]
 use overdesk_platform::text::{KeyChar, Typist};
 #[cfg(windows)]
 pub use overdesk_platform::win::ffi::{Capture, Injector, main_display_size, monitors};
@@ -28,13 +29,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{Clipboard, Platform};
 
 /// The OS keyboard-layout lookup behind [`Platform::key_text`].
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "pro-typing", target_os = "macos"))]
 type NativeLayout = overdesk_platform::mac::layout::MacLayout;
 /// The OS keyboard-layout lookup behind [`Platform::key_text`].
-#[cfg(windows)]
+#[cfg(all(feature = "pro-typing", windows))]
 type NativeLayout = overdesk_platform::win::layout::WinLayout;
 /// The OS keyboard-layout lookup behind [`Platform::key_text`].
-#[cfg(free_unix)]
+#[cfg(all(feature = "pro-typing", free_unix))]
 type NativeLayout = overdesk_platform::linux::layout::X11Layout;
 
 /// The `FEATURE_*` bits this computer announces for gestures: a Mac says which Apple pointing
@@ -130,6 +131,7 @@ pub struct NativePlatform {
     /// Which plain moves the capture thread may skip; see [`Platform::set_move_filter`].
     moves: Arc<MoveFilter>,
     /// Modifier and dead-key state of the character lookup, shared by every clone.
+    #[cfg(feature = "pro-typing")]
     typist: Arc<Mutex<Typist<NativeLayout>>>,
     /// The one clipboard handle, built on first use and again after an error: on X11 the text
     /// this computer set is served by the handle, so dropping it would lose the text at once.
@@ -578,6 +580,7 @@ impl NativePlatform {
             inject,
             slot,
             moves,
+            #[cfg(feature = "pro-typing")]
             typist: Arc::new(Mutex::new(Typist::new(NativeLayout::default()))),
             #[cfg(free_unix)]
             board: Arc::default(),
@@ -781,10 +784,12 @@ impl Platform for NativePlatform {
         rx
     }
 
+    #[cfg(feature = "pro-typing")]
     fn key_text(&self, code: u32, pressed: bool, translate: bool) -> Option<KeyChar> {
         self.typist.relock().key(code, pressed, translate)
     }
 
+    #[cfg(feature = "pro-typing")]
     fn sync_key_state(&self) {
         self.typist.relock().sync();
     }

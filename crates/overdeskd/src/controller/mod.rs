@@ -114,6 +114,8 @@ async fn spawn_dyn(
         .then(|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             let port = node.local_addr()?.port();
             let fp = identity.fingerprint();
+            // The pairing listing and the window header keep the name from start-up; only sessions
+            // re-read it, so a rename shows there after a restart.
             let mdns = Mdns::start()?;
             let advertiser = Advertiser::start(&mdns, &fp, &shared.me.name, shared.me.os, port);
             let (browser, changes) = Browser::start(&mdns)?;

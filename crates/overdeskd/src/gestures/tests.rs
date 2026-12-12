@@ -27,6 +27,9 @@ fn settings_round_trip_and_unknown_lines_keep_their_defaults() {
 
 #[test]
 fn settings_save_to_the_store() {
+    // The live choices start as the defaults, and a trigger's number is its slot.
+    assert_eq!(*LIVE.read().unwrap(), GestureMap::default());
+    assert!(Trigger::ALL.into_iter().enumerate().all(|(i, t)| t as usize == i));
     let dir = crate::testing::scratch("gestures");
     let mut s = Settings::default();
     s.map.set(Trigger::SwipeRight, GestureAction::Forward);

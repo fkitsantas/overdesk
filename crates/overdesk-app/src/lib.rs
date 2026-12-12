@@ -1023,6 +1023,10 @@ impl App {
                 // The new copy is up: exit without unwinding, so drop the icon now or Windows keeps a ghost.
                 Ok(()) => {
                     self.tray = None;
+                    // A deliberate, healthy exit: the extension confirms it as a quit does, or quick restarts look like crashes.
+                    if let Some(ext) = &self.ext {
+                        ext.on_system_quit();
+                    }
                     exit_after_relaunch()
                 }
                 Err(e) => return self.relaunch_failed(&e),

@@ -446,6 +446,25 @@ pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
 /// this caps the memory and work each one costs.
 const MAX_ANNOUNCED_ADDRESSES: usize = 64;
 
+/// Keeps at most `max` of `items`, chosen at random and in their original order. A fresh key each
+/// time: a forger cannot choose which stay, and one that was dropped has the same chance again at
+/// the next announcement.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn keep_random<T: std::hash::Hash>(items: Vec<T>, max: usize) -> Vec<T> {
+    if items.len() <= max {
+        return items;
+    }
+    let key = std::hash::RandomState::new();
+    let mut kept: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    kept.sort_unstable_by_key(|(_, a)| std::hash::BuildHasher::hash_one(&key, a));
+    kept.truncate(max);
+    // Back in the order to dial, so the same-subnet ones kept still come first.
+    kept.sort_unstable_by_key(|(i, _)| *i);
+    kept.into_iter().map(|(_, a)| a).collect()
+}
+
 /// Validates one announcement. `txt` holds the TXT key/value pairs, `addrs` the resolved
 /// addresses and `port` the service port. Over [`MAX_ANNOUNCED_ADDRESSES`], a random choice of
 /// that many is kept, drawn again for each announcement.
@@ -463,18 +482,7 @@ fn parse(txt: &[(&str, &str)], addrs: &[Ipv4Addr], port: u16) -> Option<Nearby> 
         .copied()
         .filter(|a| !(a.is_loopback() || a.is_unspecified() || a.is_multicast()))
         .collect();
-    let mut ips = by_preference(usable);
-    if ips.len() > MAX_ANNOUNCED_ADDRESSES {
-        // A fresh key each time: a forger cannot choose which addresses stay, and the real one, if
-        // dropped, has the same chance again at the next announcement.
-        let key = std::hash::RandomState::new();
-        let mut kept: Vec<(usize, Ipv4Addr)> = ips.into_iter().enumerate().collect();
-        kept.sort_unstable_by_key(|(_, a)| std::hash::BuildHasher::hash_one(&key, a));
-        kept.truncate(MAX_ANNOUNCED_ADDRESSES);
-        // Back in the order to dial, so the same-subnet ones kept still come first.
-        kept.sort_unstable_by_key(|(i, _)| *i);
-        ips = kept.into_iter().map(|(_, a)| a).collect();
-    }
+    let ips = keep_random(by_preference(usable), MAX_ANNOUNCED_ADDRESSES);
     let addresses: Vec<SocketAddrV4> = ips.into_iter().map(|ip| SocketAddrV4::new(ip, port)).collect();
     Some(Nearby {
         id,

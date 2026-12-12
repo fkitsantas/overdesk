@@ -121,8 +121,10 @@ fn only_the_expected_pinned_peer_passes() {
     );
 }
 
-#[test]
-fn dangling_exchanges_are_charged_to_their_own_address() {
+// The clock starts well past ten minutes, so ageing a timestamp cannot underflow just after boot.
+#[tokio::test(start_paused = true)]
+async fn dangling_exchanges_are_charged_to_their_own_address() {
+    tokio::time::advance(Duration::from_secs(700)).await;
     let (w, other) = (PairingWindow::default(), "10.0.0.9".parse().unwrap());
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
@@ -209,8 +211,10 @@ fn hanging_up_after_the_code_from_many_addresses_still_meets_the_global_delay() 
     assert!(!w.allowed(), "a stranger cannot dodge the count by changing address");
 }
 
-#[test]
-fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
+// The clock starts well past ten minutes, so ageing a timestamp cannot underflow just after boot.
+#[tokio::test(start_paused = true)]
+async fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
+    tokio::time::advance(Duration::from_secs(700)).await;
     let w = PairingWindow::default();
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     let stall = Err::<(), _>(SessionError::TimedOut);
@@ -309,8 +313,10 @@ fn the_window_is_closed_until_opened_and_backs_off() {
     assert!(!w.allowed());
 }
 
-#[test]
-fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
+// The clock starts well past ten minutes, so ageing a timestamp cannot underflow just after boot.
+#[tokio::test(start_paused = true)]
+async fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
+    tokio::time::advance(Duration::from_secs(700)).await;
     let w = PairingWindow::default();
     let (a, b): (std::net::SocketAddr, std::net::SocketAddr) =
         ("10.0.0.2:5000".parse().unwrap(), "10.0.0.3:5001".parse().unwrap());

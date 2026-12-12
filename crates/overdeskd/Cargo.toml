@@ -36,6 +36,9 @@ optional = true
 testing = []
 # Image and file clipboard support (`Clipboard::clipboard_image` and friends on the native
 # platform), which only Pro uses. Off in the open build, which stays text-only.
+# The key-to-text lookup under the OS keyboard layout (`Platform::key_text`, `sync_key_state` on the native
+# platform), which only Pro uses. Off in the open build, which then links none of the layout code.
+pro-typing = []
 pro-clipboard = ["arboard/image-data", "dep:wl-clipboard-rs"]
 
 [dev-dependencies]
