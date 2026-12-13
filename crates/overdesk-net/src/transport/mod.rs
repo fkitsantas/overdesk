@@ -30,7 +30,7 @@ pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
 pub use error::{CloseReason, NetError};
 #[doc(hidden)]
 pub use error::{closed, io};
-pub use gate::{Gate, knows};
+pub use gate::{Gate, dial_name, knows, knows_v4};
 pub use halves::{Closer, LinkRx, LinkTx, MotionRx, MotionSender, TransferOpener, TransferRx, TransferWriter};
 pub use identity::Identity;
 pub use link::{Link, Role};

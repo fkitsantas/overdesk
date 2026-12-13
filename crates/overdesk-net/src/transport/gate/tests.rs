@@ -8,6 +8,14 @@ const ME: Fingerprint = [1; 32];
 const NO_ADDRESS_FOR_TEST: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
 const AT: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 7)), 4000);
 
+/// The name for an IPv4 address `to`.
+fn dial_name(key: &PairKey, listener: &Fingerprint, to: SocketAddr, day: u32) -> String {
+    let SocketAddr::V4(to) = to else {
+        panic!("tests dial IPv4")
+    };
+    super::dial_name(key, listener, &to.ip().octets(), to.port(), day)
+}
+
 #[test]
 fn a_name_is_a_valid_server_name_that_differs_by_day_key_listener_and_address() {
     let name = dial_name(&KEY, &ME, AT, 5);
@@ -30,41 +38,33 @@ fn a_name_is_a_valid_server_name_that_differs_by_day_key_listener_and_address() 
 }
 
 #[test]
-fn a_name_ignores_the_ipv6_zone_and_the_mapped_form_of_an_ipv4_address() {
-    let v6 = |a: &str| dial_name(&KEY, &ME, a.parse().unwrap(), 5);
-    assert_eq!(
-        v6("[fe80::1%4]:9"),
-        v6("[fe80::1]:9"),
-        "the zone is local to the dialer"
-    );
-    assert_ne!(v6("[fe80::1]:9"), v6("[fe80::2]:9"));
-    assert_eq!(
-        v6("[::ffff:192.168.1.7]:4000"),
-        dial_name(&KEY, &ME, AT, 5),
-        "a dual-stack socket"
-    );
-}
-
-#[test]
 fn a_listener_knows_the_names_of_a_day_either_side_for_its_own_address_and_only_of_keyed_pins() {
     let pins = PinMap::from([([9; 32], Some(KEY)), ([8; 32], None)]);
     for day in [4, 5, 6] {
-        assert!(knows(5, &ME, AT, &pins, &dial_name(&KEY, &ME, AT, day)), "day {day}");
+        assert!(knows_v4(5, &ME, AT, &pins, &dial_name(&KEY, &ME, AT, day)), "day {day}");
     }
-    assert!(!knows(5, &ME, AT, &pins, &dial_name(&KEY, &ME, AT, 7)), "two days off");
-    assert!(!knows(5, &ME, AT, &pins, "overdesk"));
     assert!(
-        !knows(5, &ME, AT, &PinMap::new(), &dial_name(&KEY, &ME, AT, 5)),
+        !knows_v4(5, &ME, AT, &pins, &dial_name(&KEY, &ME, AT, 7)),
+        "two days off"
+    );
+    assert!(!knows_v4(5, &ME, AT, &pins, "overdesk"));
+    assert!(
+        !knows_v4(5, &ME, AT, &PinMap::new(), &dial_name(&KEY, &ME, AT, 5)),
         "forgotten"
     );
     assert!(
-        !knows(5, &[2; 32], AT, &pins, &dial_name(&KEY, &ME, AT, 5)),
+        !knows_v4(5, &[2; 32], AT, &pins, &dial_name(&KEY, &ME, AT, 5)),
         "for another listener"
     );
     let elsewhere: SocketAddr = "192.168.1.9:4000".parse().unwrap();
     assert!(
-        !knows(5, &ME, elsewhere, &pins, &dial_name(&KEY, &ME, AT, 5)),
+        !knows_v4(5, &ME, elsewhere, &pins, &dial_name(&KEY, &ME, AT, 5)),
         "a name made for another address is refused the same day"
+    );
+    let v6: SocketAddr = "[::1]:4000".parse().unwrap();
+    assert!(
+        !knows_v4(5, &ME, v6, &pins, &dial_name(&KEY, &ME, AT, 5)),
+        "an address of another family is never known"
     );
 }
 
@@ -90,7 +90,13 @@ fn names_compare_by_every_byte_and_their_length() {
 /// The name is what a dialer sends to a device of another version, so its bytes are fixed.
 #[test]
 fn the_name_is_pinned() {
-    assert_eq!(dial_name(&KEY, &ME, AT, 5), "te3202a85fdc413ccd8d6aaa5aeb7a6cb");
+    let name = "te3202a85fdc413ccd8d6aaa5aeb7a6cb";
+    assert_eq!(super::dial_name(&KEY, &ME, &[192, 168, 1, 7], 4000, 5), name);
+    assert_eq!(
+        dial_name(&KEY, &ME, AT, 5),
+        name,
+        "the IPv4 helper makes the same bytes"
+    );
 }
 
 #[test]

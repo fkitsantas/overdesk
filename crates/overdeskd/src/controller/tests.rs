@@ -641,7 +641,7 @@ async fn a_typed_address_reaches_one_of_many_paired_computers() {
     let pins = overdesk_net::store::PinMap::from([(my_fp, Some(key))]);
     let (address, _path) = slow_path(listener.local_addr().unwrap(), Duration::from_millis(30)).await;
     // The name is made for the address that was dialed.
-    listener.set_gate(move |name, _| knows(today(), &their_fp, address.into(), &pins, name));
+    listener.set_gate(move |name, _| knows_v4(today(), &their_fp, address.into(), &pins, name));
     let _listening = AbortOnDrop(tokio::spawn(async move {
         while let Some(setup) = listener.accept_with(move |fp| *fp == my_fp).await {
             tokio::spawn(async move {

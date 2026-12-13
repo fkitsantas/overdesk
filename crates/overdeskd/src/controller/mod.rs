@@ -19,7 +19,7 @@ use overdesk_net::discovery::{Advertiser, Browser, Mdns};
 use overdesk_net::pairing::{Fingerprint, PairKey, peer_id};
 use overdesk_net::store::Store;
 use overdesk_net::sync::Relock;
-use overdesk_net::transport::{CloseReason, Link, MAX_HANDSHAKES_PER_IP, NetError, Node, knows};
+use overdesk_net::transport::{CloseReason, Link, MAX_HANDSHAKES_PER_IP, NetError, Node, knows_v4};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
 use tokio::sync::mpsc::error::TrySendError;
@@ -103,7 +103,7 @@ async fn spawn_dyn(
     {
         let (shared, local) = (shared.clone(), identity.fingerprint());
         node.set_gate(move |name, to| {
-            shared.window.allowed() || knows(today(), &local, to, &shared.pins_and_keys().1, name)
+            shared.window.allowed() || knows_v4(today(), &local, to, &shared.pins_and_keys().1, name)
         });
     }
     // Devices paired in an earlier run are listed before anything is heard.

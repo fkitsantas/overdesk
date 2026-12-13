@@ -536,8 +536,9 @@ enum Message {
     Ext(Arc<dyn ExtMsg>),
     /// The user dismissed the app's own notice.
     DismissNotice,
-    /// The gesture choices were saved on the blocking pool: whether that worked.
-    GesturesSaved(bool),
+    /// The gesture choices were saved on the blocking pool: whether that worked, or `None` when a newer save
+    /// had already taken over and nothing was written.
+    GesturesSaved(Option<bool>),
     /// The window gained (`true`) or lost (`false`) focus.
     Focus(bool),
     /// A screen reader asked for something.
@@ -949,7 +950,9 @@ impl App {
                 overdeskd::gestures::set_live(self.gestures.map);
                 return Task::batch([self.save_gestures(), focus::to(view::gesture_id(trigger))]);
             }
-            Message::GesturesSaved(saved) => {
+            // A save that a newer one overtook wrote nothing, so it says nothing about the file.
+            Message::GesturesSaved(None) => {}
+            Message::GesturesSaved(Some(saved)) => {
                 // A later save that works makes the old failure notice untrue: the file holds the newest choice.
                 if !saved {
                     self.notice = Some(GESTURE_SAVE_FAILED.into());
@@ -1264,7 +1267,7 @@ impl App {
                 if let Err(e) = &saved {
                     overdesk_proto::log::warn(format_args!("could not save the gesture choices: {e}"));
                 }
-                saved.is_ok()
+                saved.map_or(Some(false), |wrote| wrote.then_some(true))
             },
             Message::GesturesSaved,
         )
@@ -1592,19 +1595,19 @@ fn focus_change(event: &iced::window::Event, reader: bool) -> Option<Message> {
 }
 
 /// Writes `settings` into `store` unless a newer save (a larger `seq`) already went through `last`.
-/// One write at a time, so the newest choice wins however the saves finish.
+/// One write at a time, so the newest choice wins however the saves finish. `Ok(false)` means it was skipped.
 fn save_newest(
     last: &Mutex<u64>,
     seq: u64,
     settings: &overdeskd::gestures::Settings,
     store: &std::path::Path,
-) -> Result<(), overdesk_net::transport::NetError> {
+) -> Result<bool, overdesk_net::transport::NetError> {
     let mut last = last.relock();
     if seq < *last {
-        return Ok(());
+        return Ok(false);
     }
     *last = seq;
-    settings.save(store)
+    settings.save(store).map(|()| true)
 }
 
 /// The OS's "reduce motion" setting, read off the UI thread (on Linux it asks the desktop portal).

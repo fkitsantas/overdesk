@@ -207,7 +207,7 @@ async fn a_paired_peer_connects_through_a_closed_gate_a_day_either_side() {
     let pins = crate::store::PinMap::from([(client_id.fingerprint(), Some(key))]);
     let local = server_id.fingerprint();
     // The listener's clock says day 100.
-    server.set_gate(move |name, to| crate::transport::knows(100, &local, to, &pins, name));
+    server.set_gate(move |name, to| crate::transport::knows_v4(100, &local, to, &pins, name));
     let addr = server.local_addr().unwrap();
     let (sfp, cfp, client, server) = (server_id.fingerprint(), client_id.fingerprint(), &client, &server);
     let dial = |day: u32| async move {
@@ -240,7 +240,11 @@ async fn keyed_dial_shows_real_certificate(
     let tls = &client.gate.1;
     let verifier = Arc::new(Expect::new(tls.provider.clone(), server_fp));
     let config = client_config(&tls.provider, verifier, &tls.gated.real, (false, tls.timers)).unwrap();
-    let name = dial_name(&key, &server_fp, named, 100);
+    let SocketAddr::V4(named_v4) = named else {
+        panic!("tests dial IPv4")
+    };
+    let named_octets = named_v4.ip().octets();
+    let name = dial_name(&key, &server_fp, &named_octets, named.port(), 100);
     let cfp = client_id.fingerprint();
     let (dialed, _) = tokio::join!(
         dial_on(&client.endpoint, Some(config), &name, addr, cfp, false, SETUP_TIMEOUT),
@@ -256,7 +260,7 @@ async fn a_name_made_for_one_address_is_refused_at_another_the_same_day() {
     let key = PairKey::from_bytes([5; 32]);
     let pins = crate::store::PinMap::from([(client.0.fingerprint(), Some(key))]);
     let local = server_id.fingerprint();
-    server.set_gate(move |name, to| crate::transport::knows(100, &local, to, &pins, name));
+    server.set_gate(move |name, to| crate::transport::knows_v4(100, &local, to, &pins, name));
     let addr = SocketAddr::from(server.local_addr().unwrap());
     let elsewhere = SocketAddr::new(addr.ip(), addr.port().wrapping_add(1));
     let other_ip = SocketAddr::new("127.0.0.2".parse().unwrap(), addr.port());
@@ -281,7 +285,7 @@ async fn a_wildcard_bound_listener_checks_the_name_against_the_ip_the_packet_was
     let key = PairKey::from_bytes([5; 32]);
     let pins = crate::store::PinMap::from([(client_id.fingerprint(), Some(key))]);
     let local = id.fingerprint();
-    server.set_gate(move |name, to| crate::transport::knows(100, &local, to, &pins, name));
+    server.set_gate(move |name, to| crate::transport::knows_v4(100, &local, to, &pins, name));
     let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), server.local_addr().unwrap().port());
     let wildcard = SocketAddr::new((*server.local_addr().unwrap().ip()).into(), addr.port());
     let dial = |named| keyed_dial_shows_real_certificate(&server, (&client_id, &client), (local, key), (addr, named));
@@ -405,6 +409,36 @@ async fn the_handshake_has_its_own_shorter_limit() {
         "the slot is released"
     );
     drop(release);
+}
+
+/// A dialer that trusts the server but presents no certificate of its own never gets a link: the
+/// listener asks every dialer for one.
+#[tokio::test]
+async fn a_dialer_without_a_certificate_is_refused_by_the_listener() {
+    let (server_id, server) = node();
+    let (_, client) = node();
+    let addr = server.local_addr().unwrap();
+    let tls = &client.gate.1;
+    let verifier = Arc::new(Expect::new(tls.provider.clone(), server_id.fingerprint()));
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(crate::transport::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    let mut raw = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    raw.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(config).unwrap(),
+    )));
+    let dial = raw.connect(addr.into(), SERVER_NAME).unwrap();
+    let (_, listened) = tokio::join!(dial, async { server.accept().await.unwrap().await });
+    // The TLS handshake itself fails; the link layer's own check of the peer's certificate is only a backstop.
+    assert!(
+        matches!(listened, Err(NetError::Closed(_))),
+        "no link without a client certificate: {:?}",
+        listened.as_ref().err()
+    );
 }
 
 #[tokio::test]

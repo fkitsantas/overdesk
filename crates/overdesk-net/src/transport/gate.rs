@@ -16,41 +16,47 @@ use crate::pairing::{Fingerprint, PairKey, peer_id, sha256};
 use crate::store::PinMap;
 use crate::sync::Relock;
 
-/// The TLS server name a dialer of a paired device sends to `to`, the address it dials: stable for
-/// the UTC `day`, and made by nobody without `key`. It is a bearer token, but only for `to` (IP and
-/// port; the IPv6 zone and an IPv4-mapped form do not count): a host that is dialed at an address
-/// that is not the device's, a typed one or one from a replayed announcement, cannot relay the name
-/// to the device, which checks it against the address the connection reached it on. It keeps
-/// strangers from learning the certificate, not an on-path host that sees the dial to the device's
-/// own address (it can replay that for about three days). The listener's fingerprint is part of it,
-/// so it is good for that device only. A letter first and 128 bits of hex make a valid DNS label.
-/// The price of the binding: behind a port forward or other address translation the dialed address
-/// is not the one the device sees, so it serves the decoy and a paired dialer refuses it until
-/// pairing is opened again on the device.
-pub(crate) fn dial_name(key: &PairKey, listener: &Fingerprint, to: SocketAddr, day: u32) -> String {
-    let ip = match to.ip().to_canonical() {
-        IpAddr::V4(a) => a.octets().to_vec(),
-        IpAddr::V6(a) => a.octets().to_vec(),
-    };
+/// The TLS server name a dialer of a paired device sends to the address `ip` (its canonical bytes:
+/// the caller strips a mapped form and a zone) and `port`: stable for the UTC `day`, and made by
+/// nobody without `key`. It is a bearer token, but only for that address: a host that is dialed at
+/// an address that is not the device's, a typed one or one from a replayed announcement, cannot
+/// relay the name to the device, which checks it against the address the connection reached it on.
+/// It keeps strangers from learning the certificate, not an on-path host that sees the dial to the
+/// device's own address (it can replay that for about three days). The listener's fingerprint is
+/// part of it, so it is good for that device only. A letter first and 128 bits of hex make a valid
+/// DNS label. The price of the binding: behind a port forward or other address translation the
+/// dialed address is not the one the device sees, so it serves the decoy and a paired dialer refuses
+/// it until pairing is opened again on the device.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn dial_name(key: &PairKey, listener: &Fingerprint, ip: &[u8], port: u16, day: u32) -> String {
     let id = sha256(&[
         b"overdesk-dial-v2",
         key.as_bytes(),
         listener,
-        &ip,
-        &to.port().to_be_bytes(),
+        ip,
+        &port.to_be_bytes(),
         &day.to_be_bytes(),
     ]);
     format!("t{}", peer_id(&id).to_hex())
 }
 
-/// Whether `name` is one a device in `pins` (keyed ones only) may dial `local` at `to` with on UTC
+/// Whether `name` is one a device in `pins` (keyed ones only) may dial `local` at `to` (the canonical
+/// address bytes and the port, as for [`dial_name`]) with on UTC
 /// `day`. A device's clock may be a day off, so the names of the day before and after count too. A
 /// few hashes per handshake, which the handshake's own signature dwarfs.
-pub fn knows(day: u32, local: &Fingerprint, to: SocketAddr, pins: &PinMap, name: &str) -> bool {
+pub fn knows(day: u32, local: &Fingerprint, to: (&[u8], u16), pins: &PinMap, name: &str) -> bool {
     pins.values().flatten().any(|key| {
         (day.saturating_sub(1)..=day.saturating_add(1))
-            .any(|d| same(dial_name(key, local, to, d).as_bytes(), name.as_bytes()))
+            .any(|d| same(dial_name(key, local, to.0, to.1, d).as_bytes(), name.as_bytes()))
     })
+}
+
+/// [`knows`] for a listener on an IPv4 socket, as the open app is: `to` is the address its connection
+/// reached, and an address of another family is never known.
+pub fn knows_v4(day: u32, local: &Fingerprint, to: SocketAddr, pins: &PinMap, name: &str) -> bool {
+    matches!(to, SocketAddr::V4(a) if knows(day, local, (&a.ip().octets(), a.port()), pins, name))
 }
 
 /// Whether `a` equals `b`, in a time that depends only on their lengths: a dial name earns the real

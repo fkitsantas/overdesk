@@ -599,7 +599,7 @@ fn choosing_a_gesture_applies_now_saves_to_disk_and_keeps_the_focus() {
     app.picking = Some(Trigger::SwipeLeft);
     let ran = run(app.apply(Message::Gesture(Trigger::SwipeLeft, GestureAction::Overview)));
     assert!(
-        matches!(ran.messages[..], [Message::GesturesSaved(true)]),
+        matches!(ran.messages[..], [Message::GesturesSaved(Some(true))]),
         "{:?}",
         ran.messages
     );
@@ -620,22 +620,25 @@ fn a_gesture_that_could_not_be_saved_says_so_and_keeps_applying() {
     app.store = blocked.join("store");
     let ran = run(app.save_gestures());
     assert!(
-        matches!(ran.messages[..], [Message::GesturesSaved(false)]),
+        matches!(ran.messages[..], [Message::GesturesSaved(Some(false))]),
         "{:?}",
         ran.messages
     );
-    let _ = app.apply(Message::GesturesSaved(true));
+    let _ = app.apply(Message::GesturesSaved(Some(true)));
     assert!(app.notice.is_none());
-    let _ = app.apply(Message::GesturesSaved(false));
+    let _ = app.apply(Message::GesturesSaved(Some(false)));
     assert_eq!(
         app.notice.as_deref(),
         Some("Couldn't save that choice. It applies until you quit.")
     );
-    let _ = app.apply(Message::GesturesSaved(true));
+    let _ = app.apply(Message::GesturesSaved(Some(true)));
     assert!(app.notice.is_none(), "a later save that worked clears it");
     app.notice = Some("something else".into());
-    let _ = app.apply(Message::GesturesSaved(true));
+    let _ = app.apply(Message::GesturesSaved(Some(true)));
     assert_eq!(app.notice.as_deref(), Some("something else"));
+    app.notice = Some("Couldn't save that choice. It applies until you quit.".into());
+    let _ = app.apply(Message::GesturesSaved(None));
+    assert!(app.notice.is_some(), "a skipped stale save does not clear the failure");
 }
 
 #[test]
@@ -646,14 +649,17 @@ fn the_newest_gesture_save_wins_however_they_finish() {
         seen: Some(n.into()),
         ..Settings::default()
     };
-    save_newest(&last, 2, &named("two"), &dir).unwrap();
-    save_newest(&last, 1, &named("one"), &dir).unwrap();
+    assert!(save_newest(&last, 2, &named("two"), &dir).unwrap());
+    assert!(
+        !save_newest(&last, 1, &named("one"), &dir).unwrap(),
+        "skipped, not reported as written"
+    );
     assert_eq!(
         Settings::load(&dir).unwrap().seen.as_deref(),
         Some("two"),
         "the late older save is skipped"
     );
-    save_newest(&last, 3, &named("three"), &dir).unwrap();
+    assert!(save_newest(&last, 3, &named("three"), &dir).unwrap());
     assert_eq!(Settings::load(&dir).unwrap().seen.as_deref(), Some("three"));
     let blocked = dir.join("file");
     std::fs::write(&blocked, b"x").unwrap();
@@ -669,7 +675,7 @@ fn a_connected_mac_with_a_pointing_device_is_remembered_once() {
         ..base.clone()
     };
     let ran = run(app.on_state(with_mouse("Ada's Mac")));
-    assert!(matches!(ran.messages[..], [Message::GesturesSaved(true)]));
+    assert!(matches!(ran.messages[..], [Message::GesturesSaved(Some(true))]));
     assert_eq!(app.gestures.seen.as_deref(), Some("Ada's Mac"));
     assert_eq!(Settings::load(&app.store).unwrap().seen.as_deref(), Some("Ada's Mac"));
     assert_eq!(

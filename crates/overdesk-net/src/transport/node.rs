@@ -528,8 +528,9 @@ async fn dial_on(
 }
 
 /// [`Node::connect_paired`] on an endpoint of [`endpoint_configs_gated`]: dials the paired device with certificate
-/// fingerprint `peer` at `addr` (either family) as the identity of the endpoint's `acceptor`, checking its
-/// certificate before ours is sent.
+/// fingerprint `peer` at `addr` as the identity of the endpoint's `acceptor`, checking its
+/// certificate before ours is sent. `name` is the keyed [`dial_name`] the caller made for `addr`, if the
+/// pin has a key; without one the plain name goes.
 ///
 /// Extension API used by Overdesk Pro.
 ///
@@ -543,29 +544,22 @@ pub async fn connect_paired_on(
     acceptor: &Acceptor,
     addr: SocketAddr,
     peer: Fingerprint,
-    key: Option<PairKey>,
+    name: Option<String>,
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
-    let to = Paired {
-        addr,
-        peer,
-        key,
-        day: today(),
-    };
+    let to = Paired { addr, peer, name };
     paired_on(endpoint, acceptor, to, transfers, setup_timeout).await
 }
 
-/// Where a paired dial goes: the address, the device's fingerprint, the pairing's key, and the UTC day its name is for.
+/// Where a paired dial goes: the address, the device's fingerprint, and the keyed server name, if the pin has a key.
 struct Paired {
     /// The device's address.
     addr: SocketAddr,
     /// Its pinned certificate fingerprint.
     peer: Fingerprint,
-    /// The pairing's key, if the pin has one.
-    key: Option<PairKey>,
-    /// The UTC day the dial name is for.
-    day: u32,
+    /// The keyed server name made for `addr`, if the pin has a key.
+    name: Option<String>,
 }
 
 /// A paired dial: the [`Expect`] verifier and the keyed server name.
@@ -583,14 +577,11 @@ async fn paired_on(
         &acceptor.gated.real,
         (transfers, acceptor.timers),
     )?;
-    let name = to.key.map_or_else(
-        || SERVER_NAME.to_owned(),
-        |key| dial_name(&key, &to.peer, to.addr, to.day),
-    );
+    let name = to.name.as_deref().unwrap_or(SERVER_NAME);
     dial_on(
         endpoint,
         Some(client),
-        &name,
+        name,
         to.addr,
         acceptor.local,
         transfers,
@@ -821,8 +812,7 @@ impl Node {
         let to = Paired {
             addr: addr.into(),
             peer,
-            key,
-            day,
+            name: key.map(|key| dial_name(&key, &peer, &addr.ip().octets(), addr.port(), day)),
         };
         paired_on(&self.endpoint, &self.gate.1, to, self.transfers, self.setup_timeout).await
     }

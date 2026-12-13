@@ -587,11 +587,16 @@ fn a_write_that_cannot_rename_fails_and_leaves_no_temporary_file() {
 #[cfg(unix)]
 #[test]
 fn a_write_whose_folder_cannot_be_synced_still_succeeds() {
-    // A bare file name has the empty path as its folder, which cannot be opened.
-    let name = format!("overdesk-store-nosync-{}.tmpfile", std::process::id());
-    write_private(Path::new(&name), b"k").unwrap();
-    assert_eq!(std::fs::read(&name).unwrap(), b"k");
-    std::fs::remove_file(&name).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    // A folder that can be written to but not opened for reading: only the folder sync fails.
+    let dir = temp_dir("nosync");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let written = write_private(&dir.join("k"), b"k");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    written.unwrap();
+    assert_eq!(std::fs::read(dir.join("k")).unwrap(), b"k");
+    cleanup(dir);
 }
 
 #[test]
