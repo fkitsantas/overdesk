@@ -609,14 +609,14 @@ fn a_browser_cannot_start_on_a_daemon_that_is_shut_down_and_frees_its_slot() {
 }
 
 #[test]
-#[ignore = "announces on the real LAN"]
 fn the_network_watch_ends_once_it_is_told_to_stop() {
     let _one = ENGINE.relock();
-    let mdns = Mdns::start().expect("engine");
+    let mdns = loopback_engine().0;
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     watch_network(mdns.daemon(), tx, || (), Arc::new(AtomicBool::new(true))).unwrap();
-    // Any daemon event wakes the watch, which sees the flag and ends, dropping its sender.
-    announce(&mdns, PeerId([0x7d; 16]), "Wake", V4);
+    // Any daemon event wakes the watch, which sees the flag and ends, dropping its sender. Taking the loopback
+    // interface away always sends one (an announcement needs a network that carries it).
+    mdns.daemon().disable_interface(IfKind::LoopbackV4).unwrap();
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(10)),
         Err(mpsc::RecvTimeoutError::Disconnected)
