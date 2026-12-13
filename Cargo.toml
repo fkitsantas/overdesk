@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/fkitsantas/overdesk"
 
 [workspace.dependencies]
-tokio = "1.54.1"
+tokio = "1.54.2"
 windows-sys = "0.101.0"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
@@ -57,7 +57,10 @@ opt-level = 3
 [profile.release.package.quinn-udp]
 opt-level = 3
 
-[profile.release.package.ring]
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+
+[profile.release.package.aws-lc-sys]
 opt-level = 3
 
 # Tests draw whole pages in software: unoptimised, one theme check took most of a minute.

@@ -9,13 +9,14 @@ repository.workspace = true
 
 [dependencies]
 overdesk-proto.workspace = true
-mdns-sd = { version = "0.22.0", default-features = false }
+mdns-sd = { version = "0.22.1", default-features = false }
 # The version mdns-sd uses: its interface filter takes this crate's type.
+# The version mdns-sd builds on: its interface filter takes this crate's `Interface`, so a newer one would not fit.
 if-addrs = "0.15"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "zeroize"] }
-ring = "0.17.14"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs", "zeroize"] }
+aws-lc-rs = "1.20.0"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }

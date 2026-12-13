@@ -30,13 +30,13 @@ ignore = [
 
 [bans]
 multiple-versions = "allow"
-# Pure-Rust TLS only (rustls + ring): a feature must not pull in a system or C TLS stack.
+# rustls on aws-lc-rs only (built from source, for its post-quantum key exchange): no system TLS stack.
 deny = [
     { crate = "openssl" },
     { crate = "openssl-sys" },
     { crate = "native-tls" },
-    { crate = "aws-lc-rs" },
-    { crate = "aws-lc-sys" },
+    # quinn-proto takes ring only on wasm, which is never built.
+    { crate = "ring", wrappers = ["quinn-proto"] },
 ]
 
 [sources]

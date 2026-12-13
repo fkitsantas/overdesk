@@ -42,6 +42,27 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Line coverage on Linux and Windows, by the same scripts as by hand (macOS is measured locally, FreeBSD in a VM).
+  # A hosted runner is no LAN, so the ignored tests that announce on one are left out here.
+  coverage:
+    name: coverage ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov
+      - run: rustup component add llvm-tools-preview
+      - run: scripts/coverage.sh --workspace
+        if: runner.os == 'Linux'
+      - run: scripts/coverage.ps1 --workspace
+        if: runner.os == 'Windows'
+
   # Licences (no third-party copyleft), RustSec advisories, banned and unknown-source crates (deny.toml).
   deny:
     runs-on: ubuntu-latest

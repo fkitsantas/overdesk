@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Secret material: where a small secret is kept, and the system's random source.
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 /// What [`SecretStore::load`] hands back; re-exported so an implementer needs no `zeroize` of its own.
 pub use zeroize::Zeroizing;
 

@@ -332,7 +332,7 @@ fn check_secret_name(name: &str) -> Result<(), NetError> {
 /// store entry is an error instead of surfacing later as a failed handshake.
 fn key_matches_cert(cert: &[u8], key: &[u8]) -> Result<bool, NetError> {
     let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.into());
-    let signer = rustls::crypto::ring::sign::any_supported_type(&der)
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der)
         .map_err(|e| NetError::Tls(format!("stored device key is unusable: {e}")))?;
     Ok(signer
         .public_key()

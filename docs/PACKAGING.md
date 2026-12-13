@@ -56,7 +56,7 @@ The official Pro build is `overdesk-bin` (closed repo, `packaging/aur-bin`).
 
 ## FreeBSD
 
-A full platform: X11, and Wayland where `xdg-desktop-portal` with InputCapture and RemoteDesktop exists (KDE Plasma 6.1+). `scripts/check-cross.sh` runs clippy for `x86_64-unknown-freebsd` from a Mac (zig 0.17 as the C compiler for ring, `rustup target add x86_64-unknown-freebsd`); it type-checks and lints only, nothing is linked or run.
+A full platform: X11, and Wayland where `xdg-desktop-portal` with InputCapture and RemoteDesktop exists (KDE Plasma 6.1+). `scripts/check-cross.sh` runs clippy for `x86_64-unknown-freebsd` from a Mac (zig 0.17 as the C compiler for aws-lc, `rustup target add x86_64-unknown-freebsd`); it type-checks and lints only, nothing is linked or run.
 
 `packaging/freebsd/` is a ports-style port, `x11/overdesk`, for the Free app: `USES=cargo`, built from the `v<version>` tag on GitHub, `Makefile.crates` generated from `Cargo.lock`, `pkg-plist`, `pkg-descr`. It declares the window-system libraries as `RUN_DEPENDS` (libxkbcommon, libX11, libXcursor, libXrandr, libXi, wayland) because they are `dlopen()`ed and `ldd` cannot see them. To build and test on FreeBSD:
 

@@ -8,8 +8,8 @@
 //! on this connection, so a listener that served the decoy certificate (see
 //! `transport::gate`) shows a different code and the pairing fails safely.
 
+use aws_lc_rs::digest::{Context, SHA256};
 use overdesk_proto::{Pairing, PeerId};
-use ring::digest::{Context, SHA256};
 
 /// SHA-256 of a device certificate's DER encoding. This is the value that is pinned
 /// after pairing and compared on every later connection; anyone holding the matching

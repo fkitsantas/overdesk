@@ -16,15 +16,15 @@ mod identity;
 mod link;
 mod node;
 
-/// The TLS crypto provider every Overdesk link uses: *ring*, as quinn, rcgen and the keys are built on it.
-// shortcut: rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; move to aws-lc-rs
-// (a C build, harder Android/BSD cross builds) when the owner approves that dependency.
-#[expect(
-    deprecated,
-    reason = "ring has no post-quantum key exchange; aws-lc-rs needs owner approval"
-)]
+/// The TLS crypto provider every Overdesk link uses: aws-lc-rs, offering only the hybrid post-quantum key
+/// exchange (X25519MLKEM768) and, for a peer without it, plain X25519. Both ends are Overdesk, so a link
+/// recorded today cannot be decrypted later with a quantum computer.
 pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519],
+        ..default_provider()
+    }
 }
 
 pub use error::{CloseReason, NetError};

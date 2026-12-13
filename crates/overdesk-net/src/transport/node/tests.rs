@@ -697,3 +697,9 @@ async fn a_dialer_with_long_link_timers_is_not_dropped_between_its_rare_pings() 
         "the dialer kept the link"
     );
 }
+
+#[test]
+fn links_offer_the_hybrid_post_quantum_key_exchange_first_and_only_x25519_after_it() {
+    let groups: Vec<_> = super::super::provider().kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(groups, [rustls::NamedGroup::X25519MLKEM768, rustls::NamedGroup::X25519]);
+}

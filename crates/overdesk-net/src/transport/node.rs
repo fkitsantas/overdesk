@@ -336,8 +336,8 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Slot<K> {
 /// endpoint's default, which knows no address, so it gives the real certificate to no gated dialer:
 /// the connections to accept come through the [`Acceptor`] ([`accept_admitted`]).
 ///
-/// Extension API used by Overdesk Pro: it is the one piece of TLS and transport setup that an endpoint of
-/// another address family (Overdesk Pro's) shares with [`Node`], and it chooses no address.
+/// Extension API used by Overdesk Pro: it is the one piece of TLS and transport setup that Overdesk Pro's own
+/// endpoint shares with [`Node`], and it chooses no address.
 ///
 /// # Errors
 ///

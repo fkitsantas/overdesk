@@ -78,9 +78,9 @@ impl Identity {
     /// Returns [`NetError::Tls`] if the key is unusable.
     #[doc(hidden)]
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, NetError> {
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-        let rng = ring::rand::SystemRandom::new();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.key, &rng)
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.key)
             .map_err(|_| tls("unusable device key"))?;
         Ok(pair
             .sign(&rng, msg)
@@ -113,7 +113,7 @@ impl Identity {
     /// Returns [`NetError::Tls`] if the key is unusable or is not the certificate's.
     pub(super) fn resolver(&self) -> Result<Arc<SingleCertAndKey>, NetError> {
         let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.as_slice()));
-        let signing = rustls::crypto::ring::sign::any_supported_type(&der).map_err(tls)?;
+        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der).map_err(tls)?;
         let certified = CertifiedKey::new(vec![self.cert.clone()], signing);
         certified.keys_match().map_err(tls)?;
         Ok(Arc::new(certified.into()))

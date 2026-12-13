@@ -8,6 +8,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    # Kept at the version mdns-sd builds on (see crates/overdesk-net/Cargo.toml); it moves when mdns-sd does.
+    ignore:
+      - dependency-name: if-addrs
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     target-branch: development

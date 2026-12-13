@@ -213,8 +213,7 @@ fn windows_tunnel(index: u32) -> bool {
 /// only the name and the point-to-point flag, so a renamed WireGuard or Tailscale interface
 /// there is missed (the same-subnet rule in [`on_our_lan`] still dials its address only after the near ones).
 ///
-/// Extension API used by Overdesk Pro: a browser of another address family (Overdesk Pro's) judges
-/// interfaces the same way. It reads no address.
+/// Extension API used by Overdesk Pro: its own browser judges interfaces the same way. It reads no address.
 #[doc(hidden)]
 pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
     #[cfg(windows)]
@@ -1068,8 +1067,7 @@ impl Browser {
         )
     }
 
-    /// [`Browser::start`] for a browser with its own kind of change `T` (Overdesk Pro's, which also
-    /// hears IPv6): `changed` and `lost` make the network-change and goodbye changes, `prepare` sets
+    /// [`Browser::start`] for a browser with its own kind of change `T` (Overdesk Pro's): `changed` and `lost` make the network-change and goodbye changes, `prepare` sets
     /// the daemon up before the browse (an error ends the start), and `map` turns an announcement into
     /// a change. Same errors and one-at-a-time rule as `start`.
     #[doc(hidden)]
