@@ -185,11 +185,11 @@ fn ctrl_c_and_a_terminate_signal_say_goodbye_before_the_process_ends() {
 #[test]
 #[ignore = "a listening daemon announces itself on the real LAN"]
 fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
-    let port = free_port();
-    let addr = format!("127.0.0.1:{port}");
+    // Port 0, and the real address from the log: a port picked beforehand and released can be taken
+    // by another process (a parallel test's daemon or dialer) before this daemon, slow under load, binds it.
     let mut listener = Daemon::start(&[
         "listen",
-        &addr,
+        "127.0.0.1:0",
         "--pair",
         "--headless",
         "--name",
@@ -197,7 +197,7 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
         "--exit-after",
         "12",
     ]);
-    listener.listening();
+    let addr = listener.listening();
     let mut dialer = Daemon::start_with(&["connect", &addr, "--pair", "--headless", "--name", "dia"], true);
     let code_a = listener.expect("Pairing request from");
     let code_b = dialer.expect("Pairing request from");
@@ -227,10 +227,8 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
 #[test]
 #[ignore = "a listening daemon announces itself on the real LAN"]
 fn refusing_the_code_fails_the_dialer() {
-    let port = free_port();
-    let addr = format!("127.0.0.1:{port}");
-    let mut listener = Daemon::start(&["listen", &addr, "--pair", "--headless", "--exit-after", "12"]);
-    listener.listening();
+    let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--exit-after", "12"]);
+    let addr = listener.listening();
     let mut dialer = Daemon::start(&["connect", &addr, "--pair", "--headless", "--exit-after", "60"]);
     listener.expect("Pairing request from");
     dialer.expect("Pairing request from");
