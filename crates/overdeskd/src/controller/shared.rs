@@ -64,7 +64,8 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
 
 /// How long a session must have lived for its peer to count as reachable again: one that is lost sooner is
 /// a failure, so a peer that connects and drops at once is not redialed at handshake speed.
-pub(super) const STABLE_LINK: Duration = Duration::from_secs(30);
+#[doc(hidden)] // Extension API used by Overdesk Pro.
+pub const STABLE_LINK: Duration = Duration::from_secs(30);
 
 /// Opens `window` until `until`, or closes it with `None`, and tells the UI through `state`. Shared
 /// with the Pro controller, which keeps its own state around the same window.

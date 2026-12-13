@@ -3480,6 +3480,7 @@ dependencies = [
  "flume",
  "if-addrs",
  "mdns-sd",
+ "overdesk-net",
  "overdesk-proto",
  "quinn",
  "rcgen",

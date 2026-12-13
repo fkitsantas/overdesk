@@ -316,7 +316,9 @@ fn listen(dir: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
     }
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)?;
-    let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    if let Err(e) = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)) {
+        overdesk_proto::log::warn(format_args!("single instance: could not restrict the socket: {e}"));
+    }
     Ok(listener)
 }
 

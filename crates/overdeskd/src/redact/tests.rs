@@ -64,16 +64,20 @@ fn controls() -> Vec<(&'static str, Control)> {
             },
         ),
         ("Lease", Control::Lease(SECRET.into())),
+        ("Phone", Control::Phone(SECRET.into())),
     ]
 }
 
-/// Asserts `shown` has `variant` but neither the secret text nor the key code.
+/// Asserts `shown` has `variant` but neither the secret text (as text or as a byte list) nor the key code.
 fn assert_safe(shown: &Shown, variant: &str) {
     let out = format!("{shown:?}");
     assert!(out.contains(variant), "{variant} is named: {out}");
     let code = [CODE.to_string(), format!("{CODE:x}"), format!("{CODE:X}")];
     assert!(
-        !out.contains(SECRET) && code.iter().all(|c| !out.contains(c.as_str())) && !out.contains("pressed"),
+        !out.contains(SECRET)
+            && !out.contains(&format!("{:?}", SECRET.as_bytes()))
+            && code.iter().all(|c| !out.contains(c.as_str()))
+            && !out.contains("pressed"),
         "{variant} leaks: {out}"
     );
 }

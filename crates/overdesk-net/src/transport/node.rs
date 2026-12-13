@@ -49,7 +49,7 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a peer that is not pinned has, once its handshake is done, to open its control stream: it
 /// is charged to the unpaired pool meanwhile, and a real dialer writes at once.
 #[doc(hidden)]
-pub const UNPAIRED_SETUP_TIMEOUT: Duration = Duration::from_secs(1);
+const UNPAIRED_SETUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// A peer that has not completed the QUIC and TLS handshake after this is dropped, well before
 /// [`SETUP_TIMEOUT`]: stalled handshakes hold shared slots ([`MAX_HANDSHAKES`]) and a host with a
 /// few addresses could otherwise keep paired peers out for the whole setup time.

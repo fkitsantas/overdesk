@@ -3,8 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-if command -v cargo-deny >/dev/null; then cargo deny check; else echo "cargo-deny not installed: skipped license check"; fi
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+command -v cargo-deny >/dev/null || { echo "cargo-deny is not installed (cargo install cargo-deny): advisories and licences NOT checked" >&2; exit 1; }
+cargo deny check
 echo "All checks passed."

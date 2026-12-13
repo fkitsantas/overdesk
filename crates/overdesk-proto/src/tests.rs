@@ -133,6 +133,25 @@ fn existing_variants_keep_their_encoding() {
         phase: Phase::None,
     };
     assert_eq!(enc(&scroll), [0, 0, 0, 6, 3, 0, 239, 1, 1, 0]);
+    let button = Control::Button {
+        button: Button::Right,
+        pressed: true,
+        x: 10,
+        y: -3,
+    };
+    assert_eq!(enc(&button), [0, 0, 0, 5, 2, 1, 1, 20, 5]);
+    let offer = Control::ClipOffer {
+        id: [9; 16],
+        kind: ClipKind::Files,
+        items: vec![ClipItem {
+            name: "a.txt".into(),
+            size: 300,
+        }],
+    };
+    let mut expected = vec![0, 0, 0, 27, 8];
+    expected.extend([9; 16]);
+    expected.extend([1, 1, 5, 97, 46, 116, 120, 116, 172, 2]);
+    assert_eq!(enc(&offer), expected);
     assert_eq!(
         enc(&Control::Clipboard { text: "hi".into() }),
         [0, 0, 0, 4, 7, 2, 104, 105]

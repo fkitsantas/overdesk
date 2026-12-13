@@ -452,8 +452,12 @@ fn a_helper_that_is_not_our_code_never_gets_the_request() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = tempfile::tempdir().unwrap();
     let (exe, got) = (scratch.path().join("swapped"), scratch.path().join("got"));
-    // Echoes a challenge as the helper would, then keeps whatever it is sent.
-    let script = format!("#!/bin/sh\nprintf 0123456789abcdef\ncat > '{}'\n", got.display());
+    // Echoes a challenge as the helper would, then keeps whatever it is sent. The file exists before the
+    // challenge is written, so it is there even when the parent stops the script straight after reading it.
+    let script = format!(
+        "#!/bin/sh\n: > '{0}'\nprintf 0123456789abcdef\ncat >> '{0}'\n",
+        got.display()
+    );
     std::fs::write(&exe, script).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
     let req = Request {
@@ -467,7 +471,8 @@ fn a_helper_that_is_not_our_code_never_gets_the_request() {
         matches!(r, Err(ChildError::Unavailable(_))),
         "falls back to the Keychain in-process"
     );
-    let sent = std::fs::read(&got).unwrap_or_default();
+    assert!(got.exists(), "the script ran and received the request");
+    let sent = std::fs::read(&got).unwrap();
     assert!(!sent.windows(6).any(|w| w == b"secret"), "the secret was sent");
 }
 

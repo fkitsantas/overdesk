@@ -18,12 +18,9 @@ fn temp_dir(name: &str) -> PathBuf {
     d
 }
 
-/// A delete must succeed, except on Linux, where it reports a missing Secret Service (a
-/// headless box) as an error even though the file store is gone.
+/// A delete must succeed (the unit tests use the in-memory key store, which never errors).
 fn removed(r: Result<(), NetError>) {
-    if cfg!(not(free_unix)) {
-        r.unwrap();
-    }
+    r.unwrap();
 }
 
 /// Removes the protected key entry and the directory.
@@ -97,7 +94,8 @@ fn identity_survives_restart() {
     let first = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
     let again = Store::open(&dir).unwrap().identity().unwrap().fingerprint();
     assert_eq!(first, again);
-    cleanup(dir);
+    // The real store may report a missing Secret Service on Linux; `Entry` removes the key best-effort.
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
