@@ -43,7 +43,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   # Line coverage on Linux and Windows, by the same scripts as by hand (macOS is measured locally, FreeBSD in a VM).
-  # A hosted runner is no LAN, so the ignored tests that announce on one are left out here.
+  # The ignored tests that announce on the LAN run too (COVERAGE_LAN); on Linux under a D-Bus session with an unlocked
+  # keyring (the Secret Service store) and a virtual X display. Missed lines are printed.
   coverage:
     name: coverage ${{ matrix.os }}
     strategy:
@@ -58,10 +59,16 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - run: rustup component add llvm-tools-preview
-      - run: scripts/coverage.sh --workspace
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnome-keyring dbus-x11 xvfb
         if: runner.os == 'Linux'
+      - run: dbus-run-session -- bash -c 'echo -n ci | gnome-keyring-daemon --unlock --components=secrets && xvfb-run -a scripts/coverage.sh --workspace'
+        if: runner.os == 'Linux'
+        env:
+          COVERAGE_LAN: "1"
       - run: scripts/coverage.ps1 --workspace
         if: runner.os == 'Windows'
+        env:
+          COVERAGE_LAN: "1"
 
   # Licences (no third-party copyleft), RustSec advisories, banned and unknown-source crates (deny.toml).
   deny:

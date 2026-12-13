@@ -15,10 +15,11 @@ if [[ "$(uname)" == Darwin ]]; then CARGO_TARGET_DIR=target/llvm-cov-target carg
 scope=(--workspace); [[ $# -gt 0 ]] && scope=()
 cargo llvm-cov clean --workspace
 cargo llvm-cov ${scope[@]+"${scope[@]}"} --no-report "$@"
-if [[ $# -eq 0 ]]; then
+# COVERAGE_LAN=1 runs them with crate arguments too (CI passes --workspace).
+if [[ $# -eq 0 || "${COVERAGE_LAN:-}" == 1 ]]; then
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored discovery::
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored transport::node::
   cargo llvm-cov -p overdeskd --test cli --no-report -- --ignored
   cargo llvm-cov -p overdeskd --test controller --no-report -- --ignored
 fi
-cargo llvm-cov report --ignore-filename-regex "${ignore:-^$}" --fail-under-lines "${COVERAGE_FLOOR:-97}"
+cargo llvm-cov report --show-missing-lines --ignore-filename-regex "${ignore:-^$}" --fail-under-lines "${COVERAGE_FLOOR:-97}"
