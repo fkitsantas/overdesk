@@ -252,11 +252,7 @@ fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {
     );
     assert!(app.visible && app.focused);
     let hide = app.hide(id);
-    assert_eq!(
-        hide.units(),
-        1 + usize::from(cfg!(target_os = "macos")),
-        "the reader lets go, then the window closes"
-    );
+    assert_eq!(hide.units(), 2, "the reader lets go, then the window closes");
     assert!(!app.visible && !app.focused, "pairing closes with the window");
 }
 
@@ -572,13 +568,8 @@ fn showing_opens_one_window_and_a_second_show_focuses_it_instead() {
     let show = || HostMsg::Tray(tray::Action::Show);
     let opened = windowed(&mut app, show());
     let id = app.window.expect("open");
-    // The reader attaches (a `run` on the window) on a Mac only: elsewhere there is nothing to attach.
-    let want: &[&str] = if cfg!(target_os = "macos") {
-        &["open", "run", "focus"]
-    } else {
-        &["open", "focus"]
-    };
-    assert_eq!(opened, want);
+    // The reader attaches (a `run` on the window), on every OS.
+    assert_eq!(opened, ["open", "run", "focus"]);
     assert!(app.visible);
     assert_eq!(
         windowed(&mut app, show()),
@@ -598,12 +589,11 @@ fn hiding_closes_the_window_and_the_next_show_opens_a_new_one_with_the_state_kep
     let _ = shown(&mut app);
     let first = app.window.expect("open");
     let ran = run_in_window(host(&mut app, HostMsg::CloseRequested(first)), None);
-    let want: &[&str] = if cfg!(target_os = "macos") {
-        &["run", "close"]
-    } else {
-        &["close"]
-    };
-    assert_eq!(ran.window, want);
+    assert_eq!(
+        ran.window,
+        ["run", "close"],
+        "the reader lets go, then the window closes"
+    );
     assert!(!ran.exited && !app.visible && app.window.is_none());
     assert!(shown(&mut app).contains(&"open".to_owned()));
     assert_ne!(app.window, Some(first), "a new window, not the closed one");

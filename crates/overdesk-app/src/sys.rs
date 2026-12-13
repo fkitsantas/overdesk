@@ -380,7 +380,8 @@ fn open_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
         overdesk_proto::log::warn(format_args!("single instance: no folder: {e}"));
     }
     let mut open = std::fs::OpenOptions::new();
-    open.create(true).append(true);
+    // Read access too: Windows locks only a handle opened to read or write, and append alone is neither.
+    open.create(true).read(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
     open.open(dir.join("overdesk.lock"))

@@ -953,9 +953,8 @@ fn what_the_app_follows_depends_on_the_screen() {
     let mut app = app("subs");
     let base = app.subscription().units();
     assert_eq!(
-        base,
-        7 + usize::from(cfg!(target_os = "macos")),
-        "close, tray, second launch, theme, Tab, zoom, focus and (on a Mac) the screen reader"
+        base, 8,
+        "close, tray, second launch, theme, Tab, zoom, focus and the screen reader"
     );
     app.screen = Screen::Permissions {
         input_monitoring: false,
@@ -1253,7 +1252,7 @@ fn the_extension_sees_the_first_state_and_adds_its_requests_to_what_the_app_foll
     assert_eq!(app.subscription().units(), base + 1, "the controller's state");
     app.inbox = Some(Inbox(Arc::new(tokio::sync::Mutex::new(Host::channel().1))));
     assert_eq!(app.subscription().units(), base + 2, "and the extension's requests");
-    assert_eq!(base, 7 + usize::from(cfg!(target_os = "macos")));
+    assert_eq!(base, 8);
 }
 
 #[test]
