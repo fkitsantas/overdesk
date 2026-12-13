@@ -49,9 +49,6 @@ fn a_line_cannot_be_split_by_what_it_carries() {
     assert!(line.starts_with("1970-01-01T00:00:00Z INFO peer"));
 }
 
-// Exact rotation points need the file identity Unix has. On Windows `same_length` stands in, and lines of equal
-// length can make a rotation wait one more line (see its docs), so these exact counts are Unix-only there.
-#[cfg(unix)]
 #[test]
 fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
     let scratch = tempfile::tempdir().unwrap();
@@ -97,9 +94,6 @@ fn a_rotation_waits_for_the_other_process_and_never_replaces_its_fresh_file() {
     assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn\napp 2\n");
 }
 
-// Exact rotation points need the file identity Unix has. On Windows `same_length` stands in, and lines of equal
-// length can make a rotation wait one more line (see its docs), so these exact counts are Unix-only there.
-#[cfg(unix)]
 #[test]
 fn a_rotation_by_the_other_process_is_not_undone() {
     let scratch = tempfile::tempdir().unwrap();
@@ -136,11 +130,19 @@ fn a_fresh_file_as_long_as_the_old_one_is_not_taken_for_it() {
 
 #[test]
 fn a_handle_left_on_the_old_file_is_not_taken_for_a_fresh_file_as_long() {
-    // The other process rotated, so our handle is on the old file, and its fresh file has grown to that length.
-    assert!(!same_length(1024, 1024, Some(1024)));
-    assert!(same_length(1024, 1024, Some(900)));
-    assert!(same_length(1024, 1024, None));
-    assert!(!same_length(1024, 900, None));
+    let scratch = tempfile::tempdir().unwrap();
+    let (path, old) = (scratch.path().join(FILE), scratch.path().join(OLD));
+    std::fs::write(&path, "same\n").unwrap();
+    let ours = open(&path).unwrap();
+    assert!(same_file(&ours, &path));
+    // The other process rotated, so our handle is on the old file, and its fresh file has the same length.
+    std::fs::rename(&path, &old).unwrap();
+    std::fs::write(&path, "same\n").unwrap();
+    assert!(!same_file(&ours, &path));
+    assert!(same_file(&ours, &old));
+    drop(ours);
+    std::fs::remove_file(&path).unwrap();
+    assert!(!same_file(&open(&old).unwrap(), &path), "nothing at the path");
 }
 
 #[test]
@@ -250,14 +252,13 @@ fn after_init_lines_land_in_the_logs_folder_and_a_repeat_is_counted_at_flush() {
 
 /// A line the other process appends between our two reads leaves the file the same one, so it
 /// neither delays a rotation nor reopens a good handle.
-#[cfg(unix)]
 #[test]
-fn a_file_that_grows_between_two_reads_is_still_the_same_file() {
+fn a_file_that_grows_is_still_the_same_file() {
     use std::io::Write;
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join(FILE);
     let mut ours = open(&path).unwrap();
-    let before = ours.metadata().unwrap();
+    assert!(same_file(&ours, &path));
     ours.write_all(b"line\n").unwrap();
-    assert!(same_file(&before, &std::fs::metadata(&path).unwrap(), scratch.path()));
+    assert!(same_file(&ours, &path));
 }
