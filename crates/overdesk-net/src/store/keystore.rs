@@ -380,14 +380,19 @@ pub fn keychain_helper_main() {
 #[cfg(all(target_os = "macos", feature = "test-keystore"))]
 #[doc(hidden)]
 pub fn helper_probe() -> Result<String, String> {
+    probe_with(&std::env::current_exe().map_err(|e| e.to_string())?)
+}
+
+/// [`helper_probe`] with the helper started from `exe`.
+#[cfg(all(target_os = "macos", feature = "test-keystore"))]
+fn probe_with(exe: &Path) -> Result<String, String> {
     let req = helper::Request {
         op: helper::Op::Load,
         service: SERVICE.into(),
         account: "not-absolute".into(),
         secret: Zeroizing::new(Vec::new()),
     };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    match imp::via_child(&exe, &req, imp::TIMEOUT) {
+    match imp::via_child(exe, &req, imp::TIMEOUT) {
         Ok((_, text)) => Ok(String::from_utf8_lossy(&text).into_owned()),
         Err(imp::ChildError::Unavailable(m) | imp::ChildError::Failed(m)) => Err(m),
     }
@@ -414,7 +419,7 @@ mod imp {
 
     /// The Keychain service and account: the device key's are the store's directory path,
     /// a named secret's add `#name` under its own service.
-    fn target(dir: &Path, name: Option<&str>) -> (&'static str, String) {
+    pub(super) fn target(dir: &Path, name: Option<&str>) -> (&'static str, String) {
         let account = dir.to_string_lossy().into_owned();
         match name {
             None => (SERVICE, account),
@@ -445,8 +450,10 @@ mod imp {
         }
     }
 
-    use peer::challenge;
+    pub(super) use peer::challenge;
     pub(super) use peer::detach_inherited_sockets;
+    #[cfg(test)]
+    pub(super) use peer::detach_with;
 
     /// Checks of the process on the other end of a socket, by its audit token and code signature.
     #[allow(unsafe_code)] // hand-declared Security/CoreFoundation calls; every reference is released
@@ -509,21 +516,46 @@ mod imp {
         /// terminal and launchd runs keep their output. A list or swap that fails ends the process
         /// silently: it must not write to a socket it could not let go of.
         pub(in super::super) fn detach_inherited_sockets() {
-            // SAFETY: a null buffer asks proc_pidinfo only for the size the list needs.
-            let need = unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-            let Ok(need) = usize::try_from(need) else {
-                std::process::exit(1)
+            let list = |fds: Option<&mut [[i32; 2]]>| match fds {
+                // SAFETY: a null buffer asks proc_pidinfo only for the size the list needs.
+                None => unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) },
+                Some(fds) => {
+                    let size = i32::try_from(fds.len() * 8).unwrap_or(i32::MAX);
+                    // SAFETY: `fds` is a writable buffer of `size` bytes of proc_fdinfo records (fd, type).
+                    unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) }
+                }
+            };
+            // SAFETY: `detach_with` passes only a listed socket past stdio: inherited, and used by nothing here.
+            let shut = |fd| unsafe { close(fd) } == 0;
+            // SAFETY: `detach_with` passes the open /dev/null and a listed socket on stdio; dup2 swaps `to` in
+            // one step and touches no memory.
+            let swap = |from, to| unsafe { dup2(from, to) } == to;
+            let null = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/null");
+            if !detach_with(list, shut, swap, null) {
+                std::process::exit(1);
+            }
+        }
+
+        /// The work of [`detach_inherited_sockets`], its system calls passed in: `list` fills the
+        /// buffer with (fd, type) records and gives the bytes written (asked with `None`, the bytes
+        /// it needs), `close` and `dup2` say whether they succeeded, and `open_null` opens
+        /// `/dev/null`. False when a call failed or the list may be cut short: the process must end.
+        pub(in super::super) fn detach_with(
+            mut list: impl FnMut(Option<&mut [[i32; 2]]>) -> i32,
+            mut close: impl FnMut(i32) -> bool,
+            mut dup2: impl FnMut(i32, i32) -> bool,
+            open_null: impl Fn() -> std::io::Result<std::fs::File>,
+        ) -> bool {
+            let Ok(need) = usize::try_from(list(None)) else {
+                return false;
             };
             // Room for more than asked: nothing opens a descriptor in between, but a short list must never be trusted.
             let mut fds = vec![[0i32; 2]; need / 8 + 16];
-            let size = i32::try_from(fds.len() * 8).unwrap_or(i32::MAX);
-            // SAFETY: `fds` is a writable buffer of `size` bytes of proc_fdinfo records (fd, type).
-            let got = unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) };
-            let Ok(got) = usize::try_from(got) else {
-                std::process::exit(1)
+            let Ok(got) = usize::try_from(list(Some(&mut fds))) else {
+                return false;
             };
             if got == 0 || got >= fds.len() * 8 {
-                std::process::exit(1); // no list, or one that may have been cut short
+                return false; // no list, or one that may have been cut short
             }
             let mut null = None;
             for &[fd, kind] in &fds[..got / 8] {
@@ -531,25 +563,23 @@ mod imp {
                     continue;
                 }
                 if fd > 2 {
-                    // SAFETY: `fd` is an inherited socket nothing in this process uses.
-                    if unsafe { close(fd) } != 0 {
-                        std::process::exit(1);
+                    if !close(fd) {
+                        return false;
                     }
                     continue;
                 }
-                let open = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/null");
-                let Ok(null) = null.get_or_insert_with(open).as_ref() else {
-                    std::process::exit(1);
+                let Ok(null) = null.get_or_insert_with(&open_null).as_ref() else {
+                    return false;
                 };
-                // SAFETY: both descriptors are open; dup2 swaps `fd` in one step and touches no memory.
-                if unsafe { dup2(null.as_raw_fd(), fd) } != fd {
-                    std::process::exit(1);
+                if !dup2(null.as_raw_fd(), fd) {
+                    return false;
                 }
             }
+            true
         }
 
         /// A fresh random challenge, `None` if the system has no randomness to give.
-        pub(super) fn challenge() -> Option<[u8; super::helper::NONCE]> {
+        pub(in super::super) fn challenge() -> Option<[u8; super::helper::NONCE]> {
             let mut nonce = [0u8; super::helper::NONCE];
             // SAFETY: `nonce` is a writable buffer of the length given (at most 256, as getentropy allows).
             (unsafe { getentropy(nonce.as_mut_ptr().cast(), nonce.len()) } == 0).then_some(nonce)
@@ -646,11 +676,16 @@ mod imp {
         let parent = unsafe { getppid() };
         // SAFETY: descriptor 0 is open and owned by this process, which exits after this call;
         // if it is no socket, the peer check fails.
-        serve_on(unsafe { UnixStream::from_raw_fd(0) }, parent)
+        serve_on(unsafe { UnixStream::from_raw_fd(0) }, parent, challenge)
     }
 
-    /// [`serve`] on any socket, whose peer must be process `pid`.
-    pub(super) fn serve_on(mut sock: UnixStream, pid: i32) -> bool {
+    /// [`serve`] on any socket, whose peer must be process `pid`, with challenges from `challenge`
+    /// ([`peer::challenge`]; `None` when the system has no randomness).
+    pub(super) fn serve_on(
+        mut sock: UnixStream,
+        pid: i32,
+        challenge: impl FnOnce() -> Option<[u8; helper::NONCE]>,
+    ) -> bool {
         if !peer::is_our_code(&sock, pid) {
             return false;
         }

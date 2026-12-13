@@ -700,3 +700,167 @@ fn a_private_file_is_new_and_closed_to_others() {
     }
     cleanup(dir);
 }
+
+#[test]
+fn key_store_errors_become_key_store_and_others_pass_through() {
+    assert!(matches!(key_store(NetError::Io("x".into())), NetError::KeyStore(m) if m == "x"));
+    assert!(matches!(key_store(NetError::Tls("t".into())), NetError::Tls(m) if m == "t"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_plain_file_is_an_error_not_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("unreadable");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("k");
+    std::fs::write(&f, b"x").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads anything, so only a refused read proves the branch.
+    if std::fs::read(&f).is_err() {
+        assert!(matches!(read_plain(&f), Err(NetError::Io(_))));
+    }
+    assert_eq!(read_plain(&dir.join("none")).unwrap(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_between_the_checks_and_the_open_is_never_made_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = temp_dir("tighten-swapped");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    s.pin([7; 32]).unwrap();
+    let other = dir.join("other");
+    std::fs::write(&other, b"").unwrap();
+    let loosen = || {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.join("pins.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    loosen();
+    // pins.txt opens as another file: nothing is changed.
+    let pins = dir.join("pins.txt");
+    tighten_own_store(&dir, |p| {
+        std::fs::File::open(if p == pins { other.as_path() } else { p })
+    });
+    assert_eq!((mode(&dir), mode(&pins)), (0o755, 0o644));
+    // The folder opens as another folder: it is left as it is.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    tighten_own_store(&dir, |p| {
+        std::fs::File::open(if p == dir { elsewhere.path() } else { p })
+    });
+    assert_eq!(mode(&dir), 0o755, "the store folder was not reached");
+    assert_eq!(mode(elsewhere.path()), 0o755, "nor the folder swapped in");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cleanup(dir);
+}
+
+#[test]
+fn a_certificate_without_its_key_is_a_key_store_error_that_says_how_to_start_over_where_that_helps() {
+    let dir = temp_dir("no-key");
+    let s = Store::open(&dir).unwrap();
+    s.identity().unwrap();
+    removed(keystore::delete(&dir, None));
+    let Err(NetError::KeyStore(why)) = s.identity() else {
+        panic!("a missing key is never replaced by a new identity");
+    };
+    assert!(why.contains("not regenerating"), "{why}");
+    assert_eq!(
+        why.contains("delete cert.der and pins.txt"),
+        cfg!(target_os = "macos"),
+        "only the Keychain names the key by the folder: {why}"
+    );
+    cleanup(dir);
+}
+
+/// The real Secret Service (CI runs an unlocked one): the key and a named secret live there, a file
+/// saved while it was out of reach is moved in, and a delete clears both places. Without a usable
+/// one the files stand in, which the other tests check.
+#[cfg(free_unix)]
+#[test]
+fn the_secret_service_keeps_the_key_and_a_secret_and_takes_in_what_files_hold() {
+    keystore::use_real();
+    let dir = temp_dir("secret-service");
+    let s = Store::open(&dir).unwrap();
+    let first = s.identity().unwrap();
+    if s.take_warnings().contains(&StoreWarning::KeptInFile) {
+        let _ = keystore::delete(&dir, None);
+        std::fs::remove_dir_all(dir).unwrap();
+        return; // no usable Secret Service here
+    }
+    assert!(
+        !dir.join("key.der").exists(),
+        "the key is in the keyring, not in a file"
+    );
+    assert_eq!(
+        Store::open(&dir).unwrap().identity().unwrap().fingerprint(),
+        first.fingerprint()
+    );
+    // A key.der saved while the keyring was out of reach is moved in, and the file goes.
+    removed(keystore::delete(&dir, None));
+    write_private(&dir.join("key.der"), &first.to_der().1).unwrap();
+    assert_eq!(s.identity().unwrap().fingerprint(), first.fingerprint());
+    assert!(!dir.join("key.der").exists(), "moved into the keyring");
+    // A named secret, and a newer copy saved to its file meanwhile.
+    s.save_secret("seed", b"one").unwrap();
+    assert_eq!(s.load_secret("seed").unwrap().as_deref(), Some(&b"one"[..]));
+    write_private(&dir.join("secret-seed.bin"), b"two").unwrap();
+    assert_eq!(s.load_secret("seed").unwrap().as_deref(), Some(&b"two"[..]));
+    assert!(!dir.join("secret-seed.bin").exists(), "moved into the keyring");
+    assert_eq!(s.load_secret("seed").unwrap().as_deref(), Some(&b"two"[..]));
+    s.delete_secret("seed").unwrap();
+    assert_eq!(s.load_secret("seed").unwrap(), None);
+    assert!(s.take_warnings().is_empty());
+    cleanup(dir);
+}
+
+/// A file another process holds without sharing cannot be read, which is an error and not "missing".
+#[cfg(windows)]
+#[test]
+fn a_file_another_process_holds_is_an_error_naming_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = temp_dir("held");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pins.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    let refused = read_capped(&file, 10);
+    assert!(
+        matches!(&refused, Err(NetError::Io(m)) if m.starts_with("pins.txt: ")),
+        "{refused:?}"
+    );
+    drop(held);
+    assert_eq!(read_capped(&file, 10).unwrap().as_deref(), Some(&b"x"[..]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A store folder outside the user's profile is opened, with a warning that says so.
+#[cfg(windows)]
+#[test]
+fn a_store_outside_the_profile_is_opened_with_a_warning() {
+    let roots: Vec<_> = ["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    // The build tree: outside the profile on CI runners, inside it on a desk whose checkout lives there.
+    let base = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let dir = base.join(format!("overdesk-store-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = Store::open(&dir).unwrap();
+    let outside = !roots.iter().any(|r| s.dir.starts_with(r));
+    assert_eq!(
+        s.take_warnings()
+            .iter()
+            .any(|w| matches!(w, StoreWarning::OutsideProfile(_))),
+        outside
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -39,3 +39,14 @@ fn the_memory_store_keeps_replaces_and_forgets_a_secret() {
     assert_eq!(store.load("s").unwrap(), None);
     store.delete("s").unwrap();
 }
+
+#[test]
+fn a_store_that_cannot_be_read_reports_the_error_as_text() {
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = base.join(format!("overdesk-secrets-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let store: &dyn SecretStore = &store;
+    assert!(store.load("s").is_err(), "the folder is gone, so the read fails");
+}

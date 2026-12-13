@@ -703,3 +703,163 @@ fn links_offer_the_hybrid_post_quantum_key_exchange_first_and_only_x25519_after_
     let groups: Vec<_> = super::super::provider().kx_groups.iter().map(|g| g.name()).collect();
     assert_eq!(groups, [rustls::NamedGroup::X25519MLKEM768, rustls::NamedGroup::X25519]);
 }
+
+#[test]
+fn uncounting_a_key_that_holds_no_slot_changes_no_count() {
+    let mut counts = HashMap::from([(1u8, 2usize)]);
+    Admission::<u8>::uncount(&mut counts, &9);
+    assert_eq!(counts, HashMap::from([(1, 2)]));
+    Admission::<u8>::uncount(&mut counts, &1);
+    Admission::<u8>::uncount(&mut counts, &1);
+    assert!(counts.is_empty(), "a count that reaches zero is removed");
+}
+
+#[tokio::test]
+async fn a_paired_dial_that_nobody_answers_fails_without_blaming_another_device() {
+    let (server_id, client) = node();
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = silent.local_addr().unwrap();
+    let dialed = connect_paired_on(
+        &client.endpoint,
+        &client.gate.1,
+        to,
+        server_id.fingerprint(),
+        None,
+        false,
+        SHORT,
+    )
+    .await;
+    assert!(matches!(dialed, Err(NetError::Closed(_))), "{:?}", dialed.err());
+}
+
+/// A raw client whose hello offers only `alpn` and fits one Initial packet (X25519 alone, no hybrid share),
+/// so the listener reads all of it before it accepts the connection.
+fn raw_client(server_fp: Fingerprint, alpn: &[u8]) -> Endpoint {
+    let mut provider = crate::transport::provider();
+    provider.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519);
+    let provider = Arc::new(provider);
+    let verifier = Arc::new(Expect::new(provider.clone(), server_fp));
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(2).try_into().unwrap()));
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    config.transport_config(Arc::new(transport));
+    let mut raw = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    raw.set_default_client_config(config);
+    raw
+}
+
+#[tokio::test]
+async fn a_hello_the_listener_cannot_accept_is_dropped_and_the_next_dialer_is_still_taken() {
+    let (server_id, server) = node();
+    let addr = server.local_addr().unwrap();
+    let accepted = tokio::spawn(async move { server.accept().await.unwrap().await.map(|l| l.peer_fingerprint()) });
+    let raw = raw_client(server_id.fingerprint(), b"not-overdesk");
+    let refused = raw.connect(addr.into(), SERVER_NAME).unwrap().await;
+    assert!(refused.is_err(), "another protocol gets no connection");
+    let (client_id, client) = node();
+    let (dialed, accepted) = tokio::join!(client.connect(addr), accepted);
+    assert!(dialed.is_ok());
+    assert_eq!(
+        accepted.unwrap().unwrap(),
+        client_id.fingerprint(),
+        "the same accept went on to the next dialer"
+    );
+}
+
+#[tokio::test]
+async fn a_listener_that_cannot_make_its_server_configuration_refuses_the_dialer() {
+    let (_, server) = node();
+    let addr = server.local_addr().unwrap();
+    let (_, _, mut broken) = endpoint_configs_gated(&Identity::generate().unwrap(), false, Arc::default()).unwrap();
+    // QUIC needs TLS_AES_128_GCM_SHA256 for its Initial packets: without it no server configuration is made.
+    let mut provider = crate::transport::provider();
+    provider
+        .cipher_suites
+        .retain(|s| s.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+    broken.tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+    let endpoint = server.endpoint.clone();
+    let accepting = tokio::spawn(async move { accept_admitted(&endpoint, &broken, |_| Some(())).await.is_none() });
+    let (_, mut client) = node();
+    client.setup_timeout = SHORT;
+    assert!(client.connect(addr).await.is_err());
+    server.close();
+    assert!(accepting.await.unwrap(), "nothing was accepted");
+}
+
+#[tokio::test]
+async fn a_dialer_from_an_ipv6_address_is_refused() {
+    let (Ok(socket), Ok(dialer_socket)) = (UdpSocket::bind("[::1]:0"), UdpSocket::bind("[::1]:0")) else {
+        return; // a host without IPv6 loopback has nothing to check
+    };
+    let (id, mut server) = node();
+    server.endpoint = endpoint_on(&id, socket, false).unwrap();
+    let addr = server.endpoint.local_addr().unwrap();
+    let accepting = tokio::spawn(async move { server.accept().await.is_some() });
+    let dialer = endpoint_on(&Identity::generate().unwrap(), dialer_socket, false).unwrap();
+    let dialed = dialer.connect(addr, SERVER_NAME).unwrap().await;
+    assert!(dialed.is_err(), "the per-source caps count IPv4 sources only");
+    assert!(!accepting.is_finished(), "and nothing was accepted");
+    accepting.abort();
+}
+
+#[tokio::test]
+async fn a_source_holding_every_handshake_slot_of_its_own_is_refused_until_one_frees() {
+    let (_, server) = node();
+    let addr = server.local_addr().unwrap();
+    let held: Vec<_> = (0..MAX_HANDSHAKES_PER_IP)
+        .map(|_| {
+            server
+                .admission
+                .enter(*addr.ip(), MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP)
+                .unwrap()
+        })
+        .collect();
+    let accepted = tokio::spawn(async move { server.accept().await.unwrap().await.map(|l| l.peer_fingerprint()) });
+    let (client_id, mut client) = node();
+    client.setup_timeout = SHORT;
+    assert!(
+        client.connect(addr).await.is_err(),
+        "a fifth handshake from one address"
+    );
+    drop(held);
+    client.setup_timeout = SETUP_TIMEOUT;
+    let (dialed, accepted) = tokio::join!(client.connect(addr), accepted);
+    assert!(dialed.is_ok());
+    assert_eq!(accepted.unwrap().unwrap(), client_id.fingerprint());
+}
+
+#[tokio::test]
+async fn a_peer_that_leaves_before_the_control_stream_may_carry_a_byte_gives_no_link() {
+    let (_, server) = node();
+    let addr = SocketAddr::from(server.local_addr().unwrap());
+    // No room on any stream the dialer opens: its first byte waits until the listener leaves.
+    let mut config = (*server.gate.1.config(addr).unwrap()).clone();
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(0u32.into());
+    config.transport_config(Arc::new(transport));
+    let listen = async {
+        let incoming = server.endpoint.accept().await.unwrap();
+        let conn = incoming.accept_with(Arc::new(config)).unwrap().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        CloseReason::Leave.close(&conn);
+        conn
+    };
+    let (client_id, client) = node();
+    let dial = async {
+        let conn = client.endpoint.connect(addr, SERVER_NAME).unwrap().await.unwrap();
+        Link::from_connection(conn, client_id.fingerprint(), Role::Dialer, false).await
+    };
+    let (made, _conn) = tokio::join!(dial, listen);
+    assert!(matches!(made, Err(NetError::PeerLeft)), "{:?}", made.err());
+}

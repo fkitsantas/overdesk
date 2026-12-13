@@ -138,9 +138,10 @@ const MAX_PINS_BYTES: u64 = 64 * 1024;
 /// home folder it merely sits in), only when this user owns the folder, `cert.der` and a plain
 /// `pins.txt` (opened without following a link, changed through the open file), and never when the
 /// folder or `pins.txt` is writable by group or others: someone else may have written the pins, so
-/// they stay refused.
+/// they stay refused. Every file is opened with `open` (`File::open`; a test opens another file, as a
+/// swap between the checks would).
 #[cfg(unix)]
-fn tighten_own_store(dir: &Path) {
+fn tighten_own_store(dir: &Path, open: impl Fn(&Path) -> std::io::Result<std::fs::File>) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let (me, pins) = (effective_uid(), dir.join("pins.txt"));
     let owned = |m: &std::fs::Metadata| m.uid() == me;
@@ -157,7 +158,7 @@ fn tighten_own_store(dir: &Path) {
     // that plain file and not a link swapped in meanwhile. Later changes go through the descriptor.
     let first = std::fs::symlink_metadata(&pins);
     let pins_file = match &first {
-        Ok(m) if m.is_file() && owned(m) => std::fs::File::open(&pins).ok(),
+        Ok(m) if m.is_file() && owned(m) => open(&pins).ok(),
         _ => None,
     };
     let pm = match (&first, &pins_file) {
@@ -174,7 +175,7 @@ fn tighten_own_store(dir: &Path) {
         return;
     }
     // Through a handle of the folder just checked, not its path: a swap since then is refused.
-    let chmod_dir = std::fs::File::open(dir).and_then(|d| {
+    let chmod_dir = open(dir).and_then(|d| {
         let m = d.metadata()?;
         if (m.dev(), m.ino()) != (dm.dev(), dm.ino()) {
             return Err(std::io::ErrorKind::Other.into());
@@ -232,12 +233,13 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
         return written;
     }
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        // The rename already happened: a failed sync only risks the new name after a power cut,
-        // so it is logged, not reported as a failed write.
-        if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
-            overdesk_proto::log::warn(format!("could not sync the folder of {}: {e}", path.display()));
-        }
+    // The rename already happened: a failed sync only risks the new name after a power cut,
+    // so it is logged, not reported as a failed write.
+    if let Some(Err(e)) = path
+        .parent()
+        .map(|parent| std::fs::File::open(parent).and_then(|d| d.sync_all()))
+    {
+        overdesk_proto::log::warn(format!("could not sync the folder of {}: {e}", path.display()));
     }
     Ok(())
 }
@@ -365,7 +367,7 @@ impl Store {
             if existed && std::fs::metadata(&dir).map_err(io)?.permissions().mode() & 0o077 != 0 {
                 overdesk_proto::log::warn(format!("the store folder {} is open to other users", dir.display()));
             }
-            tighten_own_store(&dir);
+            tighten_own_store(&dir, |p| std::fs::File::open(p));
         }
         #[cfg(not(unix))]
         let _ = existed;
@@ -482,14 +484,7 @@ impl Store {
             (Some(_), None) => Err(NetError::KeyStore(format!(
                 "cert.der exists but its private key was not found (keyring locked or unreachable, or the \
                  entry was removed); not regenerating, as that would orphan every pairing{}",
-                if cfg!(target_os = "macos") {
-                    format!(
-                        ". If this folder was moved or renamed, delete cert.der and pins.txt in {} to start over (you'll pair again).",
-                        self.dir.display()
-                    )
-                } else {
-                    String::new()
-                }
+                moved_folder_hint(&self.dir)
             ))),
             (None, _) => {
                 let id = Identity::generate()?;
@@ -576,6 +571,8 @@ impl Store {
     /// As [`Store::pins`].
     pub fn pin_map(&self) -> Result<PinMap, NetError> {
         // An error, never an empty set, when they are not loaded, so a rewrite cannot drop the ones there.
+        // Never on Windows, whose profile folder is already per-user.
+        #[cfg(unix)]
         if let Some(warning) = self.pins_refusal() {
             return Err(io(warning.to_string()));
         }
@@ -593,12 +590,6 @@ impl Store {
     #[cfg(unix)]
     fn pins_refusal_for(&self, me: u32) -> Option<StoreWarning> {
         shared_with_others(&[self.dir.clone(), self.dir.join("pins.txt")], me)
-    }
-
-    /// Why the pins are not trusted; never on Windows, whose profile folder is already per-user.
-    #[cfg(not(unix))]
-    fn pins_refusal(&self) -> Option<StoreWarning> {
-        None
     }
 
     /// Reads `pins.txt` whatever its permissions.
@@ -706,6 +697,22 @@ impl Store {
         self.write_pins(&pins)?;
         Ok(true)
     }
+}
+
+/// The end of the missing-key error: on macOS the Keychain item is named by the folder's path, so a
+/// moved or renamed folder no longer finds it.
+#[cfg(target_os = "macos")]
+fn moved_folder_hint(dir: &Path) -> String {
+    format!(
+        ". If this folder was moved or renamed, delete cert.der and pins.txt in {} to start over (you'll pair again).",
+        dir.display()
+    )
+}
+
+/// The end of the missing-key error elsewhere: the key is not named by the folder's path.
+#[cfg(not(target_os = "macos"))]
+fn moved_folder_hint(_dir: &Path) -> String {
+    String::new()
 }
 
 /// Marks a key store I/O failure as the key store's, so a caller can tell it from a folder fault

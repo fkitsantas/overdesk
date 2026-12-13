@@ -1050,3 +1050,82 @@ fn a_withdrawn_announcement_is_still_ours_until_its_goodbye_has_looped_back() {
     assert!(!mdns.is_own(&gone), "and forgotten once that time has passed");
     mdns.0.own.relock().clear();
 }
+
+#[test]
+fn a_withdrawal_the_daemon_has_no_room_for_is_kept_for_a_retry_and_one_it_refuses_is_let_go() {
+    let _one = ENGINE.relock();
+    let mdns = loopback_engine().0;
+    let mut live = Live {
+        ann: Announcement {
+            fp: [1; 32],
+            name: "n".into(),
+            os: Os::Linux,
+            port: 4433,
+        },
+        mdns: mdns.clone(),
+        keys: BTreeSet::new(),
+        pairing: None,
+        up: BTreeMap::from([(id(1), format!("{HEX}.{SERVICE}"))]),
+    };
+    mdns.0.own.relock().insert(id(1), None);
+    let (sent, again) = live.sync_with(|_| Err(mdns_sd::Error::Again));
+    assert!(again && sent.is_empty(), "a full queue is tried again soon");
+    assert!(
+        live.up.contains_key(&id(1)) && mdns.0.own.relock()[&id(1)].is_none(),
+        "still announced"
+    );
+    let (sent, again) = live.sync_with(|_| Err(mdns_sd::Error::DaemonShutdown));
+    assert!(!again && sent.is_empty(), "no other refusal passes with a retry");
+    assert!(live.up.is_empty() && mdns.0.own.relock()[&id(1)].is_some(), "withdrawn");
+    mdns.0.own.relock().clear();
+}
+
+#[test]
+fn a_network_watch_the_daemon_refuses_ends_the_start_and_frees_the_browser_slot() {
+    let _one = ENGINE.relock();
+    let mdns = loopback_engine().0;
+    let refused = Browser::start_watching(
+        &mdns,
+        || (),
+        |_| (),
+        |_| Ok(()),
+        |_| None::<()>,
+        |_, _, _, _| Err(mdns_sd::Error::Again),
+    );
+    assert!(matches!(refused, Err(DiscoveryError::Mdns(mdns_sd::Error::Again))));
+    assert!(!mdns.0.browsing.load(SeqCst), "the refusal frees the browser slot");
+    assert!(
+        Browser::start(&mdns).is_ok(),
+        "so the next start is not refused as running"
+    );
+}
+
+#[test]
+fn a_goodbye_whose_query_could_not_go_out_is_reported_after_its_grace_unless_nobody_listens() {
+    let _one = ENGINE.relock();
+    let mdns = loopback_engine().0;
+    mdns.daemon()
+        .shutdown()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let removed = || ServiceEvent::ServiceRemoved(SERVICE.into(), format!("{HEX}.{SERVICE}"));
+    let wait = GOODBYE_GRACE + Duration::from_secs(5);
+    let (tx, events) = flume::unbounded();
+    let (_gate, rx) = forwarded(&mdns, events, |_| None);
+    tx.send(removed()).unwrap();
+    assert_eq!(
+        rx.recv_timeout(wait).as_deref(),
+        Ok(HEX),
+        "the daemon is gone, the goodbye still counts"
+    );
+    // With the receiver gone, the thread ends once the goodbye falls due, and lets go of its stream.
+    let (tx, events) = flume::unbounded();
+    drop(forwarded(&mdns, events, |_| None));
+    tx.send(removed()).unwrap();
+    let deadline = Instant::now() + wait;
+    while !tx.is_disconnected() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(tx.is_disconnected(), "the thread ended");
+}

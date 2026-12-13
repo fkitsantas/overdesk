@@ -167,7 +167,7 @@ fn me() -> i32 {
 fn ask(frame: &[u8]) -> (u8, Vec<u8>) {
     use std::io::{Read, Write};
     let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me(), super::imp::challenge));
     let mut nonce = [0u8; super::helper::NONCE];
     mine.read_exact(&mut nonce).unwrap();
     mine.write_all(&nonce).unwrap();
@@ -191,7 +191,7 @@ fn our_own_code_is_answered_only_when_it_is_the_expected_process() {
     let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     mine.write_all(&[0; super::helper::NONCE]).unwrap();
     mine.write_all(&frame).unwrap();
-    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me(), super::imp::challenge));
     let mut reply = Vec::new();
     mine.read_to_end(&mut reply).unwrap();
     assert!(!served.join().unwrap(), "a stale request is refused");
@@ -202,7 +202,7 @@ fn our_own_code_is_answered_only_when_it_is_the_expected_process() {
     );
     let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     mine.write_all(&frame).unwrap();
-    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me() + 1));
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me() + 1, super::imp::challenge));
     let mut reply = Vec::new();
     mine.read_to_end(&mut reply).unwrap();
     assert!(
@@ -213,9 +213,11 @@ fn our_own_code_is_answered_only_when_it_is_the_expected_process() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "uses the real login Keychain; run with --ignored on a test machine"]
 fn the_helper_serves_its_own_code_one_item_at_a_time_and_refuses_any_other_item() {
     use super::helper::{FAILED, NOT_FOUND, OK, Op, encode_request as req};
+    if !real_keychain() {
+        return; // the real login Keychain only when the run allows it
+    }
     let account = format!("/overdesk-serve-test-{}", std::process::id());
     let (load, delete) = (
         req(Op::Load, super::SERVICE, &account, &[]),
@@ -254,6 +256,8 @@ fn helper_frames_round_trip_and_refuse_other_services() {
     assert_eq!(req.secret.as_slice(), b"secret");
     let named = encode_request(Op::Load, super::SECRETS, "/a/b#n", &[]);
     assert!(decode_request(&named[..]).is_ok());
+    let delete = encode_request(Op::Delete, super::SERVICE, "/a/b", &[]);
+    assert_eq!(decode_request(&delete[..]).unwrap().op, Op::Delete);
     for bad in [
         encode_request(Op::Load, "com.apple.other", "/a/b", &[]),
         encode_request(Op::Load, super::SERVICE, "relative", &[]),
@@ -300,6 +304,13 @@ fn an_import_deletes_key_der_only_after_an_identical_read_back() {
     finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
     assert!(!file.exists());
     assert_eq!(w.len(), 3);
+    // A key.der that will not go (a folder in its place) stays, and says why.
+    std::fs::create_dir(&file).unwrap();
+    finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
+    assert!(
+        file.exists() && matches!(w[3..], [StoreWarning::MigratedKeyFileKept(_)]),
+        "{w:?}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -330,9 +341,11 @@ fn a_helper_that_is_missing_or_silent_never_yields_a_secret() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "uses the real login Keychain; run with --ignored on a test machine"]
 fn a_helper_that_cannot_start_falls_back_to_the_keychain_in_this_process() {
     use super::helper::{NOT_FOUND, Op, Request};
+    if !real_keychain() {
+        return; // the real login Keychain only when the run allows it
+    }
     let account = format!("/overdesk-fallback-test-{}", std::process::id());
     let req = |op| Request {
         op,
@@ -406,7 +419,8 @@ fn a_peer_that_is_no_socket_is_refused_before_anything_is_read() {
     let file = std::fs::File::open("/dev/null").unwrap();
     assert!(!super::imp::serve_on(
         std::os::unix::net::UnixStream::from(OwnedFd::from(file)),
-        me()
+        me(),
+        super::imp::challenge
     ));
 }
 
@@ -415,7 +429,7 @@ fn a_peer_that_is_no_socket_is_refused_before_anything_is_read() {
 fn a_peer_that_leaves_before_its_request_is_complete_gets_no_answer() {
     // Gone before or after the server starts reading: either way it gets no answer.
     let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me()));
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me(), super::imp::challenge));
     drop(mine);
     assert!(!served.join().unwrap());
 }
@@ -520,4 +534,274 @@ fn the_dpapi_backend_round_trips_and_refuses_a_damaged_blob() {
         super::imp::delete(dir.path(), name).unwrap();
         assert!(super::imp::load(dir.path(), name, &mut w).unwrap().is_none());
     }
+}
+
+/// A plain file that cannot be opened for writing is not emptied, and keeps what it holds.
+#[cfg(unix)]
+#[test]
+fn a_read_only_key_file_is_not_emptied() {
+    use std::os::unix::fs::PermissionsExt;
+    if super::super::effective_uid() == 0 {
+        return; // root writes anything, so there is nothing to see
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("key.der");
+    std::fs::write(&file, b"key").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(!super::empty_plain_file(&file));
+    assert_eq!(std::fs::read(&file).unwrap(), b"key");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_device_key_and_a_named_secret_are_separate_keychain_items_named_by_the_folder() {
+    let dir = std::path::Path::new("/a/store");
+    assert_eq!(super::imp::target(dir, None), (super::SERVICE, "/a/store".to_owned()));
+    assert_eq!(
+        super::imp::target(dir, Some("seed")),
+        (super::SECRETS, "/a/store#seed".to_owned())
+    );
+}
+
+/// Environment variable telling a helper child of [`helper_child`] what to do.
+#[cfg(target_os = "macos")]
+const CHILD_MODE: &str = "OVERDESK_TEST_HELPER_MODE";
+
+/// A script in `dir` that execs this test binary as a helper child doing `mode` (see
+/// [`helper_child_entry`]). The exec keeps the script's pid, so the child the parent checks is this
+/// very code. The harness's own output goes to `/dev/null`; the socket stays on stdin.
+#[cfg(target_os = "macos")]
+fn helper_child(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = std::env::current_exe().unwrap();
+    let script = dir.join(mode);
+    let body = format!(
+        "#!/bin/sh\n{CHILD_MODE}={mode} exec '{}' --ignored --exact store::keystore::tests::helper_child_entry \
+         --test-threads=1 >/dev/null 2>&1\n",
+        exe.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+/// Not a check of its own: the body of the helper children [`helper_child`] starts, which does
+/// nothing in any other process. `serve` is the real helper; the others misbehave after sending a
+/// challenge and reading its echo: `quit` reads no request, `mute` never replies, `silent` exits without a reply, and
+/// `garbage` replies with no frame.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "the entry point of helper children that other tests start"]
+fn helper_child_entry() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    let Some(mode) = std::env::var(CHILD_MODE).ok() else {
+        return;
+    };
+    if mode == "serve" {
+        super::keychain_helper_main(); // a helper child exits in there
+        unreachable!("the helper environment is set");
+    }
+    let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+    let mut sock = std::os::unix::net::UnixStream::from(fd);
+    sock.write_all(&[7; super::helper::NONCE]).unwrap();
+    // The parent writes only once it has checked this process, so the echo means the check is over.
+    let mut echo = [0; super::helper::NONCE];
+    sock.read_exact(&mut echo).unwrap();
+    if mode == "quit" {
+        return;
+    }
+    let _ = super::helper::decode_request(&mut sock); // read, though its account is refused
+    match mode.as_str() {
+        "mute" => std::thread::sleep(std::time::Duration::from_secs(60)),
+        "garbage" => sock.write_all(b"x").unwrap(),
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_of_our_own_code_is_answered_or_refused_by_what_it_does_after_the_challenge() {
+    use super::helper::{FAILED, Op, Request};
+    use super::imp::{ChildError, TIMEOUT, answer, via_child};
+    let scratch = tempfile::tempdir().unwrap();
+    let child = |mode| helper_child(scratch.path(), mode);
+    let req = |secret: usize| Request {
+        op: Op::Load,
+        service: super::SERVICE.into(),
+        account: "not-absolute".into(), // refused before any Keychain call
+        secret: Zeroizing::new(vec![7; secret]),
+    };
+    // The real helper answers (here: refuses the account), in a child and through `answer`.
+    assert_eq!(super::probe_with(&child("serve")), Ok("account refused".to_owned()));
+    let (status, text) = answer(Some(&child("serve")), &req(0)).unwrap();
+    assert_eq!((status, text.as_slice()), (FAILED, &b"account refused"[..]));
+    assert!(super::probe_with(std::path::Path::new("/usr/bin/false")).is_err());
+    // Gone before taking a request too big for the socket's buffers: the write fails, and the caller may fall back.
+    let quit = via_child(&child("quit"), &req(super::helper::MAX), TIMEOUT);
+    assert!(matches!(quit, Err(ChildError::Unavailable(m)) if m == "request not delivered"));
+    // Took the request and said nothing: a refusal, which may fall back.
+    let silent = via_child(&child("silent"), &req(0), TIMEOUT);
+    assert!(matches!(silent, Err(ChildError::Unavailable(m)) if m.contains("no reply")));
+    // Took it and answered nonsense, or never: a failure, never a fallback.
+    let garbage = via_child(&child("garbage"), &req(0), TIMEOUT);
+    assert!(matches!(garbage, Err(ChildError::Failed(m)) if m.starts_with("keychain helper:")));
+    let mute = via_child(&child("mute"), &req(0), std::time::Duration::from_secs(3));
+    assert!(matches!(mute, Err(ChildError::Failed(m)) if m.contains("timed out")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_with_no_randomness_for_a_challenge_sends_nothing() {
+    use std::io::Read;
+    let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!super::imp::serve_on(theirs, me(), || None));
+    let mut sent = Vec::new();
+    mine.read_to_end(&mut sent).unwrap();
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_request_another_process_sends_after_our_echo_gets_no_answer() {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    let (mut mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || super::imp::serve_on(theirs, me(), super::imp::challenge));
+    let mut nonce = [0u8; super::helper::NONCE];
+    mine.read_exact(&mut nonce).unwrap();
+    mine.write_all(&nonce).unwrap();
+    // The same request `ask` gets an answer to, but cat sends it: cat is the last sender now.
+    let scratch = tempfile::tempdir().unwrap();
+    let frame = scratch.path().join("frame");
+    std::fs::write(
+        &frame,
+        super::helper::encode_request(super::helper::Op::Load, "not-ours", "/x", &[]),
+    )
+    .unwrap();
+    let cat = std::process::Command::new("/bin/cat")
+        .arg(&frame)
+        .stdout(std::process::Stdio::from(OwnedFd::from(mine.try_clone().unwrap())))
+        .status()
+        .unwrap();
+    assert!(cat.success());
+    let mut reply = Vec::new();
+    mine.read_to_end(&mut reply).unwrap();
+    assert!(!served.join().unwrap() && reply.is_empty(), "{reply:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_a_complete_socket_list_and_swaps_that_all_succeed_let_the_process_go_on() {
+    use std::cell::RefCell;
+    const SOCKET: i32 = 2; // PROX_FDTYPE_SOCKET
+    // proc_pidinfo giving `records`: the bytes it needs when asked, else the records and their bytes.
+    let list = |records: Vec<[i32; 2]>| {
+        move |buf: Option<&mut [[i32; 2]]>| {
+            let bytes = i32::try_from(records.len() * 8).unwrap();
+            if let Some(buf) = buf {
+                buf[..records.len()].copy_from_slice(&records);
+            }
+            bytes
+        }
+    };
+    let null = || std::fs::File::open("/dev/null");
+    let ok = |_| true;
+    let swap_ok = |_, _| true;
+    let sockets = || vec![[0, 1], [1, SOCKET], [2, SOCKET], [7, SOCKET], [8, 3]];
+    // Every failure ends it: no size, no list, an empty or possibly cut list, a failed close, open or swap.
+    assert!(!super::imp::detach_with(|_| -1, ok, swap_ok, null));
+    assert!(!super::imp::detach_with(
+        |b: Option<&mut [[i32; 2]]>| if b.is_some() { -1 } else { 8 },
+        ok,
+        swap_ok,
+        null
+    ));
+    assert!(!super::imp::detach_with(
+        |b: Option<&mut [[i32; 2]]>| if b.is_some() { 0 } else { 8 },
+        ok,
+        swap_ok,
+        null
+    ));
+    let full = |b: Option<&mut [[i32; 2]]>| b.map_or(8, |b| i32::try_from(b.len() * 8).unwrap());
+    assert!(!super::imp::detach_with(full, ok, swap_ok, null));
+    assert!(!super::imp::detach_with(list(sockets()), |_| false, swap_ok, null));
+    let gone = || std::fs::File::open("/nonexistent/null");
+    assert!(!super::imp::detach_with(list(sockets()), ok, swap_ok, gone));
+    assert!(!super::imp::detach_with(list(sockets()), ok, |_, _| false, null));
+    // The good case: sockets past stdio are closed, those on it are swapped for one /dev/null, others are left.
+    let (closed, swapped, opened) = (RefCell::new(vec![]), RefCell::new(vec![]), RefCell::new(0));
+    let open = || {
+        *opened.borrow_mut() += 1;
+        std::fs::File::open("/dev/null")
+    };
+    let went_on = super::imp::detach_with(
+        list(sockets()),
+        |fd| {
+            closed.borrow_mut().push(fd);
+            true
+        },
+        |from, to| {
+            swapped.borrow_mut().push((from, to));
+            true
+        },
+        open,
+    );
+    assert!(went_on);
+    assert_eq!(*closed.borrow(), [7]);
+    let swapped = swapped.borrow();
+    assert_eq!(swapped.iter().map(|s| s.1).collect::<Vec<_>>(), [1, 2]);
+    assert!(
+        swapped[0].0 == swapped[1].0 && swapped[0].0 > 2,
+        "one /dev/null for both"
+    );
+    assert_eq!(*opened.borrow(), 1);
+}
+
+/// Whether this run may use the real login Keychain: only with `OVERDESK_REAL_KEYCHAIN=1`, which
+/// `scripts/coverage.sh` sets (as for `tests/keychain_helper.rs`).
+#[cfg(target_os = "macos")]
+fn real_keychain() -> bool {
+    std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_some_and(|v| v == "1")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_keychain_backend_keeps_replaces_and_forgets_the_device_key_and_a_named_secret() {
+    if !real_keychain() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(format!("/overdesk-keystore-test-{}", std::process::id()));
+    let outcome = std::panic::catch_unwind(|| {
+        let mut w = Vec::new();
+        for name in [None, Some("seed")] {
+            assert!(super::imp::load(&dir, name, &mut w).unwrap().is_none());
+            super::imp::save(&dir, name, b"one", &mut w).unwrap();
+            super::imp::save(&dir, name, b"two", &mut w).unwrap();
+            let got = super::imp::load(&dir, name, &mut w).unwrap().unwrap();
+            assert_eq!(got.as_slice(), b"two");
+            super::imp::delete(&dir, name).unwrap();
+            super::imp::delete(&dir, name).unwrap(); // nothing there, nothing to delete
+            assert!(super::imp::load(&dir, name, &mut w).unwrap().is_none());
+        }
+        assert!(w.is_empty(), "the Keychain has nothing to warn about");
+    });
+    for name in [None, Some("seed")] {
+        let _ = super::imp::delete(&dir, name);
+    }
+    outcome.unwrap();
+}
+
+/// An empty secret comes back empty (DPAPI gives no buffer at all for it), and a `key.dpapi` that
+/// cannot be read is an error, never "no key".
+#[cfg(windows)]
+#[test]
+fn the_dpapi_backend_keeps_an_empty_secret_and_refuses_an_unreadable_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Vec::new();
+    super::imp::save(dir.path(), Some("empty"), b"", &mut w).unwrap();
+    let got = super::imp::load(dir.path(), Some("empty"), &mut w).unwrap();
+    assert_eq!(got.as_deref().map(Vec::as_slice), Some(&b""[..]));
+    std::fs::create_dir(dir.path().join("key.dpapi")).unwrap(); // a folder cannot be read as a file
+    assert!(super::imp::load(dir.path(), None, &mut w).is_err());
 }

@@ -582,6 +582,15 @@ impl Live {
     /// daemon answers on once it has sent each goodbye, for a caller that must not end before that, and
     /// whether the daemon's queue was full for any of it, so the caller tries again soon.
     fn sync(&mut self) -> (Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>>, bool) {
+        let daemon = self.mdns.daemon().clone();
+        self.sync_with(|full| daemon.unregister(full))
+    }
+
+    /// [`Live::sync`] with the daemon's `unregister` passed in, so a test can make its queue full.
+    fn sync_with(
+        &mut self,
+        unregister: impl Fn(&str) -> Result<mdns_sd::Receiver<mdns_sd::UnregisterStatus>, mdns_sd::Error>,
+    ) -> (Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>>, bool) {
         let day = rid::today();
         let mut want: BTreeMap<PeerId, bool> = self
             .keys
@@ -614,7 +623,7 @@ impl Live {
             if want.contains_key(id) {
                 return true;
             }
-            match self.mdns.daemon().unregister(full) {
+            match unregister(full) {
                 Ok(sent) => goodbyes.push(sent),
                 // A full queue took nothing: kept, so the next sync withdraws it. No other error passes with a retry.
                 Err(mdns_sd::Error::Again) => {
@@ -706,9 +715,7 @@ impl Drop for Advertiser {
     /// Withdraws the announcements; errors are ignored as the daemon may already be gone.
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.thread.take().map(std::thread::JoinHandle::join);
     }
 }
 
@@ -1078,6 +1085,19 @@ impl Browser {
         prepare: impl FnOnce(&ServiceDaemon) -> Result<(), mdns_sd::Error>,
         map: impl FnMut(ServiceEvent) -> Option<T> + Send + 'static,
     ) -> Result<(Self, mpsc::Receiver<T>), DiscoveryError> {
+        Self::start_watching(mdns, changed, lost, prepare, map, watch_network)
+    }
+
+    /// [`Browser::start_with`] with the network watch started by `watch` ([`watch_network`]), so a
+    /// test can have it refused.
+    fn start_watching<T: Send + 'static>(
+        mdns: &Mdns,
+        changed: fn() -> T,
+        lost: fn(PeerId) -> T,
+        prepare: impl FnOnce(&ServiceDaemon) -> Result<(), mdns_sd::Error>,
+        map: impl FnMut(ServiceEvent) -> Option<T> + Send + 'static,
+        watch: Watch<T>,
+    ) -> Result<(Self, mpsc::Receiver<T>), DiscoveryError> {
         if mdns.0.browsing.swap(true, SeqCst) {
             return Err(DiscoveryError::BrowserRunning);
         }
@@ -1088,7 +1108,7 @@ impl Browser {
         // Bounded: a flood of announcements must not grow memory while the UI is slow.
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
         let gate = Arc::new(BrowseGate::default());
-        if let Err(e) = watch_network(daemon, tx.clone(), changed, gate.flag()) {
+        if let Err(e) = watch(daemon, tx.clone(), changed, gate.flag()) {
             let _ = daemon.stop_browse(SERVICE);
             mdns.0.browsing.store(false, SeqCst);
             return Err(e.into());
@@ -1112,6 +1132,9 @@ impl Browser {
         ))
     }
 }
+
+/// What starts a browser's network watch: [`watch_network`], or a test's stand-in.
+type Watch<T> = fn(&ServiceDaemon, mpsc::SyncSender<T>, fn() -> T, Arc<AtomicBool>) -> Result<(), mdns_sd::Error>;
 
 /// Passes `change` on; `false` once the receiver is gone. A `lossy` change (a network
 /// change, which only makes a redial come sooner) is dropped on a full queue. Any other waits for room:
