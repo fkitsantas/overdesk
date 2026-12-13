@@ -308,8 +308,13 @@ fn hand_off_done(e: &std::io::Error) -> bool {
 /// Binds the endpoint. Only the lock holder calls this, so a socket file left by a crash is stale.
 #[cfg(unix)]
 fn listen(dir: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
+    listen_at(dir, endpoint(dir))
+}
+
+/// [`listen`] on `path`, the endpoint chosen for the store folder `dir`.
+#[cfg(unix)]
+fn listen_at(dir: &std::path::Path, path: std::path::PathBuf) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::MetadataExt;
-    let path = endpoint(dir);
     // Only the /tmp fallback sits in a folder of its own; there it must be ours before anything is bound.
     if let Some(parent) = path.parent().filter(|p| *p != dir && p.starts_with("/tmp")) {
         private_folder(parent, std::fs::metadata(dir)?.uid())?;

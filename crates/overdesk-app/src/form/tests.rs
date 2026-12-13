@@ -84,3 +84,10 @@ fn an_activation_that_could_not_start_opens_nothing_and_shows_no_wait() {
     });
     assert!(matches!(form, Activation::Idle), "no code, no page and no Waiting row");
 }
+
+#[test]
+fn copying_while_not_waiting_changes_nothing() {
+    let mut form = Activation::Idle;
+    form.copied("AB12-CD34");
+    assert!(matches!(form, Activation::Idle));
+}

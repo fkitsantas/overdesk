@@ -790,3 +790,17 @@ fn a_new_attempt_clears_the_last_ones_error_so_the_same_failure_is_said_again() 
     let _ = app.diagnose(false, fake_save);
     assert_eq!(app.notice, None);
 }
+
+#[test]
+fn a_disconnect_from_the_extension_with_nothing_running_says_nothing() {
+    let (mut app, _) = app();
+    assert_eq!(host(&mut app, HostMsg::Request(Request::Disconnect)).units(), 0);
+}
+
+#[test]
+fn the_permissions_line_says_each_one_by_name() {
+    assert_eq!(
+        permissions_line((true, false)),
+        "permissions: input monitoring yes, accessibility no"
+    );
+}

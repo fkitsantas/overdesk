@@ -256,14 +256,7 @@ impl App {
             format!("app screen: {screen}"),
             format!("tray: {}, open at login: {}", yes(self.tray.is_some()), yes(self.login)),
         ];
-        if cfg!(target_os = "macos") {
-            let (input, access) = super::permissions();
-            lines.push(format!(
-                "permissions: input monitoring {}, accessibility {}",
-                yes(input),
-                yes(access)
-            ));
-        }
+        lines.extend(cfg!(target_os = "macos").then(|| permissions_line(super::permissions())));
         lines
     }
 
@@ -382,6 +375,16 @@ fn tray_timer(gap: Duration) -> Task<Message> {
     Task::perform(async move { tokio::time::sleep(gap).await }, |()| {
         Message::Host(HostMsg::TrayRetry)
     })
+}
+
+/// The diagnostics line for the two permissions a Mac asks for: `(input monitoring, accessibility)`.
+fn permissions_line((input, access): (bool, bool)) -> String {
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    format!(
+        "permissions: input monitoring {}, accessibility {}",
+        yes(input),
+        yes(access)
+    )
 }
 
 #[cfg(test)]

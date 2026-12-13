@@ -546,3 +546,30 @@ fn a_screen_is_named_by_id_and_then_by_id_with_its_index() {
         (PEER, screen_name(PEER, 2), r)
     );
 }
+
+#[test]
+fn a_step_from_a_place_that_names_no_monitor_stays_where_it_is() {
+    let (mine, theirs) = (whole(100, 100), whole(80, 80));
+    let nowhere = Placement {
+        mine: 7,
+        side: Side::Right,
+        theirs: 0,
+        offset: 0,
+    };
+    assert_eq!(nowhere.step(&mine, &theirs, Side::Below, false), nowhere);
+    let no_theirs = Placement {
+        mine: 0,
+        theirs: 7,
+        ..nowhere
+    };
+    assert_eq!(no_theirs.step(&mine, &theirs, Side::Below, false), no_theirs);
+}
+
+#[test]
+fn a_snap_skips_a_side_whose_offset_would_not_fit_a_coordinate() {
+    // Not a block `Block::new` would make: its sides pass the limit that keeps every offset in range.
+    let mine = Block(vec![r(0, 0, 10, u32::MAX)]);
+    let theirs = Block(vec![r(0, 100, 10, 10)]);
+    let at = Placement::snap(&mine, &theirs, (0, i32::MAX));
+    assert!(matches!(at, Some(p) if !p.side.horizontal()), "{at:?}");
+}

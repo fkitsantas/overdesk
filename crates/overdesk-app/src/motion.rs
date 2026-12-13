@@ -428,13 +428,13 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
                 modifiers,
                 ..
             }) if st.focused && !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
-                if let Some(message) = &self.activate {
-                    // A held key repeats: it is taken too (or Space would scroll the page), but presses once.
-                    if !repeat {
-                        shell.publish(message());
-                    }
-                    shell.capture_event();
+                // A control without an action lost its focus above, so a focused one has one.
+                let message = self.activate.as_ref().expect("a focused control has an action");
+                // A held key repeats: it is taken too (or Space would scroll the page), but presses once.
+                if !repeat {
+                    shell.publish(message());
                 }
+                shell.capture_event();
             }
             // The primary button takes over (a scroll-wheel or side-button press does not): the ring goes, so it never marks a control the user is not using.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if st.focused => {

@@ -583,3 +583,10 @@ fn every_layout_problem_has_its_own_sentence_and_only_straight_edges_touch() {
     assert!(a.adjacent(&b, 1, 0));
     assert!(!a.adjacent(&b, 1, 1) && !a.adjacent(&b, 0, 0) && !a.adjacent(&b, 2, 0));
 }
+
+#[test]
+fn a_computer_with_no_monitor_that_has_a_size_leaves_the_cursor_where_it_is() {
+    let nowhere = |_| None::<((), Rect)>;
+    assert_eq!(walk(&[], (5, 5), (3, 0), nowhere), ((5, 5), None));
+    assert_eq!(walk(&[r(0, 0, 0, 0)], (5, 5), (3, 0), nowhere), ((5, 5), None));
+}

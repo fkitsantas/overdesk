@@ -24,6 +24,8 @@ fn every_host_call_reaches_the_app_as_its_own_request() {
         h.restart();
         h.set_state(Arc::new(7_u8));
         h.disconnect();
+        h.refresh();
+        h.exit();
     });
     assert!(matches!(&requests[0], Request::Status(Some(l)) if *l == line));
     assert!(matches!(&requests[1], Request::Status(None)));
@@ -33,7 +35,9 @@ fn every_host_call_reaches_the_app_as_its_own_request() {
     assert!(matches!(&requests[5], Request::Restart));
     assert!(matches!(&requests[6], Request::State(Opaque(s)) if s.downcast_ref::<u8>() == Some(&7)));
     assert!(matches!(&requests[7], Request::Disconnect));
-    assert_eq!(requests.len(), 8);
+    assert!(matches!(&requests[8], Request::Refresh));
+    assert!(matches!(&requests[9], Request::Exit));
+    assert_eq!(requests.len(), 10);
 }
 
 #[test]
@@ -72,6 +76,14 @@ fn an_extension_and_its_screens_do_nothing_until_they_override() {
     Bare.on_menu("x");
     Bare.on_button();
     Bare.on_state(&state);
+    Bare.on_system_quit();
+    assert!(Bare.licensed_to().is_none());
+    assert!(Bare.activate().is_none());
+    assert!(!Bare.pro());
+    assert_eq!(Bare.report(2), crate::free_report(2));
+    assert!(Bare.holding().is_none());
+    Bare.nudge(overdeskd::Side::Left, true);
+    Bare.cancel_move();
     assert!(Bare.ui().is_none());
     assert!(Bare.view(Slot::Page, &cx).is_none());
     Bare.update(&1_u8, &Host::detached());

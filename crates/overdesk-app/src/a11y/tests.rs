@@ -406,6 +406,11 @@ fn nothing_is_walked_until_a_reader_listens() {
 fn the_answers_to_a_reader() {
     assert_eq!(answer(Ask::Refresh).units(), 0);
     assert_eq!(answer(Ask::Press(1)).units(), 1);
+    assert_eq!(
+        answer(Ask::Set(1, Typed("typed".into()))).units(),
+        1,
+        "the text goes to the field"
+    );
     assert!(answer(Ask::Focus(1)).units() >= 2, "focus, then scroll it into view");
 }
 
@@ -663,4 +668,20 @@ fn the_window_is_placed_in_physical_pixels_or_not_at_all() {
         None,
         "Wayland keeps the position to itself"
     );
+}
+
+#[test]
+fn a_custom_operation_state_the_walk_does_not_know_is_left_alone() {
+    let mut walk = Walk {
+        items: Vec::new(),
+        shift: 0.0,
+        act: None,
+        skip: false,
+        live: false,
+        heading: 0,
+        blank: false,
+        secret: false,
+    };
+    Operation::<Vec<Item>>::custom(&mut walk, None, Rectangle::default(), &mut 5_u8);
+    assert!(walk.items.is_empty());
 }

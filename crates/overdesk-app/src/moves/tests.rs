@@ -352,3 +352,59 @@ fn origins_too_far_apart_to_subtract_give_no_placement_and_no_panic() {
     other.placement = None;
     assert_eq!(d.placement(OTHER), None);
 }
+
+/// The real desk whose `step` never moves: `None` (no way to go) or the same place (blocked).
+struct Stuck(DeskView, bool);
+
+impl Seats for Stuck {
+    fn mine(&self) -> &BlockView {
+        self.0.mine()
+    }
+    fn others(&self) -> &[BlockView] {
+        self.0.others()
+    }
+    fn placement(&self, peer: PeerId) -> Option<Placement> {
+        self.0.placement(peer)
+    }
+    fn step(&self, _: PeerId, at: Placement, _: Side, _: bool) -> Option<Placement> {
+        self.1.then_some(at)
+    }
+    fn place(&self, peer: PeerId, at: Placement) -> Option<BlockView> {
+        self.0.place(peer, at)
+    }
+    fn words(&self, peer: PeerId, at: Placement) -> String {
+        self.0.words(peer, at)
+    }
+    fn sits(&self, other: &BlockView) -> String {
+        self.0.sits(other)
+    }
+}
+
+#[test]
+fn a_step_with_nowhere_to_go_says_nothing_and_a_blocked_one_names_the_way_and_then_still_blocked() {
+    let mut m = Moves::default();
+    m.press(&right(), OTHER);
+    let said = m.line(&right());
+    m.nudge(&Stuck(right(), false), Side::Left, false);
+    assert_eq!(m.line(&right()), said, "no step: the line stays");
+    for (dir, way) in [
+        (Side::Left, "left"),
+        (Side::Right, "right"),
+        (Side::Above, "up"),
+        (Side::Below, "down"),
+    ] {
+        let d = Stuck(right(), true);
+        m.nudge(&d, dir, false);
+        assert_eq!(m.line(&d), format!("Nothing further {way}."));
+        m.nudge(&d, dir, false);
+        assert_eq!(m.line(&d), format!("Still nothing further {way}."));
+    }
+}
+
+#[test]
+fn a_computer_that_left_the_desk_while_held_is_put_down_by_the_next_arrow() {
+    let mut m = Moves::default();
+    m.press(&right(), OTHER);
+    m.nudge(&desk(None), Side::Left, false);
+    assert_eq!(m.held(), None);
+}

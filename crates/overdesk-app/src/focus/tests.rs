@@ -91,3 +91,10 @@ fn scrolling_is_a_task_only_when_there_is_somewhere_to_go() {
         "move the focus, then reveal it"
     );
 }
+
+#[test]
+fn the_focus_search_visits_what_is_inside_a_container() {
+    let mut visited = false;
+    AnyFocused(false).traverse(&mut |_| visited = true);
+    assert!(visited, "it hands itself to the container's children");
+}

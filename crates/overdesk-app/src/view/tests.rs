@@ -1897,3 +1897,14 @@ fn starting_is_said_by_a_screen_reader() {
     let items = crate::a11y::tests::walked(&mut rig, None);
     assert!(items.iter().any(|i| i.label == "Starting…" && i.live), "{items:?}");
 }
+
+#[test]
+fn the_desk_map_marks_the_other_computer_only_while_it_drives() {
+    let state = crate::tests::desk_state(Some(true));
+    let app = App::new(Screen::Starting, ThemeMode::Light);
+    for mode in [Mode::Driving, Mode::Local] {
+        let mut ui = simulator(app.desk_view(&state, mode, 200, false));
+        let line = app.moves.line(state.desk.as_ref().unwrap());
+        assert!(has(&mut ui, &line), "{mode:?} shows where it sits: {line}");
+    }
+}

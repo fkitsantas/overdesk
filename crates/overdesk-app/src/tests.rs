@@ -1876,3 +1876,63 @@ fn the_page_that_follows_try_again_takes_the_focus_and_a_plain_start_does_not() 
         "a plain start"
     );
 }
+
+#[test]
+fn the_inbox_and_the_feed_are_the_same_subscription_while_they_are_the_same_receiver() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |h: &dyn Fn(&mut DefaultHasher)| {
+        let mut s = DefaultHasher::new();
+        h(&mut s);
+        s.finish()
+    };
+    let inbox = Inbox(Arc::new(tokio::sync::Mutex::new(Host::channel().1)));
+    let other = Inbox(Arc::new(tokio::sync::Mutex::new(Host::channel().1)));
+    assert_eq!(hash(&|s| inbox.hash(s)), hash(&|s| inbox.clone().hash(s)));
+    assert_ne!(hash(&|s| inbox.hash(s)), hash(&|s| other.hash(s)));
+    let feed = |id| Feed {
+        id,
+        rx: watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
+    };
+    assert_eq!(hash(&|s| feed(1).hash(s)), hash(&|s| feed(1).hash(s)));
+    assert_ne!(hash(&|s| feed(1).hash(s)), hash(&|s| feed(2).hash(s)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_quit_by_the_system_with_no_controller_and_no_extension_just_ends() {
+    system_quit(None); // nothing to say goodbye to, nobody to tell
+}
+
+#[test]
+fn a_failed_start_tells_the_extension_nothing_is_running() {
+    let counting = Arc::new(Counting::default());
+    let mut app = app("ext-failed-start");
+    app.ext = Some(counting.clone());
+    let _ = app.apply(Message::Started(Err("denied".into())));
+    assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(matches!(app.screen, Screen::Failed(_)));
+}
+
+#[test]
+fn a_screen_reader_refresh_and_the_page_keys_are_handled_by_the_app() {
+    let mut app = app("a11y-page");
+    assert_eq!(app.apply(Message::A11y(a11y::Ask::Refresh)).units(), 0);
+    assert!(app.apply(Message::Page(focus::STEP)).units() > 0, "the page scrolls");
+}
+
+#[test]
+fn only_a_running_screen_has_a_desk() {
+    assert!(desk_of(&Screen::Starting).is_none());
+}
+
+#[test]
+fn keys_that_are_not_key_presses_never_move_a_held_computer() {
+    let event = iced::Event::Window(iced::window::Event::Focused);
+    assert!(move_key(event, iced::event::Status::Ignored, iced::window::Id::unique()).is_none());
+}
+
+#[test]
+fn tabbing_off_every_control_puts_a_picked_up_computer_back() {
+    let ran = run_typing(tabbed_out(view::MOVE_BUTTON.into()));
+    assert!(matches!(ran.messages[..], [Message::TabbedOut]));
+}

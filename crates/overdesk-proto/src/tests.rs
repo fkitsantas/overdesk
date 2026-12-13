@@ -952,3 +952,29 @@ fn an_appimage_counts_only_for_a_program_inside_its_mount_and_named_overdesk() {
         None
     );
 }
+
+#[test]
+fn an_appimage_needs_both_variables_to_be_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let image = dir.path().join("Overdesk-1.2.AppImage");
+    std::fs::write(&image, b"").unwrap();
+    let inside = mount.join("overdesk");
+    let env = |image: bool, appdir: bool| {
+        let (image, mount) = (
+            image.then(|| image_os(&dir)),
+            appdir.then(|| mount.clone().into_os_string()),
+        );
+        move |k: &str| if k == "APPIMAGE" { image.clone() } else { mount.clone() }
+    };
+    fn image_os(dir: &tempfile::TempDir) -> std::ffi::OsString {
+        dir.path().join("Overdesk-1.2.AppImage").into_os_string()
+    }
+    assert_eq!(
+        appimage_in(&inside, env(true, true)),
+        std::fs::canonicalize(&image).ok()
+    );
+    assert_eq!(appimage_in(&inside, env(true, false)), None, "no mount named");
+    assert_eq!(appimage_in(&inside, env(false, true)), None, "no image named");
+}

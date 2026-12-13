@@ -234,3 +234,9 @@ fn a_failure_shows_as_its_own_sentence() {
     assert_eq!(text(&unnamed), unnamed.to_string());
     assert!(!text(unnamed).is_empty());
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_a_mac_the_login_item_is_stale_whenever_it_is_on() {
+    assert_eq!(stale(Path::new("/anywhere/overdesk")), is_enabled());
+}

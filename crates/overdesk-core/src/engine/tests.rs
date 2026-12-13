@@ -1291,3 +1291,18 @@ fn a_bad_desk_is_refused_and_the_one_in_force_stays() {
 
 /// Far longer than any hold a guess could time out: a held button is never guessed away.
 const LONG: u64 = 60_000;
+
+#[test]
+fn laying_a_held_desk_with_none_held_changes_nothing_and_a_cursor_on_the_peer_keeps_its_own_spot() {
+    let mut mac = engine(MAC);
+    mac.lay_pending();
+    assert_eq!(mac.laid(), 0, "nothing held");
+    mac.switcher.on_peer = true;
+    mac.set_desk(&Desk {
+        version: 2,
+        author: MAC,
+        screens: vec![ds(MAC, 0, 1440, 900), ds(PC, 1440, 1920, 1080)],
+    })
+    .unwrap();
+    assert_eq!(mac.laid(), 1, "the new desk is in force");
+}

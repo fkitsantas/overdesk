@@ -131,6 +131,29 @@ fn a_second_launch_reaches_the_running_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_socket_under_tmp_gets_a_private_folder_of_its_own_before_it_is_bound() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::scratch("tmp-socket");
+    let folder = std::path::Path::new("/tmp").join(format!("overdesk-test-{}", std::process::id()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        listen_at(&dir, folder.join("overdesk.sock")).unwrap();
+    });
+    assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+    // Another user's (here: an open) folder under that name is refused, not bound in.
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rt.block_on(async {
+        assert!(listen_at(&dir, folder.join("overdesk.sock")).is_err());
+    });
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn only_https_addresses_are_opened() {
     for target in [
@@ -458,4 +481,61 @@ fn the_quit_runs_before_the_post_that_ends_the_app_returns() {
     // SAFETY: a constant of AppKit, which is linked.
     let terminate = unsafe { objc2_app_kit::NSApplicationWillTerminateNotification };
     assert_eq!(post(terminate), 1);
+}
+
+#[test]
+fn the_browser_and_the_file_manager_are_each_systems_own() {
+    let (open, reveal) = if cfg!(target_os = "macos") {
+        ("open", "open")
+    } else if cfg!(windows) {
+        ("rundll32", "explorer")
+    } else {
+        ("xdg-open", "xdg-open")
+    };
+    let command = opener("https://overdesk.org/a?b=1&c=2").unwrap();
+    assert_eq!(command.get_program(), open);
+    assert_eq!(command.get_args().last().unwrap(), "https://overdesk.org/a?b=1&c=2");
+    assert_eq!(reveal_command(std::path::Path::new("/tmp/d.txt")).get_program(), reveal);
+}
+
+#[cfg(windows)]
+#[test]
+fn each_second_launch_comes_forward_once_through_the_pipe_and_the_listener_ends_with_its_reader() {
+    use iced::futures::StreamExt;
+    let dir = crate::scratch("serve-pipe");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert!(endpoint(&dir).starts_with(r"\\.\pipe\overdesk-"));
+    rt.block_on(async {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(4);
+        let task = tokio::spawn({
+            let dir = dir.clone();
+            async move { serve(&dir, tx).await }
+        });
+        let wait = std::time::Duration::from_millis(300);
+        // The pipe is made a moment after the task starts: knock until it answers.
+        for _ in 0..2 {
+            loop {
+                notify_running(&dir);
+                if tokio::time::timeout(wait, rx.next()).await == Ok(Some(())) {
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        for _ in 0..50 {
+            notify_running(&dir); // the next launch finds nobody reading
+            if task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the listener ended")
+            .unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

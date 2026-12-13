@@ -695,3 +695,45 @@ fn a_drag_between_origins_too_far_apart_to_subtract_does_not_panic() {
     let other = block(2, "Laptop", vec![r(-2_100_000_000, 0, 1280, 720)], true);
     let _ = snap_drag(&me, &other, (1.0, 1.0));
 }
+
+#[test]
+fn a_computer_with_no_place_is_said_by_its_name_alone() {
+    let mut laptop = other_at((4160, 0), false);
+    laptop.placement = None;
+    assert_eq!(sits(&laptop, 2), "Laptop, offline");
+}
+
+#[test]
+fn a_redraw_asks_for_the_next_frame_only_and_other_events_change_nothing() {
+    let mut rig = rig(arranger(vec![me(), right_of_both()]));
+    let (_, captured) = rig.send(Event::Window(window::Event::RedrawRequested(Instant::now())));
+    assert!(!captured && rig.msgs.is_empty(), "a frame is not a message");
+    let (_, captured) = rig.send(Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+    }));
+    assert!(!captured && rig.msgs.is_empty(), "a wheel does nothing here");
+}
+
+#[test]
+fn light_runs_on_a_ribbon_only_toward_a_computer_that_has_the_cursor() {
+    let side = vec![me(), right_of_both()];
+    assert_eq!(
+        picture(side.clone(), 9, true, 0.25).rgba,
+        picture(side.clone(), 9, false, 0.25).rgba,
+        "the cursor is on neither: no light"
+    );
+    assert_ne!(
+        picture(side.clone(), 2, true, 0.25).rgba,
+        picture(side, 9, true, 0.25).rgba
+    );
+}
+
+#[test]
+fn a_monitor_too_small_for_a_name_shows_a_bare_number_one_and_no_name() {
+    let tiny = |name| vec![me(), block(2, name, vec![r(4160, 0, 100, 50)], true)];
+    assert_eq!(
+        picture(tiny("Tiny"), 1, false, 0.0).rgba,
+        picture(tiny("Other"), 1, false, 0.0).rgba,
+        "no room for the name"
+    );
+}

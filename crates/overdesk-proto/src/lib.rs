@@ -467,11 +467,12 @@ pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
 #[doc(hidden)]
 #[must_use]
 pub fn running_appimage(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    appimage_of(
-        exe,
-        std::env::var_os("APPIMAGE")?.as_ref(),
-        std::env::var_os("APPDIR")?.as_ref(),
-    )
+    appimage_in(exe, |k| std::env::var_os(k))
+}
+
+/// [`running_appimage`] given how to read an environment variable.
+fn appimage_in(exe: &std::path::Path, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    appimage_of(exe, var("APPIMAGE")?.as_ref(), var("APPDIR")?.as_ref())
 }
 
 /// [`running_appimage`] given the two variables' values.
