@@ -141,8 +141,8 @@ impl WinLayout {
     fn decode(&mut self, n: i32, buf: &[u16; 8]) -> Raw {
         let text = String::from_utf16_lossy(&buf[..usize::try_from(n.unsigned_abs()).unwrap_or(0).min(buf.len())]);
         match n {
-            // A dead key: `text` is its spacing accent.
-            -1 => match text.chars().next() {
+            // A dead key: `text` is its spacing accent; a NUL means none was written.
+            -1 => match text.chars().next().filter(|&c| c != '\0') {
                 Some(accent) => press_dead(&mut self.pending, accent),
                 None => Raw::None,
             },
