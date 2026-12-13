@@ -11,11 +11,17 @@ async fn an_untrusted_peer_fills_only_a_small_window_and_trust_opens_it() {
     let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());
     let chunk = vec![0u8; 64 * 1024];
     let short = Duration::from_millis(300);
+    // The stream preamble already took one byte of the pre-trust window.
+    let room = 8 * 1024 - 1;
+    tokio::time::timeout(short, dialer.send.write_all(&chunk[..room]))
+        .await
+        .expect("the rest of the pre-trust window fits")
+        .unwrap();
     assert!(
-        tokio::time::timeout(short, dialer.send.write_all(&chunk))
+        tokio::time::timeout(short, dialer.send.write_all(&chunk[..1]))
             .await
             .is_err(),
-        "64 KiB must not fit before trust"
+        "one byte over the pre-trust window must not fit before trust"
     );
     assert!(listener.trust(|_| true).is_ok());
     tokio::time::timeout(Duration::from_secs(30), dialer.send.write_all(&chunk))
@@ -40,12 +46,21 @@ async fn an_unreadable_control_frame_is_skipped_and_the_next_one_arrives() {
     dialer.send.write_all(&bad).await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(2), rx.recv_control()).await;
     assert_eq!(got.unwrap().unwrap(), Control::Clipboard { text: "x".into() });
-    // A peer sending nothing but unreadable frames is cut off after a bounded number.
-    for _ in 0..70 {
-        dialer.send.write_all(&[0, 0, 0, 2, 0xFF, 0xFF]).await.unwrap();
-    }
+    // Exactly 64 unreadable frames in a row are still skipped; the good one after them arrives.
+    let mut run = [0, 0, 0, 2, 0xFF, 0xFF].repeat(64);
+    run.extend(overdesk_proto::encode_frame(&Control::Clipboard { text: "y".into() }).unwrap());
+    dialer.send.write_all(&run).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), rx.recv_control()).await;
+    assert_eq!(got.unwrap().unwrap(), Control::Clipboard { text: "y".into() });
+    // A peer sending nothing but unreadable frames is cut off at the 65th.
+    dialer
+        .send
+        .write_all(&[0, 0, 0, 2, 0xFF, 0xFF].repeat(65))
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), rx.recv_control()).await;
     assert!(matches!(
-        rx.recv_control().await,
+        ended.expect("the 65th is returned, not skipped"),
         Err(NetError::Frame(FrameError::Malformed(_)))
     ));
     // An oversized length is still fatal.
@@ -60,6 +75,7 @@ async fn an_unreadable_control_frame_is_skipped_and_the_next_one_arrives() {
 async fn a_bad_transfer_stream_is_skipped_and_the_next_one_arrives() {
     let id = crate::transport::Identity::generate().unwrap();
     let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+    server.set_gate(|_, _| true);
     let addr = server.local_addr().unwrap();
     let (_, client) = node();
     let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
@@ -97,6 +113,7 @@ async fn a_bad_transfer_stream_is_skipped_and_the_next_one_arrives() {
 async fn a_transfer_stream_that_stays_silent_is_stopped_and_the_next_one_arrives() {
     let id = crate::transport::Identity::generate().unwrap();
     let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+    server.set_gate(|_, _| true);
     let addr = server.local_addr().unwrap();
     let (_, client) = node();
     let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
@@ -172,6 +189,7 @@ async fn a_peer_that_leaves_mid_frame_ends_the_read_with_its_reason() {
 async fn a_link_lost_while_a_transfer_id_is_awaited_ends_the_accept() {
     let id = crate::transport::Identity::generate().unwrap();
     let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+    server.set_gate(|_, _| true);
     let addr = server.local_addr().unwrap();
     let (_, client) = node();
     let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });
@@ -433,6 +451,7 @@ async fn a_frame_cut_short_by_the_end_of_the_stream_or_split_and_unreadable_is_a
 async fn transfers_and_motion_on_a_closed_connection_end_with_an_error_and_a_shut_down_writer_stays_shut() {
     let id = crate::transport::Identity::generate().unwrap();
     let server = crate::transport::Node::bind_with_transfers(&id, "127.0.0.1:0".parse().unwrap(), true).unwrap();
+    server.set_gate(|_, _| true);
     let addr = server.local_addr().unwrap();
     let (_, client) = node();
     let (dialer, listener) = tokio::join!(client.connect(addr), async { server.accept().await.unwrap().await });

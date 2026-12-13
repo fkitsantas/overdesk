@@ -39,7 +39,8 @@ type NativeLayout = overdesk_platform::win::layout::WinLayout;
 type NativeLayout = overdesk_platform::linux::layout::X11Layout;
 
 /// The `FEATURE_*` bits this computer announces for gestures: a Mac says which Apple pointing
-/// devices it has; every computer announces that it acts on a Mac's gestures (see `gestures`).
+/// devices it has. Every build announces the gesture bit, but only the Pro edition acts on a
+/// Mac's gestures (see `gestures`); the free engine drops them.
 pub fn input_features() -> u64 {
     #[cfg(target_os = "macos")]
     return overdesk_platform::mac::ffi::pointing_features() | overdesk_proto::FEATURE_GESTURES;

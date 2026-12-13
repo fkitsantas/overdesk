@@ -182,7 +182,9 @@ async fn linked() -> (Link, Link, Fingerprint, Fingerprint) {
     let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let (a_fp, b_fp) = (a_id.fingerprint(), b_id.fingerprint());
     let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
     let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
     let addr = b_node.local_addr().unwrap();
     let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
     (a_link.unwrap(), b_link.unwrap(), a_fp, b_fp)

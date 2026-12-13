@@ -1059,8 +1059,9 @@ mod imp {
     use std::time::{Duration, Instant};
 
     /// How long the Secret Service may take: zbus waits for an answer without end, and a daemon that
-    /// hangs or asks a question nobody sees never gives one. Long enough for a person to answer.
-    const TIMEOUT: Duration = Duration::from_secs(120);
+    /// hangs or asks a question nobody sees never gives one. A locked keyring is skipped before any prompt, so
+    /// this bounds a hung daemon, with room left for the first-run prompt that creates the default collection.
+    const TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Runs `f` against the default collection on a fresh thread, so the blocking zbus
     /// calls can never run inside the caller's tokio runtime (that would panic). Outer `None`

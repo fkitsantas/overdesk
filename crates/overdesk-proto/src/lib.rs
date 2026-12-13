@@ -30,7 +30,7 @@ pub const FEATURE_KEY_TEXT: u64 = 1;
 /// official app). A sender must not send `Lease` to a peer that did not announce it.
 pub const FEATURE_LEASE: u64 = 2;
 /// [`Control::Hello`] feature bit: the peer maps [`Gesture::TwoFingerDoubleTap`] and
-/// [`Gesture::TwoFingerSwipe`] to actions of its own (every computer does). A sender must not send them
+/// [`Gesture::TwoFingerSwipe`] to actions of its own (every build announces it, only the Pro edition acts on them). A sender must not send them
 /// to a peer that did not announce it.
 pub const FEATURE_GESTURES: u64 = 4;
 /// [`Control::Hello`] feature bit: the sender has an Apple Magic Mouse, so its gestures can arrive.

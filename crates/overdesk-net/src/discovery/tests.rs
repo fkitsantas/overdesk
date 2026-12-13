@@ -562,6 +562,40 @@ fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
 }
 
 #[test]
+fn only_the_first_max_announced_paired_peers_are_announced() {
+    let _one = ENGINE.relock();
+    let mdns = loopback_engine().0;
+    let keys: BTreeSet<PairKey> = (0..70u8).map(|i| PairKey::from_bytes([i; 32])).collect();
+    let mut live = Live {
+        ann: Announcement {
+            fp: [1; 32],
+            name: "n".into(),
+            os: Os::Linux,
+            port: 4433,
+        },
+        mdns: mdns.clone(),
+        keys: keys.clone(),
+        pairing: None,
+        up: BTreeMap::new(),
+    };
+    // A full daemon queue asks for another try; each one registers more.
+    for _ in 0..50 {
+        if !live.sync().1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let want: BTreeSet<PeerId> = keys
+        .iter()
+        .take(64)
+        .map(|k| rid::rid(k, &live.ann.fp, rid::today()))
+        .collect();
+    assert_eq!(live.up.keys().copied().collect::<BTreeSet<_>>(), want);
+    assert_eq!(want.len(), 64);
+    mdns.0.own.relock().clear();
+}
+
+#[test]
 fn a_browser_cannot_start_on_a_daemon_that_is_shut_down_and_frees_its_slot() {
     let _one = ENGINE.relock();
     let mdns = loopback_engine().0;

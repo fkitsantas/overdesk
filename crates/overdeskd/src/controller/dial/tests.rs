@@ -107,7 +107,9 @@ use super::super::model::AppState;
 async fn linked() -> (Link, Link) {
     let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let a_node = Node::bind(&a, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
     let b_node = Node::bind(&b, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
     let addr = b_node.local_addr().unwrap();
     let (a_link, b_link) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
     (a_link.unwrap(), b_link.unwrap())

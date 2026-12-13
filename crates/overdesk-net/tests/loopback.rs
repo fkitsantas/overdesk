@@ -45,7 +45,9 @@ async fn connected() -> Pair {
 async fn connected_with(transfers: [bool; 2]) -> Pair {
     let (dialer_id, listener_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let a = Node::bind_with_transfers(&dialer_id, "127.0.0.1:0".parse().unwrap(), transfers[0]).unwrap();
+    a.set_gate(|_, _| true);
     let b = Node::bind_with_transfers(&listener_id, "127.0.0.1:0".parse().unwrap(), transfers[1]).unwrap();
+    b.set_gate(|_, _| true);
     let addr = b.local_addr().unwrap();
     let (dialer, listener) = tokio::join!(a.connect(addr), async { b.accept().await.unwrap().await });
     Pair {

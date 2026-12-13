@@ -174,7 +174,7 @@ async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinne
 
 #[tokio::test]
 async fn a_stranger_never_learns_the_real_fingerprint_while_pairing_is_closed() {
-    let (server_id, server) = node();
+    let (server_id, server) = ungated_node();
     assert!(server.set_gate(|_, _| false));
     let addr = server.local_addr().unwrap();
     let (_, stranger) = node();
@@ -184,8 +184,17 @@ async fn a_stranger_never_learns_the_real_fingerprint_while_pairing_is_closed() 
 }
 
 #[tokio::test]
+async fn a_node_with_no_gate_serves_the_throwaway_certificate() {
+    let (server_id, server) = ungated_node();
+    let addr = server.local_addr().unwrap();
+    let (_, stranger) = node();
+    let (dialed, _) = tokio::join!(stranger.connect(addr), async { server.accept().await.unwrap().await });
+    assert_ne!(dialed.unwrap().peer_fingerprint(), server_id.fingerprint());
+}
+
+#[tokio::test]
 async fn pairing_still_works_while_the_window_is_open() {
-    let (server_id, server) = node();
+    let (server_id, server) = ungated_node();
     let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gate = open.clone();
     server.set_gate(move |_, _| gate.load(std::sync::atomic::Ordering::SeqCst));
@@ -201,7 +210,7 @@ async fn pairing_still_works_while_the_window_is_open() {
 
 #[tokio::test]
 async fn a_paired_peer_connects_through_a_closed_gate_a_day_either_side() {
-    let (server_id, server) = node();
+    let (server_id, server) = ungated_node();
     let (client_id, client) = node();
     let key = PairKey::from_bytes([5; 32]);
     let pins = crate::store::PinMap::from([(client_id.fingerprint(), Some(key))]);
@@ -255,7 +264,7 @@ async fn keyed_dial_shows_real_certificate(
 
 #[tokio::test]
 async fn a_name_made_for_one_address_is_refused_at_another_the_same_day() {
-    let (server_id, server) = node();
+    let (server_id, server) = ungated_node();
     let client = node();
     let key = PairKey::from_bytes([5; 32]);
     let pins = crate::store::PinMap::from([(client.0.fingerprint(), Some(key))]);

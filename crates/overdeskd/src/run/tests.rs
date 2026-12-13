@@ -100,7 +100,9 @@ async fn a_full_queue_pauses_the_reader_instead_of_ending_the_session() {
     use overdesk_net::transport::{Identity, Node};
     let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
     let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
     let addr = b_node.local_addr().unwrap();
     let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
     let (mut a, mut b) = (a.unwrap(), b.unwrap());
@@ -319,7 +321,9 @@ async fn reading_stops_when_nobody_is_left_to_hear_the_peer() {
     use overdesk_net::transport::{Identity, Node};
     let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
     let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
     let addr = b_node.local_addr().unwrap();
     let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
     let (mut a, mut b) = (a.unwrap(), b.unwrap());
@@ -348,7 +352,9 @@ async fn sessions() -> (Session, Session) {
     use overdesk_net::transport::{Identity, Node};
     let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
     let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
     let addr = b_node.local_addr().unwrap();
     let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
     let (a, b) = (a.unwrap(), b.unwrap());

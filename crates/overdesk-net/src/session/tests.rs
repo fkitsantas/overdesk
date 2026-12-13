@@ -5,6 +5,7 @@ use crate::transport::{Identity, Node};
 fn node() -> (Identity, Node) {
     let id = Identity::generate().unwrap();
     let node = Node::bind(&id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    node.set_gate(|_, _| true);
     (id, node)
 }
 

@@ -858,7 +858,14 @@ impl App {
                     accessibility: true,
                 };
             }
-            Message::Started(Err(e)) => self.screen = Screen::Failed(e),
+            Message::Started(Err(e)) => {
+                // No controller is left, so tell the extension nothing is running; a stale
+                // connecting phase would otherwise keep a deferred update install waiting.
+                if let Some(ext) = &self.ext {
+                    ext.on_state(&AppState::new(String::new(), overdeskd::this_os()));
+                }
+                self.screen = Screen::Failed(e);
+            }
             Message::Retry => {
                 self.screen = Screen::Starting;
                 self.retried = true;

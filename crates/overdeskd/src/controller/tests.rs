@@ -196,10 +196,12 @@ async fn crossed_dials_end_with_the_higher_ids_link_and_the_lower_ones_dial_abor
     let (my_id, their_id) = (peer_id(&low.fingerprint()), peer_id(&high.fingerprint()));
     let (mut sup, rx) = backing_off("crossed", Phase::Idle);
     let low_node = Node::bind(&low, "127.0.0.1:0".parse().unwrap()).unwrap();
+    low_node.set_gate(|_, _| true);
     let addr = low_node.local_addr().unwrap();
     sup.node = Arc::new(low_node);
     sup.shared.book.pin_blocking(high.fingerprint(), None).await.unwrap();
     let high_node = Node::bind(&high, "127.0.0.1:0".parse().unwrap()).unwrap();
+    high_node.set_gate(|_, _| true);
     let (dialed, inbound) = tokio::join!(high_node.connect(addr), async {
         sup.node.accept().await.unwrap().await
     });
@@ -235,9 +237,11 @@ async fn an_invisible_automatic_dial_yields_unless_aimed_at_the_caller_and_a_str
     let their_id = peer_id(&them.fingerprint());
     let (mut sup, _rx) = backing_off("auto-yields", Phase::Idle);
     let my_node = Node::bind(&me, "127.0.0.1:0".parse().unwrap()).unwrap();
+    my_node.set_gate(|_, _| true);
     let addr = my_node.local_addr().unwrap();
     sup.node = Arc::new(my_node);
     let their_node = Node::bind(&them, "127.0.0.1:0".parse().unwrap()).unwrap();
+    their_node.set_gate(|_, _| true);
     let mut keep = Vec::new();
     let running = |sup: &mut Supervisor| {
         sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
@@ -310,11 +314,13 @@ async fn a_pinned_peer_redialing_while_shown_connected_replaces_its_dead_link() 
     let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let (mut sup, _rx) = backing_off("redial-live", Phase::Idle);
     let a_node = Node::bind(&a, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
     let addr = a_node.local_addr().unwrap();
     sup.node = Arc::new(a_node);
     sup.shared.book.pin_blocking(b.fingerprint(), None).await.unwrap();
     let their_id = peer_id(&b.fingerprint());
     let b_node = Node::bind(&b, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
     let (dialed, inbound) = tokio::join!(b_node.connect(addr), async { sup.node.accept().await.unwrap().await });
     let (_dialed, inbound) = (dialed.unwrap(), inbound.unwrap());
     sup.active = Some(AbortOnDrop(tokio::spawn(std::future::pending::<()>())));
@@ -734,6 +740,32 @@ async fn dialed(socket: &tokio::net::UdpSocket, what: &str) {
         .expect(what);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_paired_computer_with_a_lower_id_is_dialed_once_this_one_has_been_down_for_a_while() {
+    let (sup, _rx) = backing_off("loop-higher", Phase::Idle);
+    // The lower id normally dials; this one may only after HIGHER_DIALS_AFTER without a session.
+    sup.shared.state.send_modify(|s| s.nearby[0].id = PeerId([0; 16]));
+    sup.shared.retry_after.relock().clear();
+    let (commands, rx) = mpsc::unbounded_channel();
+    let shared = sup.shared.clone();
+    let task = tokio::spawn(control(sup.node.clone(), shared.clone(), rx, ME));
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(shared.retry_after.relock().is_empty(), "not dialed at once");
+    // No state change and no announcement: only the loop's own timer can wake it.
+    tokio::time::advance(HIGHER_DIALS_AFTER + Duration::from_millis(1)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        shared.retry_after.relock().contains_key(&PeerId([0; 16])),
+        "dialed when the wait was up"
+    );
+    drop(commands);
+    task.await.expect("the loop ends when the UI is gone");
+}
+
 #[tokio::test]
 async fn the_address_that_worked_last_and_the_announced_one_take_turns() {
     let (mut sup, _rx) = backing_off("turns", Phase::Idle);
@@ -748,6 +780,14 @@ async fn the_address_that_worked_last_and_the_announced_one_take_turns() {
         while socket.try_recv_from(&mut [0; 2048]).is_ok() {} // what an earlier turn left
         sup.auto_dial(ME, Instant::now());
         dialed(socket, "the dial after that many failures").await;
+        if strikes == 0 {
+            // A further dial would start one stagger later.
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert!(
+                announced.try_recv_from(&mut [0; 2048]).is_err(),
+                "not this turn's address"
+            );
+        }
     }
 }
 
@@ -822,6 +862,13 @@ async fn an_address_that_worked_takes_turns_with_the_announced_ones_all_at_once(
         sup.auto_dial(ME, Instant::now());
         for socket in turn {
             dialed(socket, "the dial after that many failures").await;
+        }
+        if strikes == 0 {
+            // A further dial would start one stagger later.
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            for socket in [&first, &second] {
+                assert!(socket.try_recv_from(&mut [0; 2048]).is_err(), "not this turn's address");
+            }
         }
     }
 }
@@ -1224,6 +1271,7 @@ async fn an_automatic_dial_shows_nothing_until_it_reaches_the_computer() {
     let (mut sup, rx) = backing_off("auto-reaches", Phase::Idle);
     let them = Identity::generate().unwrap();
     let their_node = Node::bind(&them, "127.0.0.1:0".parse().unwrap()).unwrap();
+    their_node.set_gate(|_, _| true);
     let their_id = peer_id(&them.fingerprint());
     sup.shared.book.pin_blocking(them.fingerprint(), None).await.unwrap();
     sup.shared.state.send_modify(|s| {
@@ -1363,7 +1411,9 @@ async fn ending_a_live_session_tells_the_peer_why() {
     ] {
         let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        a_node.set_gate(|_, _| true);
         let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        b_node.set_gate(|_, _| true);
         let addr = b_node.local_addr().unwrap();
         let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
         let (mut a, mut b) = (a.unwrap(), b.unwrap());

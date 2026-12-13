@@ -69,9 +69,9 @@ fn a_listener_knows_the_names_of_a_day_either_side_for_its_own_address_and_only_
 }
 
 #[test]
-fn a_gate_is_open_until_a_hook_is_set_once_and_never_shows_the_hook() {
+fn a_gate_is_closed_until_a_hook_is_set_once_and_never_shows_the_hook() {
     let gate = Gate::default();
-    assert!(gate.allows("anything", AT));
+    assert!(!gate.allows("anything", AT), "no hook, no real certificate");
     assert!(gate.set(|name, to| name == "paired" && to == AT));
     assert!(!gate.set(|_, _| true), "a second hook is refused");
     assert!(gate.allows("paired", AT) && !gate.allows("stranger", AT));

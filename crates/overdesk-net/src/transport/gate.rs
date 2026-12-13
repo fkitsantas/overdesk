@@ -67,8 +67,8 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 /// Decides, from the server name a dialer sent and the local address its connection arrived on,
 /// whether it gets this device's real certificate.
-/// Until a hook is set (once, by the embedder that knows the pins and the pairing window) every
-/// dialer does, which is what a node in a test wants.
+/// Until a hook is set (once, by the embedder that knows the pins and the pairing window) no
+/// dialer does: an embedder that forgets the hook shows the throwaway certificate, never the real one.
 ///
 /// Extension API used by Overdesk Pro.
 #[doc(hidden)]
@@ -81,7 +81,7 @@ type Hook = Box<dyn Fn(&str, SocketAddr) -> bool + Send + Sync>;
 impl Gate {
     /// Whether a dialer that sent `name` to `to` (this side's address) gets the real certificate.
     fn allows(&self, name: &str, to: SocketAddr) -> bool {
-        self.0.get().is_none_or(|f| f(name, to))
+        self.0.get().is_some_and(|f| f(name, to))
     }
 
     /// Sets the hook; `false` if one was set already.

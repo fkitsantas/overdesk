@@ -17,7 +17,9 @@ const SAMPLES: usize = 2000;
 async fn main() {
     let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let a = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a.set_gate(|_, _| true);
     let b = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b.set_gate(|_, _| true);
     let addr = b.local_addr().unwrap();
     let (dialer, listener) = tokio::join!(a.connect(addr), async { b.accept().await.unwrap().await });
     let (mut dialer, mut listener) = (dialer.unwrap(), listener.unwrap());

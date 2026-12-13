@@ -154,8 +154,8 @@ pub(super) fn trusted_window(transfers: bool) -> u32 {
 /// Every connection, in either direction, uses mutual TLS 1.3 with this device's
 /// [`Identity`]. A dial to a paired device ([`Node::connect_paired`]) checks the pinned fingerprint
 /// in the handshake; any other peer's certificate is accepted at the TLS layer and only trusted
-/// later, through [`Link::trust`]. Until [`Node::set_gate`], the node shows its certificate to every
-/// dialer.
+/// later, through [`Link::trust`]. Until [`Node::set_gate`], the node shows its throwaway
+/// certificate to every dialer.
 pub struct Node {
     /// The underlying quinn endpoint, configured as both server and client.
     endpoint: Endpoint,
@@ -456,10 +456,12 @@ fn client_config(
 }
 
 /// A QUIC endpoint on `socket` that accepts and dials with `identity` (see [`endpoint_configs_gated`]),
-/// with no gate: its server hands the real certificate to every dialer, which only tests may want.
+/// with a gate that lets every dialer see the real certificate, which only tests may want.
 #[cfg(test)]
 pub(crate) fn endpoint_on(identity: &Identity, socket: UdpSocket, transfers: bool) -> Result<Endpoint, NetError> {
-    let (server, client, _) = endpoint_configs_gated(identity, transfers, Arc::default())?;
+    let gate = Arc::<Gate>::default();
+    gate.set(|_, _| true);
+    let (server, client, _) = endpoint_configs_gated(identity, transfers, gate)?;
     endpoint_with(server, client, socket)
 }
 
@@ -881,12 +883,21 @@ impl Node {
     }
 }
 
-/// A bound node on the loopback interface with a fresh identity, for the tests of every
-/// transport module.
+/// A bound node on the loopback interface with a fresh identity and no gate, so it serves the
+/// throwaway certificate until a test sets one.
 #[cfg(test)]
-pub(super) fn node() -> (Identity, Node) {
+pub(super) fn ungated_node() -> (Identity, Node) {
     let id = Identity::generate().unwrap();
     let node = Node::bind(&id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    (id, node)
+}
+
+/// A bound node on the loopback interface with a fresh identity that shows its real certificate
+/// to every dialer, for the tests of every transport module.
+#[cfg(test)]
+pub(super) fn node() -> (Identity, Node) {
+    let (id, node) = ungated_node();
+    node.set_gate(|_, _| true);
     (id, node)
 }
 
