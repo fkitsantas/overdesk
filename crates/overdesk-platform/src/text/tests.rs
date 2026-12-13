@@ -277,3 +277,22 @@ fn a_dead_key_pressed_twice_types_its_accent_and_another_accent_replaces_it() {
     assert_eq!(press_dead(&mut pending, '^'), Raw::Dead);
     assert_eq!(pending, Some('^'));
 }
+
+/// A layout that keeps every default of [`Layout`] (the Mac's has no AltGr to look at).
+struct Plain;
+
+impl Layout for Plain {
+    const OPTION_TYPES: bool = false;
+    fn translate(&mut self, _: u32, _: &Mods) -> Raw {
+        Raw::None
+    }
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn a_layout_by_default_types_with_right_alt_and_cannot_read_the_os() {
+    let mut l = Plain;
+    l.refresh();
+    assert!(l.alt_gr_types());
+    assert!(l.os_mods().is_none());
+}

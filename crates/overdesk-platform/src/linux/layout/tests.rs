@@ -65,3 +65,39 @@ fn without_a_server_a_lookup_answers_nothing_and_reset_forgets_the_accent() {
         "no X keycode for it"
     );
 }
+
+#[test]
+fn a_live_server_types_its_letters_and_without_one_nothing_is_typed() {
+    let mut l = X11Layout::default();
+    assert_eq!(l.translate(0xFFFF_FFFF, &Mods::default()), Raw::None, "no such key");
+    let a = l.translate(0x04, &Mods::default());
+    if l.live.is_none() {
+        // No X server (or Wayland): the receiver's own key map takes over.
+        assert_eq!(a, Raw::None);
+        assert!(l.os_mods().is_none());
+        assert!(l.alt_gr_types(), "the default holds");
+        l.refresh();
+        assert!(l.live.is_none(), "refreshing never connects");
+        return;
+    }
+    assert!(
+        matches!(&a, Raw::Text(t) if !t.is_empty()),
+        "a letter on the A key: {a:?}"
+    );
+    assert!(l.os_mods().is_some());
+    let _ = l.alt_gr_types();
+    l.refresh();
+    assert!(l.live.is_some(), "draining keeps the connection");
+    assert_eq!(l.with_live(|_| Err::<(), ()>(())), None);
+    assert!(l.live.is_none(), "a failed request drops the connection");
+}
+
+#[test]
+fn a_layout_backing_off_after_a_failed_connect_does_not_try_again() {
+    let mut l = X11Layout {
+        retry_at: Some(Instant::now() + RETRY_AFTER),
+        ..X11Layout::default()
+    };
+    assert_eq!(l.translate(0x04, &Mods::default()), Raw::None);
+    assert!(l.live.is_none(), "no connection while backing off");
+}

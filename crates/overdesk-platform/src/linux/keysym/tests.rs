@@ -337,3 +337,13 @@ fn a_spare_still_lent_is_reused_only_while_caps_lock_keeps_its_case() {
     assert_eq!(locate(&m, 0, 'é', true, true), Some((13, true, false)));
     assert_eq!(locate(&m, 0, 'é', false, true), Some((13, false, false)));
 }
+
+#[test]
+fn a_map_of_more_keycodes_than_a_byte_holds_has_no_spares() {
+    let huge = KeyMap {
+        min: 8,
+        per: 1,
+        syms: vec![0; 256],
+    };
+    assert!(spares(&huge).is_empty(), "keycodes are bytes: such a map is not real");
+}

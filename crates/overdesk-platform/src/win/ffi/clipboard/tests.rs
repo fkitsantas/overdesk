@@ -63,3 +63,36 @@ fn a_watcher_calls_back_when_its_window_hears_of_a_change_and_stops_with_its_gua
     }
     drop(watch);
 }
+
+#[test]
+fn a_clipboard_another_thread_holds_open_reads_as_nothing_after_one_retry() {
+    use std::sync::mpsc::channel;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+    let (opened_tx, opened) = channel();
+    let (done_tx, done) = channel::<()>();
+    // Only opened, never emptied or written: the user's clipboard stays as it is.
+    let holder = std::thread::spawn(move || {
+        // SAFETY: plain Win32 calls; the clipboard is closed on this thread, which opened it.
+        let ok = unsafe { OpenClipboard(null_mut()) } != 0;
+        opened_tx.send(ok).unwrap();
+        let _ = done.recv();
+        if ok {
+            // SAFETY: as above.
+            unsafe { CloseClipboard() };
+        }
+    });
+    if !opened.recv().unwrap() {
+        drop(done_tx);
+        holder.join().unwrap();
+        eprintln!("skipped: another program holds the clipboard");
+        return;
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(clipboard_dword(0xBFFF), None);
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(10),
+        "it tried again first"
+    );
+    drop(done_tx);
+    holder.join().unwrap();
+}

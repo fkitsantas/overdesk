@@ -531,3 +531,33 @@ fn gesture_roundtrip() {
 fn without_accessibility_permission_there_is_no_injector() {
     assert_eq!(Injector::with_permission(false).err(), Some(MacError::NoPostPermission));
 }
+
+/// The Unicode text an event carries.
+fn unicode(ev: &CGEvent) -> String {
+    let mut buf = [0u16; 32];
+    let mut len = 0;
+    // SAFETY: `buf` has room for the 32 units the call may write, and `len` is a live count.
+    unsafe { CGEvent::keyboard_get_unicode_string(Some(ev), buf.len() as _, &mut len, buf.as_mut_ptr()) };
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+#[test]
+fn text_is_typed_as_unicode_presses_and_releases_of_at_most_20_units() {
+    let mut inj = injector();
+    let long = "é".repeat(25);
+    inj.text(&long);
+    let evs = posted();
+    let got: Vec<_> = evs.iter().map(|e| (ty(e), unicode(e))).collect();
+    let (head, tail) = ("é".repeat(20), "é".repeat(5));
+    assert_eq!(
+        got,
+        [
+            (CGEventType::KeyDown, head.clone()),
+            (CGEventType::KeyUp, head),
+            (CGEventType::KeyDown, tail.clone()),
+            (CGEventType::KeyUp, tail)
+        ]
+    );
+    inj.text("");
+    assert!(posted().is_empty(), "nothing to type, nothing posted");
+}

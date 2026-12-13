@@ -1019,3 +1019,54 @@ fn text_waits_for_room_until_there_is_some_or_the_task_ends_or_the_wait_is_over(
     assert_eq!(wait(Duration::ZERO, &[Some(128)]), (false, 1), "the wait is over");
     assert!(room_for_text(0, long, || None), "refused text needs no room");
 }
+
+#[test]
+fn new_zones_during_a_capture_keep_it_running() {
+    let mut m = armed(&[Z]);
+    cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+    assert!(m.step(1, Input::Armed(vec![Z])).is_empty());
+    assert!(m.is_active(), "re-arming must not drop the activation unreleased");
+}
+
+#[test]
+fn a_compositor_end_before_the_claim_says_nothing_to_the_engine() {
+    let mut m = armed(&[Z]);
+    cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+    assert!(
+        m.step(1, Input::Deactivated(None)).is_empty(),
+        "the engine never left local"
+    );
+    assert!(!m.is_active());
+}
+
+#[test]
+fn an_activation_without_zones_is_ignored() {
+    let mut m = armed(&[]);
+    assert!(cross(&mut m, 0, Edge::Left, (0.0, 0.0)).is_empty());
+    assert!(!m.is_active());
+}
+
+#[test]
+fn unknown_buttons_and_keys_and_unclaimed_scrolls_are_dropped() {
+    let mut m = armed(&[Z]);
+    cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+    assert!(m.step(1, Input::ScrollSmooth(0.0, 9.0)).is_empty(), "not claimed yet");
+    assert!(m.step(1, Input::ScrollDiscrete(0, 120)).is_empty(), "not claimed yet");
+    m.step(2, Input::Swallow(true));
+    assert!(m.step(3, Input::Button(0xffff, true)).is_empty());
+    assert!(m.step(3, Input::Key(u32::MAX, true)).is_empty(), "no overflow, no key");
+    assert!(m.step(3, Input::ScrollSmooth(0.0, 0.0)).is_empty(), "nothing whole yet");
+    assert!(m.is_active());
+}
+
+#[test]
+fn a_timed_out_capture_without_a_desk_box_stays_put() {
+    let mut m = armed(&[Z]);
+    cross(&mut m, 0, Edge::Right, (1920.0, 5.0));
+    m.step(1, Input::Armed(Vec::new()));
+    assert!(
+        m.step(ARBITRATION_MS + 1, Input::Tick).is_empty(),
+        "no landing, no release"
+    );
+    assert!(m.is_active());
+}

@@ -703,18 +703,23 @@ fn install_ctx(tx: Sink, swallow: Arc<AtomicBool>) {
 /// the hook, and without this their release, arriving while swallowing, would be hidden and leave
 /// Ctrl, Shift or a button down on this PC. Called while no keyboard hook is installed.
 fn seed_held() {
-    /// `MAPVK_VK_TO_VSC_EX`: virtual key to scan code, `0xE0` in the high byte when extended.
-    const MAPVK_VK_TO_VSC_EX: u32 = 4;
     // SAFETY: a plain query by virtual-key code; no pointers involved.
     let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
+    seed_held_from(down, super::inject::buttons_swapped());
+}
+
+/// [`seed_held`] with `down` telling which virtual keys are held, and `swapped` the button setting.
+fn seed_held_from(down: impl Fn(i32) -> bool + Copy, swapped: bool) {
+    /// `MAPVK_VK_TO_VSC_EX`: virtual key to scan code, `0xE0` in the high byte when extended.
+    const MAPVK_VK_TO_VSC_EX: u32 = 4;
     CTX.with_borrow_mut(|c| {
         let Some(ctx) = c else { return };
-        for button in held_buttons(down, super::inject::buttons_swapped()) {
+        for button in held_buttons(down, swapped) {
             ctx.local.seed(Held::Button(button));
         }
         // 0x08..=0xFE less the generic Shift/Ctrl/Alt (0x10..=0x12): the left/right keys cover them.
         for vk in (0x08u32..=0xFE).filter(|vk| !(0x10..=0x12).contains(vk)) {
-            // SAFETY: as above.
+            // SAFETY: a plain table query by virtual-key code; no pointers involved.
             let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
             if down(vk as i32)
                 && let Some(code) = u16::try_from(scan).ok().and_then(scan_to_code)

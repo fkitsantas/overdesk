@@ -242,6 +242,14 @@ fn the_capture_commands_go_out_on_a_channel_and_the_adapter_knows_when_it_is_dea
     assert_eq!(*rx.borrow(), (true, Some([true, false, false, true])));
     drop(rx);
     assert!(!c.is_alive());
+    let (_, done) = channel(); // gone at once: dropping the adapter does not wait
+    let ended = Capture {
+        cmds: None,
+        done: Mutex::new(done),
+    };
+    ended.set_swallow(true);
+    ended.set_neighbours(None);
+    assert!(!ended.is_alive(), "an adapter without a task stays dead");
 }
 
 /// The injector's pointer tracker is process-wide, and any injector makes it forget on
@@ -397,4 +405,85 @@ fn long_text_waits_for_the_portal_and_arrives_whole_and_in_order() {
     }
     drop(inj);
     assert_eq!(portal.join().unwrap(), text);
+}
+
+#[test]
+fn a_failed_save_leaves_no_temporary_file_behind() {
+    let dir = Dir::new("taken");
+    // A folder where the token goes, with something in it, so the rename onto it fails.
+    std::fs::create_dir_all(token_path(&dir.0).join("in-the-way")).unwrap();
+    assert!(save_token(&dir.0, "t").is_err());
+    assert_eq!(
+        std::fs::read_dir(&dir.0).unwrap().count(),
+        1,
+        "only the folder in the way"
+    );
+}
+
+#[test]
+fn a_task_that_ends_without_ever_being_ready_is_a_startup_error() {
+    let ended = start_portal_task("test", Warnings::default(), |_| Box::pin(async { Ok(()) }));
+    assert!(matches!(ended, Err(LinuxError::Wayland(t)) if t.contains("portal task stopped")));
+}
+
+#[test]
+fn a_dead_portal_thread_is_replaced_and_the_job_still_runs() {
+    let (dead, rx) = unbounded_channel::<Job>();
+    drop(rx);
+    let live = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner).replace(dead);
+    // Kept, not dropped: other tests' tasks may still run on that thread.
+    std::mem::forget(live);
+    let (ran_tx, ran) = channel();
+    spawn_portal(move || async move {
+        let _ = ran_tx.send(());
+    })
+    .unwrap();
+    ran.recv_timeout(Duration::from_secs(5))
+        .expect("the job ran on a fresh thread");
+}
+
+#[test]
+fn a_release_the_queue_cannot_take_stays_held_for_release_all() {
+    let (_turn, mut inj, rx) = injector(QUEUE);
+    inj.button(Button::Left, true);
+    assert!(inj.key(0x04, true));
+    drop(rx); // the portal task is gone
+    inj.button(Button::Left, false);
+    assert!(inj.key(0x04, false), "Linux has the key, even if it was not sent");
+    assert_eq!(inj.buttons.as_slice(), [Button::Left]);
+    assert_eq!(inj.keys.as_slice(), [0x04]);
+    assert!(!inj.is_alive());
+}
+
+#[test]
+fn text_for_an_ended_portal_task_is_dropped_at_once() {
+    let (_turn, mut inj, rx) = injector(QUEUE);
+    drop(rx);
+    let start = Instant::now();
+    inj.text("hello");
+    assert!(start.elapsed() < PORTAL_CALL, "no wait for room that cannot come");
+}
+
+/// On CI (a D-Bus session with no desktop portal) the portals refuse at once. Never run on a
+/// developer's desktop, where they would ask for consent.
+fn portal_less_ci() -> bool {
+    let ci = std::env::var_os("CI").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none();
+    if !ci {
+        eprintln!("skipped: only on CI, where no portal can ask for consent");
+    }
+    ci
+}
+
+#[test]
+fn without_portals_capture_and_injection_fail_with_a_wayland_error() {
+    if !portal_less_ci() {
+        return;
+    }
+    let (sink, _rx) = Sink::channel();
+    assert!(matches!(Capture::start_with(sink), Err(LinuxError::Wayland(_))));
+    let dir = Dir::new("no-portal");
+    assert!(matches!(
+        Injector::new(&dir.0, Warnings::default()),
+        Err(LinuxError::Wayland(_))
+    ));
 }

@@ -538,6 +538,11 @@ fn a_sink_carries_its_move_filter_and_warnings() {
         !sink.skips_move(1, 1, false) && sink.wants_move(1, 1, 5, 5, false),
         "no filter set: all moves"
     );
+    #[cfg(any(windows, free_unix, target_os = "macos"))]
+    assert!(
+        Arc::ptr_eq(sink.filter(), &filter),
+        "the backend follows the same filter"
+    );
     filter.set_idle(true);
     assert!(
         sink.skips_move(1, 1, false) && !sink.wants_move(1, 1, 5, 5, false),
@@ -606,4 +611,19 @@ fn a_huge_or_infinite_delta_cannot_overflow_the_remainder() {
         (i32::MAX, i32::MIN + 1)
     );
     assert_eq!(Subpixel::default().feed(f64::NAN, 0.0), (0, 0));
+}
+
+#[test]
+fn a_poisoned_cache_still_reads_but_remembers_nothing() {
+    let cache = Arc::new(Mutex::new(Stamped::<u8>::new()));
+    let held = cache.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        panic!("poison the cache");
+    })
+    .join();
+    assert!(cache.is_poisoned());
+    let ttl = std::time::Duration::MAX;
+    assert_eq!(Stamped::cached(&cache, ttl, || 1), 1);
+    assert_eq!(Stamped::cached(&cache, ttl, || 2), 2, "nothing was cached");
 }

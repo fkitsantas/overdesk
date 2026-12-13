@@ -110,42 +110,42 @@ where
     // Twice: a portal thread that died leaves a closed channel; the failed send hands the job
     // back, the dead sender is dropped and a fresh thread gets it.
     for _ in 0..2 {
-        if g.is_none() {
-            // Unbounded on purpose: a job starts an adapter's task and must never be dropped.
-            let (jobs, mut rx) = unbounded_channel::<Job>();
-            let (ok_tx, ok) = channel();
-            std::thread::Builder::new()
-                .name("overdesk-portal".into())
-                .spawn(
-                    move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                        Ok(rt) => {
-                            let _ = ok_tx.send(Ok(()));
-                            let local = tokio::task::LocalSet::new();
-                            rt.block_on(local.run_until(async move {
-                                while let Some(job) = rx.recv().await {
-                                    job();
-                                }
-                            }));
-                        }
-                        Err(e) => {
-                            let _ = ok_tx.send(Err(e.to_string()));
-                        }
-                    },
-                )
-                .map_err(unavailable)?;
-            ok.recv().map_err(unavailable)?.map_err(unavailable)?;
-            *g = Some(jobs);
-        }
-        match g
-            .as_ref()
-            .ok_or_else(|| unavailable("portal thread missing"))?
-            .send(job)
-        {
-            Ok(()) => return Ok(()),
-            Err(back) => {
-                job = back.0;
-                *g = None;
+        let jobs = match g.take() {
+            Some(jobs) => jobs,
+            None => {
+                // Unbounded on purpose: a job starts an adapter's task and must never be dropped.
+                let (jobs, mut rx) = unbounded_channel::<Job>();
+                let (ok_tx, ok) = channel();
+                std::thread::Builder::new()
+                    .name("overdesk-portal".into())
+                    .spawn(
+                        move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            Ok(rt) => {
+                                let _ = ok_tx.send(Ok(()));
+                                let local = tokio::task::LocalSet::new();
+                                rt.block_on(local.run_until(async move {
+                                    while let Some(job) = rx.recv().await {
+                                        job();
+                                    }
+                                }));
+                            }
+                            Err(e) => {
+                                let _ = ok_tx.send(Err(e.to_string()));
+                            }
+                        },
+                    )
+                    .map_err(unavailable)?;
+                ok.recv().map_err(unavailable)?.map_err(unavailable)?;
+                jobs
             }
+        };
+        match jobs.send(job) {
+            Ok(()) => {
+                *g = Some(jobs);
+                return Ok(());
+            }
+            // The dead sender is dropped here, so the next turn starts a fresh thread.
+            Err(back) => job = back.0,
         }
     }
     Err(unavailable("portal thread stopped"))
@@ -217,10 +217,8 @@ fn load_token(dir: &Path) -> Option<String> {
 /// Saves the restore token with owner-only permissions. Tokens are single use, so this runs
 /// after every start.
 fn save_token(dir: &Path, token: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let path = token_path(dir);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     // The app and the daemon may save at once: a name of its own each, so neither renames the other's file.
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);

@@ -524,3 +524,134 @@ fn the_pointer_model_falls_back_to_plain_scaling_and_leaves_the_dpi_to_the_monit
         Ballistics::new(10, true, curve)
     );
 }
+
+#[test]
+fn a_hook_body_that_panics_passes_the_event_on() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_MOUSEMOVE};
+    let k = KBDLLHOOKSTRUCT {
+        vkCode: VK_PACKET.into(),
+        scanCode: 0x41,
+        flags: 0,
+        time: 0,
+        dwExtraInfo: 0,
+    };
+    let m = MSLLHOOKSTRUCT {
+        pt: POINT { x: 0, y: 0 },
+        mouseData: 0,
+        flags: 0,
+        time: 0,
+        dwExtraInfo: 0,
+    };
+    // Holding the hook state makes the bodies' own borrow of it panic; the escape only tries it.
+    let (kb, ms) = CTX.with_borrow_mut(|_| {
+        // SAFETY: each `lparam` points to a live structure of the kind `HC_ACTION` promises.
+        unsafe {
+            (
+                keyboard_hook(ACTION, WM_KEYDOWN as WPARAM, (&raw const k) as LPARAM),
+                mouse_hook(ACTION, WM_MOUSEMOVE as WPARAM, (&raw const m) as LPARAM),
+            )
+        }
+    });
+    assert_eq!((kb, ms), (pass(), pass()), "on a panic the event goes to the next hook");
+}
+
+#[test]
+fn an_engine_that_is_gone_turns_swallowing_off() {
+    let (swallow, rx) = install(true);
+    drop(rx);
+    CTX.with_borrow(|c| send(c.as_ref().unwrap(), Captured::Escape));
+    assert!(!swallow.load(Ordering::Relaxed), "local input comes back");
+}
+
+#[test]
+fn without_a_capture_on_this_thread_raw_reports_and_resets_do_nothing() {
+    let _caps = CAPS_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::thread::spawn(|| {
+        let mut m = relative(3, 4);
+        m.Anonymous.Anonymous.usButtonFlags = 0x1; // left down
+        mouse_report(m, false, Instant::now());
+        forget_held();
+        seed_caps();
+        assert!(CTX.with_borrow(Option::is_none), "nothing was made up");
+    })
+    .join()
+    .unwrap();
+    CAPS.store(-1, Ordering::Relaxed);
+}
+
+#[test]
+fn an_absolute_report_for_the_virtual_desktop_spans_every_monitor() {
+    let (_swallow, rx) = install(true);
+    CTX.with_borrow_mut(|c| c.as_mut().unwrap().pinned = Some((0, 0)));
+    let at = |x: i32| {
+        let mut m = relative(x, 0);
+        m.usFlags = MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP;
+        m
+    };
+    mouse_report(at(0), false, Instant::now());
+    mouse_report(at(65535), false, Instant::now());
+    let screen = virtual_screen();
+    let moved = scale_abs(65535, screen.x, screen.w) - scale_abs(0, screen.x, screen.w);
+    assert_eq!(
+        sent(&rx),
+        [Captured::Moved {
+            dx: logical((0, 0), (moved, 0)).0,
+            dy: 0,
+            x: 0,
+            y: 0
+        }]
+    );
+}
+
+#[test]
+fn a_slow_move_worth_less_than_a_pixel_sends_nothing_yet() {
+    let (_swallow, rx) = install(true);
+    CTX.with_borrow_mut(|c| {
+        let ctx = c.as_mut().unwrap();
+        ctx.ballistics = Ballistics::new(1, false, None); // the slowest pointer speed
+        ctx.pinned = Some((40, 50));
+    });
+    mouse_report(relative(1, 0), false, Instant::now());
+    assert!(sent(&rx).is_empty());
+}
+
+#[test]
+fn moves_the_filter_does_not_want_are_dropped_before_or_after_the_cursor_is_read() {
+    use crate::input::{MoveFilter, Rect};
+    let (_swallow, rx) = install(false);
+    let filter = Arc::new(MoveFilter::default());
+    CTX.with_borrow_mut(|c| {
+        let ctx = c.as_mut().unwrap();
+        ctx.tx = ctx.tx.clone().with_move_filter(filter.clone());
+    });
+    filter.set_idle(true);
+    mouse_report(relative(5, 0), false, Instant::now());
+    assert!(sent(&rx).is_empty(), "nobody listens: dropped unread");
+    filter.set_idle(false);
+    filter.set(Some(&[Rect {
+        x: -20000,
+        y: -20000,
+        w: 40000,
+        h: 40000,
+    }]));
+    mouse_report(relative(1, 0), false, Instant::now());
+    assert_eq!(
+        sent(&rx).len(),
+        1,
+        "the first mid-screen move goes through, at the real cursor"
+    );
+    // Too long to skip unread, yet it ends mid-screen within 125 ms of the last one.
+    mouse_report(relative(30000, 0), false, Instant::now());
+    assert!(sent(&rx).is_empty());
+}
+
+#[test]
+fn seeding_marks_what_is_down_as_pressed_locally_so_its_release_passes_while_swallowing() {
+    let (_swallow, _rx) = install(true);
+    // VK_LBUTTON and VK_LCONTROL.
+    seed_held_from(|vk| matches!(vk, 0x01 | 0xA2), false);
+    let passes = |held| CTX.with_borrow_mut(|c| c.as_mut().unwrap().local.deliver_locally(held, false, true));
+    assert!(passes(Held::Button(Button::Left)));
+    assert!(passes(Held::Key(0xE0)), "left Ctrl");
+    assert!(!passes(Held::Key(0x04)), "a key that was not down stays with the peer");
+}

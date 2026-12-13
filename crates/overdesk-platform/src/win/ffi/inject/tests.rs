@@ -265,3 +265,34 @@ fn the_cursor_is_read_inside_the_logical_desktop_box() {
         "{x},{y}"
     );
 }
+
+#[test]
+fn text_is_typed_as_unicode_presses_and_releases_in_one_call() {
+    let mut inj = Injector::new().unwrap();
+    inj.text("a😀");
+    let all = calls();
+    assert_eq!(all.len(), 1, "one call keeps the text together");
+    let got: Vec<_> = all[0]
+        .iter()
+        .map(|i| {
+            let k = keyboard(i);
+            assert_eq!((k.wVk, k.dwExtraInfo), (0, INJECTED_TAG));
+            (k.wScan, k.dwFlags)
+        })
+        .collect();
+    let (down, up) = (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+    assert_eq!(
+        got,
+        [
+            (0x61, down),
+            (0x61, up),
+            (0xD83D, down),
+            (0xD83D, up),
+            (0xDE00, down),
+            (0xDE00, up)
+        ],
+        "a surrogate pair is two units"
+    );
+    inj.text("");
+    assert!(calls().is_empty(), "nothing to type sends nothing");
+}

@@ -410,11 +410,12 @@ impl Machine {
     fn release(&mut self) -> Option<Out> {
         // Checked before leaving Active, so an unknown desk box never drops the activation unreleased.
         self.primary?;
-        if !self.is_active() {
-            return None;
-        }
-        let State::Active(a) = std::mem::replace(&mut self.state, State::Idle) else {
-            return None;
+        let a = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Active(a) => a,
+            other => {
+                self.state = other;
+                return None;
+            }
         };
         // Releases after capture ends are never seen, so a held set kept across sessions
         // would make the next Esc stale instead of fresh.

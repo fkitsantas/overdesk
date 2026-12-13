@@ -303,10 +303,8 @@ impl Injector {
         let (Some(down), Some(up)) = (key_input(CTRL_KEY, true), key_input(CTRL_KEY, false)) else {
             return;
         };
-        let (wheel, n) = wheel_inputs(0, steps * UNITS_PER_NOTCH, ScrollUnit::Notch120);
-        if n == 0 {
-            return;
-        }
+        // `steps` is never 0, so the first record is the vertical wheel.
+        let (wheel, _) = wheel_inputs(0, steps * UNITS_PER_NOTCH, ScrollUnit::Notch120);
         // Ctrl stays held only for this wheel, unless the remote user already holds it; one call
         // keeps the three together.
         if self.keys.contains(&CTRL_KEY) {

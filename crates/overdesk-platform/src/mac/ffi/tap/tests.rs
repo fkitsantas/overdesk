@@ -669,3 +669,59 @@ fn seeding_records_what_is_held_so_its_release_passes_while_swallowing() {
     seed_held(&ctx);
     forget_missed(&ctx);
 }
+
+#[test]
+fn a_held_right_button_is_listed() {
+    assert_eq!(held_now(|_| false, |b| b == 1), [Held::Button(Button::Right)]);
+}
+
+#[test]
+fn seeded_modifiers_count_towards_the_escape_chord_and_their_release_passes() {
+    let (ctx, rx) = ctx(true);
+    seed(
+        &ctx,
+        vec![
+            Held::Key(0xE0),
+            Held::Key(0xE2),
+            Held::Key(0xE3),
+            Held::Button(Button::Left),
+        ],
+    );
+    assert!(sent(&rx).is_empty(), "seeding sends nothing");
+    assert!(!passes(&ctx, CGEventType::KeyDown, &key_event(0x35, true)));
+    assert_eq!(
+        sent(&rx),
+        [Captured::Escape],
+        "Esc over the seeded Ctrl, Alt and Cmd is the chord"
+    );
+    assert!(
+        ctx.local
+            .borrow_mut()
+            .deliver_locally(Held::Button(Button::Left), false, true),
+        "a seeded button's release goes to local apps"
+    );
+}
+
+#[test]
+fn a_mid_screen_move_soon_after_another_is_dropped() {
+    let (mut ctx, rx) = ctx(false);
+    let filter = Arc::new(crate::input::MoveFilter::default());
+    filter.set(Some(&[Rect {
+        x: 0,
+        y: 0,
+        w: 4000,
+        h: 4000,
+    }]));
+    ctx.tx = ctx.tx.clone().with_move_filter(filter);
+    let Rect { x: ox, y: oy, .. } = desktop_bounds();
+    let mid = (f64::from(ox) + 2000.0, f64::from(oy) + 2000.0);
+    let moved = |d: f64| {
+        let ev = mouse_event(CGEventType::MouseMoved, CGMouseButton::Left, mid);
+        CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaX, d);
+        let _ = passes(&ctx, CGEventType::MouseMoved, &ev);
+        sent(&rx)
+    };
+    assert_eq!(moved(1.0).len(), 1, "the first mid-screen move goes through");
+    // Too long to skip unread, yet it ends mid-screen within 125 ms of the last one.
+    assert!(moved(1950.0).is_empty());
+}

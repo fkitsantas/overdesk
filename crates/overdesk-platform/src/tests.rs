@@ -43,3 +43,14 @@ fn a_started_watcher_keeps_its_guard_until_dropped_and_none_means_no_watcher() {
     drop(watch);
     assert!(dropped.load(Ordering::SeqCst), "dropping the watcher stops it");
 }
+
+#[test]
+fn the_clipboard_lock_is_taken_again_after_a_holder_dies() {
+    let held = std::thread::spawn(|| {
+        let _g = clipboard_lock();
+        panic!("poison the clipboard lock");
+    })
+    .join();
+    assert!(held.is_err());
+    drop(clipboard_lock());
+}

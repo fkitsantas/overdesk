@@ -351,3 +351,8 @@ fn an_empty_monitor_never_makes_a_point_panic() {
     let map = Map::tiled(&[(r(0, 0, 0, 0), 96)]);
     assert_eq!(map.physical_point((5, 5)), (0, 0));
 }
+
+#[test]
+fn without_pieces_a_rectangle_passes_through() {
+    assert_eq!(Map::empty().rect(r(-5, 7, 30, 40)), r(-5, 7, 30, 40));
+}

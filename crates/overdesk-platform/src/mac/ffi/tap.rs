@@ -287,10 +287,18 @@ fn held_now(key_down: impl Fn(u16) -> bool, button_down: impl Fn(u32) -> bool) -
 /// the tap that was off could not see it. Call right after enabling the tap, on the tap thread.
 fn seed_held(ctx: &TapCtx) {
     let state = CGEventSourceStateID::CombinedSessionState;
-    for held in held_now(
-        |vk| CGEventSource::key_state(state, vk),
-        |b| CGEventSource::button_state(state, CGMouseButton(b)),
-    ) {
+    seed(
+        ctx,
+        held_now(
+            |vk| CGEventSource::key_state(state, vk),
+            |b| CGEventSource::button_state(state, CGMouseButton(b)),
+        ),
+    );
+}
+
+/// Records each of `held` in the local record and the escape chord (see [`seed_held`]).
+fn seed(ctx: &TapCtx, held: Vec<Held>) {
+    for held in held {
         ctx.local.borrow_mut().seed(held);
         if let Held::Key(code) = held {
             // Only to know the key is down; a chord completed by held keys is not acted on.

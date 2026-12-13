@@ -81,3 +81,8 @@ fn the_altgr_answer_is_cached_per_layout_and_modifiers_are_readable() {
     assert!(l.alt_gr.is_some());
     assert!(l.os_mods().is_some_and(|m| !(m.alt && m.alt_gr)));
 }
+
+#[test]
+fn a_scan_code_no_key_has_is_nothing_to_type() {
+    assert_eq!(to_unicode(foreground_hkl(), 0, &key_state(&Mods::default())), None);
+}

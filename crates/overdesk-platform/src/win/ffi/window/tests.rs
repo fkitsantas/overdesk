@@ -63,3 +63,36 @@ fn quitting_a_thread_that_already_ended_only_joins_it() {
     quit_thread(bystander, bystander_id);
     assert!(saw_rx.recv().unwrap(), "the ended thread's quit reached a live thread");
 }
+
+/// How many `WM_APP + 1` messages [`counting`] was dispatched.
+static DISPATCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn counting(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP + 1 {
+        DISPATCHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
+    // SAFETY: default handling with the arguments Windows gave us.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[test]
+fn a_message_the_pump_does_not_take_reaches_its_window() {
+    let (tx, rx) = channel();
+    let thread = std::thread::spawn(move || {
+        let window = message_window("OverdeskDispatchTest", counting);
+        // SAFETY: a plain query.
+        tx.send((unsafe { GetCurrentThreadId() }, window.0 as usize)).unwrap();
+        pump(|_| false);
+    });
+    let (id, hwnd) = rx.recv().unwrap();
+    // SAFETY: a message to a window of the other thread, which Windows queues for it.
+    unsafe { PostMessageW(hwnd as HWND, WM_APP + 1, 0, 0) };
+    quit_thread(thread, id);
+    assert_eq!(DISPATCHED.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_guard_without_a_window_destroys_nothing() {
+    drop(WindowGuard(std::ptr::null_mut())); // no DestroyWindow on a null handle
+}

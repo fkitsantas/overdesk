@@ -276,3 +276,28 @@ fn a_swipe_that_learns_its_direction_late_keeps_the_last_progress() {
         "the end uses what was seen before it"
     );
 }
+
+#[test]
+fn forgetting_generic_downs_makes_the_next_generic_flag_a_press_again() {
+    assert_eq!(modifier_change(VK_LSHIFT, FLAG_SHIFT), Some(ModChange::Press(0xE1)));
+    forget_generic_downs();
+    assert_eq!(
+        modifier_change(VK_LSHIFT, FLAG_SHIFT),
+        Some(ModChange::Press(0xE1)),
+        "not a release of a key no longer known to be down"
+    );
+    forget_generic_downs();
+}
+
+#[test]
+fn keys_carry_the_fn_and_keypad_flags_macos_gives_them() {
+    assert_eq!(key_flags(0x50), FLAG_FN | FLAG_KEYPAD, "left arrow");
+    for code in [0x3A, 0x45, 0x49, 0x4E, 0x53, 0x68, 0x6E] {
+        assert_eq!(key_flags(code), FLAG_FN, "{code:#x}");
+    }
+    for code in [0x54, 0x63, 0x67] {
+        assert_eq!(key_flags(code), FLAG_KEYPAD, "{code:#x}");
+    }
+    assert_eq!(key_flags(0x04), 0, "a letter");
+    assert_eq!(key_flags(0x6F), 0, "F20");
+}
