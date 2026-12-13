@@ -57,6 +57,9 @@ use overdeskd::native::NativePlatform;
 use overdeskd::{Mode, Placement, Side};
 use tokio::sync::{mpsc, watch};
 
+/// The notice for a gesture choice that could not be written to disk.
+const GESTURE_SAVE_FAILED: &str = "Couldn't save that choice. It applies until you quit.";
+
 /// The port the controller listens on, and the one assumed when an address has none.
 const PORT: u16 = 24801;
 // Inter (SIL OFL 1.1, assets/fonts/Inter-LICENSE.txt): the grotesk of the wordmark,
@@ -947,8 +950,11 @@ impl App {
                 return Task::batch([self.save_gestures(), focus::to(view::gesture_id(trigger))]);
             }
             Message::GesturesSaved(saved) => {
+                // A later save that works makes the old failure notice untrue: the file holds the newest choice.
                 if !saved {
-                    self.notice = Some("Couldn't save that choice. It applies until you quit.".into());
+                    self.notice = Some(GESTURE_SAVE_FAILED.into());
+                } else if self.notice.as_deref() == Some(GESTURE_SAVE_FAILED) {
+                    self.notice = None;
                 }
             }
             // The subscription only exists while wanted, but a queued tick may outlive it.
@@ -1024,14 +1030,7 @@ impl App {
             // As the user sees it now, however this copy was started: an open window comes back, a hidden one stays in the tray.
             Message::Relaunch => match relaunch(self.window.is_none()) {
                 // The new copy is up: exit without unwinding, so drop the icon now or Windows keeps a ghost.
-                Ok(()) => {
-                    self.tray = None;
-                    // A deliberate, healthy exit: the extension confirms it as a quit does, or quick restarts look like crashes.
-                    if let Some(ext) = &self.ext {
-                        ext.on_system_quit();
-                    }
-                    exit_after_relaunch()
-                }
+                Ok(()) => self.exit_now(),
                 Err(e) => return self.relaunch_failed(&e),
             },
             #[cfg(feature = "preview")]
@@ -1150,10 +1149,22 @@ impl App {
         Task::batch([self.on_state(state), preview::next(&film, i)])
     }
 
+    /// Ends the process without unwinding: the icon goes first, or Windows keeps a ghost. A deliberate, healthy exit:
+    /// the extension confirms it as a quit does, or quick restarts look like crashes.
+    fn exit_now(&mut self) -> ! {
+        self.tray = None;
+        if let Some(ext) = &self.ext {
+            ext.on_system_quit();
+        }
+        exit_after_relaunch()
+    }
+
     /// Tells the user the new copy did not start: this one stays.
     fn relaunch_failed(&mut self, e: &std::io::Error) -> Task<Message> {
         overdesk_proto::log::warn(format_args!("could not start a new copy: {e}"));
         self.notice = Some("Couldn't restart Overdesk. Quit and open it again.".into());
+        // The update is installed and nothing is left to retry, so "Updating..." must not stay.
+        self.status = None;
         // The notice is in the window, which may be hidden in the tray.
         Task::done(host::show())
     }

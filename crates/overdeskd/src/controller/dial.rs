@@ -267,7 +267,8 @@ impl Dial {
         };
         // This session starts, so a lost goodbye from before no longer stops reconnecting.
         shared.left.relock().remove(&session.peer);
-        shared.reset_backoff(Some(session.peer));
+        // Failures stay counted until the session proves stable (see `Shared::session_ended`).
+        shared.retry_after.relock().remove(&session.peer);
         if let (Direction::Outbound, SocketAddr::V4(at)) = (direction, from) {
             let mut good = shared.good.relock();
             // Not once the user has disconnected: Disconnect ends this attempt, then clears the map.
@@ -543,6 +544,7 @@ impl Dial {
             let (me, id, os) = (s.me, peer_id, s.peer_os);
             move |desk: &overdesk_proto::Desk| shared.desk_changed(generation, desk, (me, &my_name), (id, &peer, os))
         };
+        let started = Instant::now();
         let ended = run_session(
             s,
             shared.platform.capture(),
@@ -556,6 +558,7 @@ impl Dial {
             &mut on_notice,
         )
         .await;
+        shared.session_ended(peer_id, ended, started.elapsed());
         // Where the peer sat when the link went is on disk before anything else is decided.
         tokio::spawn(shared.clone().flush_now());
         // The link is gone: a later Disconnect must not "leave" a dead connection, or a newer one.

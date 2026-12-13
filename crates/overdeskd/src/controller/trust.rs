@@ -317,11 +317,16 @@ impl PinBook {
     /// Whether a session that began at `generation` may still connect to the peer `fp`: that peer
     /// was not forgotten since, and `fp` is still pinned.
     pub fn still_trusted(&self, generation: u64, fp: &Fingerprint) -> bool {
+        self.not_revoked(generation, fp) && self.contains(fp)
+    }
+
+    /// The memory-only half of [`still_trusted`](Self::still_trusted): no file is touched, so it may run under a
+    /// lock. A caller that read [`contains`](Self::contains) first stays safe, as a Forget revokes before it unpins.
+    pub fn not_revoked(&self, generation: u64, fp: &Fingerprint) -> bool {
         self.revoked
             .relock()
             .get(&peer_id(fp))
             .is_none_or(|forgotten| *forgotten <= generation)
-            && self.contains(fp)
     }
 }
 

@@ -5,6 +5,8 @@
 # runs the `#[ignore]`d tests that announce on the LAN (the discovery tests and the overdeskd CLI and controller tests), so it
 # needs a host on one.
 set -euo pipefail
+# The Keychain helper test writes to the real login Keychain only when told to.
+export OVERDESK_REAL_KEYCHAIN=1
 cd "$(dirname "$0")/.."
 ignore=$(grep -v '^[[:space:]]*#' coverage-exclude.txt | awk 'NF{print $1}' | paste -sd'|' - || true)
 # The Keychain helper test runs this example from the coverage build's examples folder.

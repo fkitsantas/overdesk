@@ -62,6 +62,10 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
     .max(floor)
 }
 
+/// How long a session must have lived for its peer to count as reachable again: one that is lost sooner is
+/// a failure, so a peer that connects and drops at once is not redialed at handshake speed.
+pub(super) const STABLE_LINK: Duration = Duration::from_secs(30);
+
 /// Opens `window` until `until`, or closes it with `None`, and tells the UI through `state`. Shared
 /// with the Pro controller, which keeps its own state around the same window.
 #[doc(hidden)]
@@ -293,6 +297,24 @@ impl Shared {
                 strikes.clear();
             }
         }
+    }
+
+    /// A session with `id` has ended with `ended` after `lived`. A long one, or one the peer ended on purpose,
+    /// wipes the peer's failures; a link lost sooner counts as a failed dial and the automatic one waits.
+    pub(super) fn session_ended(&self, id: PeerId, ended: crate::Ended, lived: Duration) {
+        if ended != crate::Ended::Lost || lived >= STABLE_LINK {
+            self.strikes.relock().remove(&id);
+            return;
+        }
+        let strikes = {
+            let mut all = self.strikes.relock();
+            let n = all.entry(id).or_insert(0);
+            *n = n.saturating_add(1);
+            *n
+        };
+        let until = Instant::now() + backoff(strikes, super::RETRY_AFTER);
+        self.retry_after.relock().insert(id, until);
+        self.backoff_set.notify_one();
     }
 
     /// Leaves `id` alone from now on: it is not redialed, announced or not.

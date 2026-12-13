@@ -99,8 +99,8 @@ flowchart TB
     UI --> PROTO
 ```
 
-- `core` is pure logic and never touches the OS or the network. `proto` holds the wire types, plus two
-  small helpers every binary shares: the log file and the path of the executable. Both crates are unit-tested.
+- `core` is pure logic and never touches the OS or the network. `proto` holds the wire types, plus the small
+  helpers every binary shares: the log file, the path of the executable, hex and text checks and the motion sequence gate. Both crates are unit-tested.
 - `overdeskd` joins the crates: it uses `core` and `net` directly. Only the platform (`Platform`) and the
   clipboard (`Clipboard`) are traits, each with a fake for tests.
 

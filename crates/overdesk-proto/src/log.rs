@@ -3,7 +3,7 @@
 //! timestamped lines in `<store dir>/logs/overdesk.log`, rotated at 1 MiB to `overdesk.log.1`.
 //! Warnings also go to stderr; until a binary calls [`init`] (and whenever the file cannot be
 //! written) every line does.
-//! Library crates never print; they return the condition and the binary hands it here.
+//! Library crates log through this module and never write to stdout or stderr themselves.
 //!
 //! # What may be logged
 //!

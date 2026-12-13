@@ -49,6 +49,8 @@ pub(crate) enum Request {
     Restart,
     /// End the session cleanly and stay open.
     Disconnect,
+    /// Leave the process now, after the tray icon is gone and the extension knows it was a quit.
+    Exit,
     /// Put the keyboard focus on the button with this id.
     Focus(String),
     /// The extension's own state, lent to its views as [`Ctx::ext`].
@@ -119,6 +121,13 @@ impl Host {
     /// Ends any session and starts the app again, so a replaced binary runs.
     pub fn restart(&self) {
         let _ = self.0.send(Request::Restart);
+    }
+
+    /// Ends the process from the window's thread, so the tray icon is dropped first (Windows keeps a ghost icon
+    /// otherwise). For an installer that replaces the app: it must be running already, and nothing runs after this.
+    #[doc(hidden)] // Extension API used by Overdesk Pro.
+    pub fn exit(&self) {
+        let _ = self.0.send(Request::Exit);
     }
 
     /// Ends any session with a goodbye to the other computer. Returns at once: when something else is about to

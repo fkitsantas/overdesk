@@ -631,6 +631,11 @@ fn a_gesture_that_could_not_be_saved_says_so_and_keeps_applying() {
         app.notice.as_deref(),
         Some("Couldn't save that choice. It applies until you quit.")
     );
+    let _ = app.apply(Message::GesturesSaved(true));
+    assert!(app.notice.is_none(), "a later save that worked clears it");
+    app.notice = Some("something else".into());
+    let _ = app.apply(Message::GesturesSaved(true));
+    assert_eq!(app.notice.as_deref(), Some("something else"));
 }
 
 #[test]
@@ -921,7 +926,12 @@ fn without_an_edition_activation_does_nothing_and_a_result_is_kept() {
 #[test]
 fn a_relaunch_that_fails_keeps_the_app_and_brings_the_notice_forward() {
     let mut app = app("relaunch");
+    app.status = Some(crate::ext::StatusLine {
+        text: "Updating Overdesk 9...".into(),
+        button: Some(("Updating...".into(), false)),
+    });
     let task = app.relaunch_failed(&std::io::Error::other("no such program"));
+    assert!(app.status.is_none());
     assert_eq!(
         app.notice.as_deref(),
         Some("Couldn't restart Overdesk. Quit and open it again.")

@@ -336,6 +336,7 @@ impl App {
             Request::ShowWindow => return Task::done(show()),
             Request::Focus(id) => return crate::focus::to_or_status(id),
             Request::Disconnect => self.leave(),
+            Request::Exit => self.exit_now(),
             Request::Refresh => {} // handling any message redraws the window
             Request::Restart => {
                 self.leave();

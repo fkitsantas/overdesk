@@ -534,4 +534,15 @@ fn an_origin_that_is_no_layout_has_no_placement_and_a_tie_goes_to_the_first_moni
 fn a_screen_is_named_by_id_and_then_by_id_with_its_index() {
     assert_eq!(screen_name(PEER, 0), PEER.to_hex());
     assert_eq!(screen_name(PEER, 2), format!("{}:2", PEER.to_hex()));
+    let r = Rect {
+        x: -3,
+        y: 4,
+        w: 5,
+        h: 6,
+    };
+    let s = desk_screen(PEER, 2, &r);
+    assert_eq!(
+        (s.peer, s.name.clone(), Rect::from(&s)),
+        (PEER, screen_name(PEER, 2), r)
+    );
 }

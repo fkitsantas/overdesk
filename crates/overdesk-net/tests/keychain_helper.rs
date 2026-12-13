@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The macOS Keychain helper works end to end when its parent is the same code (this very test
 //! binary, which is why it has no harness: a helper child is a second run of it), against a scratch
-//! account that is removed again, and answers nobody else.
+//! account that is removed again, and answers nobody else. It touches the real login Keychain, so it
+//! runs only with `OVERDESK_REAL_KEYCHAIN=1` (`scripts/coverage.sh` sets it).
 
 /// Runs the checks on macOS; elsewhere there is no helper to check.
 fn main() {
@@ -27,6 +28,11 @@ mod macos {
     /// whose name contains the first argument (all of them without one).
     pub fn main() {
         keychain_helper_main();
+        // The checks write to the real login Keychain (and may prompt), so they need an explicit opt-in.
+        if std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_none_or(|v| v != "1") {
+            println!("ignored: set OVERDESK_REAL_KEYCHAIN=1 to run these against the real login Keychain");
+            return;
+        }
         let arg = std::env::args().nth(1).unwrap_or_default();
         if arg == WRITER {
             // Like the app's first warning: stderr, then "go" on stdout, then wait for stdin to close.

@@ -1456,3 +1456,20 @@ fn auto_addresses_rotates_over_any_address_type() {
     assert_eq!(auto_addresses(3, Some(7), &all, 0), (rest.to_vec(), false));
     assert_eq!(auto_addresses(2, Some(7), &[], 9), (vec![7], false));
 }
+
+#[tokio::test]
+async fn a_session_lost_at_once_backs_off_and_only_a_stable_one_clears_the_count() {
+    let (sh, _rx) = shared("short_session");
+    let lived = |secs| Duration::from_secs(secs);
+    for (n, secs) in [(1, 5), (2, 10)] {
+        sh.session_ended(OTHER, crate::Ended::Lost, lived(1));
+        assert_eq!(sh.strikes.relock()[&OTHER], n);
+        let left = sh.retry_after.relock()[&OTHER].saturating_duration_since(Instant::now());
+        assert!(left <= lived(secs) && left > lived(secs - 2), "{left:?}");
+    }
+    sh.session_ended(OTHER, crate::Ended::Lost, shared::STABLE_LINK);
+    assert!(!sh.strikes.relock().contains_key(&OTHER), "a long session starts over");
+    sh.session_ended(OTHER, crate::Ended::Lost, lived(1));
+    sh.session_ended(OTHER, crate::Ended::PeerLeft, lived(1));
+    assert!(!sh.strikes.relock().contains_key(&OTHER), "a goodbye is not a failure");
+}

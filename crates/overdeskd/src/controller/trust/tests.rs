@@ -36,6 +36,24 @@ fn fp(n: u8) -> Fingerprint {
 }
 
 #[test]
+fn a_session_older_than_a_forget_stays_revoked_after_the_peer_is_paired_again() {
+    let (book, dir) = book("revoked-repaired");
+    book.store.pin(fp(1)).unwrap();
+    let before = book.generation();
+    book.revoke(peer_id(&fp(1)));
+    assert!(book.unpin_peer(peer_id(&fp(1)), |_| ()));
+    book.store.pin(fp(1)).unwrap();
+    assert!(book.contains(&fp(1)), "pinned again");
+    assert!(!book.not_revoked(before, &fp(1)), "the old session stays revoked");
+    assert!(!book.still_trusted(before, &fp(1)));
+    assert!(
+        book.not_revoked(book.generation(), &fp(1)),
+        "a session that starts now is fine"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pins_follow_the_file_and_forget_revokes() {
     let (book, dir) = book("pins");
     assert!(book.load().is_empty());
@@ -136,7 +154,10 @@ async fn dangling_exchanges_are_charged_to_their_own_address() {
     assert!(!w.allowed_from(LAN), "then that address is refused");
     assert!(!w.admit(std::net::SocketAddr::new(LAN, 5000)));
     assert!(w.allowed_from(other) && w.allowed(), "nobody else is");
-    w.dangling.relock()[0].2 = Instant::now() - DANGLE_MEMORY - Duration::from_secs(1);
+    let Some(old) = Instant::now().checked_sub(DANGLE_MEMORY + Duration::from_secs(1)) else {
+        return; // booted too recently to back-date
+    };
+    w.dangling.relock()[0].2 = old;
     assert!(w.allowed_from(LAN), "and only for ten minutes");
 }
 
@@ -227,7 +248,10 @@ async fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
     );
     w.record(LAN, &stall, false);
     assert!(!w.allowed_from(LAN), "but a source that keeps stalling is refused");
-    w.dangling.relock()[0].2 = Instant::now() - DANGLE_MEMORY - Duration::from_secs(1);
+    let Some(old) = Instant::now().checked_sub(DANGLE_MEMORY + Duration::from_secs(1)) else {
+        return; // booted too recently to back-date
+    };
+    w.dangling.relock()[0].2 = old;
     w.record(LAN, &stall, false);
     assert!(w.allowed_from(LAN), "ten quiet minutes make the next one free again");
 }
@@ -333,7 +357,10 @@ async fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
     // An admission nobody used expires, so a later redial from the same port is a stranger.
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     assert!(w.admit(a));
-    w.admitted.relock()[0].1 = Instant::now() - ADMIT_TTL - Duration::from_secs(1);
+    let Some(old) = Instant::now().checked_sub(ADMIT_TTL + Duration::from_secs(1)) else {
+        return; // booted too recently to back-date
+    };
+    w.admitted.relock()[0].1 = old;
     let slot = w.claim().expect("free");
     w.set(None);
     assert!(!w.admitted(a));

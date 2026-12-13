@@ -421,6 +421,20 @@ impl Placement {
     }
 }
 
+/// `peer`'s `i`th screen, at `r`, named by [`screen_name`]. Extension API used by Overdesk Pro.
+#[doc(hidden)]
+#[must_use]
+pub fn desk_screen(peer: PeerId, i: usize, r: &Rect) -> DeskScreen {
+    DeskScreen {
+        peer,
+        name: screen_name(peer, i),
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+    }
+}
+
 /// The name of `peer`'s `i`th screen in a [`Desk`]: the plain id for the first, `id:index` for later ones.
 #[must_use]
 pub fn screen_name(peer: PeerId, i: usize) -> String {
@@ -448,16 +462,7 @@ pub fn desk_for(
     let (_, placed) = p.place(mine, theirs)?;
     let screens = [(me, mine.0.as_slice()), (peer, placed.as_slice())]
         .into_iter()
-        .flat_map(|(id, rects)| {
-            rects.iter().enumerate().map(move |(i, r)| DeskScreen {
-                peer: id,
-                name: screen_name(id, i),
-                x: r.x,
-                y: r.y,
-                w: r.w,
-                h: r.h,
-            })
-        })
+        .flat_map(|(id, rects)| rects.iter().enumerate().map(move |(i, r)| desk_screen(id, i, r)))
         .collect();
     Ok(Desk {
         version: prev.map_or(1, |d| d.version.saturating_add(1)),
