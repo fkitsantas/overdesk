@@ -49,6 +49,9 @@ fn a_line_cannot_be_split_by_what_it_carries() {
     assert!(line.starts_with("1970-01-01T00:00:00Z INFO peer"));
 }
 
+// Exact rotation points need the file identity Unix has. On Windows `same_length` stands in, and lines of equal
+// length can make a rotation wait one more line (see its docs), so these exact counts are Unix-only there.
+#[cfg(unix)]
 #[test]
 fn the_file_rotates_at_the_limit_and_keeps_one_old_file() {
     let scratch = tempfile::tempdir().unwrap();
@@ -94,6 +97,9 @@ fn a_rotation_waits_for_the_other_process_and_never_replaces_its_fresh_file() {
     assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dmn\napp 2\n");
 }
 
+// Exact rotation points need the file identity Unix has. On Windows `same_length` stands in, and lines of equal
+// length can make a rotation wait one more line (see its docs), so these exact counts are Unix-only there.
+#[cfg(unix)]
 #[test]
 fn a_rotation_by_the_other_process_is_not_undone() {
     let scratch = tempfile::tempdir().unwrap();
