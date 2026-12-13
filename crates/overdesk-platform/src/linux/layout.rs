@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Characters from the X server's keyboard mapping, in pure Rust (no libxkbcommon): the
-//! core `GetKeyboardMapping` for the key, the active XKB group, and [`keysym`](super::keysym) to choose
+//! core `GetKeyboardMapping` for the key, the active XKB group, and `keysym` to choose
 //! the level. The mapping is fetched once and refreshed on `MappingNotify`; the active group
 //! follows XKB state-notify events, so a layout switched at run time is followed with no
 //! round trip per key. A failed connection is not retried for a few seconds.

@@ -289,6 +289,7 @@ fn corrupt_key_entry_is_an_error_not_a_panic() {
 #[cfg(windows)]
 #[test]
 fn corrupt_dpapi_blob_is_an_error_not_a_panic() {
+    keystore::use_real(); // DPAPI itself: the in-memory test store never reads key.dpapi
     let dir = temp_dir("baddpapi");
     let s = Store::open(&dir).unwrap();
     s.identity().unwrap();
@@ -605,8 +606,12 @@ fn a_file_that_cannot_be_opened_or_read_is_an_error_naming_it_not_an_absent_file
     std::fs::create_dir_all(dir.join("folder")).unwrap();
     std::fs::write(dir.join("plain"), b"x").unwrap();
     assert_eq!(read_capped(&dir.join("missing"), 9).unwrap(), None);
-    let under_a_file = read_capped(&dir.join("plain").join("x"), 9).unwrap_err().to_string();
-    assert!(under_a_file.contains("x:"), "{under_a_file}");
+    // Unix says "not a directory"; Windows says the path is not found, which is rightly read as absent.
+    #[cfg(unix)]
+    {
+        let under_a_file = read_capped(&dir.join("plain").join("x"), 9).unwrap_err().to_string();
+        assert!(under_a_file.contains("x:"), "{under_a_file}");
+    }
     let a_folder = read_capped(&dir.join("folder"), 9).unwrap_err().to_string();
     assert!(a_folder.contains("folder is not a normal file"), "{a_folder}");
     std::fs::remove_dir_all(dir).unwrap();
