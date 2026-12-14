@@ -193,6 +193,8 @@ pub(super) struct Dial {
     auto: Option<Auto>,
     /// [`PinBook::generation`](super::trust::PinBook::generation) when the attempt began; a Forget since then makes it stale.
     trust: u64,
+    /// How long the display and the device name may take to read before the start-up values are announced.
+    read_timeout: Duration,
 }
 
 impl Dial {
@@ -203,7 +205,15 @@ impl Dial {
             generation,
             auto,
             trust,
+            read_timeout: READ_TIMEOUT,
         }
+    }
+
+    /// The same attempt with `read_timeout` instead of [`READ_TIMEOUT`], so a test need not wait seconds for a hung read.
+    #[cfg(test)]
+    fn reading_within(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
+        self
     }
 
     /// Publishes `phase`, with a new Desk view if given.
@@ -415,7 +425,7 @@ impl Dial {
         // The device walk behind the features is blocking IOKit work on a Mac: keep it off the async worker.
         // A platform call that hangs must not stall dialing for good: each reading falls back on its own to the
         // start-up values, and both share one deadline.
-        let deadline = Instant::now() + READ_TIMEOUT;
+        let deadline = Instant::now() + self.read_timeout;
         let platform = shared.platform.clone();
         // Exactly what is announced, so the session sees that the real monitors differ from it.
         let stand_in = Layout {
@@ -424,7 +434,7 @@ impl Dial {
         };
         let layout = blocking_within(
             &shared.reading,
-            READ_TIMEOUT,
+            self.read_timeout,
             move || Layout::read_now(&*platform),
             stand_in,
         )

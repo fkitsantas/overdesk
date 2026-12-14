@@ -133,6 +133,12 @@ fn shared_with_others(paths: &[PathBuf], me: u32) -> Option<StoreWarning> {
 /// Largest `pins.txt` read: some 500 keyed pins (130 bytes a line), far more than a desk has.
 const MAX_PINS_BYTES: u64 = 64 * 1024;
 
+/// Whether `dir` lies under none of the profile `roots`; no root at all counts as outside.
+#[cfg_attr(not(windows), allow(dead_code))] // Only Windows reports it; the logic is tested everywhere.
+fn outside_profile(dir: &Path, roots: &[PathBuf]) -> bool {
+    !roots.iter().any(|root| dir.starts_with(root))
+}
+
 /// Makes a store folder whose only fault is that others can read it private again: 0700 for the
 /// folder, 0600 for `pins.txt`. Only a folder that holds `cert.der` is treated as a store (never a
 /// home folder it merely sits in), only when this user owns the folder, `cert.der` and a plain
@@ -375,14 +381,15 @@ impl Store {
         let mut warnings = Vec::new();
         // No ACL code: a folder outside the profile is only reported (the profile's own are per-user).
         #[cfg(windows)]
-        if !["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
-            .iter()
-            .filter_map(std::env::var_os)
-            // A root that cannot be resolved proves nothing (an empty path prefixes every path).
-            .filter_map(|root| std::fs::canonicalize(root).ok())
-            .any(|root| dir.starts_with(root))
         {
-            warnings.push(StoreWarning::OutsideProfile(dir.clone()));
+            let roots: Vec<PathBuf> = ["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .filter_map(|root| std::fs::canonicalize(root).ok())
+                .collect();
+            if outside_profile(&dir, &roots) {
+                warnings.push(StoreWarning::OutsideProfile(dir.clone()));
+            }
         }
         let store = Self {
             dir,

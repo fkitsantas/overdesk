@@ -12,6 +12,7 @@ pub const DEFAULT_PORT: u16 = 24801;
 pub mod hex;
 pub mod log;
 mod rect;
+pub mod sync;
 
 pub use rect::Rect;
 
@@ -163,6 +164,10 @@ impl ScrollUnit {
 pub fn doubled(base: std::time::Duration, step: u32, max: std::time::Duration) -> std::time::Duration {
     base.saturating_mul(1u32.checked_shl(step).unwrap_or(u32::MAX)).min(max)
 }
+
+/// How long a session must have lived for its peer to count as reachable again: one that is lost sooner is
+/// a failure, so a peer that connects and drops at once is not redialed at handshake speed.
+pub const STABLE_LINK: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Phase of a continuous scroll or gesture; lets the receiving Mac reproduce
 /// rubber-banding and momentum (inertial) scrolling. Gestures never use `Momentum*`.

@@ -849,26 +849,16 @@ fn a_file_another_process_holds_is_an_error_naming_it() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A store folder outside the user's profile is opened, with a warning that says so.
-#[cfg(windows)]
+/// A folder counts as outside the profile only when it lies under none of the roots.
 #[test]
-fn a_store_outside_the_profile_is_opened_with_a_warning() {
-    let roots: Vec<_> = ["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .filter_map(|r| std::fs::canonicalize(r).ok())
-        .collect();
-    // The build tree: outside the profile on CI runners, inside it on a desk whose checkout lives there.
-    let base = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let dir = base.join(format!("overdesk-store-outside-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let s = Store::open(&dir).unwrap();
-    let outside = !roots.iter().any(|r| s.dir.starts_with(r));
-    assert_eq!(
-        s.take_warnings()
-            .iter()
-            .any(|w| matches!(w, StoreWarning::OutsideProfile(_))),
-        outside
+fn a_folder_is_outside_the_profile_unless_under_one_of_its_roots() {
+    let roots = [PathBuf::from("/users/me/AppData"), PathBuf::from("/users/me")];
+    assert!(!outside_profile(Path::new("/users/me/AppData/Overdesk"), &roots));
+    assert!(!outside_profile(Path::new("/users/me/code/store"), &roots));
+    assert!(outside_profile(Path::new("/srv/store"), &roots));
+    assert!(
+        outside_profile(Path::new("/users/mellow/store"), &roots),
+        "a shared name prefix is not a parent"
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(outside_profile(Path::new("/srv/store"), &[]));
 }

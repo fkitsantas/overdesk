@@ -246,6 +246,22 @@ async fn attempt_on(
     auto: Option<Auto>,
     peer: Peer,
 ) -> (AppState, Arc<Shared>, Option<Control>) {
+    attempt_within(READ_TIMEOUT, name, platform, direction, auto, peer).await
+}
+
+/// How long a test lets a platform read take before the dial gives up on it, and how long the hung read lasts.
+const SHORT_READ: Duration = Duration::from_millis(300);
+const HUNG_READ: Duration = Duration::from_millis(800);
+
+/// [`attempt_on`] with the dial waiting `read_timeout` for the platform's readings.
+async fn attempt_within(
+    read_timeout: Duration,
+    name: &str,
+    platform: impl Platform,
+    direction: Direction,
+    auto: Option<Auto>,
+    peer: Peer,
+) -> (AppState, Arc<Shared>, Option<Control>) {
     let (shared, rx, dir) = shared(name, platform);
     let (link, far) = linked().await;
     let their_fp = link.peer_fingerprint();
@@ -255,7 +271,7 @@ async fn attempt_on(
         inbound: false,
     });
     let expect = auto.as_ref().map(|_| peer_id(&their_fp));
-    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto);
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto).reading_within(read_timeout);
     let (_, (heard, _kept)) = tokio::join!(dial.run(Ok(link), Side::Right, direction, expect), far_end(far, peer));
     let state = rx.borrow().clone();
     let _ = std::fs::remove_dir_all(dir);
@@ -395,10 +411,18 @@ async fn a_forget_during_setup_stops_the_connection_before_it_starts() {
 async fn a_display_that_cannot_be_read_in_time_announces_the_starting_size() {
     // A display that cannot be read in time.
     let hung = Display {
-        delay: SETUP_TIMEOUT + Duration::from_millis(500),
+        delay: HUNG_READ,
         ..Display::new(1, 1)
     };
-    let (_, _, heard) = attempt_on("hung", hung, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
+    let (_, _, heard) = attempt_within(
+        SHORT_READ,
+        "hung",
+        hung,
+        Direction::Outbound,
+        None,
+        Peer::Hello(Os::Windows),
+    )
+    .await;
     // Not the 1x1 the hung platform would say.
     assert!(
         matches!(
@@ -419,7 +443,7 @@ async fn monitors_that_could_not_be_read_in_time_are_agreed_again_once_they_can_
     let rig = Rig::default();
     rig.width.store(2000, Ordering::SeqCst);
     rig.slow_read.store(true, Ordering::SeqCst);
-    let (_, rx, ended) = held_session("late-display", rig).await;
+    let (_, rx, ended, _release) = held_session_as("late-display", rig, "far", SHORT_READ).await;
     tokio::time::timeout(Duration::from_secs(20), ended)
         .await
         .expect("the session ends to announce the real monitors");
@@ -431,9 +455,17 @@ async fn a_device_name_that_comes_too_late_does_not_cost_the_display_that_was_re
     let rig = Rig::default();
     rig.width.store(2000, Ordering::SeqCst);
     *rig.on_name.lock().unwrap() = Some(Box::new(|| {
-        std::thread::sleep(SETUP_TIMEOUT + Duration::from_millis(500));
+        std::thread::sleep(HUNG_READ);
     }));
-    let (_, _, heard) = attempt_on("late-name", rig, Direction::Outbound, None, Peer::Hello(Os::Windows)).await;
+    let (_, _, heard) = attempt_within(
+        SHORT_READ,
+        "late-name",
+        rig,
+        Direction::Outbound,
+        None,
+        Peer::Hello(Os::Windows),
+    )
+    .await;
     assert!(
         matches!(&heard, Some(Control::Hello { name, width: 2000, .. }) if name == "me"),
         "{heard:?}"
@@ -513,7 +545,7 @@ impl Platform for Rig {
     }
     fn display_size(&self) -> Option<(u32, u32)> {
         if self.slow_read.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(SETUP_TIMEOUT + Duration::from_millis(500));
+            std::thread::sleep(HUNG_READ);
         }
         Some((self.width.load(Ordering::SeqCst), 800)).filter(|(w, _)| *w > 0)
     }
@@ -540,7 +572,7 @@ async fn hold(far: Link, name: &str, release: tokio::sync::oneshot::Receiver<()>
 /// An attempt on `rig` against a far end that keeps its session: the shared state, what it
 /// publishes, and a future that finishes when the attempt does.
 async fn held_session(name: &str, rig: Rig) -> (Arc<Shared>, watch::Receiver<AppState>, impl Future<Output = ()>) {
-    let (shared, rx, ended, _release) = held_session_as(name, rig, "far").await;
+    let (shared, rx, ended, _release) = held_session_as(name, rig, "far", READ_TIMEOUT).await;
     (shared, rx, ended)
 }
 
@@ -549,6 +581,7 @@ async fn held_session_as(
     name: &str,
     rig: Rig,
     far_name: &str,
+    read_timeout: Duration,
 ) -> (
     Arc<Shared>,
     watch::Receiver<AppState>,
@@ -564,7 +597,7 @@ async fn held_session_as(
         host: "x".into(),
         inbound: false,
     });
-    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None).reading_within(read_timeout);
     let ended = async move {
         let mut run = std::pin::pin!(dial.run(Ok(link), Side::Right, Direction::Outbound, None));
         tokio::select! {
@@ -835,7 +868,7 @@ async fn a_link_that_drops_without_a_goodbye_shows_the_peer_as_lost() {
 
 #[tokio::test]
 async fn a_peer_that_gave_no_name_is_shown_as_the_other_computer() {
-    let (_, mut rx, ended, _release) = held_session_as("blank", Rig::default(), "  ").await;
+    let (_, mut rx, ended, _release) = held_session_as("blank", Rig::default(), "  ", READ_TIMEOUT).await;
     let shown = async {
         until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
         match &rx.borrow().phase {
@@ -855,7 +888,7 @@ async fn pushing_past_the_edge_shows_the_new_mode_and_a_session_that_ends_after_
     rig.width.store(1000, Ordering::SeqCst);
     let (local, capture) = tokio::sync::mpsc::unbounded_channel();
     *rig.capture.lock().unwrap() = Some(capture);
-    let (shared, mut rx, ended, release) = held_session_as("driving", rig, "far").await;
+    let (shared, mut rx, ended, release) = held_session_as("driving", rig, "far", READ_TIMEOUT).await;
     let mut ended = std::pin::pin!(ended);
     let driver = async {
         until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;

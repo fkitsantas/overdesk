@@ -31,7 +31,7 @@ struct Tray {
     /// "Disconnect", enabled while connected or an attempt is live.
     disconnect: MenuItem,
     /// "Codes match" and "Cancel pairing", enabled while a pairing code waits for an answer.
-    answers: RefCell<[MenuItem; 2]>,
+    answers: RefCell<Vec<MenuItem>>,
     /// The checkable "Open at login".
     login: CheckMenuItem,
     /// What the menu last showed, so an unchanged state touches nothing; `None` before that, or when an item could not be added.
@@ -105,7 +105,7 @@ impl Tray {
             connects: RefCell::new(Vec::new()),
             status,
             disconnect,
-            answers: RefCell::new(answers),
+            answers: RefCell::new(answers.into()),
             login,
             shown: RefCell::new(None),
         };
@@ -130,12 +130,12 @@ impl TrayMenu for Tray {
         let mut failed = false;
         if shown.as_ref().is_none_or(|s| s.3 != now.3) {
             let mut items = self.connects.borrow_mut();
-            for old in items.drain(..) {
-                let _ = self.menu.remove(&old);
-            }
-            for (at, (key, label)) in now.3.iter().enumerate() {
+            // An item whose removal failed stays tracked, so the next sync tries again.
+            items.retain(|old| self.menu.remove(old).is_err());
+            failed |= !items.is_empty();
+            for (key, label) in &now.3 {
                 let item = MenuItem::with_id(format!("{CONNECT}{key}"), escape(label), true, None);
-                if self.menu.insert(&item, CONNECT_AT + at).is_ok() {
+                if self.menu.insert(&item, CONNECT_AT + items.len()).is_ok() {
                     items.push(item);
                 } else {
                     failed = true;
@@ -144,14 +144,16 @@ impl TrayMenu for Tray {
         }
         if shown.as_ref().is_none_or(|s| s.2 != now.2) {
             let mut items = self.answers.borrow_mut();
-            for old in items.iter() {
-                let _ = self.menu.remove(old);
-            }
-            *items = answer_items(now.2);
+            items.retain(|old| self.menu.remove(old).is_err());
+            failed |= !items.is_empty();
             // After the Connect items and "Show Overdesk".
-            let first = CONNECT_AT + self.connects.borrow().len() + 1;
-            for (at, item) in items.iter().enumerate() {
-                failed |= self.menu.insert(item, first + at).is_err();
+            let first = CONNECT_AT + self.connects.borrow().len() + 1 + items.len();
+            for (at, item) in answer_items(now.2).into_iter().enumerate() {
+                if self.menu.insert(&item, first + at).is_ok() {
+                    items.push(item);
+                } else {
+                    failed = true;
+                }
             }
         }
         self.status.set_text(escape(&now.0));
@@ -194,12 +196,16 @@ pub async fn probe() -> bool {
 #[cfg(free_unix)]
 async fn host_present() -> zbus::Result<bool> {
     let bus = zbus::Connection::session().await?;
-    let name = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
-    zbus::fdo::DBusProxy::new(&bus)
-        .await?
-        .name_has_owner(name)
-        .await
-        .map_err(Into::into)
+    bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &("org.kde.StatusNotifierWatcher",),
+    )
+    .await?
+    .body()
+    .deserialize::<bool>()
 }
 
 /// Streams the user's tray menu picks.

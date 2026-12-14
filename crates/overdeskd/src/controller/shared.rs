@@ -62,10 +62,8 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
     .max(floor)
 }
 
-/// How long a session must have lived for its peer to count as reachable again: one that is lost sooner is
-/// a failure, so a peer that connects and drops at once is not redialed at handshake speed.
 #[doc(hidden)] // Extension API used by Overdesk Pro.
-pub const STABLE_LINK: Duration = Duration::from_secs(30);
+pub use overdesk_proto::STABLE_LINK;
 
 /// What a session with `id` that ended with `ended` after `lived` does to the peer's failures in a row
 /// (`strikes`). A long one, or one the peer ended on purpose, wipes them and returns `None`; a link lost
@@ -341,18 +339,18 @@ impl Shared {
         self.good.relock().remove(&id);
     }
 
-    /// The paired devices that are not in `nearby` but have an address that worked (see `good`), as
-    /// [`pick`](super::pick) takes them: only the id and the address are real.
-    pub(super) fn unannounced(&self, nearby: &[NearbyDevice]) -> Vec<NearbyDevice> {
-        let good = self.good.relock();
-        if good.is_empty() {
+    /// The paired devices that have an address that worked (see `good`), as [`pick`](super::pick) takes
+    /// them: only the id and the address are real. The caller drops the ones it already sees nearby. The
+    /// pins file is read here, so call it while holding no lock and no state borrow.
+    pub(super) fn unannounced(&self) -> Vec<NearbyDevice> {
+        if self.good.relock().is_empty() {
             return Vec::new(); // the common case reads no pins
         }
         // The pins say who is paired, at once after a Forget. Not `pins()`, which may publish a notice.
         let pins = self.book.read().0;
+        let good = self.good.relock();
         pins.iter()
             .map(peer_id)
-            .filter(|id| nearby.iter().all(|d| d.id != *id))
             .filter_map(|id| {
                 Some(NearbyDevice {
                     name: String::new(),

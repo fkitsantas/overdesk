@@ -615,9 +615,11 @@ pub(crate) async fn run_session(
             }
             Step::DeskDue => {
                 match sync.as_mut().map(|s| s.take_due(ms())) {
-                    Some(Ok(Some(desk))) if !lay(&mut lp.engine, &*platform, &desk, on_desk) => {
-                        from_send = Some(Ended::Display);
-                        break;
+                    Some(Ok(Some(desk))) => {
+                        if !lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                            from_send = Some(Ended::Display);
+                            break;
+                        }
                     }
                     Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
                     _ => {}
@@ -645,9 +647,11 @@ pub(crate) async fn run_session(
         // What the peer sends is judged by the rules in `rearrange`, and never sent back.
         if let Event::Peer(Control::Desk(desk)) = event {
             match sync.as_mut().map(|s| s.incoming(desk, ms())) {
-                Some(Ok(Heard::Adopted(desk))) if !lay(&mut lp.engine, &*platform, &desk, on_desk) => {
-                    from_send = Some(Ended::Display);
-                    break;
+                Some(Ok(Heard::Adopted(desk))) => {
+                    if !lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                        from_send = Some(Ended::Display);
+                        break;
+                    }
                 }
                 Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
                 _ => {}

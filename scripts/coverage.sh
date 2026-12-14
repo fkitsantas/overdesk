@@ -19,6 +19,7 @@ cargo llvm-cov ${scope[@]+"${scope[@]}"} --no-report "$@"
 if [[ $# -eq 0 || "${COVERAGE_LAN:-}" == 1 ]]; then
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored discovery::
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored transport::node::
+  if [[ "$(uname)" == Darwin ]]; then cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored store::keystore::; fi
   cargo llvm-cov -p overdeskd --test cli --no-report -- --ignored
   cargo llvm-cov -p overdeskd --test controller --no-report -- --ignored
 fi

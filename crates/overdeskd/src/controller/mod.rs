@@ -272,8 +272,11 @@ impl Supervisor {
     /// session runs or pairing or connecting is under way, or after the user disconnected; it also dials from Idle, Lost and Error.
     /// `now` is the caller's, which sets its timer by the same reading.
     fn auto_dial(&mut self, my_id: PeerId, now: Instant) {
+        // Reads the pins file, so it runs before the state is borrowed or any lock is taken.
+        let mut unannounced = self.shared.unannounced();
         let picked = {
             let state = self.shared.state.borrow();
+            unannounced.retain(|u| state.nearby.iter().all(|d| d.id != u.id));
             // An error screen waits for the user, but the computers already paired keep reconnecting behind it.
             if self.suppressed || ends_attempt(&state.phase) {
                 return;
@@ -282,7 +285,7 @@ impl Supervisor {
             let either = self.down_since.is_some_and(|t| now >= t + HIGHER_DIALS_AFTER);
             pick(my_id, &state.nearby, &retry, &left, now, either)
                 // One reached by a typed address is dialed whatever its id: only this side knows an address.
-                .or_else(|| pick(my_id, &self.shared.unannounced(&state.nearby), &retry, &left, now, true))
+                .or_else(|| pick(my_id, &unannounced, &retry, &left, now, true))
                 .map(|t| (t, state.phase.clone()))
         };
         if let Some((t, restore)) = picked {

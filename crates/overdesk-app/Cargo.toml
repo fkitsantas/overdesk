@@ -54,7 +54,7 @@ auto-launch = "0.6.1"
 # Linux uses the StatusNotifierItem (D-Bus) backend: its own worker thread, no GTK and no
 # libayatana-appindicator, so it fits an iced/winit main loop and the AppImage needs no GTK.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
-zbus = "6.6"
+zbus = { version = "6.6", default-features = false, features = ["tokio"] }
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 
 [features]

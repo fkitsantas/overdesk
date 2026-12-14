@@ -213,6 +213,7 @@ fn our_own_code_is_answered_only_when_it_is_the_expected_process() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "needs OVERDESK_REAL_KEYCHAIN=1"]
 fn the_helper_serves_its_own_code_one_item_at_a_time_and_refuses_any_other_item() {
     use super::helper::{FAILED, NOT_FOUND, OK, Op, encode_request as req};
     if !real_keychain() {
@@ -341,6 +342,7 @@ fn a_helper_that_is_missing_or_silent_never_yields_a_secret() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "needs OVERDESK_REAL_KEYCHAIN=1"]
 fn a_helper_that_cannot_start_falls_back_to_the_keychain_in_this_process() {
     use super::helper::{NOT_FOUND, Op, Request};
     if !real_keychain() {
@@ -769,6 +771,7 @@ fn real_keychain() -> bool {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "needs OVERDESK_REAL_KEYCHAIN=1"]
 fn the_keychain_backend_keeps_replaces_and_forgets_the_device_key_and_a_named_secret() {
     if !real_keychain() {
         return;

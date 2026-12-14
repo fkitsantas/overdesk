@@ -30,7 +30,9 @@ mod macos {
         keychain_helper_main();
         // The checks write to the real login Keychain (and may prompt), so they need an explicit opt-in.
         if std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_none_or(|v| v != "1") {
-            println!("ignored: set OVERDESK_REAL_KEYCHAIN=1 to run these against the real login Keychain");
+            println!(
+                "SKIPPED, nothing was checked: set OVERDESK_REAL_KEYCHAIN=1 to run these against the real login Keychain"
+            );
             return;
         }
         let arg = std::env::args().nth(1).unwrap_or_default();

@@ -41,8 +41,14 @@ pub(crate) async fn start(
     });
     overdesk_proto::log::info(format_args!("displays: {}", super::displays_text(&monitors)));
     let config = controller_config(name, size);
-    let (commands, state) = spawn(config, platform).await.map_err(|e| start_error_text(&e))?;
-    Ok((commands, state))
+    // Its own task: a panic while the controller starts then comes back as an error, not as a start that never answers.
+    tokio::spawn(spawn(config, platform))
+        .await
+        .map_err(|e| {
+            overdesk_proto::log::warn(format_args!("controller start failed: {e}"));
+            "Overdesk couldn't start on this computer.".to_owned()
+        })?
+        .map_err(|e| start_error_text(&e))
 }
 
 /// Opens System Settings at the pane that grants `which`, on macOS.
