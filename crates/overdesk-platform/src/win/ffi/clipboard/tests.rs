@@ -70,10 +70,15 @@ fn a_clipboard_another_thread_holds_open_reads_as_nothing_after_one_retry() {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
     let (opened_tx, opened) = channel();
     let (done_tx, done) = channel::<()>();
-    // Only opened, never emptied or written: the user's clipboard stays as it is.
+    // Only opened, never emptied or written: the user's clipboard stays as it is. Opened for a window:
+    // with no window the clipboard belongs to this process, and the read below would open it too.
     let holder = std::thread::spawn(move || {
+        let owner = super::super::window::message_window(
+            "OverdeskClipboardHolderTest",
+            windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW,
+        );
         // SAFETY: plain Win32 calls; the clipboard is closed on this thread, which opened it.
-        let ok = unsafe { OpenClipboard(null_mut()) } != 0;
+        let ok = !owner.0.is_null() && unsafe { OpenClipboard(owner.0) } != 0;
         opened_tx.send(ok).unwrap();
         let _ = done.recv();
         if ok {
