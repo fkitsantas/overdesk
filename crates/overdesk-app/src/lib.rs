@@ -367,6 +367,29 @@ enum Permission {
     Accessibility,
 }
 
+/// Which screen is showing, apart from what it says; the focus rules on a page change match on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ScreenKey {
+    /// The permissions page.
+    Permissions,
+    /// The start-up page.
+    Starting,
+    /// The page of a controller that failed.
+    Failed,
+    /// Idle: ready to pair.
+    Idle,
+    /// Connecting out.
+    Connecting,
+    /// Pairing: a code is showing.
+    Pairing,
+    /// Connected to a peer.
+    Connected,
+    /// The link to the peer was lost.
+    Lost,
+    /// The session ended in an error.
+    Error,
+}
+
 /// Which top-level screen the window shows.
 #[allow(clippy::large_enum_variant)] // one value for the app's whole life: boxing it would only add indirection
 enum Screen {
@@ -480,7 +503,7 @@ struct App {
     /// The nearby devices on screen, those fading out included.
     shown: Vec<rows::Listed>,
     /// Which screen is showing (see [`App::screen_key`]), to notice a change.
-    key: u8,
+    key: ScreenKey,
     /// When the screen last changed, for its fade; `None` before the first change.
     changed: Option<Instant>,
     /// The gesture whose choices are listed open, if any.
@@ -643,7 +666,7 @@ impl App {
             save_seq: 0,
             last_saved: Arc::default(),
             shown: Vec::new(),
-            key: 0,
+            key: ScreenKey::Permissions,
             changed: None,
             picking: None,
             scroll: 0.0,
@@ -670,19 +693,19 @@ impl App {
         self
     }
 
-    /// Which screen shows, as a number: it changes when the screen does, not when what it says does.
-    fn screen_key(&self) -> u8 {
+    /// Which screen shows: it changes when the screen does, not when what it says does.
+    fn screen_key(&self) -> ScreenKey {
         match &self.screen {
-            Screen::Permissions { .. } => 0,
-            Screen::Starting => 1,
-            Screen::Failed(_) => 2,
+            Screen::Permissions { .. } => ScreenKey::Permissions,
+            Screen::Starting => ScreenKey::Starting,
+            Screen::Failed(_) => ScreenKey::Failed,
             Screen::Running { state, .. } => match state.phase {
-                Phase::Idle => 3,
-                Phase::Connecting { .. } => 4,
-                Phase::Pairing { .. } => 5,
-                Phase::Connected { .. } => 6,
-                Phase::Lost { .. } => 7,
-                Phase::Error(_) => 8,
+                Phase::Idle => ScreenKey::Idle,
+                Phase::Connecting { .. } => ScreenKey::Connecting,
+                Phase::Pairing { .. } => ScreenKey::Pairing,
+                Phase::Connected { .. } => ScreenKey::Connected,
+                Phase::Lost { .. } => ScreenKey::Lost,
+                Phase::Error(_) => ScreenKey::Error,
             },
         }
     }
@@ -811,15 +834,29 @@ impl App {
         let mut task = Task::batch([task, self.apply(message)]);
         let key = self.screen_key();
         if key != self.key {
-            let retried = matches!(key, 2 | 3) && std::mem::take(&mut self.retried);
+            let retried = matches!(key, ScreenKey::Failed | ScreenKey::Idle) && std::mem::take(&mut self.retried);
             let heir = match key {
                 // Back to idle from a connecting, pairing, connected, lost or error page: the button that ended it (Disconnect,
                 // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
                 // The same after Try again, but not after a plain start, where nobody has pressed anything. Nor when a
                 // session ended under an extension's page: that page stays as it was, with the focus on it.
-                3 if matches!(self.key, 6 | 7) && self.on_ext_page() => None,
-                3 if retried || matches!(self.key, 4..=8) => Some(view::ADDRESS_TOGGLE),
-                2 if retried => Some(view::RETRY_BUTTON),
+                ScreenKey::Idle if matches!(self.key, ScreenKey::Connected | ScreenKey::Lost) && self.on_ext_page() => {
+                    None
+                }
+                ScreenKey::Idle
+                    if retried
+                        || matches!(
+                            self.key,
+                            ScreenKey::Connecting
+                                | ScreenKey::Pairing
+                                | ScreenKey::Connected
+                                | ScreenKey::Lost
+                                | ScreenKey::Error
+                        ) =>
+                {
+                    Some(view::ADDRESS_TOGGLE)
+                }
+                ScreenKey::Failed if retried => Some(view::RETRY_BUTTON),
                 _ => None,
             };
             if let Some(id) = heir.filter(|_| self.focused) {

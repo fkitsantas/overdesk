@@ -37,6 +37,11 @@ fn a_pair_of_screens_must_be_valid() {
         new(r(-2_000_000_000, 0, 3_000_000_000, 10), ok),
         Some(LayoutError::OutOfRange)
     );
+    // each screen fits, but two far apart make a box wider than i32::MAX.
+    assert_eq!(
+        Switcher::new(vec![r(i32::MIN, 0, 100, 10), r(2_147_483_000, 0, 100, 10)], vec![ok]).err(),
+        Some(LayoutError::OutOfRange)
+    );
     assert_eq!(new(ok, r(10, 0, 10, 10)), None, "touching edges do not overlap");
 }
 

@@ -379,23 +379,7 @@ async fn serve(dir: &std::path::Path, mut out: iced::futures::channel::mpsc::Sen
         #[cfg(unix)]
         let ok = listener.accept().await.map(drop);
         #[cfg(windows)]
-        let ok = server.connect().await.and_then(|()| {
-            tokio::net::windows::named_pipe::ServerOptions::new()
-                .create(endpoint(dir))
-                .map(|next| drop(std::mem::replace(&mut server, next)))
-        });
-        // `server` is still the connected instance if the next one could not be made: it would
-        // answer "connected" at once, every time. Rebuild it before the loop goes on.
-        #[cfg(windows)]
-        if ok.is_err() {
-            match tokio::net::windows::named_pipe::ServerOptions::new().create(endpoint(dir)) {
-                Ok(fresh) => server = fresh,
-                Err(e) => {
-                    overdesk_proto::log::warn(format_args!("single instance: pipe lost: {e}"));
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-            }
-        }
+        let ok = server.connect().await;
         match ok {
             // The caller going away ends the listener; an error (a dropped connection, no file
             // descriptors for a moment) must not, or a second launch would never be answered again.
@@ -404,6 +388,19 @@ async fn serve(dir: &std::path::Path, mut out: iced::futures::channel::mpsc::Sen
             Err(e) => {
                 overdesk_proto::log::warn(format_args!("single instance: accept failed: {e}"));
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        // The hand-off is already sent above, so a failure here cannot lose it. `server` is still
+        // the connected (or failed) instance, which would answer "connected" at once, every time:
+        // replace it before the loop goes on, and keep trying until a new instance exists.
+        #[cfg(windows)]
+        loop {
+            match tokio::net::windows::named_pipe::ServerOptions::new().create(endpoint(dir)) {
+                Ok(fresh) => break server = fresh,
+                Err(e) => {
+                    overdesk_proto::log::warn(format_args!("single instance: pipe lost: {e}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
             }
         }
     }

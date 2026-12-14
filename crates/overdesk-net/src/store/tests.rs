@@ -89,6 +89,10 @@ fn secret_names_cannot_escape_the_directory() {
 #[test]
 #[ignore = "uses the real login Keychain; run with --ignored on a test machine"]
 fn identity_survives_restart() {
+    assert!(
+        std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_some_and(|v| v == "1"),
+        "this test uses the real keyring: set OVERDESK_REAL_KEYCHAIN=1"
+    );
     keystore::use_real();
     let dir = temp_dir("id");
     /// Removes the real entry even when an assertion fails.

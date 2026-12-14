@@ -355,7 +355,7 @@ fn the_executor_runs_futures_and_blocks_on_them() {
 fn a_new_app_shows_what_it_was_given_and_waits_for_the_window_to_be_looked_at() {
     let app = app("new");
     assert!(matches!(app.screen, Screen::Starting));
-    assert_eq!(app.key, 1);
+    assert_eq!(app.key, ScreenKey::Starting);
     assert!(!app.focused, "pairing fails closed until the window is focused");
     assert_eq!(app.visible, !background());
     assert!(app.tray.is_none() && app.ext.is_none() && app.notice.is_none() && !app.pro);
@@ -383,7 +383,7 @@ fn each_screen_and_phase_has_its_own_key() {
         Phase::Lost { peer: "p".into() },
         Phase::Error("e".into()),
     ];
-    let mut keys: Vec<u8> = phases
+    let mut keys: Vec<ScreenKey> = phases
         .into_iter()
         .map(|phase| {
             app.screen = Screen::Running {
@@ -407,8 +407,8 @@ fn each_screen_and_phase_has_its_own_key() {
         app.screen = screen;
         keys.push(app.screen_key());
     }
-    keys.sort_unstable();
-    assert_eq!(keys, [0, 1, 2, 3, 4, 5, 6, 7, 8], "no two screens share a key");
+    let distinct: std::collections::HashSet<_> = keys.iter().collect();
+    assert_eq!((keys.len(), distinct.len()), (9, 9), "no two screens share a key");
 }
 
 #[test]
@@ -483,7 +483,7 @@ fn a_screen_change_is_noticed_for_the_fade() {
         tx,
         watch::channel(AppState::new("Me".into(), Os::MacOs)).1,
     ))));
-    assert_eq!(app.key, 3);
+    assert_eq!(app.key, ScreenKey::Idle);
     assert!(app.changed.is_some());
     let before = app.changed;
     let _ = app.update(Message::Scrolled(40.0));

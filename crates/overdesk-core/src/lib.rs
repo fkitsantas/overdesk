@@ -287,8 +287,12 @@ impl Switcher {
         if mine.iter().any(|m| theirs.iter().any(|t| m.overlaps(t))) {
             return Err(LayoutError::Overlap);
         }
-        // Checked above: both sides have a screen, and each fits i32 coordinates, so the box fits too.
-        let bounds = |rects: &[Rect]| Rect::bounding(rects).ok_or(LayoutError::NotThisPair);
+        // Each screen fits i32 coordinates, but two far apart can make a box wider than i32::MAX.
+        let bounds = |rects: &[Rect]| {
+            Rect::bounding(rects)
+                .filter(|b| i32::try_from(b.w).is_ok() && i32::try_from(b.h).is_ok())
+                .ok_or(LayoutError::OutOfRange)
+        };
         let (mine_box, theirs_box) = (bounds(&mine)?, bounds(&theirs)?);
         let centre = (
             i64::from(mine_box.x) + i64::from(mine_box.w / 2),
