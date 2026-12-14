@@ -22,7 +22,7 @@ use super::identity::{Expect, Identity, PinLater, SERVER_NAME};
 use super::link::{Link, Role, peer_fingerprint};
 use crate::discovery::rid::today;
 use crate::pairing::{Fingerprint, PairKey};
-use crate::sync::Relock;
+use overdesk_proto::sync::Relock;
 
 /// ALPN protocol identifier negotiated in the TLS handshake. Both sides offer only this
 /// value, so a connection from any other QUIC application fails during the handshake

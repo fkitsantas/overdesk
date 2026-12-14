@@ -746,20 +746,19 @@ fn quick_focus_gains_cannot_use_up_the_tray_retries_before_a_late_panel_exists()
     assert_eq!(ask(&mut app, 60), 1, "and the retries never run out");
 }
 
-/// A focus gain asks for a tray again on Linux/BSD, and reads the reduce-motion setting elsewhere.
+/// A focus gain asks for a tray again on every system, and reads the reduce-motion setting off Linux/BSD.
 #[test]
-fn a_focus_gain_asks_for_a_tray_only_where_the_tray_may_start_late() {
+fn a_focus_gain_asks_for_a_tray_again() {
     let (mut app, _rx) = running("host-focus");
     app.visible = true;
-    assert_eq!(app.apply(Message::Focus(true)).units(), 1);
-    assert_eq!(app.probing, cfg!(free_unix), "a probe starts only on Linux/BSD");
+    assert_eq!(
+        app.apply(Message::Focus(true)).units(),
+        if cfg!(free_unix) { 1 } else { 2 }
+    );
+    assert!(app.probing, "a probe starts on every system");
     let _ = app.apply(Message::Focus(false));
     let again = app.apply(Message::Focus(true)).units();
-    assert_eq!(
-        again,
-        usize::from(cfg!(not(free_unix))),
-        "one probe at a time on Linux/BSD"
-    );
+    assert_eq!(again, usize::from(cfg!(not(free_unix))), "one probe at a time");
 }
 
 #[test]

@@ -324,8 +324,8 @@ async fn placements_changed_in_a_burst_wait_and_share_one_write() {
         None,
         "nothing is written per change, only when the wait is over"
     );
-    tokio::time::sleep(PLACE_WRITE_EVERY + Duration::from_millis(600)).await;
-    assert_eq!(saved(), Some(at(5)), "the newest is written once the wait is over");
+    // The write is a synced blocking one, so its time is the disk's: wait for it, not a guess.
+    crate::testing::wait_for("the newest placement to be written", || saved() == Some(at(5))).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 

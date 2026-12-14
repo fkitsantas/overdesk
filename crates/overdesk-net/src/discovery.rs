@@ -12,8 +12,8 @@
 pub mod rid;
 
 use crate::pairing::{Fingerprint, PairKey};
-use crate::sync::Relock;
 use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceEvent, ServiceInfo};
+use overdesk_proto::sync::Relock;
 use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -195,7 +195,7 @@ fn windows_tunnels() -> std::collections::BTreeSet<u32> {
 fn windows_tunnel(index: u32) -> bool {
     use std::time::{Duration, Instant};
     static SEEN: std::sync::Mutex<Option<(Instant, std::collections::BTreeSet<u32>)>> = std::sync::Mutex::new(None);
-    let mut seen = crate::sync::Relock::relock(&SEEN);
+    let mut seen = overdesk_proto::sync::Relock::relock(&SEEN);
     let now = Instant::now();
     if seen
         .as_ref()
@@ -257,7 +257,7 @@ impl Mdns {
     /// it, and the daemon shuts down when the last clone drops.
     pub fn start() -> Result<Self, DiscoveryError> {
         static LIVE: std::sync::Mutex<std::sync::Weak<Engine>> = std::sync::Mutex::new(std::sync::Weak::new());
-        let mut live = crate::sync::Relock::relock(&LIVE);
+        let mut live = overdesk_proto::sync::Relock::relock(&LIVE);
         if let Some(engine) = live.upgrade() {
             return Ok(Self(engine));
         }

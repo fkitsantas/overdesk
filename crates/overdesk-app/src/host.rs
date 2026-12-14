@@ -267,8 +267,8 @@ impl App {
             .map_or_else(|| free_report(links), |e| e.report(links))
     }
 
-    /// Asks again whether a tray can be had, on Linux, where the panel that hosts it may start after this app
-    /// does (at login): the window just got the focus, so the user is there and a first tray is welcome.
+    /// Asks again whether a tray can be had, where the panel that hosts it may start after this app
+    /// does (at login, on Linux, or the Windows taskbar): the window just got the focus, so the user is there and a first tray is welcome.
     /// At most one probe runs, and none within [`TRAY_RETRY_GAP`] of the last one (`now` is passed in so tests need
     /// no clock): each probe costs a D-Bus connection.
     pub(super) fn retry_tray(&mut self, now: Instant) -> Task<Message> {

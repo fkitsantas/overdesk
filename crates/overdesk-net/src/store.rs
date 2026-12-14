@@ -27,10 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::pairing::{Fingerprint, PairKey, peer_id};
-use crate::sync::Relock;
 use crate::transport::{Identity, NetError, io};
 use overdesk_proto::PeerId;
 use overdesk_proto::hex::{hex, unhex};
+use overdesk_proto::sync::Relock;
 
 /// The pinned peers and the key each was paired with; `None` for a pin without one, which discovery
 /// does not recognise (the user pairs again).

@@ -310,3 +310,14 @@ fn a_rebuild_that_panics_still_reports_back() {
     assert!(spawned);
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(None));
 }
+
+#[cfg(feature = "pro-clipboard")]
+#[test]
+fn a_clipboard_image_over_the_cap_is_refused() {
+    assert!(image_within_cap(4096, 4096));
+    assert!(!image_within_cap(4096, 4097));
+    assert!(
+        !image_within_cap(usize::MAX, usize::MAX),
+        "no overflow wraps it under the cap"
+    );
+}

@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, Rect, TreeUpdate};
 use iced::futures::SinkExt;
-use overdesk_net::sync::Relock;
+use overdesk_proto::sync::Relock;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use super::{ACTIVE, Ask, FOCUSED, Item, ask_of};

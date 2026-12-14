@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use overdesk_net::sync::Relock;
+use overdesk_proto::sync::Relock;
 
 use crate::Clipboard;
 use crate::task::AbortOnDrop;

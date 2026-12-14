@@ -24,11 +24,20 @@ pub(crate) async fn start(
     native::set_name_reader(device_name);
     // Both can block (the OS grants capture and injection, `scutil` answers), and neither needs
     // the other: start them together, off the async threads.
+    // Only the probe has a deadline: a hung `scutil` must not leave the Starting page up for good, while the platform
+    // start may be waiting on the user at a permission prompt.
     let (platform, quick) = iced::futures::future::join(
         tokio::task::spawn_blocking(|| NativePlatform::start(&store_dir())),
-        tokio::task::spawn_blocking(|| (Some(device_name()), native::main_display_size(), native::monitors())),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(|| (Some(device_name()), native::main_display_size(), native::monitors())),
+        ),
     )
     .await;
+    let quick = quick.unwrap_or_else(|_| {
+        overdesk_proto::log::warn(format_args!("display probe timed out"));
+        Ok(Default::default())
+    });
     let platform = platform
         .map_err(|e| {
             overdesk_proto::log::warn(format_args!("platform start failed: {e}"));

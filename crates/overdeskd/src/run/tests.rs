@@ -71,10 +71,13 @@ fn a_desk_the_engine_cannot_lay_out_is_not_applied_and_not_announced() {
     .unwrap();
     let mut engine = Engine::new((me, Os::MacOs), (peer, Os::Windows), &good).unwrap();
     let mut told = 0;
-    assert!(lay(&mut engine, &Spy::default(), &good, &mut |_| told += 1));
+    assert_eq!(lay(&mut engine, &Spy::default(), &good, &mut |_| told += 1), None);
     let mut empty = good.clone();
     empty.screens.clear();
-    assert!(!lay(&mut engine, &Spy::default(), &empty, &mut |_| told += 1));
+    assert_eq!(
+        lay(&mut engine, &Spy::default(), &empty, &mut |_| told += 1),
+        Some(Ended::Display)
+    );
     assert_eq!(told, 1, "only the Desk that was laid out is announced");
 }
 
@@ -192,7 +195,12 @@ async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
     });
     let base = Layout::read_now(&*platform);
     let (tx, mut rx) = oneshot::channel();
-    let _watch = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), base, tx)));
+    let _watch = AbortOnDrop(tokio::spawn(watch_display(
+        platform.clone(),
+        base,
+        Duration::from_millis(20),
+        tx,
+    )));
     // The slow reads never reach the caller: this task stays free while they run. Three reads of the
     // unchanged display have gone by, so "no report" is not just "not looked yet".
     while platform.reads.load(std::sync::atomic::Ordering::SeqCst) < 3 {
@@ -301,7 +309,12 @@ async fn a_display_read_that_panics_does_not_end_the_watching() {
         monitors: Vec::new(),
     };
     let (tx, rx) = oneshot::channel();
-    let _watch = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), base, tx)));
+    let _watch = AbortOnDrop(tokio::spawn(watch_display(
+        platform.clone(),
+        base,
+        Duration::from_millis(20),
+        tx,
+    )));
     // The first read panics; the watcher goes on to the next, which now differs from the start.
     platform.0.store(2560, std::sync::atomic::Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(5), rx)

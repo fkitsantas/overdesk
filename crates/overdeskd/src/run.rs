@@ -87,7 +87,7 @@ pub fn ended_by(e: &NetError) -> Ended {
 }
 
 /// How often the display layout is compared with the one the session started with.
-pub const DISPLAY_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
+pub const DISPLAY_EVERY: Duration = Duration::from_millis(2000);
 
 /// The screen size and monitors a session was agreed on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -341,11 +341,11 @@ enum Step {
     DeskDue,
 }
 
-/// Compares the display layout with `layout` every [`DISPLAY_EVERY`] and fires `changed` on a
+/// Compares the display layout with `layout` every `period` and fires `changed` on a
 /// lasting difference. Its own task: a slow display server (X11) stalls only this, never input.
-async fn watch_display(platform: DynPlatform, mut layout: Layout, changed: oneshot::Sender<()>) {
+async fn watch_display(platform: DynPlatform, mut layout: Layout, period: Duration, changed: oneshot::Sender<()>) {
     let mut seen = None;
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + DISPLAY_EVERY, DISPLAY_EVERY);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
@@ -498,19 +498,19 @@ pub(crate) struct Live<'a> {
 }
 
 /// Puts `desk` in place on the engine and platform, and tells `on_desk`. `false` when the engine
-/// cannot lay it out: the two computers would then disagree, so the session ends (and the reconnect
-/// agrees afresh) instead of carrying on.
-fn lay(engine: &mut Engine, platform: &dyn Platform, desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) -> bool {
+/// cannot lay it out (`Some(Ended::Display)`): the two computers would then disagree, so the session
+/// ends (and the reconnect agrees afresh) instead of carrying on.
+fn lay(engine: &mut Engine, platform: &dyn Platform, desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) -> Option<Ended> {
     let laid = engine.laid();
     if let Err(e) = engine.set_desk(desk) {
         log::warn(format_args!("a Desk could not be laid out, so the session ends: {e}"));
-        return false;
+        return Some(Ended::Display);
     }
     if engine.laid() != laid {
         platform.set_neighbours(Some(engine.neighbours()));
     }
     on_desk(desk);
-    true
+    None
 }
 
 /// `run_with` (test builds only) on the one platform type and the one pair of listeners the controller uses, so the loop
@@ -569,7 +569,12 @@ pub(crate) async fn run_session(
     // The screen size and monitors this session was agreed on: the peer was told them, and the
     // protocol has no message to change them mid-session, so a change ends the session and the
     // reconnect announces the new layout.
-    let _display = AbortOnDrop(tokio::spawn(watch_display(platform.clone(), layout, display_tx)));
+    let _display = AbortOnDrop(tokio::spawn(watch_display(
+        platform.clone(),
+        layout,
+        DISPLAY_EVERY,
+        display_tx,
+    )));
     let _reader = AbortOnDrop(tokio::spawn(read_control(rx, events, why)));
     let mut clip = ClipboardPump::start(platform.clone());
     let epoch = Instant::now();
@@ -598,8 +603,8 @@ pub(crate) async fn run_session(
             Step::Arrange(placement) => {
                 match sync.as_mut().map(|s| s.local(placement)) {
                     Some(Ok(Some(desk))) => {
-                        if !lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                            from_send = Some(Ended::Display);
+                        if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                            from_send = ended;
                             break;
                         }
                         lp.actions.push_back(Action::Send(Control::Desk(desk)));
@@ -616,8 +621,8 @@ pub(crate) async fn run_session(
             Step::DeskDue => {
                 match sync.as_mut().map(|s| s.take_due(ms())) {
                     Some(Ok(Some(desk))) => {
-                        if !lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                            from_send = Some(Ended::Display);
+                        if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                            from_send = ended;
                             break;
                         }
                     }
@@ -648,8 +653,8 @@ pub(crate) async fn run_session(
         if let Event::Peer(Control::Desk(desk)) = event {
             match sync.as_mut().map(|s| s.incoming(desk, ms())) {
                 Some(Ok(Heard::Adopted(desk))) => {
-                    if !lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                        from_send = Some(Ended::Display);
+                    if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                        from_send = ended;
                         break;
                     }
                 }

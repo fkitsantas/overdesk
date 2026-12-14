@@ -11,7 +11,7 @@ use iced::advanced::image::{Handle, Image};
 use iced::mouse::Cursor;
 use iced::widget::canvas::{Cache, Geometry, Program};
 use iced::{Color, Point, Rectangle, Renderer, Theme};
-use overdesk_net::sync::Relock;
+use overdesk_proto::sync::Relock;
 
 use crate::style::{INDIGO, INK, PAPER, TEAL, VIOLET, is_dark};
 

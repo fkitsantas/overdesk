@@ -7,7 +7,7 @@ pub use zeroize::Zeroizing;
 
 use crate::store::Store;
 #[cfg(any(test, feature = "test-keystore"))]
-use crate::sync::Relock;
+use overdesk_proto::sync::Relock;
 
 /// Where a small secret is kept: the OS key store ([`Store`]) in production, memory in tests.
 pub trait SecretStore: Send + Sync {

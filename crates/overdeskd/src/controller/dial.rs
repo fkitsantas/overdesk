@@ -9,10 +9,10 @@ use std::time::Duration;
 use overdesk_core::engine::Mode;
 use overdesk_net::pairing::Fingerprint;
 use overdesk_net::session::{Me, SessionError};
-use overdesk_net::sync::Relock;
 use overdesk_net::transport::{CloseReason, Closer, Link, NetError, SETUP_TIMEOUT};
 use overdesk_proto::PeerId;
 use overdesk_proto::log::{self, short_id};
+use overdesk_proto::sync::Relock;
 use tokio::time::Instant;
 
 use super::model::{DeskView, PeerView, Phase};
@@ -537,6 +537,11 @@ impl Dial {
         *shared.closer.relock() = Some(closer.clone());
         let (edits, edited) = tokio::sync::mpsc::unbounded_channel();
         *shared.edits.relock() = Some((s.peer, edits.clone()));
+        // A Disconnect between the first check and the installs saw no closer: say goodbye here, so the peer sees "left", not a loss.
+        if shared.generation.load(Ordering::SeqCst) != generation {
+            closer.leave();
+            return;
+        }
         // Moved while offline and not agreed by this session's first Desk (the other computer dialed): offer it as an edit.
         if let Some(moved) = shared.moved.relock().remove(&s.peer)
             && Seen::of(&s.desk, s.me, s.peer).and_then(|v| v.placement()) != Some(moved)

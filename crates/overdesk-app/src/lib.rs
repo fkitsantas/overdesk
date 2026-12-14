@@ -49,8 +49,8 @@ use iced::advanced::widget::{Id, Operation, operate};
 use iced::futures::SinkExt;
 use iced::theme::Mode as ThemeMode;
 use iced::{Font, Subscription, Task, Theme};
-use overdesk_net::sync::Relock;
 use overdesk_proto::PeerId;
+use overdesk_proto::sync::Relock;
 use overdeskd::controller::{self, AppState, Command, Phase, StartError};
 use overdeskd::gestures::Trigger;
 use overdeskd::native::NativePlatform;
@@ -1097,10 +1097,11 @@ impl App {
             });
         }
         // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, read once at start.
+        let retry = self.retry_tray(std::time::Instant::now());
         if cfg!(not(free_unix)) {
-            return Task::perform(read_reduce_motion(), Message::ReduceMotion);
+            return Task::batch([Task::perform(read_reduce_motion(), Message::ReduceMotion), retry]);
         }
-        self.retry_tray(std::time::Instant::now())
+        retry
     }
 
     /// The user asked to connect to the typed address.

@@ -14,7 +14,7 @@ use super::identity::Identity;
 use crate::discovery::rid::today;
 use crate::pairing::{Fingerprint, PairKey, peer_id, sha256};
 use crate::store::PinMap;
-use crate::sync::Relock;
+use overdesk_proto::sync::Relock;
 
 /// The TLS server name a dialer of a paired device sends to the address `ip` (its canonical bytes:
 /// the caller strips a mapped form and a zone) and `port`: stable for the UTC `day`, and made by

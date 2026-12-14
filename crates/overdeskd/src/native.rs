@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 
 use overdesk_core::Rect;
 use overdesk_core::engine::Inject;
-use overdesk_net::sync::Relock;
 #[cfg(free_unix)]
 use overdesk_platform::input::Neighbours;
 use overdesk_platform::input::{Captured, MoveFilter, Sink, Warnings};
@@ -24,6 +23,7 @@ pub use overdesk_platform::mac::ffi::{
 use overdesk_platform::text::{KeyChar, Typist};
 #[cfg(windows)]
 pub use overdesk_platform::win::ffi::{Capture, Injector, main_display_size, monitors};
+use overdesk_proto::sync::Relock;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{Clipboard, Platform};
@@ -670,6 +670,17 @@ fn wayland_png_key() -> Option<u64> {
     }
 }
 
+/// The most decoded bytes (`width * height * 4`) taken from the clipboard as one image: the same
+/// ceiling the hub puts on images it shares.
+#[cfg(feature = "pro-clipboard")]
+const MAX_IMAGE_BYTES: u64 = 64 << 20;
+
+/// Whether a clipboard image of this size may be copied out.
+#[cfg(feature = "pro-clipboard")]
+fn image_within_cap(width: usize, height: usize) -> bool {
+    (width as u64).saturating_mul(height as u64).saturating_mul(4) <= MAX_IMAGE_BYTES
+}
+
 impl Clipboard for NativePlatform {
     // The loop in `run` checks privacy around this read, so it does not repeat it here.
     fn try_clipboard_text(&self) -> Option<Option<String>> {
@@ -688,6 +699,10 @@ impl Clipboard for NativePlatform {
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.board(|c| c.get_image()).ok()?;
+        // The decode has happened, but a huge image is not copied on top of it.
+        if !image_within_cap(img.width, img.height) {
+            return None;
+        }
         Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
     }
 
