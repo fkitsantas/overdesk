@@ -102,7 +102,6 @@ fn a_bad_command_line_exits_with_status_2() {
 }
 
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn exit_after_says_goodbye_and_exits_cleanly() {
     let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--headless", "--exit-after", "1"]);
     d.expect("--exit-after 1s reached; exiting.");
@@ -110,7 +109,6 @@ fn exit_after_says_goodbye_and_exits_cleanly() {
 }
 
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn it_exits_while_standard_input_stays_open_as_at_a_terminal() {
     let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--headless", "--exit-after", "1"]);
     d.expect("--exit-after 1s reached; exiting.");
@@ -126,7 +124,6 @@ fn it_exits_while_standard_input_stays_open_as_at_a_terminal() {
 }
 
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn without_headless_it_starts_the_real_input_adapter_or_says_why_it_cannot() {
     let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--exit-after", "1"]);
     let status = d.child.wait().unwrap();
@@ -162,7 +159,6 @@ fn connecting_to_nobody_fails() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn ctrl_c_and_a_terminate_signal_say_goodbye_before_the_process_ends() {
     for signal in ["-INT", "-TERM"] {
         let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--name", "lis"]);
@@ -183,7 +179,6 @@ fn ctrl_c_and_a_terminate_signal_say_goodbye_before_the_process_ends() {
 }
 
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
     // Port 0, and the real address from the log: a port picked beforehand and released can be taken
     // by another process (a parallel test's daemon or dialer) before this daemon, slow under load, binds it.
@@ -225,7 +220,6 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
 }
 
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn refusing_the_code_fails_the_dialer() {
     let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--exit-after", "12"]);
     let addr = listener.listening();
@@ -247,7 +241,6 @@ fn refusing_the_code_fails_the_dialer() {
 }
 
 #[test]
-#[ignore = "a listening daemon announces itself on the real LAN"]
 fn with_its_standard_input_closed_the_listener_declines_a_code_at_once() {
     let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--exit-after", "90"]);
     drop(listener.child.stdin.take());

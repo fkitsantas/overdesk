@@ -307,13 +307,14 @@ impl Dial {
         };
         let peer_fp = link.peer_fingerprint();
         let from = link.remote_address();
-        if let Err(unexpected) = check_expected(expect, &peer_fp, &self.shared.pins()) {
+        let pins = self.shared.pins();
+        if let Err(unexpected) = check_expected(expect, &peer_fp, &pins) {
             // Someone else answered at the announced address: never offer to pair with them.
             link.close(CloseReason::UnexpectedPeer);
             return self.fail(unexpected.to_string(), RETRY_AFTER_UNEXPECTED);
         }
         // An unknown device: pairing is the only way in.
-        let known = self.shared.pins().contains(&peer_fp);
+        let known = pins.contains(&peer_fp);
         if !known && !self.pair(&mut link, direction).await {
             return;
         }

@@ -509,6 +509,8 @@ impl Clipboard for Counted {
 fn a_change_counter_makes_polling_faster() {
     assert_eq!(poll_interval(&Counted), CLIPBOARD_POLL);
     assert_eq!(poll_interval(&crate::testing::Silent), CLIPBOARD_POLL_BLIND);
+    assert_eq!(poll_interval_for(Some(0)), CLIPBOARD_POLL);
+    assert_eq!(poll_interval_for(None), CLIPBOARD_POLL_BLIND);
     assert!(CLIPBOARD_POLL < CLIPBOARD_POLL_BLIND);
 }
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The macOS Keychain helper works end to end when its parent is the same code (this very test
 //! binary, which is why it has no harness: a helper child is a second run of it), against a scratch
-//! account that is removed again, and answers nobody else. It touches the real login Keychain, so it
-//! runs only with `OVERDESK_REAL_KEYCHAIN=1` (`scripts/coverage.sh` sets it).
+//! account that is removed again, and answers nobody else. Only the first check touches the real login
+//! Keychain, so it runs only with `OVERDESK_REAL_KEYCHAIN=1` (`scripts/coverage.sh` sets it); the
+//! others make no Keychain call and always run.
 
 /// Runs the checks on macOS; elsewhere there is no helper to check.
 fn main() {
@@ -24,17 +25,13 @@ mod macos {
     /// [`our_code_never_writes_on_an_inherited_socket`].
     const WRITER: &str = "--stderr-writer";
 
+    /// The one check that uses the real Keychain.
+    const REAL_KEYCHAIN_CHECK: &str = "the_app_reaches_the_keychain_through_its_own_helper_child";
+
     /// A helper child of this binary ends in [`keychain_helper_main`]; the parent runs each check
     /// whose name contains the first argument (all of them without one).
     pub fn main() {
         keychain_helper_main();
-        // The checks write to the real login Keychain (and may prompt), so they need an explicit opt-in.
-        if std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_none_or(|v| v != "1") {
-            println!(
-                "SKIPPED, nothing was checked: set OVERDESK_REAL_KEYCHAIN=1 to run these against the real login Keychain"
-            );
-            return;
-        }
         let arg = std::env::args().nth(1).unwrap_or_default();
         if arg == WRITER {
             // Like the app's first warning: stderr, then "go" on stdout, then wait for stdin to close.
@@ -53,10 +50,11 @@ mod macos {
         // checks are about the Keychain itself.
         #[cfg(feature = "test-keystore")]
         overdesk_net::store::use_real_keystore();
+        let real_keychain = std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_some_and(|v| v == "1");
         let mut ran = 0;
         for (name, check) in [
             (
-                "the_app_reaches_the_keychain_through_its_own_helper_child",
+                REAL_KEYCHAIN_CHECK,
                 the_app_reaches_the_keychain_through_its_own_helper_child as fn(),
             ),
             (
@@ -82,6 +80,13 @@ mod macos {
             ),
         ] {
             if !name.contains(&filter) {
+                continue;
+            }
+            // Only this check writes to the real login Keychain (and may prompt): it needs an explicit opt-in.
+            if name == REAL_KEYCHAIN_CHECK && !real_keychain {
+                println!(
+                    "test {name} ... SKIPPED, set OVERDESK_REAL_KEYCHAIN=1 to run it against the real login Keychain"
+                );
                 continue;
             }
             check();

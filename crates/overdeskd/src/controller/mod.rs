@@ -127,11 +127,13 @@ async fn spawn_dyn(
             announce_while_pairing(&advertiser, &shared.book, shared.state.subscribe());
             let shared = shared.clone();
             // Ends when the browser drops with the controller and closes the channel.
-            std::thread::spawn(move || {
-                while let Ok(change) = changes.recv() {
-                    shared.on_change(change);
-                }
-            });
+            std::thread::Builder::new()
+                .name("overdesk-discovery".into())
+                .spawn(move || {
+                    while let Ok(change) = changes.recv() {
+                        shared.on_change(change);
+                    }
+                })?;
             Ok((advertiser, browser))
         });
     let discovery = match started {

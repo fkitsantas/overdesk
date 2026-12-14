@@ -217,12 +217,17 @@ pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Resul
     Ok(())
 }
 
+/// How long a quit gets before a further request to end counts as "it is stuck": a few times the shutdown grace.
+#[cfg(unix)]
+const QUIT_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1200);
+
 /// Yields each time the system asks this process to end (SIGTERM, or SIGHUP when a session closes). The app then quits
 /// as the tray's Quit does, so the other computer is told goodbye, not left to time out. The handlers stay installed,
-/// so a request made while that Quit is stuck is not lost: the one after the first ends the process at once.
+/// so a request made while that Quit is stuck is not lost: one that comes more than `QUIT_PATIENCE` after the first
+/// ends the process at once. Those within it (a logout sends SIGHUP and SIGTERM together) are the same request.
 #[cfg(unix)]
 pub(super) fn end_requests() -> impl iced::futures::Stream<Item = ()> {
-    use iced::futures::SinkExt;
+    use iced::futures::{FutureExt, SinkExt};
     use tokio::signal::unix::{SignalKind, signal};
     iced::stream::channel(1, async |mut out: iced::futures::channel::mpsc::Sender<()>| {
         let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
@@ -230,6 +235,9 @@ pub(super) fn end_requests() -> impl iced::futures::Stream<Item = ()> {
         };
         iced::futures::future::select(Box::pin(term.recv()), Box::pin(hup.recv())).await;
         let _ = out.send(()).await;
+        // Signals of the same logout are waiting by now: they must not end the process before the goodbyes.
+        tokio::time::sleep(QUIT_PATIENCE).await;
+        let _ = (term.recv().now_or_never(), hup.recv().now_or_never());
         // Still asked while quitting: the loop is stuck, so end here, with the log written out.
         iced::futures::future::select(Box::pin(term.recv()), Box::pin(hup.recv())).await;
         overdesk_proto::log::flush();

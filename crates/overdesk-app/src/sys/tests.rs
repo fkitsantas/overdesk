@@ -563,7 +563,7 @@ async fn a_request_to_end_arrives_as_one_item() {
     assert_eq!(asked.unwrap(), Some(()));
 }
 
-/// The child of [`a_second_request_to_end_ends_the_process_at_once`]: it does nothing unless that test started it.
+/// The child of [`a_later_request_to_end_ends_the_process_at_once`]: it does nothing unless that test started it.
 #[cfg(unix)]
 #[test]
 fn second_request_child() {
@@ -599,7 +599,7 @@ fn second_request_child() {
 
 #[cfg(unix)]
 #[test]
-fn a_second_request_to_end_ends_the_process_at_once() {
+fn a_later_request_to_end_ends_the_process_at_once() {
     use std::io::BufRead;
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "sys::tests::second_request_child", "--nocapture"])
@@ -624,9 +624,17 @@ fn a_second_request_to_end_ends_the_process_at_once() {
         panic!("the child ended before saying {want}");
     };
     seen("ready");
-    // The child lives on for the first request, and ends on the second.
+    // The child lives on for the first request, and for a second one that comes with it ...
     term();
     seen("asked");
+    term();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a request together with the first ended it"
+    );
+    // ... and ends on one that comes after the patience (the child has drained the pair by then).
+    std::thread::sleep(super::QUIT_PATIENCE + std::time::Duration::from_millis(800));
     term();
     let status = child.wait().unwrap();
     assert!(status.success(), "ended at once with status 0: {status:?}");

@@ -550,8 +550,9 @@ impl Shared {
     }
 
     /// The desk drawn while no session runs: this computer and the one that [`DeskView::other`] says,
-    /// at its saved place read against the monitors as they are now. `peers` is the locked peers map.
-    fn idle_desk(&self, peers: &BTreeMap<PeerId, Known>) -> Option<DeskView> {
+    /// at its saved place read against the monitors as they are now. `peers` is the locked peers map and
+    /// `paired` who is pinned, read before locking it (reading the pins may touch the disk).
+    fn idle_desk(&self, peers: &BTreeMap<PeerId, Known>, paired: &BTreeSet<PeerId>) -> Option<DeskView> {
         let mine = self.my_block()?;
         let me = BlockView::new(
             (self.id, self.me.name.clone(), Some(self.me.os)),
@@ -560,8 +561,6 @@ impl Shared {
             true,
             None,
         );
-        // The pins say who is paired: a saved line can outlive its pin. Not `pins()`, which may publish a notice.
-        let paired: BTreeSet<PeerId> = self.book.read().0.iter().map(peer_id).collect();
         let usable = |id: &PeerId| paired.contains(id) && peers.get(id).is_some_and(|k| !k.monitors.is_empty());
         let shown = (*self.shown.relock()).filter(usable);
         let id = shown.or_else(|| {
@@ -744,6 +743,11 @@ impl Shared {
         self.state.send_if_modified(|s| add_notice(&mut s.notice, text));
     }
 
+    /// Who is paired, as peer ids: a saved line can outlive its pin. Not `pins()`, which may publish a notice.
+    fn paired_ids(&self) -> BTreeSet<PeerId> {
+        self.book.read().0.iter().map(peer_id).collect()
+    }
+
     /// Recomputes the published `nearby` list from what was heard and what is pinned.
     pub(super) fn refresh_nearby(&self) {
         self.refresh_with(&self.pins());
@@ -751,11 +755,12 @@ impl Shared {
 
     /// [`refresh_nearby`](Self::refresh_nearby) for `pins` already read.
     fn refresh_with(&self, pins: &BTreeSet<Fingerprint>) {
+        let paired_ids: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
         let peers = self.peers.relock();
         let name = |id: &PeerId| peers.get(id).map(|k| k.name.as_str()).filter(|n| !n.is_empty());
         let list = nearby_list(&self.found.relock(), pins, name);
         let paired = paired_list(pins, &list, name, |id| peers.get(id).and_then(|k| k.os));
-        let idle = self.idle_desk(&peers);
+        let idle = self.idle_desk(&peers, &paired_ids);
         self.state.send_if_modified(|s| {
             let mut changed = s.nearby != list || s.paired != paired;
             (s.nearby, s.paired) = (list, paired);
@@ -776,7 +781,10 @@ impl Shared {
     /// [`Shared::set`] and, in the same update, a notice (shown even if `generation` is stale, like
     /// [`Shared::notify`]), so the UI never sees the phase without its reason.
     pub(super) fn set_noticing(&self, generation: u64, phase: Phase, desk: Option<DeskView>, notice: Option<String>) {
-        let desk = desk.or_else(|| self.idle_desk(&self.peers.relock()));
+        let desk = desk.or_else(|| {
+            let paired = self.paired_ids();
+            self.idle_desk(&self.peers.relock(), &paired)
+        });
         self.state.send_if_modified(|s| {
             let mut changed = notice.is_some_and(|text| add_notice(&mut s.notice, text));
             // Checked under the state lock, so it is atomic with `begin`.
@@ -792,7 +800,8 @@ impl Shared {
     /// returns the new generation for the session (if any) that follows.
     pub(super) fn begin(&self, phase: Phase) -> u64 {
         let mut generation = 0;
-        let idle = self.idle_desk(&self.peers.relock());
+        let paired = self.paired_ids();
+        let idle = self.idle_desk(&self.peers.relock(), &paired);
         self.state.send_if_modified(|s| {
             generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             let changed = s.phase != phase || s.desk != idle;

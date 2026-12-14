@@ -23,7 +23,13 @@ const CLIPBOARD_POLL: Duration = Duration::from_millis(500);
 /// How often `p`'s clipboard is polled where it gives no change notification: `CLIPBOARD_POLL`
 /// with a change counter, `CLIPBOARD_POLL_BLIND` without.
 pub fn poll_interval<P: Clipboard + ?Sized>(p: &P) -> Duration {
-    if p.clipboard_change_count().is_some() {
+    poll_interval_for(p.clipboard_change_count())
+}
+
+/// [`poll_interval`] for a change counter already read (`None`: the system has none), for callers
+/// that read it off the async workers.
+pub fn poll_interval_for(count: Option<i64>) -> Duration {
+    if count.is_some() {
         CLIPBOARD_POLL
     } else {
         CLIPBOARD_POLL_BLIND
@@ -443,10 +449,10 @@ async fn watch_clipboard(
     readings: Arc<Readings>,
 ) {
     let _close = CloseOnDrop(readings.clone());
-    // A change counter makes a tick nearly free; without one every tick reads the clipboard.
-    let every = poll_interval(&*platform);
     // Taken before the baseline, so a copy landing during it is read on the first tick.
     let mut last = change_count(&platform).await;
+    // A change counter makes a tick nearly free; without one every tick reads the clipboard.
+    let every = poll_interval_for(last);
     let baseline = tokio::time::timeout(BASELINE_TIMEOUT, baseline_reading(&platform))
         .await
         .ok()

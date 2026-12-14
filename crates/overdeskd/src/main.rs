@@ -136,6 +136,8 @@ fn me_of(args: &Args, os: Os, (width, height): (u32, u32)) -> Me {
 /// Runs the app's controller on this command line and reports what it does on the terminal: a
 /// pairing code is answered with `y` or anything else on stdin; `connect` ends with its session.
 async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: PathBuf) -> Result<(), String> {
+    // Nobody on the network can reach a loopback listener, so it is not announced there either.
+    let loopback = args.listen.is_some_and(|a| a.ip().is_loopback());
     let config = Config {
         store_dir,
         listen: args
@@ -143,7 +145,7 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
             .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
         me,
         // A dialer is not announced and finds nobody; a listener shows up under Nearby devices.
-        discovery: args.connect.is_none(),
+        discovery: args.connect.is_none() && !loopback,
         admit: None,
     };
     let (commands, state) = spawn(config, platform).await.map_err(|e| e.to_string())?;
