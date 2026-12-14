@@ -61,7 +61,7 @@ use tokio::sync::{mpsc, watch};
 const GESTURE_SAVE_FAILED: &str = "Couldn't save that choice. It applies until you quit.";
 
 /// The port the controller listens on, and the one assumed when an address has none.
-const PORT: u16 = 24801;
+const PORT: u16 = overdesk_proto::DEFAULT_PORT;
 // Inter (SIL OFL 1.1, assets/fonts/Inter-LICENSE.txt): the grotesk of the wordmark,
 // identical on macOS and Windows, with a real semibold.
 /// The app's typeface, bundled so every platform renders the same.

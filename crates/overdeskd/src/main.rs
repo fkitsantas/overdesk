@@ -30,7 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 /// The port `listen` binds to when no address is given.
-const DEFAULT_PORT: u16 = 24801;
+const DEFAULT_PORT: u16 = overdesk_proto::DEFAULT_PORT;
 
 /// The parsed command line.
 #[derive(Debug)]

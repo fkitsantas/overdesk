@@ -184,22 +184,29 @@ pub async fn next_local(local: &mut UnboundedReceiver<Captured>, carry: &mut Opt
     Some(c)
 }
 
-/// What [`perform`] needs to keep the engine fed while a control send is stalled.
-struct Feed<'a> {
-    /// The engine, which local input reaches while the send waits.
-    engine: &'a mut Engine,
+/// Everything the session loop owns apart from the clipboard pump and the Desk sync: the state
+/// [`SessionLoop::flush`] needs to keep the engine fed while a control send is stalled.
+struct SessionLoop<'a> {
+    /// The engine, which local input reaches while a send waits.
+    engine: Engine,
+    /// The control stream's writing half.
+    tx: LinkTx,
     /// Where local input comes from.
-    sources: &'a mut Sources,
+    sources: Sources,
+    /// What the engine decided and has not been performed yet.
+    actions: VecDeque<Action>,
+    /// Where the engine's actions land before they join the queue.
+    scratch: Vec<Action>,
     /// Closes the link from outside `tx`, which a pending send borrows.
-    closer: &'a Closer,
+    closer: Closer,
     /// Sends motion datagrams, cloned once per session.
-    motion: &'a MotionSender,
+    motion: MotionSender,
     /// Start of the session, for the engine's clock.
     epoch: Instant,
     /// Hears every cursor-mode change.
     on_mode: &'a mut (dyn FnMut(Mode) + Send),
-    /// Where the engine's actions land before they join the queue.
-    scratch: &'a mut Vec<Action>,
+    /// This device's input and screen.
+    platform: &'a dyn Platform,
 }
 
 /// Gives `event` to the engine at its clock time, leaving what it made in `scratch`, and tells
@@ -243,64 +250,61 @@ fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, p
     }
 }
 
-/// Performs the engine's `actions` in order, and the ones local input makes while a send waits.
-/// A failed send does not stop the rest: the Swallow and Inject actions still to run are what
-/// hand input back to this device. Returns why the link is down, if a send found it so (the reader
-/// task may not have stored its own result yet, so a deliberate leave must not be lost here).
-///
-/// A control send may take up to [`SEND_TIMEOUT`] against a peer that stopped reading. Local
-/// input is still handled meanwhile (sends it makes join the queue, the Swallow and Inject
-/// actions run at once), and when
-/// the engine leaves `Driving` (the escape chord, the cursor back across the edge) the link is
-/// closed at once: this device must not wait for a dead peer to hand input back. Dropping the
-/// pending write leaves the stream mid-frame, so that link is closed and never used again.
-async fn perform(
-    actions: &mut VecDeque<Action>,
-    tx: &mut LinkTx,
-    platform: &dyn Platform,
-    feed: &mut Feed<'_>,
-) -> Option<Ended> {
-    let mut link_down = None;
-    while let Some(action) = actions.pop_front() {
-        match action {
-            Action::Send(msg) => {
-                let send = tx.send_control_timeout(&msg, SEND_TIMEOUT);
-                tokio::pin!(send);
-                let sent = loop {
-                    tokio::select! {
-                        biased;
-                        r = &mut send => break r,
-                        event = feed.sources.local_event() => {
-                            let before = step(feed.engine, event, feed.epoch, feed.scratch, feed.on_mode, platform);
-                            route(&mut feed.scratch.drain(..), actions, platform);
-                            if matches!(before, Mode::Driving) && feed.engine.mode() != before {
-                                // The write is dropped with `send`; the stream is now garbage.
-                                feed.closer.close(CloseReason::Other);
-                                break Err(NetError::Closed("send abandoned".into()));
+impl SessionLoop<'_> {
+    /// Performs the queued `actions` in order, and the ones local input makes while a send waits.
+    /// A failed send does not stop the rest: the Swallow and Inject actions still to run are what
+    /// hand input back to this device. Returns why the link is down, if a send found it so (the reader
+    /// task may not have stored its own result yet, so a deliberate leave must not be lost here).
+    ///
+    /// A control send may take up to [`SEND_TIMEOUT`] against a peer that stopped reading. Local
+    /// input is still handled meanwhile (sends it makes join the queue, the Swallow and Inject
+    /// actions run at once), and when
+    /// the engine leaves `Driving` (the escape chord, the cursor back across the edge) the link is
+    /// closed at once: this device must not wait for a dead peer to hand input back. Dropping the
+    /// pending write leaves the stream mid-frame, so that link is closed and never used again.
+    async fn flush(&mut self) -> Option<Ended> {
+        let mut link_down = None;
+        while let Some(action) = self.actions.pop_front() {
+            match action {
+                Action::Send(msg) => {
+                    let send = self.tx.send_control_timeout(&msg, SEND_TIMEOUT);
+                    tokio::pin!(send);
+                    let sent = loop {
+                        tokio::select! {
+                            biased;
+                            r = &mut send => break r,
+                            event = self.sources.local_event() => {
+                                let before = step(&mut self.engine, event, self.epoch, &mut self.scratch, &mut *self.on_mode, self.platform);
+                                route(&mut self.scratch.drain(..), &mut self.actions, self.platform);
+                                if matches!(before, Mode::Driving) && self.engine.mode() != before {
+                                    // The write is dropped with `send`; the stream is now garbage.
+                                    self.closer.close(CloseReason::Other);
+                                    break Err(NetError::Closed("send abandoned".into()));
+                                }
                             }
                         }
+                    };
+                    // A peer that stops reading must not freeze the loop: a stalled send closes the link.
+                    // Any error but a bad frame or an unpaired peer means the link is closed (refused included).
+                    if let Err(e) = sent
+                        && !matches!(e, NetError::Frame(_) | NetError::Untrusted)
+                    {
+                        if link_down.is_none() {
+                            log::info(format_args!("link ended: {e}"));
+                        }
+                        link_down.get_or_insert(ended_by(&e));
                     }
-                };
-                // A peer that stops reading must not freeze the loop: a stalled send closes the link.
-                // Any error but a bad frame or an unpaired peer means the link is closed (refused included).
-                if let Err(e) = sent
-                    && !matches!(e, NetError::Frame(_) | NetError::Untrusted)
-                {
-                    if link_down.is_none() {
-                        log::info(format_args!("link ended: {e}"));
-                    }
-                    link_down.get_or_insert(ended_by(&e));
                 }
+                Action::SendMotion(motion) => {
+                    // Motion travels as datagrams and is best-effort: the next sample supersedes a lost one.
+                    let _ = self.motion.send(&motion);
+                }
+                // Not a send, so `route` runs it now rather than queueing it again.
+                other => route(&mut std::iter::once(other), &mut self.actions, self.platform),
             }
-            Action::SendMotion(motion) => {
-                // Motion travels as datagrams and is best-effort: the next sample supersedes a lost one.
-                let _ = feed.motion.send(&motion);
-            }
-            // Not a send, so `route` runs it now rather than queueing it again.
-            other => route(&mut std::iter::once(other), actions, platform),
         }
+        link_down
     }
-    link_down
 }
 
 /// Handles what the session loop must not give the engine: the peer's clipboard text goes to
@@ -525,16 +529,14 @@ pub(crate) async fn run_session(
     if sync.is_none() {
         log::warn("the agreed Desk cannot be read back, so arranging while connected is off for this session");
     }
-    let Session {
-        mut engine, mut tx, rx, ..
-    } = session;
+    let Session { engine, tx, rx, .. } = session;
     let _cleanup = Cleanup(platform.clone());
     // The screen edges that have the peer's screen across them; an edge without one needs no guard.
     platform.set_neighbours(Some(engine.neighbours()));
     platform.set_move_filter(Some(engine.monitors()));
     // Plain moves matter to the engine only while it is `Local` (see `Platform::set_move_filter`);
     // in `Driven` a local move is the takeover, and `Driving` swallows. So every mode change
-    // withdraws or restores the filter, here and in `perform`, before anything else hears of it.
+    // withdraws or restores the filter, here and in `SessionLoop::flush`, before anything else hears of it.
     let monitors = engine.monitors().to_vec();
     let mut on_mode = {
         let platform = platform.clone();
@@ -551,7 +553,7 @@ pub(crate) async fn run_session(
     // Why a send found the link down, in case the reader has not reported yet.
     let mut from_send = None;
     let (display_tx, display_changed) = oneshot::channel();
-    let mut sources = Sources {
+    let sources = Sources {
         local,
         carry: None,
         local_open: true,
@@ -572,47 +574,36 @@ pub(crate) async fn run_session(
     let mut clip = ClipboardPump::start(platform.clone());
     let epoch = Instant::now();
     let debug = std::env::var_os("OVERDESK_DEBUG").is_some();
-    let mut actions: VecDeque<Action> = VecDeque::new();
-    let mut scratch: Vec<Action> = Vec::new();
-    let closer = tx.closer();
-    let motion_tx = tx.motion_sender();
-    // Performs `actions`, keeping the engine fed meanwhile; why the link is down, if a send found it so.
-    macro_rules! flush {
-        () => {
-            perform(
-                &mut actions,
-                &mut tx,
-                &*platform,
-                &mut Feed {
-                    engine: &mut engine,
-                    sources: &mut sources,
-                    closer: &closer,
-                    motion: &motion_tx,
-                    epoch,
-                    on_mode: &mut on_mode,
-                    scratch: &mut scratch,
-                },
-            )
-            .await
-        };
-    }
+    // `lp.flush()` performs `lp.actions`, keeping the engine fed meanwhile; why the link is down, if a send found it so.
+    let mut lp = SessionLoop {
+        closer: tx.closer(),
+        motion: tx.motion_sender(),
+        engine,
+        tx,
+        sources,
+        actions: VecDeque::new(),
+        scratch: Vec::new(),
+        epoch,
+        on_mode: &mut on_mode,
+        platform: &*platform,
+    };
     let ms = || epoch.elapsed().as_millis() as u64;
     loop {
-        sources.desk_due = sync
+        lp.sources.desk_due = sync
             .as_ref()
             .and_then(DeskSync::due)
             .map(|due| tokio::time::Instant::from_std(epoch + Duration::from_millis(due)));
-        let event = match sources.next(&mut clip).await {
+        let event = match lp.sources.next(&mut clip).await {
             Step::Event(event) => event,
             Step::Arrange(placement) => {
                 match sync.as_mut().map(|s| s.local(placement)) {
                     Some(Ok(Some(desk))) => {
-                        if !lay(&mut engine, &*platform, &desk, on_desk) {
+                        if !lay(&mut lp.engine, &*platform, &desk, on_desk) {
                             from_send = Some(Ended::Display);
                             break;
                         }
-                        actions.push_back(Action::Send(Control::Desk(desk)));
-                        if let Some(e) = flush!() {
+                        lp.actions.push_back(Action::Send(Control::Desk(desk)));
+                        if let Some(e) = lp.flush().await {
                             from_send = Some(e);
                             break;
                         }
@@ -624,7 +615,7 @@ pub(crate) async fn run_session(
             }
             Step::DeskDue => {
                 match sync.as_mut().map(|s| s.take_due(ms())) {
-                    Some(Ok(Some(desk))) if !lay(&mut engine, &*platform, &desk, on_desk) => {
+                    Some(Ok(Some(desk))) if !lay(&mut lp.engine, &*platform, &desk, on_desk) => {
                         from_send = Some(Ended::Display);
                         break;
                     }
@@ -635,9 +626,9 @@ pub(crate) async fn run_session(
             }
             Step::Reading(now) => {
                 if let Some(text) = clip.on_reading(now, on_notice) {
-                    actions.push_back(Action::Send(Control::Clipboard { text }));
+                    lp.actions.push_back(Action::Send(Control::Clipboard { text }));
                     // A failed send means the link is going down; the reader reports the loss.
-                    if let Some(e) = flush!() {
+                    if let Some(e) = lp.flush().await {
                         from_send = Some(e);
                         break;
                     }
@@ -654,7 +645,7 @@ pub(crate) async fn run_session(
         // What the peer sends is judged by the rules in `rearrange`, and never sent back.
         if let Event::Peer(Control::Desk(desk)) = event {
             match sync.as_mut().map(|s| s.incoming(desk, ms())) {
-                Some(Ok(Heard::Adopted(desk))) if !lay(&mut engine, &*platform, &desk, on_desk) => {
+                Some(Ok(Heard::Adopted(desk))) if !lay(&mut lp.engine, &*platform, &desk, on_desk) => {
                     from_send = Some(Ended::Display);
                     break;
                 }
@@ -669,16 +660,25 @@ pub(crate) async fn run_session(
         // Note the loss now: the engine consumes the event, and its cleanup actions must
         // still run before the loop stops.
         let lost = event == Event::PeerLost;
-        trace(debug, || format!("{:?} <- {:?}", engine.mode(), redact_event(&event)));
-        step(&mut engine, event, epoch, &mut scratch, &mut on_mode, &*platform);
-        if !scratch.is_empty() {
+        trace(debug, || {
+            format!("{:?} <- {:?}", lp.engine.mode(), redact_event(&event))
+        });
+        step(
+            &mut lp.engine,
+            event,
+            epoch,
+            &mut lp.scratch,
+            &mut *lp.on_mode,
+            &*platform,
+        );
+        if !lp.scratch.is_empty() {
             trace(debug, || {
-                format!("  -> {:?}", scratch.iter().map(redact_action).collect::<Vec<_>>())
+                format!("  -> {:?}", lp.scratch.iter().map(redact_action).collect::<Vec<_>>())
             });
         }
-        actions.extend(scratch.drain(..));
+        lp.actions.extend(lp.scratch.drain(..));
         // A failed send ends the session after the local actions finish.
-        let down = flush!();
+        let down = lp.flush().await;
         if lost || down.is_some() {
             from_send = from_send.or(down);
             break;

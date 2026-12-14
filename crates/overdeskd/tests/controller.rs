@@ -25,8 +25,16 @@ use overdeskd::testing::{Display, Silent, remove_when_test_ends, wait_for};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, PeerHello, Platform, Side};
 use tokio::sync::watch;
 
-/// A fresh, empty store folder for one controller.
+/// A fresh, empty store folder for one controller. Tests run in parallel and share one process, so a
+/// name taken twice would let one test wipe the folder under the other; that panics instead.
 fn store(name: &str) -> PathBuf {
+    static USED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        !used.iter().any(|n| n == name),
+        "store name {name:?} is used by two tests"
+    );
+    used.push(name.to_owned());
     let d = id_dir(name);
     let _ = std::fs::remove_dir_all(&d);
     d
@@ -161,7 +169,7 @@ async fn cancelling_a_pairing_here_returns_to_idle_without_an_error() {
 
 #[tokio::test]
 async fn unknown_device_cannot_prompt_unless_pairing_is_open() {
-    let (a_cmd, mut a) = spawn(config("mac3", Os::MacOs, 1440, 900), Silent).await.unwrap();
+    let (a_cmd, mut a) = spawn(config("mac5", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (_b_cmd, b) = spawn(config("pc3", Os::Windows, 1920, 1080), Silent).await.unwrap();
     let b_addr = b.borrow().address.unwrap();
     assert!(!b.borrow().pairing_open, "closed by default");

@@ -76,6 +76,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      # The fuzz harness has its own lock file.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: fuzz/Cargo.toml
 
   # A code and security review of every pull request into main by Claude (anthropics/claude-code-action), with inline
   # comments, and an issue for anything serious enough to track. Uses the maintainer's Claude subscription

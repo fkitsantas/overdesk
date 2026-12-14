@@ -1592,9 +1592,9 @@ async fn picking_a_computer_for_the_idle_desk_shows_it_until_unpicked() {
 async fn a_controller_loop_that_panics_shows_an_error_and_one_that_ends_leaves_the_screen_alone() {
     let (shared, rx) = shared("supervise");
     let shared = Arc::new(shared);
-    supervise(shared.clone(), async {}).await;
+    supervise_control(shared.clone(), async {}).await;
     assert_eq!(rx.borrow().phase, Phase::Idle);
-    supervise(shared.clone(), async { panic!("a bug in the loop") }).await;
+    supervise_control(shared.clone(), async { panic!("a bug in the loop") }).await;
     assert_eq!(
         rx.borrow().phase,
         Phase::Error("Something went wrong inside Overdesk. Please restart it.".into())

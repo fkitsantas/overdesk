@@ -39,12 +39,24 @@ async fn a_dialer_that_says_why_it_left_after_the_nonce_is_not_dangling() {
 /// for `None`) and the dialer's connection then ends without a close reason.
 async fn listener_prompt_ended_by(verdict: Option<bool>) -> Result<Paired, SessionError> {
     let (mut d, mut l) = links().await;
-    let (r, ()) = tokio::join!(pair(&mut l, async |_| std::future::pending().await), async {
-        let ask = async |_| match verdict {
-            Some(v) => v,
-            None => std::future::pending().await,
+    let ((asked, dialer_asked), (prompted, listener_asked)) =
+        (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+    let prompt = async |_| {
+        let _ = prompted.send(());
+        std::future::pending().await
+    };
+    let (r, ()) = tokio::join!(pair(&mut l, prompt), async {
+        let ask = async |_| {
+            let _ = asked.send(());
+            match verdict {
+                Some(v) => v,
+                None => std::future::pending().await,
+            }
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(800), pair(&mut d, ask)).await;
+        // Cut once both users are asked (the dialer's verdict is sent in the step that follows its ask),
+        // not after a guessed time.
+        let both = async { (dialer_asked.await, listener_asked.await) };
+        tokio::select! { _ = both => {}, _ = pair(&mut d, ask) => {} }
         drop(d);
     });
     r
@@ -172,14 +184,16 @@ async fn a_listener_that_never_answers_or_answers_wrongly_ends_the_dialers_pairi
     );
 }
 
-/// Both sides pair; the dialer's user never answers and its link is closed once `after` has passed.
-async fn pair_with_a_dialer_that_leaves(
-    confirm: impl AsyncFnOnce(u32) -> bool,
-    after: std::time::Duration,
-) -> Result<Paired, SessionError> {
+/// Both sides pair; the dialer's user never answers and its link is closed once the listener's user is asked.
+async fn pair_with_a_dialer_that_leaves(confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Paired, SessionError> {
     let (mut d, mut l) = links().await;
+    let (asked, cut) = tokio::sync::oneshot::channel();
+    let confirm = async |code| {
+        let _ = asked.send(());
+        confirm(code).await
+    };
     let (r, ()) = tokio::join!(pair(&mut l, confirm), async {
-        let _ = tokio::time::timeout(after, pair(&mut d, async |_| std::future::pending::<bool>().await)).await;
+        tokio::select! { _ = cut => {}, _ = pair(&mut d, async |_| std::future::pending::<bool>().await) => {} }
         d.close(CloseReason::Leave);
     });
     r
@@ -187,17 +201,13 @@ async fn pair_with_a_dialer_that_leaves(
 
 #[tokio::test]
 async fn a_peer_that_leaves_while_the_user_is_asked_ends_the_prompt() {
-    let r = pair_with_a_dialer_that_leaves(
-        async |_| std::future::pending().await,
-        std::time::Duration::from_millis(800),
-    )
-    .await;
+    let r = pair_with_a_dialer_that_leaves(async |_| std::future::pending().await).await;
     assert!(matches!(r, Err(SessionError::PeerGone)), "{r:?}");
 }
 
 #[tokio::test]
 async fn a_peer_that_leaves_before_its_verdict_ends_the_pairing_unpinned() {
-    let r = pair_with_a_dialer_that_leaves(async |_| true, std::time::Duration::from_millis(800)).await;
+    let r = pair_with_a_dialer_that_leaves(async |_| true).await;
     assert!(matches!(r, Err(SessionError::Net(_))), "{r:?}");
 }
 

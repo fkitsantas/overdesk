@@ -53,6 +53,9 @@ pub(super) struct Auto {
     pub(super) cycling: bool,
 }
 
+/// What the user reads when the other computer left a dial or its `Hello` unanswered.
+const DIDNT_ANSWER: &str = "The other computer didn't answer in time.";
+
 /// What a person should read for a failed dial, in place of the transport's wording. Every
 /// sentence is this device's own: nothing the peer wrote is ever shown.
 fn friendly(e: &NetError) -> &'static str {
@@ -65,7 +68,7 @@ fn friendly(e: &NetError) -> &'static str {
             "The other computer isn't accepting pairing right now. Try again in a few minutes."
         }
         NetError::Refused(CloseReason::NeedsPro) => "Connecting to that device needs Overdesk Pro.",
-        NetError::Refused(CloseReason::HelloTimedOut) => "The other computer didn't answer in time.",
+        NetError::Refused(CloseReason::HelloTimedOut) => DIDNT_ANSWER,
         NetError::Refused(CloseReason::PairingFailed) => "Pairing didn't work. Try again.",
         NetError::Untrusted => "This computer isn't paired with that one. Pair them first.",
         NetError::NotThePairedDevice => {
@@ -99,6 +102,51 @@ pub fn setup_text(e: &DaemonError) -> String {
             format!("Update Overdesk on {name}, then try again.")
         }
         _ => "Couldn't connect to the other computer. Try again.".to_owned(),
+    }
+}
+
+/// What the user reads for a session that could not be set up: the timeout and the transport's failures in
+/// their own words ([`dial_failed`], which logs), anything else as [`setup_text`] has it.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn daemon_error_text(e: &DaemonError) -> String {
+    match e {
+        DaemonError::Session(SessionError::TimedOut) => DIDNT_ANSWER.to_owned(),
+        DaemonError::Session(SessionError::Net(e)) => dial_failed(e),
+        _ => setup_text(e),
+    }
+}
+
+/// Runs `f` on the blocking pool for at most `limit`; `fallback` when it takes longer or panics.
+/// The thread of a call that hangs stays with it: only the wait is bounded. So that hung calls never pile
+/// up on the pool, `busy` is held while `f` runs; a call made meanwhile waits its turn within its own `limit`,
+/// so healthy calls that overlap all get a real result, and only a hung one makes the others fall back.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub async fn blocking_within<T: Send + 'static>(
+    busy: &Arc<tokio::sync::Mutex<()>>,
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+    fallback: T,
+) -> T {
+    let deadline = Instant::now() + limit;
+    let Ok(held) = tokio::time::timeout_at(deadline, busy.clone().lock_owned()).await else {
+        log::warn("a platform reading is still running; using the start-up value");
+        return fallback;
+    };
+    // The guard goes with `f`, so it is let go when `f` returns or panics, not when the wait ends.
+    let run = move || {
+        let _held = held;
+        f()
+    };
+    match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(run)).await {
+        Ok(Ok(done)) => done,
+        _ => {
+            log::warn("a platform reading did not finish in time; using the start-up value");
+            fallback
+        }
     }
 }
 
@@ -368,32 +416,24 @@ impl Dial {
         // A platform call that hangs must not stall dialing for good: each reading falls back on its own to the
         // start-up values, and both share one deadline.
         let deadline = Instant::now() + READ_TIMEOUT;
-        let layout = tokio::time::timeout_at(deadline, Layout::read_dyn(shared.platform.clone()))
-            .await
-            .unwrap_or_else(|_| {
-                log::warn("the display did not answer in time; connecting with the start-up size");
-                // Exactly what is announced, so the session sees that the real monitors differ from it.
-                Layout {
-                    size: Some((shared.me.width, shared.me.height)),
-                    monitors: Vec::new(),
-                }
-            });
+        let platform = shared.platform.clone();
+        // Exactly what is announced, so the session sees that the real monitors differ from it.
+        let stand_in = Layout {
+            size: Some((shared.me.width, shared.me.height)),
+            monitors: Vec::new(),
+        };
+        let layout = blocking_within(
+            &shared.reading,
+            READ_TIMEOUT,
+            move || Layout::read_now(&*platform),
+            stand_in,
+        )
+        .await;
         let sized = with_size(&shared.me, layout.size);
         let (base, platform) = (sized.clone(), shared.platform.clone());
-        let read = tokio::task::spawn_blocking(move || session_me(&base, None, platform.device_name()));
-        let me = match tokio::time::timeout_at(deadline, read).await {
-            Ok(Ok(me)) => me,
-            Ok(Err(e)) => {
-                log::warn(format_args!(
-                    "reading the device name failed ({e}); using the start-up one"
-                ));
-                sized
-            }
-            Err(_) => {
-                log::warn("the device name did not answer in time; using the start-up one");
-                sized
-            }
-        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let read = move || session_me(&base, None, platform.device_name());
+        let me = blocking_within(&shared.reading, left, read, sized).await;
         // Also what the idle desk draws: the monitors as they are now.
         shared.set_mine(layout.monitors.clone());
         let s = match establish(
@@ -407,12 +447,8 @@ impl Dial {
         .await
         {
             Ok(s) => s,
-            Err(DaemonError::Session(SessionError::TimedOut)) => {
-                self.give_up(quiet, "The other computer didn't answer in time.".into());
-                return None;
-            }
-            Err(DaemonError::Session(SessionError::Net(e))) => {
-                self.give_up(quiet, dial_failed(&e));
+            Err(e @ DaemonError::Session(SessionError::TimedOut | SessionError::Net(_))) => {
+                self.give_up(quiet, daemon_error_text(&e));
                 return None;
             }
             // The embedder's hook turned the peer away: say why, whoever dialed.

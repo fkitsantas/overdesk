@@ -190,6 +190,9 @@ pub(super) struct Shared {
     pub(super) vpn: fn() -> bool,
     /// The OS adapter that captures and injects input.
     pub(super) platform: DynPlatform,
+    /// Held while a platform reading (display, device name) runs on the blocking pool, so a reading that
+    /// hangs is never joined by another: see [`blocking_within`](super::blocking_within).
+    pub(super) reading: Arc<tokio::sync::Mutex<()>>,
     /// This device's id.
     id: PeerId,
     /// This device's monitors, box-relative, as last read; empty until read (then the whole screen).
@@ -256,6 +259,7 @@ impl Shared {
             vpn_warned: AtomicBool::new(false),
             vpn: overdesk_net::discovery::vpn_active,
             platform,
+            reading: Arc::default(),
             id,
             mine: Mutex::default(),
             placed: Mutex::default(),

@@ -846,6 +846,32 @@ fn a_device_heard_while_the_queue_is_full_is_still_reported() {
 }
 
 #[test]
+fn more_than_the_most_distinct_instances_empties_the_cache_by_browsing_again() {
+    let _one = ENGINE.relock();
+    let mdns = loopback_engine().0;
+    let (tx, events) = flume::unbounded();
+    let (gate, rx) = forwarded(&mdns, events, |e| match e {
+        ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
+        ServiceEvent::SearchStarted(_) => Some("started".to_owned()),
+        _ => None,
+    });
+    let wait = Duration::from_secs(10);
+    let announce = |n: usize| {
+        let name = format!("made-up-{n}");
+        let info = ServiceInfo::new(SERVICE, &name, "pc.local.", "192.0.2.1", 4433, &[("id", "x")][..]).unwrap();
+        tx.send(ServiceEvent::ServiceResolved(Box::new(info.as_resolved_service())))
+            .unwrap();
+    };
+    // Exactly the most is no flood: the browse is not started again.
+    (0..MAX_INSTANCES).for_each(announce);
+    // Made-up names with no matching id are dropped, so nothing is forwarded; the count still ran.
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    announce(MAX_INSTANCES);
+    assert_eq!(rx.recv_timeout(wait).as_deref(), Ok("started"), "browsing again");
+    gate.close(mdns.daemon());
+}
+
+#[test]
 fn a_date_that_jumped_asks_for_a_new_browse_until_one_went_out_but_a_midnight_does_not() {
     let mut holds = Holds::default();
     assert!(!holds.jumped(100), "the first look");

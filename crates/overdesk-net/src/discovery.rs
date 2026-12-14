@@ -16,7 +16,7 @@ use crate::sync::Relock;
 use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceEvent, ServiceInfo};
 use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     sync::{
         Arc, Mutex,
@@ -724,6 +724,13 @@ const GOODBYE_GRACE: Duration = Duration::from_secs(3);
 /// Most goodbyes held at once. A further one is ignored (neither held nor reported): under a flood a
 /// gone device may linger until a later removal or announcement, but a present one is never hidden.
 const MAX_HELD: usize = 32;
+
+/// Distinct announced instances after which the daemon's cache is emptied: honest networks hold a few
+/// devices, and mdns-sd caps nothing, so one host announcing endless names would grow every browser's memory.
+const MAX_INSTANCES: usize = 1024;
+
+/// The least time between two such emptyings, so a flood that goes on costs one browse start per interval.
+const PURGE_GAP: Duration = Duration::from_secs(30);
 /// Least time between two browse queries; one query asks every device, so a flood of goodbyes costs
 /// one per interval, not one each.
 const ASK_GAP: Duration = Duration::from_secs(1);
@@ -846,7 +853,7 @@ impl BrowseGate {
         }
     }
 
-    /// Empties the daemon's cache of [`SERVICE`] after an overflow. The cache has no size limit and a new
+    /// Empties the daemon's cache of [`SERVICE`] after an overflow or a flood of names. The cache has no size limit and a new
     /// browse replays all of it at once, so one too full for a stream would close every later browse, for
     /// as long as the sender of its records chose. The daemon empties it only when it stops a browse that
     /// is still live, so one is started and stopped, and its stream read as fast as the replay fills it.
@@ -856,7 +863,7 @@ impl BrowseGate {
     /// M-series Mac, about half the time with 3,000 devices and nearly always with 10,000), so a large
     /// enough cache still is never emptied; upgrade once mdns-sd can cap its cache or empty it on request.
     ///
-    /// Only for after an overflow: a device that then leaves without a goodbye is no longer reported gone.
+    /// Only for after an overflow or a flood of names: a device that then leaves without a goodbye is no longer reported gone.
     fn flush(&self, daemon: &ServiceDaemon) {
         let held = self.lock.relock();
         if self.stop.load(SeqCst) {
@@ -930,6 +937,25 @@ fn instance_id(fullname: &str) -> Option<PeerId> {
     fullname.get(..32).and_then(PeerId::from_hex)
 }
 
+/// Counts `event`'s instance in `seen` (a removal drops it); `true` once more than [`MAX_INSTANCES`] are
+/// counted, when `seen` is emptied to start the count again.
+fn crowded(seen: &mut HashSet<String>, event: &ServiceEvent) -> bool {
+    match event {
+        ServiceEvent::ServiceFound(_, name) => seen.insert(name.clone()),
+        ServiceEvent::ServiceResolved(svc) => seen.insert(svc.fullname.clone()),
+        ServiceEvent::ServiceRemoved(_, name) => {
+            seen.remove(name);
+            return false;
+        }
+        _ => return false,
+    };
+    let full = seen.len() > MAX_INSTANCES;
+    if full {
+        seen.clear();
+    }
+    full
+}
+
 /// Runs the thread that turns the browse `events` into changes on `tx`, shared with the Pro browser.
 /// `map` turns an event other than a removal into a change, which waits for room in a full queue;
 /// `is_own` says which ids are this process's own announcements; `lost` makes the change for a gone
@@ -944,7 +970,11 @@ fn instance_id(fullname: &str) -> Option<PeerId> {
 /// only every [`RECHECK`], to browse again if the date jumped ([`Holds::jumped`]).
 /// mdns-sd also closes a stream that falls too far behind (a flood of announcements, or a consumer too
 /// slow to make room); the browse is then started over after [`ASK_GAP`], with the daemon's cache emptied
-/// ([`BrowseGate::flush`]).
+/// ([`BrowseGate::flush`]). The same is done, at most every [`PURGE_GAP`], when more than
+/// [`MAX_INSTANCES`] distinct instances were announced: the cache grows with every name a host makes up.
+///
+/// shortcut: between two emptyings the cache still holds what was announced, up to what [`PURGE_GAP`] lets
+/// a host send; upgrade once mdns-sd can cap its cache.
 fn forward_browse<T: Send + 'static>(
     daemon: ServiceDaemon,
     gate: Arc<BrowseGate>,
@@ -957,6 +987,7 @@ fn forward_browse<T: Send + 'static>(
     std::thread::spawn(move || {
         let (mut events, mut stale, mut holds) = (events, None::<mdns_sd::Receiver<ServiceEvent>>, Holds::default());
         let mut later = None; // a current event taken ahead of a replaced stream's newer one
+        let (mut seen, mut purged) = (HashSet::new(), None::<Instant>);
         loop {
             let now = Instant::now();
             for id in holds.due(now) {
@@ -1000,6 +1031,16 @@ fn forward_browse<T: Send + 'static>(
                     continue;
                 }
             };
+            if crowded(&mut seen, &event) && purged.is_none_or(|t| t.elapsed() >= PURGE_GAP) {
+                purged = Some(Instant::now());
+                gate.flush(&daemon);
+                holds.restarted(Instant::now());
+                match gate.rebrowse(&daemon) {
+                    Ok(Some(next)) => events = next,
+                    Ok(None) | Err(mdns_sd::Error::DaemonShutdown) => break,
+                    Err(_) => {} // busy: the stopped stream closes and leads to the restart above
+                }
+            }
             let change = match event {
                 // The instance name holds the id (checked below when it was announced), so removal needs no cached state.
                 ServiceEvent::ServiceRemoved(_, fullname) => {

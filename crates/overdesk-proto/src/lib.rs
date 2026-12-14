@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Overdesk wire protocol. See `docs/ARCHITECTURE.md`.
+//! The Overdesk wire types (see `docs/ARCHITECTURE.md`) and the small helpers every crate shares:
+//! logging, hex and percent coding, and finding the running executable.
 //!
 //! - Control lane: reliable stream of length-prefixed [`Control`] frames.
 //! - Motion lane: unreliable datagrams, one bare [`Motion`] each, newest wins via [`SeqGate`].
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
+/// The port a computer listens on, and dials when no port is given.
+pub const DEFAULT_PORT: u16 = 24801;
+
 pub mod hex;
 pub mod log;
 mod rect;

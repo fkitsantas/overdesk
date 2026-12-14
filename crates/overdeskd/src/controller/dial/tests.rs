@@ -3,11 +3,42 @@ use crate::{Platform, Side};
 use overdesk_proto::Os;
 
 #[tokio::test]
-async fn a_platform_read_that_hangs_gives_the_fallback_after_the_limit() {
-    let limit = Duration::from_millis(20);
-    let hung = tokio::time::timeout(limit, std::future::pending::<u8>());
-    assert_eq!(hung.await.unwrap_or(7), 7);
-    assert_eq!(tokio::time::timeout(limit, async { 1 }).await.unwrap_or(7), 1);
+async fn a_hung_reading_gives_the_fallback_and_is_never_joined_by_another() {
+    let busy = Arc::new(tokio::sync::Mutex::new(()));
+    let limit = Duration::from_millis(50);
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    blocking_within(
+        &busy,
+        limit,
+        move || {
+            let _ = gate.recv();
+        },
+        (),
+    )
+    .await;
+    // The first call still holds the pool thread: a second one falls back without running at all.
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    blocking_within(&busy, limit, move || flag.store(true, Ordering::SeqCst), ()).await;
+    assert!(!ran.load(Ordering::SeqCst), "a second reading ran beside a hung one");
+    release.send(()).unwrap();
+    // Once the hung one returns, readings give real results again.
+    let got = blocking_within(&busy, Duration::from_secs(5), || 1, 7).await;
+    assert_eq!(got, 1);
+}
+
+#[test]
+fn the_automatic_dial_alternates_and_the_error_text_is_shared() {
+    assert!(super::super::good_turn(0) && !super::super::good_turn(1) && super::super::good_turn(2));
+    let timed_out = DaemonError::Session(SessionError::TimedOut);
+    assert_eq!(
+        daemon_error_text(&timed_out),
+        "The other computer didn't answer in time."
+    );
+    assert_eq!(
+        daemon_error_text(&DaemonError::DeskJump),
+        setup_text(&DaemonError::DeskJump)
+    );
 }
 
 #[test]

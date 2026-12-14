@@ -36,7 +36,10 @@ use shared::Shared;
 pub use shared::{STABLE_LINK, pairing_timer, pins_or_warn, set_pairing, strike_after};
 use trust::{Direction, PinBook};
 
-pub use dial::{READ_TIMEOUT, RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};
+pub use dial::{
+    READ_TIMEOUT, RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, blocking_within, daemon_error_text, dial_failed,
+    session_me, setup_text,
+};
 pub use model::{
     AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
@@ -150,7 +153,7 @@ async fn spawn_dyn(
     tokio::spawn(async move {
         let _notices = notices;
         let my_id = peer_id(&identity.fingerprint());
-        supervise(shared.clone(), control(Arc::new(node), shared, rx, my_id)).await;
+        supervise_control(shared.clone(), control(Arc::new(node), shared, rx, my_id)).await;
         drop(discovery); // announced and browsing for exactly as long as the controller runs
     });
     Ok((commands, state_rx))
@@ -158,7 +161,7 @@ async fn spawn_dyn(
 
 /// Runs the controller's loop `control` until it ends, supervised like a session: a panic in it shows an
 /// error instead of a window that never answers. Then saves a change still waiting for its timer.
-async fn supervise(last: Arc<Shared>, control: impl Future<Output = ()> + Send + 'static) {
+async fn supervise_control(last: Arc<Shared>, control: impl Future<Output = ()> + Send + 'static) {
     let mut inner = AbortOnDrop(tokio::spawn(control));
     if let Err(e) = (&mut inner.0).await
         && e.is_panic()
@@ -743,6 +746,15 @@ fn dial(
 #[doc(hidden)]
 pub const ANNOUNCED_AT_ONCE: usize = 8;
 
+/// Whether the automatic dial after `strikes` failures in a row goes to the address that worked last (when
+/// there is one), as against a batch of the announced ones: every second turn, starting with the first.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn good_turn(strikes: u32) -> bool {
+    strikes.is_multiple_of(2)
+}
+
 /// The addresses one automatic dial to a device tries, and whether the list goes on after them
 /// (`cycling`): the one that worked last (`good`) on every second turn, and otherwise the next batch
 /// of the announced ones, starting again once every batch has had a turn. `strikes` is how many
@@ -754,7 +766,7 @@ pub fn auto_addresses<A: Copy + Eq>(strikes: u32, good: Option<A>, announced: &[
     // next batch, and the list starts again once every batch has had one.
     let batches = announced.len().div_ceil(ANNOUNCED_AT_ONCE).max(1);
     let turn = if good.is_some() { strikes / 2 } else { strikes } as usize % batches;
-    let good_turn = good.is_some() && strikes.is_multiple_of(2);
+    let good_turn = good.is_some() && good_turn(strikes);
     let addresses = match good {
         Some(at) if good_turn => vec![at],
         // Otherwise the next batch of announced ones, raced, so each forged address costs a
@@ -892,17 +904,31 @@ fn spawn_session(
     session: impl Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {
     let shared = shared.clone();
+    supervise(session, move || {
+        shared.set(generation, Phase::Error(SESSION_PANICKED.into()), None);
+    })
+}
+
+/// What the user reads when a session task panicked.
+#[doc(hidden)]
+pub const SESSION_PANICKED: &str = "Something went wrong inside Overdesk. Please connect again.";
+
+/// Runs `session` as a task that `on_panic` hears of if it panics, so the screen does not stay on the last
+/// phase for good. Aborting the returned handle aborts the session too.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn supervise(
+    session: impl Future<Output = ()> + Send + 'static,
+    on_panic: impl FnOnce() + Send + 'static,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut inner = AbortOnDrop(tokio::spawn(session));
         if let Err(e) = (&mut inner.0).await
             && e.is_panic()
         {
             log::warn(format_args!("session task panicked: {e}"));
-            shared.set(
-                generation,
-                Phase::Error("Something went wrong inside Overdesk. Please connect again.".into()),
-                None,
-            );
+            on_panic();
         }
     })
 }

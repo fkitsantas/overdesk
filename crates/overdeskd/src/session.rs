@@ -22,7 +22,7 @@ pub enum DaemonError {
     /// The agreed Desk cannot be laid out on this device.
     #[error("the Desk cannot be laid out: {0}")]
     Layout(#[from] LayoutError),
-    /// The dialer's Desk was not written by the dialer, or a computer's monitors are not as its owner announced them.
+    /// A Desk was not written by the peer that sent it, or a computer's monitors are not as its owner announced them.
     #[error("peer sent a Desk that does not match its monitors")]
     DeskMismatch,
     /// The two computers' monitors in the Desk do not touch, so the cursor could not cross.

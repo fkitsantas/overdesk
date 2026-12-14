@@ -460,6 +460,44 @@ async fn the_escape_chord_closes_a_link_whose_peer_stopped_reading() {
 }
 
 #[tokio::test]
+async fn an_idle_send_that_stalls_ends_the_session_at_the_ceiling_and_hands_input_back() {
+    let (mut a, _b_never_reads) = pair_sessions().await;
+    let big = Control::Clipboard {
+        text: "x".repeat(1024 * 1024 - 64),
+    };
+    for _ in 0..8 {
+        let _ = tokio::time::timeout(Duration::from_millis(200), a.tx.send_control(&big)).await;
+    }
+    let fake = Recording::default();
+    let (local, capture) = tokio::sync::mpsc::unbounded_channel();
+    let driving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = driving.clone();
+    let task = tokio::spawn(run(a, capture, fake.clone(), move |m| {
+        seen.store(m == Mode::Driving, std::sync::atomic::Ordering::SeqCst)
+    }));
+    local
+        .send(Captured::Moved {
+            dx: 5,
+            dy: 0,
+            x: 1439,
+            y: 450,
+        })
+        .unwrap();
+    wait_for("the crossing", || driving.load(std::sync::atomic::Ordering::SeqCst)).await;
+    let start = std::time::Instant::now();
+    // The user does nothing: only the send's own ceiling (five seconds) can end this.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!task.is_finished(), "the stalled send is still within its ceiling");
+    let ended = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the ceiling ends the session")
+        .unwrap();
+    assert_eq!(ended, overdeskd::Ended::Lost);
+    assert!(start.elapsed() >= Duration::from_secs(4), "not before the ceiling");
+    assert!(!*fake.swallowing.lock().unwrap(), "input is handed back");
+}
+
+#[tokio::test]
 async fn plain_moves_are_filtered_only_while_the_engine_is_local() {
     let (a, _b) = pair_sessions().await;
     let fake = Recording::default();

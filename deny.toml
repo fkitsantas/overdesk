@@ -14,6 +14,10 @@ allow = [
     "Unicode-3.0",
     "Unlicense", # ksni (Linux tray): public-domain dedication, FSF-approved, AGPL-compatible
 ]
+exceptions = [
+    # The fuzz harness only (fuzz/, its own workspace): libFuzzer's NCSA licence never reaches a shipped binary.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 # A yanked release fails the check instead of scrolling past as a warning.
 [advisories]
