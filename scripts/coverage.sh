@@ -5,7 +5,7 @@
 # runs the `#[ignore]`d tests that announce on the LAN (the discovery tests and the overdeskd CLI and controller tests), so it
 # needs a host on one.
 set -euo pipefail
-# The Keychain helper test writes to the real login Keychain only when told to.
+# The Keychain and Secret Service tests write to the real login keyring only when told to.
 export OVERDESK_REAL_KEYCHAIN=1
 cd "$(dirname "$0")/.."
 ignore=$(grep -v '^[[:space:]]*#' coverage-exclude.txt | awk 'NF{print $1}' | paste -sd'|' - || true)
@@ -20,6 +20,7 @@ if [[ $# -eq 0 || "${COVERAGE_LAN:-}" == 1 ]]; then
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored discovery::
   cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored transport::node::
   if [[ "$(uname)" == Darwin ]]; then cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored store::keystore::; fi
+  if [[ "$(uname)" == Linux ]]; then cargo llvm-cov -p overdesk-net --lib --no-report -- --ignored store::tests::the_secret_service; fi
   cargo llvm-cov -p overdeskd --test cli --no-report -- --ignored
   cargo llvm-cov -p overdeskd --test controller --no-report -- --ignored
 fi

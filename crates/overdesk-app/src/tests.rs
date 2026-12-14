@@ -1938,3 +1938,29 @@ fn tabbing_off_every_control_puts_a_picked_up_computer_back() {
     let ran = run_typing(tabbed_out(view::MOVE_BUTTON.into()));
     assert!(matches!(ran.messages[..], [Message::TabbedOut]));
 }
+
+#[test]
+fn the_reduce_motion_setting_is_read_again_only_after_the_gap() {
+    let (mut app, _rx) = running("motion-gap");
+    let t0 = Instant::now();
+    assert_eq!(
+        app.refresh_motion(t0, MOTION_READ_GAP).units(),
+        1,
+        "never read: read it"
+    );
+    assert_eq!(
+        app.refresh_motion(t0 + MOTION_READ_GAP / 2, MOTION_READ_GAP).units(),
+        0,
+        "read a moment ago"
+    );
+    assert_eq!(
+        app.refresh_motion(t0 + MOTION_READ_GAP, MOTION_READ_GAP).units(),
+        1,
+        "a full gap later"
+    );
+    assert_eq!(
+        app.refresh_motion(t0 + MOTION_READ_GAP, Duration::ZERO).units(),
+        1,
+        "no gap: always"
+    );
+}

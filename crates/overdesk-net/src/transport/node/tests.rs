@@ -889,3 +889,20 @@ async fn connections_beyond_the_incoming_cap_are_refused_while_nobody_accepts() 
         "no more than MAX_INCOMING wait for an accept"
     );
 }
+
+/// Packets after a first one wait in a bounded buffer: the listener's config carries both caps, well under
+/// quinn's defaults of 10 MiB per connection and 100 MiB in all.
+#[test]
+fn the_listener_buffers_little_for_connections_it_has_not_accepted() {
+    let (server, _, _) = endpoint_configs_gated(&Identity::generate().unwrap(), false, Arc::default()).unwrap();
+    let shown = format!("{server:?}");
+    assert!(
+        shown.contains(&format!("incoming_buffer_size: {INCOMING_BUFFER}")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("incoming_buffer_size_total: {INCOMING_BUFFER_TOTAL}")),
+        "{shown}"
+    );
+    assert_eq!((INCOMING_BUFFER, INCOMING_BUFFER_TOTAL), (64 << 10, 1 << 20));
+}

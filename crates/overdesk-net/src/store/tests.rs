@@ -784,12 +784,17 @@ fn a_certificate_without_its_key_is_a_key_store_error_that_says_how_to_start_ove
     cleanup(dir);
 }
 
-/// The real Secret Service (CI runs an unlocked one): the key and a named secret live there, a file
-/// saved while it was out of reach is moved in, and a delete clears both places. Without a usable
-/// one the files stand in, which the other tests check.
+/// The real Secret Service (`scripts/coverage.sh` runs this under an unlocked one): the key and a named secret
+/// live there, a file saved while it was out of reach is moved in, and a delete clears both places. It
+/// writes to the login keyring, so it runs only on request, and then it fails without a usable service.
 #[cfg(free_unix)]
 #[test]
+#[ignore = "needs OVERDESK_REAL_KEYCHAIN=1"]
 fn the_secret_service_keeps_the_key_and_a_secret_and_takes_in_what_files_hold() {
+    assert!(
+        std::env::var_os("OVERDESK_REAL_KEYCHAIN").is_some_and(|v| v == "1"),
+        "this test uses the real keyring: set OVERDESK_REAL_KEYCHAIN=1"
+    );
     keystore::use_real();
     let dir = temp_dir("secret-service");
     let s = Store::open(&dir).unwrap();
@@ -797,7 +802,7 @@ fn the_secret_service_keeps_the_key_and_a_secret_and_takes_in_what_files_hold() 
     if s.take_warnings().contains(&StoreWarning::KeptInFile) {
         let _ = keystore::delete(&dir, None);
         std::fs::remove_dir_all(dir).unwrap();
-        return; // no usable Secret Service here
+        panic!("no usable Secret Service: start an unlocked keyring");
     }
     assert!(
         !dir.join("key.der").exists(),

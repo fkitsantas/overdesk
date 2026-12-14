@@ -75,6 +75,8 @@ const INTER: Font = Font::with_name("Inter");
 
 /// How long the controller gets to say goodbye and release input before the process ends.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
+/// The least time between two reads of the reduce-motion setting on Linux, where each read is a D-Bus call.
+const MOTION_READ_GAP: Duration = Duration::from_secs(30);
 /// How often the ribbon animation redraws (15 frames a second; the phase follows elapsed time, so the speed does not depend on this).
 const FRAME_EVERY: Duration = Duration::from_millis(66);
 /// Full turns of the ribbon animation's phase per second.
@@ -437,6 +439,9 @@ struct App {
     /// When the last tray probe began: a focus retry waits [`host::TRAY_RETRY_GAP`] after it, so a few quick focus
     /// changes at login cannot use the retries up before the panel exists.
     last_probe: Option<std::time::Instant>,
+    /// When the reduce-motion setting was last read: on Linux a read is a D-Bus call, so a focus gain reads it
+    /// again only after [`MOTION_READ_GAP`].
+    motion_read: Option<std::time::Instant>,
     /// Starts the controller; absent only in a test that never starts one.
     spawn: Option<Spawn>,
     /// The build's extension, if any.
@@ -619,6 +624,7 @@ impl App {
             tray_refused: false,
             probing: false,
             last_probe: None,
+            motion_read: None,
             spawn: None,
             ext: None,
             inbox: None,
@@ -760,6 +766,7 @@ impl App {
         let mut app = Self::new(screen, ThemeMode::Light).launched(launch);
         app.probing = true; // the probe below is the first
         app.last_probe = Some(std::time::Instant::now());
+        app.motion_read = app.last_probe;
         let theme = Task::batch([
             iced::system::theme().map(Message::Theme),
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
@@ -1102,12 +1109,27 @@ impl App {
                 iced::window::is_minimized(id).map(|m| Message::Minimized(m.unwrap_or(false)))
             });
         }
-        // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, read once at start.
-        let retry = self.retry_tray(std::time::Instant::now());
-        if cfg!(not(free_unix)) {
-            return Task::batch([Task::perform(read_reduce_motion(), Message::ReduceMotion), retry]);
+        let now = std::time::Instant::now();
+        // The setting is cheap to read on a Mac or Windows; on Linux it is a D-Bus call, so it waits out a gap.
+        let gap = if cfg!(free_unix) {
+            MOTION_READ_GAP
+        } else {
+            std::time::Duration::ZERO
+        };
+        Task::batch([self.refresh_motion(now, gap), self.retry_tray(now)])
+    }
+
+    /// Reads the reduce-motion setting again unless it was read less than `gap` before `now` (`now` is passed in so
+    /// tests need no clock).
+    fn refresh_motion(&mut self, now: std::time::Instant, gap: std::time::Duration) -> Task<Message> {
+        if self
+            .motion_read
+            .is_some_and(|at| now.saturating_duration_since(at) < gap)
+        {
+            return Task::none();
         }
-        retry
+        self.motion_read = Some(now);
+        Task::perform(read_reduce_motion(), Message::ReduceMotion)
     }
 
     /// The user asked to connect to the typed address.
