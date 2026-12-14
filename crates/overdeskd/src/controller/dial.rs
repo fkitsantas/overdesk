@@ -602,6 +602,7 @@ impl Dial {
             Live {
                 edits: edited,
                 on_desk: &mut on_desk,
+                send_timeout: crate::SEND_TIMEOUT,
             },
             &mut on_mode,
             &mut on_notice,
@@ -643,7 +644,7 @@ impl Dial {
 }
 
 /// `base` with the display size `size`, if there is one.
-fn with_size(base: &Me, size: Option<(u32, u32)>) -> Me {
+pub fn with_size(base: &Me, size: Option<(u32, u32)>) -> Me {
     let mut me = base.clone();
     if let Some((width, height)) = size.filter(|&(w, h)| w > 0 && h > 0) {
         me.width = width;

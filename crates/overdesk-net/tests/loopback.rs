@@ -324,7 +324,10 @@ async fn untrusted_peer_cannot_send_input() {
             .send_control(&Control::Key { code: 4, pressed: true })
             .await
             .unwrap();
-        assert!(pair(&mut p.listener, async |_| true).await.is_err());
+        assert!(matches!(
+            pair(&mut p.listener, async |_| true).await,
+            Err(SessionError::Net(NetError::Frame(_)))
+        ));
     })
     .await;
 }
@@ -435,7 +438,7 @@ async fn pairing_message_type_is_distinct_on_the_wire() {
     within(async {
         let mut p = trusted().await;
         p.dialer.send_pairing(&Pairing::Confirm).await.unwrap();
-        assert!(p.listener.recv_control().await.is_err());
+        assert!(matches!(p.listener.recv_control().await, Err(NetError::Frame(_))));
     })
     .await;
 }
@@ -779,7 +782,10 @@ async fn monitors_cross_both_ways_and_a_list_over_the_cap_is_refused() {
         let many = Control::Monitors {
             list: vec![Rect::whole(1, 1); overdesk_proto::MAX_MONITORS + 1],
         };
-        assert!(p.dialer.send_control(&many).await.is_err());
+        assert!(matches!(
+            p.dialer.send_control(&many).await,
+            Err(NetError::Frame(FrameError::Malformed(_)))
+        ));
     })
     .await;
 }

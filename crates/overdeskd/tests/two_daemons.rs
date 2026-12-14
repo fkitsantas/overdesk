@@ -15,9 +15,12 @@ use overdesk_proto::{ClipItem, ClipKind, Control, Os};
 use overdeskd::testing::{Display, Recording, wait_for};
 use overdeskd::{
     Admit, AdmitFuture, Clipboard, DaemonError, Ended, Layout, Mode, PeerHello, Platform, Session, Side, establish,
-    run_with,
+    run_with, run_with_send_timeout,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
+
+/// A control send's ceiling in the tests that stall one, in place of the five seconds of a real session.
+const CEILING: Duration = Duration::from_millis(300);
 
 /// A session on `platform` with the layout read now and no notices.
 async fn run(
@@ -472,9 +475,16 @@ async fn an_idle_send_that_stalls_ends_the_session_at_the_ceiling_and_hands_inpu
     let (local, capture) = tokio::sync::mpsc::unbounded_channel();
     let driving = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = driving.clone();
-    let task = tokio::spawn(run(a, capture, fake.clone(), move |m| {
-        seen.store(m == Mode::Driving, std::sync::atomic::Ordering::SeqCst)
-    }));
+    let layout = Layout::read_now(&fake);
+    let task = tokio::spawn(run_with_send_timeout(
+        a,
+        capture,
+        fake.clone(),
+        layout,
+        CEILING,
+        move |m| seen.store(m == Mode::Driving, std::sync::atomic::Ordering::SeqCst),
+        |_| {},
+    ));
     local
         .send(Captured::Moved {
             dx: 5,
@@ -485,15 +495,13 @@ async fn an_idle_send_that_stalls_ends_the_session_at_the_ceiling_and_hands_inpu
         .unwrap();
     wait_for("the crossing", || driving.load(std::sync::atomic::Ordering::SeqCst)).await;
     let start = std::time::Instant::now();
-    // The user does nothing: only the send's own ceiling (five seconds) can end this.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!task.is_finished(), "the stalled send is still within its ceiling");
-    let ended = tokio::time::timeout(Duration::from_secs(10), task)
+    // The user does nothing: only the send's own ceiling can end this.
+    let ended = tokio::time::timeout(Duration::from_secs(3), task)
         .await
         .expect("the ceiling ends the session")
         .unwrap();
     assert_eq!(ended, overdeskd::Ended::Lost);
-    assert!(start.elapsed() >= Duration::from_secs(4), "not before the ceiling");
+    assert!(start.elapsed() >= CEILING / 2, "not before the ceiling");
     assert!(!*fake.swallowing.lock().unwrap(), "input is handed back");
 }
 

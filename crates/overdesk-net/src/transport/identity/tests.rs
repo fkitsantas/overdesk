@@ -65,8 +65,10 @@ fn tls_12_is_never_accepted_and_a_forged_tls_13_signature_fails_on_both_sides() 
         wire_signature(),
     );
     let pin = PinLater(provider);
-    assert!(Server::verify_tls12_signature(&pin, b"msg", &cert, &dss).is_err());
-    assert!(Client::verify_tls12_signature(&pin, b"msg", &cert, &dss).is_err());
+    let refused =
+        |e: Result<_, rustls::Error>| matches!(e, Err(rustls::Error::General(m)) if m == "TLS 1.2 is not offered");
+    assert!(refused(Server::verify_tls12_signature(&pin, b"msg", &cert, &dss)));
+    assert!(refused(Client::verify_tls12_signature(&pin, b"msg", &cert, &dss)));
     assert!(
         Server::verify_tls13_signature(&pin, b"msg", &cert, &dss).is_err(),
         "two bytes sign nothing"

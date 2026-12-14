@@ -63,6 +63,18 @@ const MAX_INCOMING: usize = 64;
 const INCOMING_BUFFER: u64 = 64 * 1024;
 /// Bytes buffered for all not-yet-accepted connections together.
 const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
+/// Bounds what an unauthenticated flood of first packets can make `server` hold.
+fn limit_incoming(server: &mut quinn::ServerConfig) {
+    // A desk has a handful of devices; bound the queue of not-yet-accepted connections
+    // here and the accepted handshakes in `Node::accept`.
+    server.max_incoming(MAX_INCOMING);
+    // Packets after the first of a not-yet-accepted connection (quinn's default is 10 MiB each,
+    // 100 MiB in all); a client's handshake flight is a few KB, and drops are retransmitted.
+    server
+        .incoming_buffer_size(INCOMING_BUFFER)
+        .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
+}
+
 /// Upper bound on handshakes in flight on one endpoint, from accepting the connection
 /// until its [`Link`] exists; when full, the oldest one older than [`HANDSHAKE_GRACE`] is evicted
 /// for a newcomer and otherwise the newcomer is refused, so a burst of connections cannot
@@ -366,14 +378,7 @@ pub fn endpoint_configs_gated(
     let tls_config = server.clone();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).map_err(tls)?));
     server.transport_config(listener_transport(transfers));
-    // A desk has a handful of devices; bound the queue of not-yet-accepted connections
-    // here and the accepted handshakes in `Node::accept`.
-    server.max_incoming(MAX_INCOMING);
-    // Packets after the first of a not-yet-accepted connection (quinn's default is 10 MiB each,
-    // 100 MiB in all); a client's handshake flight is a few KB, and drops are retransmitted.
-    server
-        .incoming_buffer_size(INCOMING_BUFFER)
-        .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
+    limit_incoming(&mut server);
     // Chain validation is replaced by fingerprint pinning; see `PinLater`.
     let timers = computer_timers();
     let client = client_config(&provider, verifier, &resolver, (transfers, timers))?;

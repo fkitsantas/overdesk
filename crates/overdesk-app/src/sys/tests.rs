@@ -562,3 +562,72 @@ async fn a_request_to_end_arrives_as_one_item() {
     .await;
     assert_eq!(asked.unwrap(), Some(()));
 }
+
+/// The child of [`a_second_request_to_end_ends_the_process_at_once`]: it does nothing unless that test started it.
+#[cfg(unix)]
+#[test]
+fn second_request_child() {
+    use iced::futures::StreamExt;
+    if std::env::var_os("OVERDESK_TEST_SIGNAL_CHILD").is_none() {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Registered first, so the signal never takes its default action here.
+            let _guard = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            let mut stream = Box::pin(end_requests());
+            let mut ready = false;
+            loop {
+                tokio::select! {
+                    item = stream.next() => {
+                        assert_eq!(item, Some(()));
+                        println!("asked");
+                        stream.next().await;
+                        unreachable!("the second request ends the process");
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(50)), if !ready => {
+                        ready = true;
+                        println!("ready");
+                    }
+                }
+            }
+        });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_request_to_end_ends_the_process_at_once() {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sys::tests::second_request_child", "--nocapture"])
+        .env("OVERDESK_TEST_SIGNAL_CHILD", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let term = || {
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+    };
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = |want: &str| {
+        for line in lines.by_ref() {
+            if line.unwrap() == want {
+                return;
+            }
+        }
+        panic!("the child ended before saying {want}");
+    };
+    seen("ready");
+    // The child lives on for the first request, and ends on the second.
+    term();
+    seen("asked");
+    term();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "ended at once with status 0: {status:?}");
+}

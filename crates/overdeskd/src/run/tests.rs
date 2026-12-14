@@ -426,6 +426,7 @@ async fn a_change_mid_crossing_is_held_then_applied_and_a_peers_desk_is_never_ec
             let live = Live {
                 edits,
                 on_desk: &mut on_desk,
+                send_timeout: SEND_TIMEOUT,
             };
             run_session(a, capture, spy, Layout::default(), live, &mut |_| {}, &mut |_| {}).await
         }
@@ -530,6 +531,7 @@ fn running(
             let live = Live {
                 edits,
                 on_desk: &mut on_desk,
+                send_timeout: SEND_TIMEOUT,
             };
             let platform = Arc::new(Spy::default());
             run_session(a, capture, platform, Layout::default(), live, &mut |_| {}, &mut |_| {}).await

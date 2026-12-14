@@ -130,6 +130,29 @@ pub(crate) fn relaunch(background: bool) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// Tells the user why the app cannot start, then ends the process with status 1. A Windows release build has no console,
+/// so a message box is the only place the words can show; elsewhere they go to stderr.
+#[allow(unsafe_code)]
+pub(crate) fn start_failed(message: &str) -> ! {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "Overdesk".encode_utf16().chain([0]).collect();
+        // SAFETY: both strings are NUL-terminated and outlive the call; no owner window is given.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
+    eprintln!("{message}");
+    std::process::exit(1)
+}
+
 /// This user's SID as text (`S-1-5-21-...`), from the process token; `None` if the system will not say.
 #[cfg(windows)]
 #[allow(unsafe_code)]

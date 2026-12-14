@@ -36,6 +36,8 @@ use shared::Shared;
 pub use shared::{STABLE_LINK, pairing_timer, pins_or_warn, set_pairing, strike_after};
 use trust::{Direction, PinBook};
 
+#[doc(hidden)]
+pub use dial::with_size;
 pub use dial::{
     READ_TIMEOUT, RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, blocking_within, daemon_error_text, dial_failed,
     session_me, setup_text,
@@ -594,7 +596,9 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
 }
 
 /// Queues `link` to be claimed by the controller loop, or turns it away as busy when the queue is full or gone.
-fn queue_claim(claims: &mpsc::Sender<Link>, link: Link) {
+/// Exported for the Pro controller, which claims links the same way.
+#[doc(hidden)]
+pub fn queue_claim(claims: &mpsc::Sender<Link>, link: Link) {
     if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
         link.close(CloseReason::Busy);
     }

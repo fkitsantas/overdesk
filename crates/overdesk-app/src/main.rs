@@ -9,10 +9,7 @@ fn main() -> iced::Result {
     let dir = match overdeskd::try_store_dir() {
         Ok(dir) => dir,
         // No home folder to keep the settings in: nothing to log to either, so say it and stop.
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => overdesk_app::start_failed(&e.to_string()),
     };
     overdesk_proto::log::init(&dir);
     // Before any window exists: Windows refuses the change afterwards.

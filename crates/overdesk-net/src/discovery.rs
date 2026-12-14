@@ -442,8 +442,10 @@ pub fn parse_txt(txt: &[(&str, &str)]) -> Option<Announced> {
 }
 
 /// Most addresses kept from one announcement. Anyone on the network can add addresses to it, so
-/// this caps the memory and work each one costs.
-const MAX_ANNOUNCED_ADDRESSES: usize = 64;
+/// this caps the memory and work each one costs. Extension API used by Overdesk Pro, whose own
+/// announcements keep the same cap.
+#[doc(hidden)]
+pub const MAX_ANNOUNCED_ADDRESSES: usize = 64;
 
 /// Keeps at most `max` of `items`, chosen at random and in their original order. A fresh key each
 /// time: a forger cannot choose which stay, and one that was dropped has the same chance again at

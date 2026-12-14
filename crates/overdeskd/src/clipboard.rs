@@ -48,8 +48,8 @@ const fn blind_period(every: Duration, changed: bool) -> Duration {
 /// Longest the session start waits for the baseline clipboard read; a clipboard owner that
 /// never answers then counts as an unknown clipboard instead of hanging the session.
 const BASELINE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How often a pump that trusts its watcher checks the watcher is still there.
-const WATCHER_RECHECK: Duration = Duration::from_secs(30);
+/// How often a pump that trusts its watcher checks the watcher is still there. Exported for the Pro hub's poller.
+pub const WATCHER_RECHECK: Duration = Duration::from_secs(30);
 
 /// One clipboard read, or `None` to skip it. The read is trusted only if the copy was not
 /// private before or after it, and nothing was copied during it: the change tokens match, or

@@ -24,8 +24,8 @@ use crate::redact::{redact_action, redact_event};
 use crate::task::AbortOnDrop;
 use crate::{Platform, Session};
 
-/// How long a control message may take to leave before the peer is treated as gone.
-const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a control message may take to leave before the peer is treated as gone (also the Pro hub's).
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +203,8 @@ struct SessionLoop<'a> {
     motion: MotionSender,
     /// Start of the session, for the engine's clock.
     epoch: Instant,
+    /// How long a control send may take before the link is closed ([`SEND_TIMEOUT`] outside tests).
+    send_timeout: Duration,
     /// Hears every cursor-mode change.
     on_mode: &'a mut (dyn FnMut(Mode) + Send),
     /// This device's input and screen.
@@ -267,7 +269,7 @@ impl SessionLoop<'_> {
         while let Some(action) = self.actions.pop_front() {
             match action {
                 Action::Send(msg) => {
-                    let send = self.tx.send_control_timeout(&msg, SEND_TIMEOUT);
+                    let send = self.tx.send_control_timeout(&msg, self.send_timeout);
                     tokio::pin!(send);
                     let sent = loop {
                         tokio::select! {
@@ -468,6 +470,20 @@ pub async fn run_with(
     local: UnboundedReceiver<Captured>,
     platform: impl Platform + 'static,
     layout: Layout,
+    hear_mode: impl FnMut(Mode) + Send,
+    on_notice: impl FnMut(String) + Send,
+) -> Ended {
+    run_with_send_timeout(session, local, platform, layout, SEND_TIMEOUT, hear_mode, on_notice).await
+}
+
+/// [`run_with`] with the ceiling for a control send given, so a test of a stalled send need not wait [`SEND_TIMEOUT`].
+#[cfg(feature = "testing")]
+pub async fn run_with_send_timeout(
+    session: Session,
+    local: UnboundedReceiver<Captured>,
+    platform: impl Platform + 'static,
+    layout: Layout,
+    send_timeout: Duration,
     mut hear_mode: impl FnMut(Mode) + Send,
     mut on_notice: impl FnMut(String) + Send,
 ) -> Ended {
@@ -476,6 +492,7 @@ pub async fn run_with(
     let live = Live {
         edits,
         on_desk: &mut |_| {},
+        send_timeout,
     };
     run_session(
         session,
@@ -495,6 +512,8 @@ pub(crate) struct Live<'a> {
     pub(crate) edits: UnboundedReceiver<Placement>,
     /// Told of every Desk that takes the place of the one in force, whoever wrote it.
     pub(crate) on_desk: &'a mut (dyn FnMut(&Desk) + Send),
+    /// How long a control send may take before the link is closed: [`SEND_TIMEOUT`], shorter only in tests.
+    pub(crate) send_timeout: Duration,
 }
 
 /// Puts `desk` in place on the engine and platform, and tells `on_desk`. `false` when the engine
@@ -524,7 +543,11 @@ pub(crate) async fn run_session(
     hear_mode: &mut (dyn FnMut(Mode) + Send),
     on_notice: &mut (dyn FnMut(String) + Send),
 ) -> Ended {
-    let Live { edits, on_desk } = live;
+    let Live {
+        edits,
+        on_desk,
+        send_timeout,
+    } = live;
     let mut sync = DeskSync::new(&session.desk, session.me, session.peer);
     if sync.is_none() {
         log::warn("the agreed Desk cannot be read back, so arranging while connected is off for this session");
@@ -589,6 +612,7 @@ pub(crate) async fn run_session(
         actions: VecDeque::new(),
         scratch: Vec::new(),
         epoch,
+        send_timeout,
         on_mode: &mut on_mode,
         platform: &*platform,
     };

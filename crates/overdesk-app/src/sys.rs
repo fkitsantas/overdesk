@@ -14,7 +14,9 @@ use super::{PORT, Permission};
 mod os;
 #[cfg(target_os = "macos")]
 pub(super) use os::on_system_quit;
-pub(super) use os::{exit_after_relaunch, open_settings, relaunch, second_launches, single_instance, start};
+pub(super) use os::{
+    exit_after_relaunch, open_settings, relaunch, second_launches, single_instance, start, start_failed,
+};
 
 /// The controller's settings for this computer: listening on [`PORT`] and announcing itself, under
 /// `name` (or the fallback when it could not be read) with a main screen of `size` pixels.
@@ -215,8 +217,9 @@ pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Resul
     Ok(())
 }
 
-/// Yields once when the system asks this process to end (SIGTERM, or SIGHUP when a session closes), then ends. The
-/// app then quits as the tray's Quit does, so the other computer is told goodbye, not left to time out.
+/// Yields each time the system asks this process to end (SIGTERM, or SIGHUP when a session closes). The app then quits
+/// as the tray's Quit does, so the other computer is told goodbye, not left to time out. The handlers stay installed,
+/// so a request made while that Quit is stuck is not lost: the one after the first ends the process at once.
 #[cfg(unix)]
 pub(super) fn end_requests() -> impl iced::futures::Stream<Item = ()> {
     use iced::futures::SinkExt;
@@ -227,6 +230,10 @@ pub(super) fn end_requests() -> impl iced::futures::Stream<Item = ()> {
         };
         iced::futures::future::select(Box::pin(term.recv()), Box::pin(hup.recv())).await;
         let _ = out.send(()).await;
+        // Still asked while quitting: the loop is stuck, so end here, with the log written out.
+        iced::futures::future::select(Box::pin(term.recv()), Box::pin(hup.recv())).await;
+        overdesk_proto::log::flush();
+        std::process::exit(0)
     })
 }
 

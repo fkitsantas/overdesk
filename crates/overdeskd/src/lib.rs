@@ -21,7 +21,8 @@ pub mod testing;
 
 #[doc(hidden)]
 pub use clipboard::{
-    CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, baseline, change_count, read_checked_unless, retrying,
+    CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, WATCHER_RECHECK, baseline, change_count, read_checked_unless,
+    retrying,
 };
 pub use clipboard::{ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, clipboard_moved, poll_interval, read_checked};
 pub use controller::Side;
@@ -40,11 +41,15 @@ pub use redact::redact_action;
 #[doc(hidden)]
 pub use run::Cleanup;
 #[doc(hidden)]
+pub use run::SEND_TIMEOUT;
+#[doc(hidden)]
 pub use run::ended_by;
 #[doc(hidden)]
 pub use run::next_local;
 #[cfg(feature = "testing")]
 pub use run::run_with;
+#[cfg(feature = "testing")]
+pub use run::run_with_send_timeout;
 pub use run::{DISPLAY_EVERY, Ended, Layout, changed_twice, to_local};
 #[doc(hidden)]
 pub use session::introduce_with;

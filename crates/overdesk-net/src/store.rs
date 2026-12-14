@@ -130,6 +130,24 @@ fn shared_with_others(paths: &[PathBuf], me: u32) -> Option<StoreWarning> {
     }
 }
 
+/// Whether the folder `dir` can be trusted by this process: it is owned by the effective user and not
+/// writable by group or others, so nobody else could have written what it holds. Returns the reason
+/// when it cannot. A folder that does not exist passes, and on Windows (where the folder is the
+/// user's own by its access list) it always does.
+///
+/// Extension API used by Overdesk Pro, whose settings folder holds files it later acts on.
+#[doc(hidden)]
+#[must_use]
+pub fn folder_shared_with_others(dir: &Path) -> Option<StoreWarning> {
+    #[cfg(unix)]
+    return shared_with_others(&[dir.to_path_buf()], effective_uid());
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// Largest `pins.txt` read: some 500 keyed pins (130 bytes a line), far more than a desk has.
 const MAX_PINS_BYTES: u64 = 64 * 1024;
 

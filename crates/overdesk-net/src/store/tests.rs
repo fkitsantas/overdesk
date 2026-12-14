@@ -862,3 +862,25 @@ fn a_folder_is_outside_the_profile_unless_under_one_of_its_roots() {
     );
     assert!(outside_profile(Path::new("/srv/store"), &[]));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_open_to_group_or_others_is_reported_to_other_programs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("folder-check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let set = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    set(0o700);
+    assert_eq!(folder_shared_with_others(&dir), None);
+    set(0o770);
+    assert_eq!(
+        folder_shared_with_others(&dir),
+        Some(StoreWarning::PinsOpenToOthers(dir.clone()))
+    );
+    cleanup(dir.clone());
+    assert_eq!(
+        folder_shared_with_others(&dir),
+        None,
+        "a folder that is not there passes"
+    );
+}

@@ -33,6 +33,12 @@ use ext::Request;
 use form::{Activation, AddressForm};
 use host::HostMsg;
 pub use launch::{claim_single_instance, run, run_with};
+
+/// Tells the user why the app cannot start (a message box on Windows, where a release build has no console, else
+/// stderr), then ends the process with status 1. For a start that fails before the log exists.
+pub fn start_failed(message: &str) -> ! {
+    sys::start_failed(message)
+}
 use sys::{exit_after_relaunch, open_settings, permissions, relaunch, start};
 
 use std::any::Any;

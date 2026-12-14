@@ -863,3 +863,29 @@ async fn a_peer_that_leaves_before_the_control_stream_may_carry_a_byte_gives_no_
     let (made, _conn) = tokio::join!(dial, listen);
     assert!(matches!(made, Err(NetError::PeerLeft)), "{:?}", made.err());
 }
+
+#[tokio::test]
+async fn connections_beyond_the_incoming_cap_are_refused_while_nobody_accepts() {
+    let identity = Identity::generate().unwrap();
+    let gate = Arc::<Gate>::default();
+    gate.set(|_, _| true);
+    let (server, client, _) = endpoint_configs_gated(&identity, false, gate).unwrap();
+    let listener = endpoint_with(server, client, UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_, dialer) = node();
+    // Past the cap, quinn drops a first packet without a reply, so the extra dials are only ever
+    // missing from the queue. Dial more than the cap, then take everything that was queued.
+    let _dials: Vec<_> = (0..MAX_INCOMING + 6)
+        .map(|_| dialer.endpoint.connect(addr, SERVER_NAME).unwrap())
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await; // before the first retransmit
+    let mut queued = Vec::new();
+    while let Ok(Some(incoming)) = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await {
+        queued.push(incoming);
+    }
+    assert_eq!(
+        queued.len(),
+        MAX_INCOMING,
+        "no more than MAX_INCOMING wait for an accept"
+    );
+}
