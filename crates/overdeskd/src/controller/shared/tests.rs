@@ -524,3 +524,175 @@ fn a_goodbye_heard_during_the_session_counts_once_the_computer_is_gone_unless_it
     assert!(rx.borrow().nearby.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// One monitor of `peer`, 100 by 100 at `(x, y)` on the Desk.
+fn screen(peer: PeerId, x: i32, y: i32) -> overdesk_proto::DeskScreen {
+    overdesk_proto::DeskScreen {
+        peer,
+        name: String::new(),
+        x,
+        y,
+        w: 100,
+        h: 100,
+    }
+}
+
+#[tokio::test]
+async fn a_desk_from_the_session_is_shown_only_while_it_is_live_and_readable() {
+    use super::super::model::PeerView;
+    let (shared, rx, dir, _store) = fresh("desk-changed");
+    let shared = Arc::new(shared);
+    let (me, peer) = (PeerId([0xee; 16]), PeerId([7; 16]));
+    let generation = shared.begin(Phase::Connected {
+        peer: PeerView {
+            id: peer,
+            name: "pc".into(),
+            os: Os::Linux,
+            features: 0,
+        },
+        mode: overdesk_core::engine::Mode::Local,
+    });
+    let desk = |screens| Desk {
+        version: 1,
+        author: me,
+        screens,
+    };
+    let shown = || {
+        rx.borrow()
+            .desk
+            .as_ref()
+            .and_then(|d| d.other.as_ref().map(|o| o.monitors.clone()))
+    };
+    let before = rx.borrow().desk.clone();
+    // Not this pair's Desk: unreadable, so nothing changes.
+    shared.desk_changed(
+        generation,
+        &desk(vec![screen(me, 0, 0)]),
+        (me, "me"),
+        (peer, "pc", Os::Linux),
+    );
+    // A session that has ended writes nothing, though its Desk says where the peer sits.
+    let beside = desk(vec![screen(me, 0, 0), screen(peer, 100, 0)]);
+    shared.desk_changed(generation + 1, &beside, (me, "me"), (peer, "pc", Os::Linux));
+    assert_eq!(
+        rx.borrow().desk,
+        before,
+        "neither the unreadable nor the stale Desk was shown"
+    );
+    assert!(shared.placed.relock().is_empty(), "nor the stale placement saved");
+    // Apart, so it explains no placement: shown, never saved.
+    let apart = desk(vec![screen(me, 0, 0), screen(peer, 500, 500)]);
+    shared.desk_changed(generation, &apart, (me, "me"), (peer, "pc", Os::Linux));
+    assert_eq!(shown(), Some(vec![rect(500, 500, 100, 100)]));
+    assert!(shared.placed.relock().is_empty(), "no placement to save");
+    // The same Desk again is no news.
+    let mut rx2 = rx.clone();
+    rx2.mark_unchanged();
+    shared.desk_changed(generation, &apart, (me, "me"), (peer, "pc", Os::Linux));
+    assert!(!rx2.has_changed().unwrap(), "republished an unchanged Desk");
+    // The live session's Desk beside it is shown and its placement saved.
+    shared.desk_changed(generation, &beside, (me, "me"), (peer, "pc", Os::Linux));
+    assert_eq!(shown(), Some(vec![rect(100, 0, 100, 100)]));
+    assert!(shared.placed.relock().contains_key(&peer));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn news_that_is_not_about_a_device_changes_no_list() {
+    let (shared, rx, dir, _store) = fresh("not-a-device");
+    let mut rx = rx;
+    rx.mark_unchanged();
+    shared.hear(Change::NetworkChanged);
+    assert!(!rx.has_changed().unwrap());
+    assert!(shared.found.relock().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn forgetting_the_computer_picked_for_the_idle_desk_unpicks_it_but_not_another() {
+    let (shared, _rx, dir, store) = fresh("forget-shown");
+    let (fp, other) = ([3; 32], peer_id(&[4; 32]));
+    store.pin(fp).unwrap();
+    let id = peer_id(&fp);
+    *shared.shown.relock() = Some(id);
+    shared.forget_files(id);
+    assert_eq!(*shared.shown.relock(), None);
+    *shared.shown.relock() = Some(other);
+    store.pin(fp).unwrap();
+    shared.forget_files(id);
+    assert_eq!(*shared.shown.relock(), Some(other), "another pick stays");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_unpair_whose_files_could_not_be_forgotten_still_untrusts_the_computer() {
+    let (shared, _rx, dir, store) = fresh("unpair-panics");
+    let shared = Arc::new(shared);
+    let fp = [3; 32];
+    store.pin(fp).unwrap();
+    shared
+        .unpair_with(peer_id(&fp), |_, _| panic!("a bug in the forget"))
+        .await;
+    assert_eq!(shared.pin_of(peer_id(&fp)), None, "untrusted at once all the same");
+    shared.unpair(peer_id(&fp)).await;
+    assert!(store.pins().unwrap().is_empty(), "the real forget removes the pin");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_forget_whose_pins_cannot_be_read_keeps_the_computer_and_says_to_try_again() {
+    let (shared, rx, dir, store) = fresh("forget-unreadable");
+    let fp = [3; 32];
+    store.pin(fp).unwrap();
+    shared.learn_peer(&fp, peer_id(&fp), ("Desk", Os::Linux), vec![]);
+    // A folder where the pins file should be: on every OS, the unpin cannot read it.
+    std::fs::remove_file(dir.join("pins.txt")).unwrap();
+    std::fs::create_dir(dir.join("pins.txt")).unwrap();
+    shared.forget_files(peer_id(&fp));
+    let notice = rx.borrow().notice.clone().unwrap_or_default();
+    assert!(notice.contains("Couldn't forget that computer. Try again."), "{notice}");
+    assert_eq!(
+        shared.peers.relock()[&peer_id(&fp)].name,
+        "Desk",
+        "still paired, so its details stay"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_save_of_placements_that_panics_is_logged_not_lost_in_silence() {
+    let (shared, _rx, dir, store) = fresh("flush-panics");
+    let shared = Arc::new(shared);
+    store.pin([5; 32]).unwrap();
+    let id = known(&shared, 5, 1, vec![rect(0, 0, 100, 50)]);
+    let above = Placement {
+        mine: 0,
+        side: Side::Above,
+        theirs: 0,
+        offset: 0,
+    };
+    shared.want(id, above);
+    let saved = || std::fs::read_to_string(dir.join(super::super::persist::PEERS_FILE)).unwrap_or_default();
+    // It returns, so the controller still ends, and the placement is still waiting.
+    shared.clone().flush_with(|_| panic!("a bug in the save")).await;
+    assert!(!saved().contains("0:above:0:0"));
+    shared.flush_now().await;
+    assert!(saved().contains("0:above:0:0"), "{:?}", saved());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_session_that_is_over_by_the_time_its_peer_is_saved_writes_nothing_back() {
+    let (shared, _rx, dir, store) = fresh("learn-stale");
+    let fp = [5; 32];
+    store.pin(fp).unwrap();
+    let generation = shared.begin(Phase::Idle);
+    shared.learn_peer_of(generation + 1, &fp, peer_id(&fp), ("Late", Os::Linux), vec![]);
+    assert!(
+        !shared.peers.relock().contains_key(&peer_id(&fp)),
+        "a stale session saved its peer"
+    );
+    shared.learn_peer_of(generation, &fp, peer_id(&fp), ("Now", Os::Linux), vec![]);
+    assert_eq!(shared.peers.relock()[&peer_id(&fp)].name, "Now");
+    std::fs::remove_dir_all(dir).unwrap();
+}

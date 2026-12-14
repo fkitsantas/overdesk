@@ -206,11 +206,21 @@ pub fn set_live(map: GestureMap) {
 /// The kind of desktop this computer runs; read once.
 pub fn desktop() -> Desktop {
     static HERE: OnceLock<Desktop> = OnceLock::new();
-    *HERE.get_or_init(|| match crate::this_os() {
+    *HERE.get_or_init(|| {
+        desktop_of(
+            crate::this_os(),
+            &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        )
+    })
+}
+
+/// The kind of desktop a computer running `os` has, where `xdg` is its `XDG_CURRENT_DESKTOP`.
+fn desktop_of(os: Os, xdg: &str) -> Desktop {
+    match os {
         Os::Windows => Desktop::Windows,
         Os::MacOs => Desktop::Mac,
-        _ => Desktop::from_desktop(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
-    })
+        _ => Desktop::from_desktop(xdg),
+    }
 }
 
 /// Whether this computer lets the user choose the actions. A Mac does not: it types its own
@@ -222,8 +232,12 @@ pub fn has_picker() -> bool {
 /// The keys to type for `gesture` under the live choices; `None` if it is not a mapped gesture
 /// (a pinch, or smart zoom on a Mac, which are replayed as real gestures).
 pub fn chord_for(gesture: Gesture) -> Option<&'static [u32]> {
+    chord_on(gesture, desktop())
+}
+
+/// [`chord_for`] on `desktop`, so every desktop's rule can be tested on any computer.
+fn chord_on(gesture: Gesture, desktop: Desktop) -> Option<&'static [u32]> {
     let trigger = Trigger::of(gesture)?;
-    let desktop = desktop();
     if desktop == Desktop::Mac && trigger == Trigger::SmartZoom {
         return None;
     }

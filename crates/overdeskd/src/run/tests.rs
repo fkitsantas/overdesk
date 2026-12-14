@@ -496,3 +496,157 @@ async fn a_change_mid_crossing_is_held_then_applied_and_a_peers_desk_is_never_ec
     drop(b);
     assert!(task.await.is_ok());
 }
+
+/// Runs `a` with what it lays out recorded: the user's edits go in through the sender returned.
+#[allow(clippy::type_complexity)]
+fn running(
+    a: Session,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Captured>,
+    tokio::sync::mpsc::UnboundedSender<Placement>,
+    Arc<std::sync::Mutex<Vec<Desk>>>,
+    tokio::task::JoinHandle<Ended>,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Desk>::new()));
+    let (local, capture) = unbounded_channel();
+    let (edit, edits) = unbounded_channel();
+    let task = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            let mut on_desk = move |d: &Desk| seen.lock().unwrap().push(d.clone());
+            let live = Live {
+                edits,
+                on_desk: &mut on_desk,
+            };
+            let platform = Arc::new(Spy::default());
+            run_session(a, capture, platform, Layout::default(), live, &mut |_| {}, &mut |_| {}).await
+        }
+    });
+    (local, edit, seen, task)
+}
+
+#[tokio::test]
+async fn an_arrangement_that_does_not_fit_and_desks_that_break_the_rules_are_refused_and_the_session_goes_on() {
+    use crate::rearrange::MAX_VERSION_JUMP;
+    use overdesk_core::arrange::Side;
+    let (a, mut b) = sessions().await;
+    let ids = (a.me, a.peer);
+    let (local, edit, seen, task) = running(a);
+    // A monitor B does not have.
+    edit.send(Placement {
+        mine: 0,
+        side: Side::Below,
+        theirs: 9,
+        offset: 0,
+    })
+    .unwrap();
+    assert!(heard(&mut b, 200).await.is_empty(), "nothing sent for it");
+    // Too far ahead of the counter.
+    let jump = from_b(ids, MAX_VERSION_JUMP + 2, 5);
+    b.tx.send_control(&Control::Desk(jump)).await.unwrap();
+    // Taken, then one written by A's id that comes too soon, so it is held and refused when due.
+    let good = from_b(ids, 2, 5);
+    let forged = Desk {
+        author: ids.0,
+        ..from_b(ids, 3, 7)
+    };
+    for d in [good.clone(), forged] {
+        b.tx.send_control(&Control::Desk(d)).await.unwrap();
+    }
+    crate::testing::wait_for("B's Desk adopted", || !seen.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*seen.lock().unwrap(), [good], "only the Desk that keeps the rules");
+    assert!(!task.is_finished(), "the session goes on");
+    drop((edit, local, b));
+    assert!(task.await.is_ok());
+}
+
+#[tokio::test]
+async fn a_session_whose_desk_cannot_be_read_back_runs_without_arranging() {
+    use overdesk_core::arrange::Side;
+    let (mut a, mut b) = sessions().await;
+    a.desk.screens.clear();
+    let (local, edit, seen, task) = running(a);
+    edit.send(Placement {
+        mine: 0,
+        side: Side::Below,
+        theirs: 0,
+        offset: 0,
+    })
+    .unwrap();
+    assert!(heard(&mut b, 300).await.is_empty(), "no Desk was sent");
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!task.is_finished(), "the session goes on");
+    drop((edit, local, b));
+    assert!(task.await.is_ok());
+}
+
+#[tokio::test]
+async fn a_session_run_for_a_test_takes_the_peers_desk_without_echoing_it() {
+    let (a, mut b) = sessions().await;
+    let ids = (a.me, a.peer);
+    /// A [`Spy`] the test can still read after the session took it.
+    struct Shared(Arc<Spy>);
+    impl crate::Clipboard for Shared {}
+    impl Platform for Shared {
+        fn swallow(&self, on: bool) {
+            self.0.swallow(on);
+        }
+        fn inject(&self, action: Inject) {
+            self.0.inject(action);
+        }
+        fn set_neighbours(&self, edges: Option<[bool; 4]>) {
+            self.0.set_neighbours(edges);
+        }
+    }
+    let spy = Arc::new(Spy::default());
+    let laid = || {
+        spy.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("neighbours Some"))
+            .count()
+    };
+    let (local, capture) = unbounded_channel();
+    let platform = Shared(spy.clone());
+    let task = tokio::spawn(run_with(a, capture, platform, Layout::default(), |_| {}, |_| {}));
+    crate::testing::wait_for("the first Desk laid out", || laid() == 1).await;
+    b.tx.send_control(&Control::Desk(from_b(ids, 2, 5))).await.unwrap();
+    crate::testing::wait_for("B's Desk laid out", || laid() == 2).await;
+    assert!(
+        !heard(&mut b, 300).await.iter().any(|m| matches!(m, Control::Desk(_))),
+        "no echo"
+    );
+    assert!(!task.is_finished(), "laid out, so the session goes on");
+    drop((local, b));
+    assert!(task.await.is_ok());
+}
+
+#[tokio::test]
+async fn an_arrangement_whose_desk_cannot_be_sent_ends_the_session_as_lost() {
+    use overdesk_core::arrange::Side;
+    let (a, b) = sessions().await;
+    let closer = a.tx.closer();
+    // Queued, and the link closed, before the session's task first runs.
+    let (_local, edit, seen, task) = running(a);
+    edit.send(Placement {
+        mine: 0,
+        side: Side::Below,
+        theirs: 0,
+        offset: 0,
+    })
+    .unwrap();
+    closer.close(CloseReason::Other);
+    let ended = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended, Ended::Lost);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "shown here, though it never reached the peer"
+    );
+    drop(b);
+}

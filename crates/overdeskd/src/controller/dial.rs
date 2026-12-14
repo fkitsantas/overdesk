@@ -478,9 +478,7 @@ impl Dial {
         let fp = *peer_fp;
         // Not awaited: a stale generation makes the write a no-op, and Connected must not wait on fsync.
         drop(tokio::task::spawn_blocking(move || {
-            if saver.generation.load(Ordering::SeqCst) == generation {
-                saver.learn_peer(&fp, id, (&name, os), monitors);
-            }
+            saver.learn_peer_of(generation, &fp, id, (&name, os), monitors);
         }));
         // A peer that sent no usable name is shown as "the other computer".
         let named = !s.peer_name.trim().is_empty();

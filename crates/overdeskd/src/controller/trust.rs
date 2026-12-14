@@ -165,9 +165,9 @@ impl PinBook {
     /// Hands the pairing keys to `announcer` now and whenever the pins are re-read, so this device
     /// announces itself to exactly the peers it is paired with. Only the first call counts.
     pub(super) fn announce_to(&self, announcer: Pairable) {
-        if self.announcer.set(announcer).is_ok() {
-            self.changed();
-        }
+        // A later call is refused, and the re-read below is then a harmless no-op.
+        let _ = self.announcer.set(announcer);
+        self.changed();
     }
 
     /// The pins and their keys, without the peers being forgotten (see [`revoke`](Self::revoke)):
@@ -265,8 +265,21 @@ impl PinBook {
     ///
     /// [`NetError`] if the pins cannot be read or saved, or the blocking thread failed.
     pub(super) async fn pin_blocking(&self, fp: Fingerprint, key: Option<PairKey>) -> Result<(), NetError> {
+        self.pin_with(fp, key, |store, fp, key| {
+            key.map_or_else(|| store.pin(fp), |k| store.pin_keyed(fp, k))
+        })
+        .await
+    }
+
+    /// [`pin_blocking`](Self::pin_blocking) with the pin itself passed in, so a test can make it panic.
+    async fn pin_with(
+        &self,
+        fp: Fingerprint,
+        key: Option<PairKey>,
+        pin: fn(&Store, Fingerprint, Option<PairKey>) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
         let store = self.store.clone();
-        let pinned = tokio::task::spawn_blocking(move || key.map_or_else(|| store.pin(fp), |k| store.pin_keyed(fp, k)))
+        let pinned = tokio::task::spawn_blocking(move || pin(&store, fp, key))
             .await
             .unwrap_or_else(|e| Err(NetError::Io(e.to_string())));
         self.changed();
@@ -290,9 +303,18 @@ impl PinBook {
     /// `unpin_peer` on a blocking thread: whether the peer was pinned, and the
     /// error text if the file could not be read or rewritten.
     pub async fn unpin_blocking(&self, peer: PeerId) -> (bool, Option<String>) {
+        self.unpin_with(peer, unpin_in).await
+    }
+
+    /// [`unpin_blocking`](Self::unpin_blocking) with the unpin itself passed in, so a test can make it panic.
+    async fn unpin_with(
+        &self,
+        peer: PeerId,
+        unpin: fn(&Store, PeerId) -> (bool, Option<String>),
+    ) -> (bool, Option<String>) {
         let _unhide = Unhide(self, peer);
         let store = self.store.clone();
-        let done = tokio::task::spawn_blocking(move || unpin_in(&store, peer))
+        let done = tokio::task::spawn_blocking(move || unpin(&store, peer))
             .await
             .unwrap_or_else(|e| (false, Some(e.to_string())));
         self.changed();

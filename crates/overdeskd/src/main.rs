@@ -23,9 +23,11 @@ use std::time::Duration;
 use overdesk_core::engine::{Action, Inject};
 use overdesk_net::session::Me;
 use overdesk_proto::{Os, log};
-use overdeskd::controller::{Command, Config, PAIRING_WINDOW, Phase, spawn};
+use overdeskd::controller::{AppState, Command, Config, PAIRING_WINDOW, Phase, spawn};
 use overdeskd::{Clipboard, Platform, Side, escape_chord, redact_action, this_os, try_store_dir};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
 /// The port `listen` binds to when no address is given.
 const DEFAULT_PORT: u16 = 24801;
@@ -144,7 +146,30 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
         discovery: args.connect.is_none(),
         admit: None,
     };
-    let (commands, mut state) = spawn(config, platform).await.map_err(|e| e.to_string())?;
+    let (commands, state) = spawn(config, platform).await.map_err(|e| e.to_string())?;
+    let exit_after = args.exit_after;
+    let exit = async move {
+        let Some(s) = exit_after else {
+            return stopped().await;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(s)) => format!("--exit-after {s}s reached; exiting."),
+            said = stopped() => said,
+        }
+    };
+    let stdin = BufReader::new(tokio::io::stdin()).lines();
+    report(&args, &commands, state, Some(stdin), exit).await
+}
+
+/// Tells the terminal what the controller behind `commands` and `state` does, and answers its pairing codes
+/// from `stdin` (`None`: nobody can answer), until `exit` gives its line or a `connect` ends.
+async fn report<R: AsyncBufRead + Unpin>(
+    args: &Args,
+    commands: &UnboundedSender<Command>,
+    mut state: watch::Receiver<AppState>,
+    mut stdin: Option<Lines<R>>,
+    exit: impl Future<Output = String>,
+) -> Result<(), String> {
     let send = |c| drop(commands.send(c));
     if let Some(address) = args.connect {
         send(Command::Connect {
@@ -155,18 +180,9 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
     }
     // `--pair` is the user opening pairing for as long as this process runs.
     let mut reopen = tokio::time::interval(PAIRING_WINDOW / 2);
-    let (mut stdin, mut shown, mut code) = (Some(BufReader::new(tokio::io::stdin()).lines()), Phase::Idle, None);
+    let (mut shown, mut code) = (Phase::Idle, None);
     let mut started = false;
     let mut connected = false;
-    let exit = async {
-        let Some(s) = args.exit_after else {
-            return stopped().await;
-        };
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(s)) => format!("--exit-after {s}s reached; exiting."),
-            said = stopped() => said,
-        }
-    };
     tokio::pin!(exit);
     loop {
         tokio::select! {
@@ -248,20 +264,20 @@ async fn serve(args: Args, platform: impl Platform + Clone, me: Me, store_dir: P
 /// Waits until the user or the system asks this process to stop (Ctrl+C, or SIGTERM on Unix), and returns the line to
 /// print. A signal that cannot be listened for keeps its default, which ends the process.
 async fn stopped() -> String {
-    let interrupt = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => drop(signal.recv().await),
-            Err(_) => std::future::pending().await,
-        }
-    };
+    let terminate = heard(async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
+            .recv()
+            .await;
+        Ok(())
+    });
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    stopped_by(heard(tokio::signal::ctrl_c()), terminate).await
+}
+
+/// [`stopped`] for the two signals given as futures.
+async fn stopped_by(interrupt: impl Future<Output = ()>, terminate: impl Future<Output = ()>) -> String {
     tokio::select! {
         () = interrupt => {}
         () = terminate => {}
@@ -269,16 +285,29 @@ async fn stopped() -> String {
     "Stopped.".into()
 }
 
+/// Waits for `signal`; one that cannot be listened for never comes.
+async fn heard(signal: impl Future<Output = std::io::Result<()>>) {
+    if signal.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Runs a Keychain helper child, or builds the runtime and serves.
 fn main() -> ExitCode {
     // First, before the runtime opens anything: a Keychain helper child does one call and exits
     // here, and any other run lets go of every socket open now, which is only inherited ones.
     overdesk_net::store::keychain_helper_main();
-    match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
+    serve_on(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build(),
+    )
+}
+
+/// Serves on `runtime`, or says why it could not be built.
+fn serve_on(runtime: std::io::Result<tokio::runtime::Runtime>) -> ExitCode {
+    match runtime {
         Ok(runtime) => {
             let code = runtime.block_on(run());
             // Not a plain drop: that waits for the read of standard input, which at a terminal ends only at Enter.
@@ -296,13 +325,13 @@ fn main() -> ExitCode {
 /// found. A desktop session rarely exports HOSTNAME, so the `hostname` command (on every system we
 /// support) is asked next.
 fn default_name() -> String {
-    pick_name(
-        |key| std::env::var(key).ok(),
-        || {
-            let out = std::process::Command::new("hostname").output().ok()?;
-            String::from_utf8(out.stdout).ok()
-        },
-    )
+    pick_name(|key| std::env::var(key).ok(), hostname)
+}
+
+/// What the `hostname` command prints, if it runs.
+fn hostname() -> Option<String> {
+    let out = std::process::Command::new("hostname").output().ok()?;
+    String::from_utf8(out.stdout).ok()
 }
 
 /// The first non-blank, trimmed name among `HOSTNAME`, `COMPUTERNAME` and the `hostname` command's

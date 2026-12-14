@@ -170,6 +170,20 @@ fn a_paired_device_that_announced_no_name_is_listed_by_its_saved_name_or_kind() 
 }
 
 #[test]
+fn every_kind_of_device_is_named_as_a_person_would_say_it() {
+    let named = [Os::MacOs, Os::Windows, Os::Linux, Os::Android].map(|os| kind_name(Some(os)));
+    assert_eq!(
+        named,
+        [
+            "A paired Mac",
+            "A paired Windows computer",
+            "A paired Linux computer",
+            "A paired Android device"
+        ]
+    );
+}
+
+#[test]
 fn a_heard_announcement_is_mapped_to_the_paired_device_or_ignored() {
     let (fp, key, mut rids) = ([7u8; 32], PairKey::from_bytes([3; 32]), Rids::default());
     let pins = PinMap::from([(fp, Some(key))]);

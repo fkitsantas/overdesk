@@ -1014,3 +1014,42 @@ async fn the_connected_screen_names_this_computer_as_announced_this_session() {
     let desk = rx.borrow().desk.clone().expect("a desk");
     assert_eq!(desk.me.name, "renamed");
 }
+
+/// An embedder's hook that lets the peer in, while the user forgets it in the same moment.
+struct ForgetsMidway(std::sync::OnceLock<std::sync::Weak<Shared>>);
+
+impl crate::Admit for ForgetsMidway {
+    fn admit<'a>(&'a self, _: &'a mut Link, _: &'a crate::PeerHello, fp: &'a Fingerprint) -> crate::AdmitFuture<'a> {
+        if let Some(shared) = self.0.get().and_then(std::sync::Weak::upgrade) {
+            shared.book.revoke(peer_id(fp));
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_forget_after_the_peer_was_trusted_but_before_the_session_starts_drops_it() {
+    let (mut shared, rx, dir) = shared_raw("forget-midway");
+    let hook = Arc::new(ForgetsMidway(std::sync::OnceLock::new()));
+    shared.admit = Some(hook.clone());
+    let shared = Arc::new(shared);
+    hook.0.set(Arc::downgrade(&shared)).unwrap();
+    let (link, far) = linked().await;
+    shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
+    tokio::join!(
+        dial.run(Ok(link), Side::Right, Direction::Outbound, None),
+        far_end(far, Peer::Establishes(Os::Windows))
+    );
+    let state = rx.borrow().clone();
+    assert_eq!(
+        (state.phase, state.notice),
+        (Phase::Idle, None),
+        "never connected, nothing to read"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -348,7 +348,23 @@ impl Shared {
             .collect()
     }
 
-    /// Keeps what an authenticated peer said of itself, its monitors, where it sits (the newest in
+    /// [`learn_peer`](Self::learn_peer) for the session `generation`, unless that session is over by the time
+    /// this runs (the blocking pool may get to it late): a stale session writes nothing back.
+    pub(super) fn learn_peer_of(
+        &self,
+        generation: u64,
+        fp: &Fingerprint,
+        id: PeerId,
+        peer: (&str, Os),
+        monitors: Vec<Rect>,
+    ) {
+        if self.generation.load(Ordering::SeqCst) == generation {
+            self.learn_peer(fp, id, peer, monitors);
+        }
+    }
+
+    /// [`learn_peer_of`](Self::learn_peer_of) whatever the session: keeps what an authenticated peer said of
+    /// itself, its monitors, where it sits (the newest in
     /// `placed`) and the address it was reached at (in `good`), and ranks it the most recent, unless
     /// it was forgotten meanwhile (its pin is gone): the check and the write share a lock with [`forget_files`](Self::forget_files). Blocks on the file.
     pub(super) fn learn_peer(&self, fp: &Fingerprint, id: PeerId, (name, os): (&str, Os), monitors: Vec<Rect>) {
@@ -432,7 +448,12 @@ impl Shared {
     /// [`flush_placements`](Self::flush_placements) on the blocking pool, and says if that panicked
     /// (a placement would then stay unsaved without a word).
     pub(super) async fn flush_now(self: Arc<Self>) {
-        if let Err(e) = tokio::task::spawn_blocking(move || self.flush_placements()).await {
+        self.flush_with(Self::flush_placements).await;
+    }
+
+    /// [`flush_now`](Self::flush_now) with the write passed in, so a test can make it panic.
+    async fn flush_with(self: Arc<Self>, flush: fn(&Self)) {
+        if let Err(e) = tokio::task::spawn_blocking(move || flush(&self)).await {
             log::warn(format_args!("could not save where computers sit: {e}"));
         }
     }
@@ -771,8 +792,14 @@ impl Shared {
     /// Unpairs `peer`: deletes its pin, name, OS and side, and makes every session that is still setting
     /// up with it stale, so it cannot finish connecting with the old trust.
     pub(super) async fn unpair(self: &Arc<Self>, peer: PeerId) {
+        self.unpair_with(peer, Self::forget_files).await;
+    }
+
+    /// [`unpair`](Self::unpair) with the blocking half passed in, so a test can make it panic.
+    async fn unpair_with(self: &Arc<Self>, peer: PeerId, forget: fn(&Self, PeerId)) {
         self.book.revoke(peer);
-        if let Err(e) = self.forget_blocking(peer).await {
+        let this = self.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || forget(&this, peer)).await {
             log::warn(format_args!("could not forget a computer: {e}"));
         }
     }

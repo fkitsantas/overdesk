@@ -83,3 +83,8 @@ fn the_escape_chord_and_the_no_home_sentence_name_what_to_do() {
     }
     assert!(NoHome.to_string().contains("Set OVERDESK_HOME"));
 }
+
+#[test]
+fn the_store_folder_for_callers_that_need_one_is_the_one_found() {
+    assert_eq!(store_dir(), try_store_dir().expect("the test runs with a home folder"));
+}

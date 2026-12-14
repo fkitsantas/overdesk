@@ -173,6 +173,48 @@ fn a_peer_text_replaced_before_it_was_written_is_not_an_echo_later() {
 }
 
 #[test]
+fn unreceiving_a_text_that_never_came_forgets_nothing() {
+    let mut c = ClipboardSync::new(None);
+    c.received("a");
+    c.unreceive("z");
+    assert_eq!(c.local_changed(some("a")), None, "still the peer's echo");
+}
+
+#[test]
+fn a_write_that_asks_for_no_pause_lets_the_next_one_through_at_once() {
+    use std::sync::mpsc::channel;
+    let (tx, written) = channel();
+    let writer = LatestWriter::paced("overdesk-clipboard", Duration::from_secs(60), move |t: String| {
+        tx.send(t).unwrap();
+        false
+    });
+    let wait = Duration::from_secs(10);
+    writer.write("a".into());
+    assert_eq!(written.recv_timeout(wait).unwrap(), "a");
+    writer.write("b".into());
+    assert_eq!(
+        written.recv_timeout(wait).unwrap(),
+        "b",
+        "not held for the minute's pause"
+    );
+}
+
+#[test]
+fn a_writer_whose_thread_the_os_refuses_drops_its_writes() {
+    // More stack than any address space holds: the OS refuses the thread.
+    let thread = std::thread::Builder::new().stack_size(1 << 62);
+    let writer = LatestWriter::paced_on(thread, "overdesk-clipboard", WRITE_EVERY, |_: String| {
+        unreachable!("no thread runs it")
+    });
+    assert_eq!(writer.write("a".into()), None);
+    assert_eq!(
+        writer.write("b".into()).as_deref(),
+        Some("a"),
+        "nobody takes the writes"
+    );
+}
+
+#[test]
 fn writing_over_a_pending_text_reports_the_one_replaced() {
     // Closed: the thread takes "a" and blocks in the write, so "b" and "c" queue behind it.
     let p = held(String::new());

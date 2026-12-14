@@ -225,3 +225,42 @@ fn a_session_desk_is_read_from_either_side_and_says_where_the_peer_sits() {
     assert_eq!(p.origin(&ours_seen.mine, &ours_seen.theirs).unwrap(), (1440, -500));
     assert!(Seen::of(&sent, MINE, PeerId([9; 16])).is_none());
 }
+
+#[tokio::test]
+async fn a_dialer_that_sends_anything_but_a_desk_after_its_hello_is_refused() {
+    use overdesk_net::transport::{Identity, Node};
+    let (a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let a_node = Node::bind(&a_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    a_node.set_gate(|_, _| true);
+    let b_node = Node::bind(&b_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b_node.set_gate(|_, _| true);
+    let addr = b_node.local_addr().unwrap();
+    let (a, b) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+    let (mut a, b) = (a.unwrap(), b.unwrap());
+    let a_fp = a.local_fingerprint();
+    a.trust(|_| true).unwrap();
+    let hello = Control::Hello {
+        version: overdesk_proto::PROTOCOL_VERSION,
+        peer: peer_id(&a_fp),
+        name: "a".into(),
+        os: Os::MacOs,
+        width: 100,
+        height: 100,
+        features: overdesk_proto::FEATURE_ARRANGE,
+    };
+    for msg in [
+        hello,
+        Control::Monitors {
+            list: vec![Rect::whole(100, 100)],
+        },
+        Control::Clipboard {
+            text: "not a Desk".into(),
+        },
+    ] {
+        a.send_control(&msg).await.unwrap();
+    }
+    let me = Me::new("b", Os::Windows, 100, 100);
+    let got = establish(b, move |f| *f == a_fp, &me, crate::Side::Right, None, vec![]).await;
+    assert!(matches!(got, Err(DaemonError::UnexpectedMessage)), "{:?}", got.err());
+    drop(a);
+}

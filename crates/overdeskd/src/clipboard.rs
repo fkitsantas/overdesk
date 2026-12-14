@@ -584,7 +584,17 @@ impl LatestWriter<String> {
 impl<W: Send + 'static> LatestWriter<W> {
     /// Starts the writer thread `name`. `apply` handles one payload and says whether to pause `gap`
     /// before the next; a close cuts the pause short. A thread the OS refuses is logged, and writes are then dropped.
-    pub fn paced(name: &str, gap: Duration, mut apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
+    pub fn paced(name: &str, gap: Duration, apply: impl FnMut(W) -> bool + Send + 'static) -> Self {
+        Self::paced_on(std::thread::Builder::new().name(name.into()), name, gap, apply)
+    }
+
+    /// [`paced`](Self::paced) on a thread from `thread`, so a test can have the OS refuse it.
+    fn paced_on(
+        thread: std::thread::Builder,
+        name: &str,
+        gap: Duration,
+        mut apply: impl FnMut(W) -> bool + Send + 'static,
+    ) -> Self {
         let shared = Arc::new((
             Mutex::new(WriteSlot {
                 next: None,
@@ -597,7 +607,7 @@ impl<W: Send + 'static> LatestWriter<W> {
         // Its own thread: a write blocked by another app must not pin one of the blocking pool's. A
         // write that never returns keeps this thread (and its payload) past the session; the OS call
         // is the only thing that can end it, and it holds nothing else, so it is left to finish.
-        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let spawned = thread.spawn(move || {
             let (lock, wake) = &*slot;
             loop {
                 let mut state = lock.relock();

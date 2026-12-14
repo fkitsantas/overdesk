@@ -1523,3 +1523,114 @@ async fn a_session_lost_at_once_backs_off_and_only_a_stable_one_clears_the_count
     sh.session_ended(OTHER, crate::Ended::PeerLeft, lived(1));
     assert!(!sh.strikes.relock().contains_key(&OTHER), "a goodbye is not a failure");
 }
+
+#[tokio::test(start_paused = true)]
+async fn racing_dials_that_all_fail_end_with_the_last_error_and_a_dial_that_panics_is_passed_over() {
+    // The first fails after the stagger, so the list runs out while the others still run; the second panics.
+    let dials = [(300, 0), (100, 1), (500, 2)].map(|(ms, n)| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        assert_ne!(n, 1, "a bug in a dial");
+        Err(NetError::Io(format!("dial {n}")))
+    });
+    let end = first_link(dials).await;
+    assert!(matches!(&end, Err(NetError::Io(e)) if e == "dial 2"), "{:?}", end.err());
+    assert!(matches!(
+        first_link(Vec::<std::future::Ready<_>>::new()).await,
+        Err(NetError::Io(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_keyed_dial_that_panics_is_passed_over_and_the_others_still_count() {
+    let keys = (0..2).map(|i| ([i; 32], PairKey::from_bytes([i; 32])));
+    let end = first_keyed(keys, |peer, _| async move {
+        assert_ne!(peer[0], 0, "a bug in a dial");
+        Err(NetError::Closed("lost".into()))
+    })
+    .await;
+    assert!(
+        matches!(end, Err(NetError::Closed(_))),
+        "the dial that ran still decides"
+    );
+}
+
+#[tokio::test]
+async fn picking_a_computer_for_the_idle_desk_shows_it_until_unpicked() {
+    let (mut sup, rx) = backing_off("show-desk", Phase::Idle);
+    let fps = [[3u8; 32], [4; 32]];
+    for (last, fp) in (0..).zip(fps) {
+        sup.shared.book.pin_blocking(fp, None).await.unwrap();
+        let monitors = vec![overdesk_proto::Rect::whole(100, 100)];
+        let known = persist::Known {
+            monitors,
+            last,
+            ..persist::Known::default()
+        };
+        sup.shared.peers.relock().insert(peer_id(&fp), known);
+    }
+    let other = || rx.borrow().desk.as_ref().and_then(|d| d.other.as_ref().map(|o| o.id));
+    sup.command(Command::ShowDesk(Some(peer_id(&fps[0]))));
+    assert_eq!(other(), Some(peer_id(&fps[0])), "the one picked");
+    sup.command(Command::ShowDesk(None));
+    assert_eq!(other(), Some(peer_id(&fps[1])), "the most recent again");
+}
+
+#[tokio::test]
+async fn a_controller_loop_that_panics_shows_an_error_and_one_that_ends_leaves_the_screen_alone() {
+    let (shared, rx) = shared("supervise");
+    let shared = Arc::new(shared);
+    supervise(shared.clone(), async {}).await;
+    assert_eq!(rx.borrow().phase, Phase::Idle);
+    supervise(shared.clone(), async { panic!("a bug in the loop") }).await;
+    assert_eq!(
+        rx.borrow().phase,
+        Phase::Error("Something went wrong inside Overdesk. Please restart it.".into())
+    );
+}
+
+#[tokio::test]
+async fn pairing_is_announced_on_each_change_only_and_the_watch_ends_with_the_controller() {
+    let (state, rx) = watch::channel(AppState::new("me".into(), Os::Linux));
+    let (told, heard) = std::sync::mpsc::channel();
+    let follow = tokio::spawn(follow_pairing(rx, move |open| told.send(open).unwrap()));
+    for open in [true, true, false] {
+        state.send_modify(|s| s.pairing_open = open);
+        tokio::task::yield_now().await;
+    }
+    state.send_modify(|s| s.name = "renamed".into()); // not about pairing
+    drop(state);
+    tokio::time::timeout(Duration::from_secs(5), follow)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [true, false]);
+}
+
+#[tokio::test]
+async fn a_link_that_finds_the_claim_queue_full_is_told_this_side_is_busy() {
+    let link = async || {
+        let (a, b) = (
+            overdesk_net::transport::Identity::generate().unwrap(),
+            overdesk_net::transport::Identity::generate().unwrap(),
+        );
+        let a_node = Node::bind(&a, "127.0.0.1:0".parse().unwrap()).unwrap();
+        a_node.set_gate(|_, _| true);
+        let b_node = Node::bind(&b, "127.0.0.1:0".parse().unwrap()).unwrap();
+        b_node.set_gate(|_, _| true);
+        let addr = b_node.local_addr().unwrap();
+        let (far, near) = tokio::join!(a_node.connect(addr), async { b_node.accept().await.unwrap().await });
+        (far.unwrap(), near.unwrap(), a_node, b_node)
+    };
+    let (claims, mut queued) = mpsc::channel(1);
+    let (_far1, first, _n1, _n2) = link().await;
+    let (mut far, second, _n3, _n4) = link().await;
+    queue_claim(&claims, first);
+    queue_claim(&claims, second);
+    far.trust(|_| true).unwrap();
+    let refused = far.recv_control().await;
+    assert!(
+        matches!(refused, Err(NetError::Refused(CloseReason::Busy))),
+        "{refused:?}"
+    );
+    assert!(queued.try_recv().is_ok(), "the first waits to be claimed");
+}

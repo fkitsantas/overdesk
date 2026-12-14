@@ -761,3 +761,16 @@ async fn a_code_that_never_reached_the_screen_ends_the_pairing_without_a_backoff
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_pin_or_unpin_whose_thread_panics_is_a_failure_not_a_crash() {
+    let (book, dir) = book("blocking-panics");
+    let pinned = book.pin_with(fp(1), None, |_, _, _| panic!("a bug in the store")).await;
+    assert!(matches!(pinned, Err(NetError::Io(_))), "{pinned:?}");
+    assert!(!book.contains(&fp(1)));
+    let (found, error) = book
+        .unpin_with(peer_id(&fp(1)), |_, _| panic!("a bug in the store"))
+        .await;
+    assert!(!found && error.is_some_and(|e| e.contains("panicked")));
+    std::fs::remove_dir_all(dir).unwrap();
+}

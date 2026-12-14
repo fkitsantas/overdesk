@@ -101,6 +101,9 @@ fn a_mac_has_no_picker_and_replays_smart_zoom_itself() {
     assert_eq!(has_picker(), desktop() != Desktop::Mac);
     assert_eq!(chord_for(Gesture::SmartZoom).is_none(), cfg!(target_os = "macos"));
     assert_eq!(chord_for(Gesture::Magnify { milli: 5 }), None);
+    // On any computer: only a Mac replays smart zoom; elsewhere it types its chord, none until chosen.
+    assert_eq!(chord_on(Gesture::SmartZoom, Desktop::Mac), None);
+    assert_eq!(chord_on(Gesture::SmartZoom, Desktop::Windows), Some(&[][..]));
 }
 
 #[test]
@@ -120,4 +123,12 @@ fn a_read_that_fails_for_a_moment_is_tried_again_and_one_that_never_works_is_an_
     assert_eq!(failing(0), (Some(1), 1));
     assert_eq!(failing(3), (Some(4), 4));
     assert_eq!(failing(9), (None, 4));
+}
+
+#[test]
+fn each_os_has_its_own_desktop_and_only_linux_goes_by_the_variable() {
+    assert_eq!(desktop_of(Os::Windows, "GNOME"), Desktop::Windows);
+    assert_eq!(desktop_of(Os::MacOs, "GNOME"), Desktop::Mac);
+    assert_eq!(desktop_of(Os::Linux, "ubuntu:GNOME"), Desktop::Gnome);
+    assert_eq!(desktop_of(Os::Linux, ""), Desktop::Other);
 }

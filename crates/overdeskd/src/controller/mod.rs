@@ -149,26 +149,26 @@ async fn spawn_dyn(
     })));
     tokio::spawn(async move {
         let _notices = notices;
-        let last = shared.clone();
-        // Supervised like a session: a panic in the loop shows an error instead of a window that never answers.
-        let mut inner = AbortOnDrop(tokio::spawn(control(
-            Arc::new(node),
-            shared,
-            rx,
-            peer_id(&identity.fingerprint()),
-        )));
-        if let Err(e) = (&mut inner.0).await
-            && e.is_panic()
-        {
-            log::warn(format_args!("the controller task panicked: {e}"));
-            last.begin(Phase::Error(
-                "Something went wrong inside Overdesk. Please restart it.".into(),
-            ));
-        }
-        last.flush_now().await; // a change still waiting for its timer
+        let my_id = peer_id(&identity.fingerprint());
+        supervise(shared.clone(), control(Arc::new(node), shared, rx, my_id)).await;
         drop(discovery); // announced and browsing for exactly as long as the controller runs
     });
     Ok((commands, state_rx))
+}
+
+/// Runs the controller's loop `control` until it ends, supervised like a session: a panic in it shows an
+/// error instead of a window that never answers. Then saves a change still waiting for its timer.
+async fn supervise(last: Arc<Shared>, control: impl Future<Output = ()> + Send + 'static) {
+    let mut inner = AbortOnDrop(tokio::spawn(control));
+    if let Err(e) = (&mut inner.0).await
+        && e.is_panic()
+    {
+        log::warn(format_args!("the controller task panicked: {e}"));
+        last.begin(Phase::Error(
+            "Something went wrong inside Overdesk. Please restart it.".into(),
+        ));
+    }
+    last.flush_now().await;
 }
 
 /// Hands each platform notice (see `native::notices`) to `deliver` until it answers false, which it does
@@ -192,18 +192,21 @@ pub async fn forward_notices(mut deliver: impl FnMut(&'static str) -> bool) {
 
 /// Announces this device's name to the paired devices only while pairing is open: `open` is the
 /// controller's state, and the watching task ends when that state is dropped.
-pub fn announce_while_pairing(advertiser: &Advertiser, book: &PinBook, mut open: watch::Receiver<AppState>) {
+pub fn announce_while_pairing(advertiser: &Advertiser, book: &PinBook, open: watch::Receiver<AppState>) {
     let pairable = advertiser.pairable();
     book.announce_to(pairable.clone());
-    tokio::spawn(async move {
-        let mut was = false;
-        while open.changed().await.is_ok() {
-            let now = open.borrow_and_update().pairing_open;
-            if std::mem::replace(&mut was, now) != now {
-                pairable.set(now);
-            }
+    tokio::spawn(follow_pairing(open, move |now| pairable.set(now)));
+}
+
+/// Tells `set` whether pairing is open each time that changes in `open`, until its sender is gone.
+async fn follow_pairing(mut open: watch::Receiver<AppState>, mut set: impl FnMut(bool)) {
+    let mut was = false;
+    while open.changed().await.is_ok() {
+        let now = open.borrow_and_update().pairing_open;
+        if std::mem::replace(&mut was, now) != now {
+            set(now);
         }
-    });
+    }
 }
 
 /// The controller's main loop state: at most one session task runs at a time.
@@ -574,9 +577,7 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
                         }
                         return;
                     }
-                    if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
-                        link.close(CloseReason::Busy);
-                    }
+                    queue_claim(&claims, link);
                 });
             }
             Some(link) = claims.recv() => ctl.claim(link, my_id),
@@ -584,6 +585,13 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
     }
     // The UI is gone: free the port rather than wait for every link handle to drop.
     ctl.node.close();
+}
+
+/// Queues `link` to be claimed by the controller loop, or turns it away as busy when the queue is full or gone.
+fn queue_claim(claims: &mpsc::Sender<Link>, link: Link) {
+    if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
+        link.close(CloseReason::Busy);
+    }
 }
 
 /// How long the lines any host on the network can cause (a junk handshake, a refused stranger) stay quiet after one.

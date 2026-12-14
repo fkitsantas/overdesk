@@ -15,6 +15,7 @@ fn a_bare_platform_touches_nothing_and_says_so() {
     );
     p.set_clipboard_image(1, 1, vec![0; 4]);
     assert_eq!(p.clipboard_image(), None);
+    assert_eq!(p.clipboard_image_key(), None, "no cheap image key by default");
     p.set_clipboard_files(&[PathBuf::from("a")]);
     assert_eq!(p.clipboard_files(), None);
     assert!(p.watch_clipboard(Box::new(|| {})).is_none());
