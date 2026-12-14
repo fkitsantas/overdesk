@@ -1364,6 +1364,8 @@ impl App {
             Subscription::run(tray::actions).map(HostMsg::Tray).map(Message::Host),
             // A second launch asks this copy to come forward, as the tray's "Open" does.
             Subscription::run(sys::second_launches).map(|()| host::show()),
+            #[cfg(unix)]
+            Subscription::run(sys::end_requests).map(|()| Message::Host(HostMsg::Tray(tray::Action::Quit))),
             iced::system::theme_changes().map(Message::Theme),
             // Tab and Shift+Tab walk the controls; a field that wants the key has already taken it.
             iced::event::listen_with(tab_key),

@@ -205,12 +205,29 @@ pub(super) fn reveal_command(file: &std::path::Path) -> std::process::Command {
 }
 
 /// Starts `command` and waits for it on a short-lived thread, so it does not stay a zombie once it exits.
+/// An error also when the system refuses the thread (a spawn that panicked here would end the app from its window's
+/// loop): the child then keeps running, and is reaped when this process ends.
 pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Result<()> {
     let mut child = command.spawn()?;
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let _ = child.wait();
-    });
+    })?;
     Ok(())
+}
+
+/// Yields once when the system asks this process to end (SIGTERM, or SIGHUP when a session closes), then ends. The
+/// app then quits as the tray's Quit does, so the other computer is told goodbye, not left to time out.
+#[cfg(unix)]
+pub(super) fn end_requests() -> impl iced::futures::Stream<Item = ()> {
+    use iced::futures::SinkExt;
+    use tokio::signal::unix::{SignalKind, signal};
+    iced::stream::channel(1, async |mut out: iced::futures::channel::mpsc::Sender<()>| {
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
+            return overdesk_proto::log::warn(format_args!("could not listen for the system's request to end"));
+        };
+        iced::futures::future::select(Box::pin(term.recv()), Box::pin(hup.recv())).await;
+        let _ = out.send(()).await;
+    })
 }
 
 /// [`single_instance`](os::single_instance) with the folder given and `keep` to hold the lock in, for the life of the process.

@@ -15,6 +15,8 @@ pub struct Capture {
     thread: Option<JoinHandle<()>>,
     /// Set before the quit message on drop, so a thread that ends any other way hands control back.
     stop: Arc<AtomicBool>,
+    /// Keeps the idle wake only as long as this capture lives.
+    _idle: IdleGuard,
 }
 
 impl Capture {
@@ -41,14 +43,15 @@ impl Capture {
         drop(alive);
         let thread_id = ready_rx.recv().map_err(|_| WinError::HookFailed)??;
         // The keyboard and mouse are listened to only while a session exists (or swallowing): follow
-        // the flag. A newer capture replaces this watch; it is never cleared, so a successor keeps its own.
-        moves.watch_idle(Some(Box::new(move || wake_while(&gone, thread_id))));
+        // the flag. A newer capture replaces this watch, and this one's guard leaves the newer alone.
+        let idle = moves.watch_idle(Box::new(move || wake_while(&gone, thread_id)));
         wake(thread_id); // a change between the thread's start and the watch
         Ok(Self {
             swallow,
             thread_id,
             thread: Some(thread),
             stop,
+            _idle: idle,
         })
     }
 

@@ -21,7 +21,7 @@ use objc2_core_graphics::{
     CGEventType,
 };
 
-use crate::input::{EscapeChord, LocalDowns, Sink, Subpixel};
+use crate::input::{EscapeChord, IdleGuard, LocalDowns, Sink, Subpixel};
 use crate::mac::events::DockSwipe;
 
 use super::super::{MacError, detect_keyboard_layout, permissions};
@@ -196,6 +196,8 @@ pub struct Capture {
     swallow: Arc<AtomicBool>,
     /// Where the escape and warning go when a swallow is refused.
     tx: Sink,
+    /// Keeps the idle wake (and the run loop it holds) only as long as this capture lives.
+    _idle: IdleGuard,
     /// The tap thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
 }
@@ -223,15 +225,16 @@ impl Capture {
         // answering, the inner one a tap it could not create.
         let run_loop = ready_rx.recv().map_err(|_| MacError::TapCreateFailed)??;
         // The tap runs only while a session exists (or input is swallowed): an idle change wakes
-        // the thread. A newer capture replaces this watch; it is never cleared, so a successor keeps its own.
+        // the thread. A newer capture replaces this watch, and this one's guard leaves the newer alone.
         let waker = run_loop.clone();
-        tx.filter().watch_idle(Some(Box::new(move || waker.stop())));
+        let idle = tx.filter().watch_idle(Box::new(move || waker.stop()));
         run_loop.stop(); // a change between the thread's start and the watch
         Ok(Self {
             stop,
             run_loop,
             swallow,
             tx,
+            _idle: idle,
             thread: Some(thread),
         })
     }

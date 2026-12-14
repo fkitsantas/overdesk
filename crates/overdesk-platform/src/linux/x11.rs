@@ -35,11 +35,11 @@ use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, grab_events, is_repeat, key_report,
     move_report, raw_events, xtest_devices,
 };
-use crate::input::EscapeChord;
 use crate::input::{
     CTRL_KEY, Captured, Notches, Pressed, Rect, Sink, Subpixel, Warning, cap_scroll, pinch_notches, tracked_injector,
     with_ctrl,
 };
+use crate::input::{EscapeChord, IdleGuard};
 use crate::scale::{Map, xft_dpi};
 use crate::typing::typed;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -247,6 +247,8 @@ pub struct Capture {
     cmds: Sender<u32>,
     /// The capture thread; `None` only after it has been joined.
     thread: Option<JoinHandle<()>>,
+    /// Keeps the idle wake only as long as this capture lives.
+    _idle: IdleGuard,
 }
 
 impl Capture {
@@ -303,17 +305,18 @@ impl Capture {
         // An idle change wakes the thread (any client message does: it reads the flag itself). Weak, so
         // the filter never keeps a dropped capture's connection open.
         let (weak, window) = (Arc::downgrade(&conn), wake);
-        moves.watch_idle(Some(Box::new(move || {
+        let idle = moves.watch_idle(Box::new(move || {
             if let Some(conn) = weak.upgrade() {
                 wake_thread(&conn, window, 0);
             }
-        })));
+        }));
         wake_thread(&conn, wake, 0); // a change before the watch was set
         Ok(Self {
             conn,
             wake,
             cmds,
             thread: Some(thread),
+            _idle: idle,
         })
     }
 

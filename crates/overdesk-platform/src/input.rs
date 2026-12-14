@@ -262,11 +262,29 @@ pub struct MoveFilter {
 
 /// The callback of [`MoveFilter::watch_idle`].
 #[derive(Default)]
-struct IdleWatch(Mutex<Option<Box<dyn Fn() + Send>>>);
+struct IdleWatch(Mutex<Option<(u64, Wake)>>);
+
+/// What an idle watch runs.
+type Wake = Box<dyn Fn() + Send>;
 
 impl std::fmt::Debug for IdleWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("IdleWatch")
+    }
+}
+
+/// Removes the idle callback it was made for when dropped, so a closed capture does not keep what the
+/// callback holds; a successor capture's callback stays.
+#[cfg(any(windows, free_unix, target_os = "macos", test))]
+pub(crate) struct IdleGuard(Arc<MoveFilter>, u64);
+
+#[cfg(any(windows, free_unix, target_os = "macos", test))]
+impl Drop for IdleGuard {
+    fn drop(&mut self) {
+        let mut held = self.0.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.as_ref().is_some_and(|(id, _)| *id == self.1) {
+            *held = None;
+        }
     }
 }
 
@@ -286,7 +304,7 @@ impl MoveFilter {
     /// affected) or that one does (`false`).
     pub fn set_idle(&self, idle: bool) {
         if self.idle.swap(idle, Ordering::AcqRel) != idle
-            && let Some(wake) = &*self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner)
+            && let Some((_, wake)) = &*self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner)
         {
             wake();
         }
@@ -298,11 +316,15 @@ impl MoveFilter {
         self.idle.load(Ordering::Acquire)
     }
 
-    /// Sets (or with `None` clears) the callback that runs, on the thread that changed it, whenever
-    /// the idle flag changes. It must not block or call back into the filter.
+    /// Sets the callback that runs, on the thread that changed it, whenever the idle flag changes,
+    /// replacing any earlier one. It must not block or call back into the filter. The callback goes
+    /// when the returned guard drops, unless a newer one has replaced it by then.
     #[cfg(any(windows, free_unix, target_os = "macos", test))]
-    pub(crate) fn watch_idle(&self, wake: Option<Box<dyn Fn() + Send>>) {
-        *self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner) = wake;
+    pub(crate) fn watch_idle(self: &Arc<Self>, wake: Wake) -> IdleGuard {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        *self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, wake));
+        IdleGuard(self.clone(), id)
     }
 
     /// Whether the move by `(dx, dy)` can be dropped without even asking where the cursor is: it

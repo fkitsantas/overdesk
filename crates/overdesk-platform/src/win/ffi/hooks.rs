@@ -34,7 +34,8 @@ use super::display::{cursor_local, cursor_pixels, ensure_dpi_aware, primary_scre
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{
-    CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, Subpixel, abs_delta_unless_own, passes_unforwarded, scale_abs,
+    CAPS_CODE, EscapeChord, Held, IdleGuard, LocalDowns, Sink, Subpixel, abs_delta_unless_own, passes_unforwarded,
+    scale_abs,
 };
 use crate::win::events::{
     Ballistics, CapsTracker, held_buttons, hook_is_dead, is_fake_modifier_scan, is_touchpad_report, raw_button_edges,

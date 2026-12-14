@@ -279,20 +279,36 @@ fn an_idle_filter_drops_plain_moves_but_never_swallowed_ones() {
 
 #[test]
 fn the_idle_watch_runs_once_per_change_and_can_be_cleared() {
-    let f = MoveFilter::default();
+    let f = Arc::new(MoveFilter::default());
     let n = Arc::new(AtomicI32::new(0));
     let n2 = n.clone();
-    f.watch_idle(Some(Box::new(move || {
+    let guard = f.watch_idle(Box::new(move || {
         n2.fetch_add(1, Ordering::Relaxed);
-    })));
+    }));
     f.set_idle(true);
     f.set_idle(true);
     assert!(f.is_idle() && n.load(Ordering::Relaxed) == 1, "a repeat is no change");
     f.set_idle(false);
     assert!(!f.is_idle() && n.load(Ordering::Relaxed) == 2);
-    f.watch_idle(None);
+    drop(guard);
     f.set_idle(true);
     assert_eq!(n.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_dropped_idle_guard_leaves_a_newer_watch_alone() {
+    let f = Arc::new(MoveFilter::default());
+    let (old, new) = (Arc::new(AtomicI32::new(0)), Arc::new(AtomicI32::new(0)));
+    let (o, n) = (old.clone(), new.clone());
+    let first = f.watch_idle(Box::new(move || {
+        o.fetch_add(1, Ordering::Relaxed);
+    }));
+    let _second = f.watch_idle(Box::new(move || {
+        n.fetch_add(1, Ordering::Relaxed);
+    }));
+    drop(first);
+    f.set_idle(true);
+    assert_eq!((old.load(Ordering::Relaxed), new.load(Ordering::Relaxed)), (0, 1));
 }
 
 #[test]

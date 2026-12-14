@@ -22,7 +22,7 @@ overdesk-net = { path = "../overdesk-net" }
 overdesk-proto.workspace = true
 overdeskd = { path = "../overdeskd" }
 overdesk-platform = { path = "../overdesk-platform" }
-tokio = { workspace = true, features = ["sync", "time", "rt", "net"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "net", "signal"] }
 png = "0.18.1"
 # What a screen reader is told: roles, names, bounds and actions (src/a11y.rs).
 accesskit = "0.25.2"

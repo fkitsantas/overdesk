@@ -539,3 +539,26 @@ fn each_second_launch_comes_forward_once_through_the_pipe_and_the_listener_ends_
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_to_end_arrives_as_one_item() {
+    use iced::futures::StreamExt;
+    // Registered first, so the signal never takes its default action in the test process, whatever the stream's timing.
+    let _guard = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    let mut stream = Box::pin(end_requests());
+    let pid = std::process::id().to_string();
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            std::process::Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap();
+            if let Ok(item) = tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await {
+                return item;
+            }
+        }
+    })
+    .await;
+    assert_eq!(asked.unwrap(), Some(()));
+}
