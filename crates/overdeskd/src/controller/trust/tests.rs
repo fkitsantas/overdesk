@@ -139,10 +139,8 @@ fn only_the_expected_pinned_peer_passes() {
     );
 }
 
-// The clock starts well past ten minutes, so ageing a timestamp cannot underflow just after boot.
 #[tokio::test(start_paused = true)]
 async fn dangling_exchanges_are_charged_to_their_own_address() {
-    tokio::time::advance(Duration::from_secs(700)).await;
     let (w, other) = (PairingWindow::default(), "10.0.0.9".parse().unwrap());
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     let dangle = Err::<(), _>(SessionError::Pairing(PairError::Dangling));
@@ -154,10 +152,8 @@ async fn dangling_exchanges_are_charged_to_their_own_address() {
     assert!(!w.allowed_from(LAN), "then that address is refused");
     assert!(!w.admit(std::net::SocketAddr::new(LAN, 5000)));
     assert!(w.allowed_from(other) && w.allowed(), "nobody else is");
-    let Some(old) = Instant::now().checked_sub(DANGLE_MEMORY + Duration::from_secs(1)) else {
-        return; // booted too recently to back-date
-    };
-    w.dangling.relock()[0].2 = old;
+    tokio::time::advance(DANGLE_MEMORY + Duration::from_secs(1)).await;
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
     assert!(w.allowed_from(LAN), "and only for ten minutes");
 }
 
@@ -232,10 +228,8 @@ fn hanging_up_after_the_code_from_many_addresses_still_meets_the_global_delay() 
     assert!(!w.allowed(), "a stranger cannot dodge the count by changing address");
 }
 
-// The clock starts well past ten minutes, so ageing a timestamp cannot underflow just after boot.
 #[tokio::test(start_paused = true)]
 async fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
-    tokio::time::advance(Duration::from_secs(700)).await;
     let w = PairingWindow::default();
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     let stall = Err::<(), _>(SessionError::TimedOut);
@@ -248,10 +242,8 @@ async fn one_stall_in_ten_minutes_never_locks_a_real_device_out() {
     );
     w.record(LAN, &stall, false);
     assert!(!w.allowed_from(LAN), "but a source that keeps stalling is refused");
-    let Some(old) = Instant::now().checked_sub(DANGLE_MEMORY + Duration::from_secs(1)) else {
-        return; // booted too recently to back-date
-    };
-    w.dangling.relock()[0].2 = old;
+    tokio::time::advance(DANGLE_MEMORY + Duration::from_secs(1)).await;
+    w.set(Some(Instant::now() + Duration::from_secs(60)));
     w.record(LAN, &stall, false);
     assert!(w.allowed_from(LAN), "ten quiet minutes make the next one free again");
 }
@@ -337,10 +329,8 @@ fn the_window_is_closed_until_opened_and_backs_off() {
     assert!(!w.allowed());
 }
 
-// The clock starts well past ten minutes, so ageing a timestamp cannot underflow just after boot.
 #[tokio::test(start_paused = true)]
 async fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
-    tokio::time::advance(Duration::from_secs(700)).await;
     let w = PairingWindow::default();
     let (a, b): (std::net::SocketAddr, std::net::SocketAddr) =
         ("10.0.0.2:5000".parse().unwrap(), "10.0.0.3:5001".parse().unwrap());
@@ -357,10 +347,7 @@ async fn two_admitted_links_both_get_through_once_and_a_stale_one_not_at_all() {
     // An admission nobody used expires, so a later redial from the same port is a stranger.
     w.set(Some(Instant::now() + Duration::from_secs(60)));
     assert!(w.admit(a));
-    let Some(old) = Instant::now().checked_sub(ADMIT_TTL + Duration::from_secs(1)) else {
-        return; // booted too recently to back-date
-    };
-    w.admitted.relock()[0].1 = old;
+    tokio::time::advance(ADMIT_TTL + Duration::from_secs(1)).await;
     let slot = w.claim().expect("free");
     w.set(None);
     assert!(!w.admitted(a));

@@ -235,6 +235,45 @@ async fn forgetting_is_told_apart_from_leaving() {
     .await;
 }
 
+/// A QUIC Initial from a source nobody has validated gets a Retry, not a handshake: spoofed
+/// floods then cost the listener one small stateless packet each.
+#[tokio::test]
+async fn a_fresh_initial_is_answered_with_a_retry() {
+    within(async {
+        let (dialer_id, listener_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let a = Node::bind(&dialer_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let b = Node::bind(&listener_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = std::net::SocketAddr::from(b.local_addr().unwrap());
+        // A raw socket stands in for the peer: the dialer's first datagram is a real Initial, which
+        // is sent on to the listener from this socket, so the listener's reply comes back here.
+        let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(raw_addr) = raw.local_addr().unwrap() else {
+            unreachable!("bound to IPv4")
+        };
+        let probe = async {
+            let mut buf = [0u8; 2048];
+            let (n, _) = raw.recv_from(&mut buf).await.unwrap();
+            raw.send_to(&buf[..n], listener).await.unwrap();
+            loop {
+                // The dialer retransmits its Initial here too: only the listener's datagram counts.
+                let (n, from) = raw.recv_from(&mut buf).await.unwrap();
+                if from == listener {
+                    return buf[..n].to_vec();
+                }
+            }
+        };
+        let reply = tokio::select! {
+            r = probe => r,
+            _ = a.connect(raw_addr) => panic!("the raw socket never answers"),
+            _ = b.accept() => panic!("the listener took a connection from an unvalidated source"),
+        };
+        // A long header (0x80), the fixed bit (0x40) and packet type 0b11 (0x30) is a Retry; QUIC version 1.
+        assert_eq!(reply[0] & 0xF0, 0xF0, "not a Retry packet: {reply:02x?}");
+        assert_eq!(reply[1..5], 1u32.to_be_bytes());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn pairing_shows_the_same_code_and_pins_on_both_confirms() {
     within(async {
@@ -255,7 +294,7 @@ async fn pairing_shows_the_same_code_and_pins_on_both_confirms() {
         let (d, l) = (d.unwrap(), l.unwrap());
         assert_eq!((d.fingerprint, l.fingerprint), (lfp, dfp));
         assert_eq!(d.key, l.key, "both sides derived the same key");
-        assert_eq!(codes_rx.recv().await, codes_rx.recv().await);
+        assert_eq!(codes_rx.recv().await.unwrap(), codes_rx.recv().await.unwrap());
     })
     .await;
 }

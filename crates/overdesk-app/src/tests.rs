@@ -217,7 +217,7 @@ fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_control
             let _ = announced.0.send(answers.next().expect("two commands"));
         }
     });
-    // The tray's menu reader never ends, and must not hold up a logout.
+    // A blocking task that never ends must not hold up a logout.
     let (release, parked) = std::sync::mpsc::channel::<()>();
     ex.enter(|| tokio::task::spawn_blocking(move || parked.recv()));
     let started = Instant::now();

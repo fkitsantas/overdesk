@@ -200,9 +200,9 @@ thread_local! {
         const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
-/// Ends the app's runtime, if it has not ended yet. Dropping a runtime waits for its blocking tasks, and the tray's
-/// menu reader never ends: wait only briefly, so this computer's goodbye to the network still goes out, then leave
-/// them behind.
+/// Ends the app's runtime, if it has not ended yet. Dropping a runtime waits for its blocking tasks, and one stuck in
+/// an operating-system call can never end: wait only briefly, so this computer's goodbye to the network still goes
+/// out, then leave them behind.
 fn end_runtime() {
     if let Some(runtime) = RUNTIME.with(|r| r.take()) {
         runtime.shutdown_timeout(SHUTDOWN_GRACE);

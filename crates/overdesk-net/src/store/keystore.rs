@@ -609,7 +609,9 @@ mod imp {
         /// process's own designated requirement (the signature identity, or the code hash for an
         /// ad-hoc build). Any failure is "no". The pid matters because the last sender need not be
         /// who wrote the request: another process could queue a request, then hand the socket to a
-        /// signed app that sends after it. Neither check alone proves the request is ours: a
+        /// signed app that sends after it. Darwin also counts a read on the peer end as use, so a
+        /// peer that is reading while another process writes is still named: the check holds only
+        /// while no other process has the socket open. Neither check alone proves the request is ours: a
         /// parent can queue one and then exec into Overdesk. [`super::serve_on`]'s challenge and
         /// [`detach_inherited_sockets`] close that.
         pub(super) fn is_our_code(sock: &UnixStream, pid: i32) -> bool {

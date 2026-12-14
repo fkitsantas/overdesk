@@ -33,7 +33,7 @@ use crate::{Arrangement, Platform};
 use dial::{Auto, Dial};
 use persist::load_peers;
 use shared::Shared;
-pub use shared::{STABLE_LINK, pairing_timer, pins_or_warn, set_pairing};
+pub use shared::{STABLE_LINK, pairing_timer, pins_or_warn, set_pairing, strike_after};
 use trust::{Direction, PinBook};
 
 pub use dial::{READ_TIMEOUT, RETRY_AFTER, RETRY_AFTER_UNEXPECTED, VPN_HINT, dial_failed, session_me, setup_text};

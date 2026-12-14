@@ -685,9 +685,11 @@ fn a_request_another_process_sends_after_our_echo_gets_no_answer() {
         .status()
         .unwrap();
     assert!(cat.success());
+    // Join before reading: Darwin counts a read on our end as use too, which would name us as the last sender again.
+    let answered = served.join().unwrap();
     let mut reply = Vec::new();
     mine.read_to_end(&mut reply).unwrap();
-    assert!(!served.join().unwrap() && reply.is_empty(), "{reply:?}");
+    assert!(!answered && reply.is_empty(), "{reply:?}");
 }
 
 #[cfg(target_os = "macos")]

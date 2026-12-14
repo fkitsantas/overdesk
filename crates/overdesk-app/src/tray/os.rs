@@ -204,15 +204,16 @@ async fn host_present() -> zbus::Result<bool> {
 
 /// Streams the user's tray menu picks.
 ///
-/// `MenuEvent::receiver()` is a blocking crossbeam channel. A dedicated blocking task
-/// waits on it, so a pick reaches the UI the moment it happens, with no idle polling
-/// and no timer waking the app several times a second.
+/// The menu library calls a handler on every pick; the handler hands it to this stream
+/// through a channel. A pick reaches the UI the moment it happens, with no idle polling,
+/// no timer, and no thread parked waiting (a parked thread would hold up the runtime's shutdown).
 pub fn actions() -> impl iced::futures::Stream<Item = Action> {
     iced::stream::channel(8, async |mut out: iced::futures::channel::mpsc::Sender<Action>| {
-        loop {
-            let Ok(Ok(event)) = tokio::task::spawn_blocking(|| MenuEvent::receiver().recv()).await else {
-                return;
-            };
+        let (picks, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+            let _ = picks.send(event); // only fails once this stream is gone
+        })));
+        while let Some(event) = inbox.recv().await {
             if out.send(action_for(event.id.as_ref())).await.is_err() {
                 return;
             }

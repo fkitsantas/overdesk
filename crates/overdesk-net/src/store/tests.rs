@@ -9,12 +9,20 @@ fn key_matches_cert_parses_once_and_tells_mismatch_from_unusable() {
     assert!(matches!(key_matches_cert(&cert_a, b"junk"), Err(NetError::Tls(_))));
 }
 
-/// A fresh, unique store path; also the Keychain account on macOS.
+thread_local! {
+    /// The scratch folders of this test: the test's thread ends with the test, passed or failed, and removes them.
+    static SCRATCH: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A fresh store path (not created yet) in a private folder with a random name; also the Keychain account on macOS.
 fn temp_dir(name: &str) -> PathBuf {
+    let scratch = tempfile::Builder::new()
+        .prefix(&format!("overdesk-store-{name}-"))
+        .tempdir()
+        .unwrap();
     // Canonical, because `Store::open` canonicalises and the key store entry is named by it.
-    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-    let d = base.join(format!("overdesk-store-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = std::fs::canonicalize(scratch.path()).unwrap().join("store");
+    SCRATCH.with_borrow_mut(|all| all.push(scratch));
     d
 }
 

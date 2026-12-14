@@ -67,6 +67,26 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
 #[doc(hidden)] // Extension API used by Overdesk Pro.
 pub const STABLE_LINK: Duration = Duration::from_secs(30);
 
+/// What a session with `id` that ended with `ended` after `lived` does to the peer's failures in a row
+/// (`strikes`). A long one, or one the peer ended on purpose, wipes them and returns `None`; a link lost
+/// sooner counts as one more and returns the new count, which the caller turns into a wait. Shared with the
+/// Pro controller, so both reconnect by the same rule.
+#[doc(hidden)] // Extension API used by Overdesk Pro.
+pub fn strike_after(
+    strikes: &mut BTreeMap<PeerId, u32>,
+    id: PeerId,
+    ended: crate::Ended,
+    lived: Duration,
+) -> Option<u32> {
+    if ended != crate::Ended::Lost || lived >= STABLE_LINK {
+        strikes.remove(&id);
+        return None;
+    }
+    let n = strikes.entry(id).or_insert(0);
+    *n = n.saturating_add(1);
+    Some(*n)
+}
+
 /// Opens `window` until `until`, or closes it with `None`, and tells the UI through `state`. Shared
 /// with the Pro controller, which keeps its own state around the same window.
 #[doc(hidden)]
@@ -303,15 +323,8 @@ impl Shared {
     /// A session with `id` has ended with `ended` after `lived`. A long one, or one the peer ended on purpose,
     /// wipes the peer's failures; a link lost sooner counts as a failed dial and the automatic one waits.
     pub(super) fn session_ended(&self, id: PeerId, ended: crate::Ended, lived: Duration) {
-        if ended != crate::Ended::Lost || lived >= STABLE_LINK {
-            self.strikes.relock().remove(&id);
+        let Some(strikes) = strike_after(&mut self.strikes.relock(), id, ended, lived) else {
             return;
-        }
-        let strikes = {
-            let mut all = self.strikes.relock();
-            let n = all.entry(id).or_insert(0);
-            *n = n.saturating_add(1);
-            *n
         };
         let until = Instant::now() + backoff(strikes, super::RETRY_AFTER);
         self.retry_after.relock().insert(id, until);

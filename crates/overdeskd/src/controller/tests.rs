@@ -1524,6 +1524,19 @@ async fn a_session_lost_at_once_backs_off_and_only_a_stable_one_clears_the_count
     assert!(!sh.strikes.relock().contains_key(&OTHER), "a goodbye is not a failure");
 }
 
+#[test]
+fn the_strike_rule_counts_short_losses_and_forgets_on_a_long_or_polite_end() {
+    let mut strikes = std::collections::BTreeMap::new();
+    let short = Duration::from_secs(1);
+    assert_eq!(strike_after(&mut strikes, OTHER, crate::Ended::Lost, short), Some(1));
+    assert_eq!(strike_after(&mut strikes, OTHER, crate::Ended::Lost, short), Some(2));
+    assert_eq!(strike_after(&mut strikes, OTHER, crate::Ended::PeerLeft, short), None);
+    assert!(strikes.is_empty());
+    strike_after(&mut strikes, OTHER, crate::Ended::Lost, short);
+    assert_eq!(strike_after(&mut strikes, OTHER, crate::Ended::Lost, STABLE_LINK), None);
+    assert!(strikes.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn racing_dials_that_all_fail_end_with_the_last_error_and_a_dial_that_panics_is_passed_over() {
     // The first fails after the stagger, so the list runs out while the others still run; the second panics.
