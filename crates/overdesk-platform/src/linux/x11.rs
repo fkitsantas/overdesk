@@ -175,7 +175,18 @@ fn layout_now() -> Arc<Layout> {
 fn layout_within(ttl: std::time::Duration) -> Arc<Layout> {
     /// The last reading.
     static LAST: Mutex<crate::input::Stamped<Arc<Layout>>> = Mutex::new(crate::input::Stamped::new());
-    crate::input::Stamped::cached(&LAST, ttl, || Arc::new(with_query(read_layout).unwrap_or_default()))
+    let mut failed = false;
+    let layout = crate::input::Stamped::cached(&LAST, ttl, || {
+        Arc::new(with_query(read_layout).unwrap_or_else(|| {
+            failed = true;
+            Layout::default()
+        }))
+    });
+    // A failed read answers this caller with an empty desktop but is not kept, so the next one reads again.
+    if failed && let Ok(mut last) = LAST.lock() {
+        *last = crate::input::Stamped::new();
+    }
+    layout
 }
 
 /// One reading of the desktop on the query connection `conn` (root window `root`).

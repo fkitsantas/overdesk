@@ -176,6 +176,12 @@ fn a_forget_that_cannot_be_written_tells_the_user_to_try_again() {
     store.pin(fp).unwrap();
     shared.learn_peer(&fp, peer_id(&fp), ("Desk", Os::Linux), vec![]);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes into a read-only folder, so there is nothing to fail.
+    if std::fs::File::create(dir.join("probe")).is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
     shared.forget_files(peer_id(&fp));
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(

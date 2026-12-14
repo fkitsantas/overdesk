@@ -265,23 +265,18 @@ fn a_button_is_named_for_what_it_is_for_and_its_text_is_unchanged() {
 }
 
 #[test]
-fn a_toggle_keeps_its_id_and_name_when_it_is_pressed() {
+fn a_toggle_keeps_its_id_and_is_named_as_shown_when_it_is_pressed() {
     let toggle = |on: bool| {
-        let page = column![
-            kit::small(if on { "Open at login: On" } else { "Open at login: Off" })
-                .named("Open at login")
-                .switch(on)
-                .id("login")
-                .on_press(1)
-        ];
+        let label = if on { "Open at login: On" } else { "Open at login: Off" };
+        let page = column![kit::small(label).named(label).switch(on).id("login").on_press(1)];
         Rig::<u8>::new(page, Size::new(300.0, 100.0))
     };
     let (off, on) = (walked(&mut toggle(false), None), walked(&mut toggle(true), None));
     assert_eq!(
         (off[0].label.as_str(), on[0].label.as_str()),
-        ("Open at login", "Open at login")
+        ("Open at login: Off", "Open at login: On")
     );
-    assert_eq!(id_of(&off, "Open at login"), id_of(&on, "Open at login"));
+    assert_eq!(id_of(&off, "Open at login: Off"), id_of(&on, "Open at login: On"));
     assert_eq!(
         (off[0].selected, on[0].selected),
         (Some(State::On(false)), Some(State::On(true)))

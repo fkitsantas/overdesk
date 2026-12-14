@@ -28,7 +28,6 @@ fn settings_round_trip_and_unknown_lines_keep_their_defaults() {
 #[test]
 fn settings_save_to_the_store() {
     // The live choices start as the defaults, and a trigger's number is its slot.
-    assert_eq!(*LIVE.read().unwrap(), GestureMap::default());
     assert!(Trigger::ALL.into_iter().enumerate().all(|(i, t)| t as usize == i));
     let dir = crate::testing::scratch("gestures");
     let mut s = Settings::default();
@@ -131,4 +130,12 @@ fn each_os_has_its_own_desktop_and_only_linux_goes_by_the_variable() {
     assert_eq!(desktop_of(Os::MacOs, "GNOME"), Desktop::Mac);
     assert_eq!(desktop_of(Os::Linux, "ubuntu:GNOME"), Desktop::Gnome);
     assert_eq!(desktop_of(Os::Linux, ""), Desktop::Other);
+}
+
+#[test]
+fn the_default_table_is_each_triggers_default_action_at_its_index() {
+    assert_eq!(GestureMap::default().0, Trigger::ALL.map(Trigger::default_action));
+    for t in Trigger::ALL {
+        assert_eq!(GestureMap::DEFAULT.0[t as usize], t.default_action());
+    }
 }

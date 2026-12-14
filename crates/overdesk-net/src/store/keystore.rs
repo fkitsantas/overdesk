@@ -1093,6 +1093,7 @@ mod imp {
     use secret_service::EncryptionType;
     use secret_service::blocking::{Collection, SecretService};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     /// How long the Secret Service may take: zbus waits for an answer without end, and a daemon that
@@ -1105,12 +1106,26 @@ mod imp {
     /// if the service is unreachable or has no default collection; inner `None` if the
     /// collection is locked (unlocking could pop an interactive prompt, so a locked keyring
     /// counts as unavailable), `f` gave up, the thread panicked, or it all took longer than
-    /// [`TIMEOUT`]. The DH session is used so the secret is encrypted on the bus.
+    /// [`TIMEOUT`]. The DH session is used so the secret is encrypted on the bus. While an earlier call
+    /// is still running (a hung daemon), it answers inner `None` at once, so a hung daemon leaves at
+    /// most one blocked thread behind.
     fn with_collection<T: Send + 'static>(
         f: impl FnOnce(&Collection<'_>) -> Option<T> + Send + 'static,
     ) -> Option<Option<T>> {
+        /// Whether a call's thread is still running; cleared when it ends, even by a panic.
+        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return Some(None);
+        }
         let started = Instant::now();
         within(TIMEOUT, move || {
+            let _done = Done;
             let ss = SecretService::connect(EncryptionType::Dh).ok()?;
             // Never `get_any_collection`: it falls back to the volatile `session` collection, whose
             // key vanishes at logout after the 0600 file was already deleted.

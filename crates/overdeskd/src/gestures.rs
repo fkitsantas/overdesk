@@ -81,11 +81,20 @@ pub struct GestureMap(pub [GestureAction; 4]);
 
 impl Default for GestureMap {
     fn default() -> Self {
-        Self(Trigger::ALL.map(Trigger::default_action))
+        Self::DEFAULT
     }
 }
 
 impl GestureMap {
+    /// Every [`Trigger`]'s [`default_action`](Trigger::default_action), in the order of the enum (a `const`
+    /// cannot map over [`Trigger::ALL`]; a test pins the two together).
+    const DEFAULT: Self = Self([
+        GestureAction::Overview,
+        GestureAction::NextDesktop,
+        GestureAction::PreviousDesktop,
+        GestureAction::Nothing,
+    ]);
+
     /// The action for `trigger` on `desktop`: the choice if this desktop has it (a file may come
     /// from another computer), else the default, else nothing.
     pub fn get(&self, trigger: Trigger, desktop: Desktop) -> GestureAction {
@@ -191,12 +200,7 @@ fn retrying<T>(mut read: impl FnMut() -> Result<T, NetError>) -> Result<T, NetEr
 }
 
 /// The choices the injector follows; read per gesture, so a change applies without reconnecting.
-static LIVE: RwLock<GestureMap> = RwLock::new(GestureMap([
-    GestureAction::Overview,
-    GestureAction::NextDesktop,
-    GestureAction::PreviousDesktop,
-    GestureAction::Nothing,
-]));
+static LIVE: RwLock<GestureMap> = RwLock::new(GestureMap::DEFAULT);
 
 /// Makes `map` the choices the injector follows.
 pub fn set_live(map: GestureMap) {

@@ -124,6 +124,7 @@ fn it_exits_while_standard_input_stays_open_as_at_a_terminal() {
 }
 
 #[test]
+#[ignore = "starts the real input adapter"]
 fn without_headless_it_starts_the_real_input_adapter_or_says_why_it_cannot() {
     let mut d = Daemon::start(&["listen", "127.0.0.1:0", "--exit-after", "1"]);
     let status = d.child.wait().unwrap();

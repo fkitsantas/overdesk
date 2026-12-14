@@ -1152,7 +1152,7 @@ fn a_screen_reader_reads_the_idle_page_and_can_press_its_buttons() {
         "Connect, Bo's Mac",
         "Forget Bo's Mac",
         "Enter an address instead",
-        "Open at login",
+        "Open at login: Off",
         "Report a bug…",
         "Save diagnostics file",
     ] {
@@ -1780,7 +1780,7 @@ fn the_login_switch_and_a_show_on_desk_button_stay_the_same_control_when_they_ar
         app
     };
     let (off, on) = (reading_of(&app(false)), reading_of(&app(true)));
-    assert_eq!(id_of(&off, "Open at login"), id_of(&on, "Open at login"));
+    assert_eq!(id_of(&off, "Open at login: Off"), id_of(&on, "Open at login: On"));
     assert_eq!(id_of(&off, "Show on desk, Studio"), id_of(&on, "On the desk, Studio"));
 }
 

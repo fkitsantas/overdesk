@@ -124,17 +124,28 @@ pub struct Paired {
 /// code exchange before the user is asked, and `SessionError::Net` if
 /// the link fails.
 pub async fn pair(link: &mut Link, confirm: impl AsyncFnOnce(u32) -> bool) -> Result<Paired, SessionError> {
-    pair_with_limits(link, confirm, EXCHANGE_TIMEOUT, PAIRING_TIMEOUT).await
+    pair_timed(link, confirm, EXCHANGE_TIMEOUT, PAIRING_TIMEOUT).await
 }
 
-/// [`pair`] with explicit limits: `exchange` for everything before the user is asked, `limit`
-/// for the whole call including the user's answer.
+/// [`pair`] with explicit limits, for the tests.
 ///
 /// # Errors
 ///
 /// As for [`pair`], with [`SessionError::TimedOut`] after either limit.
+#[cfg(any(test, feature = "test-keystore"))]
 #[doc(hidden)]
 pub async fn pair_with_limits(
+    link: &mut Link,
+    confirm: impl AsyncFnOnce(u32) -> bool,
+    exchange: std::time::Duration,
+    limit: std::time::Duration,
+) -> Result<Paired, SessionError> {
+    pair_timed(link, confirm, exchange, limit).await
+}
+
+/// [`pair`] with explicit limits: `exchange` for everything before the user is asked, `limit`
+/// for the whole call including the user's answer.
+async fn pair_timed(
     link: &mut Link,
     confirm: impl AsyncFnOnce(u32) -> bool,
     exchange: std::time::Duration,
@@ -325,20 +336,26 @@ pub(crate) const HELLO_TIMEOUT: std::time::Duration = crate::transport::SETUP_TI
 /// [`SessionError::IdentityMismatch`] for a forged peer id, [`SessionError::BadScreen`]
 /// for a width or height outside 1..=65535, and [`SessionError::TimedOut`].
 pub async fn hello(link: &mut Link, me: &Me) -> Result<PeerHello, SessionError> {
-    hello_with_timeout(link, me, HELLO_TIMEOUT).await
+    hello_timed(link, me, HELLO_TIMEOUT).await
 }
 
-/// [`hello`] with an explicit time limit.
+/// [`hello`] with an explicit time limit, for the tests.
 ///
 /// # Errors
 ///
 /// As for [`hello`], with [`SessionError::TimedOut`] after `limit`.
+#[cfg(any(test, feature = "test-keystore"))]
 #[doc(hidden)]
 pub async fn hello_with_timeout(
     link: &mut Link,
     me: &Me,
     limit: std::time::Duration,
 ) -> Result<PeerHello, SessionError> {
+    hello_timed(link, me, limit).await
+}
+
+/// [`hello`] with an explicit time limit.
+async fn hello_timed(link: &mut Link, me: &Me, limit: std::time::Duration) -> Result<PeerHello, SessionError> {
     let r = tokio::time::timeout(limit, hello_inner(link, me))
         .await
         .unwrap_or(Err(SessionError::TimedOut));
@@ -415,20 +432,26 @@ pub(crate) const MONITORS_TIMEOUT: std::time::Duration = crate::transport::SETUP
 /// [`SessionError::Net`] if the link fails or the list is too long to decode, [`SessionError::NoMonitors`]
 /// for any other message, [`SessionError::TimedOut`].
 pub async fn monitors(link: &mut Link, mine: &[Rect]) -> Result<Vec<Rect>, SessionError> {
-    monitors_with_timeout(link, mine, MONITORS_TIMEOUT).await
+    monitors_timed(link, mine, MONITORS_TIMEOUT).await
 }
 
-/// [`monitors`] with an explicit time limit.
+/// [`monitors`] with an explicit time limit, for the tests.
 ///
 /// # Errors
 ///
 /// As for [`monitors`], with [`SessionError::TimedOut`] after `limit`.
+#[cfg(any(test, feature = "test-keystore"))]
 #[doc(hidden)]
 pub async fn monitors_with_timeout(
     link: &mut Link,
     mine: &[Rect],
     limit: std::time::Duration,
 ) -> Result<Vec<Rect>, SessionError> {
+    monitors_timed(link, mine, limit).await
+}
+
+/// [`monitors`] with an explicit time limit.
+async fn monitors_timed(link: &mut Link, mine: &[Rect], limit: std::time::Duration) -> Result<Vec<Rect>, SessionError> {
     let exchange = async {
         link.send_control(&Control::Monitors { list: mine.to_vec() }).await?;
         match link.recv_control().await? {

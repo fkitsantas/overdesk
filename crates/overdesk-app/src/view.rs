@@ -417,16 +417,18 @@ impl App {
             Element::from(Space::new().height(8))
         });
         // Quiet and last: a setting, not part of pairing.
+        let login = if self.login {
+            "Open at login: On"
+        } else {
+            "Open at login: Off"
+        };
         let mut settings = row![
-            small(if self.login {
-                "Open at login: On"
-            } else {
-                "Open at login: Off"
-            })
-            .named("Open at login") // the switch says the state
-            .switch(self.login)
-            .style(style::segment(self.login))
-            .on_press(Message::Host(HostMsg::ToggleLogin))
+            small(login)
+                .named(login) // as shown, so a spoken "click Open at login: Off" finds it
+                .id("login") // the name changes with the state, the control stays one
+                .switch(self.login)
+                .style(style::segment(self.login))
+                .on_press(Message::Host(HostMsg::ToggleLogin))
         ]
         .spacing(10)
         .align_y(Alignment::Center);
