@@ -80,6 +80,8 @@ pub struct Display {
     pub delay: Duration,
     /// How many times the size has been read.
     pub reads: Arc<AtomicUsize>,
+    /// The monitors last published through [`Platform::set_move_filter`]; `None` while withdrawn.
+    pub move_filter: Arc<Mutex<Option<Vec<overdesk_core::Rect>>>>,
 }
 
 impl Display {
@@ -90,6 +92,7 @@ impl Display {
             height,
             delay: Duration::ZERO,
             reads: Arc::default(),
+            move_filter: Arc::default(),
         }
     }
 }
@@ -103,6 +106,9 @@ impl Platform for Display {
         self.reads.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(self.delay);
         Some((self.width.load(Ordering::SeqCst), self.height))
+    }
+    fn set_move_filter(&self, monitors: Option<&[overdesk_core::Rect]>) {
+        *self.move_filter.lock().unwrap() = monitors.map(<[_]>::to_vec);
     }
 }
 

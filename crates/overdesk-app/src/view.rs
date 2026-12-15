@@ -808,8 +808,41 @@ impl App {
                 .style(style::panel),
             live(aside(line)),
             control,
+            self.import_view(desk.other.is_some()),
         ]
         .spacing(8)
+        .align_x(Alignment::Center)
+        .into()
+    }
+
+    /// "Import a Synergy, Deskflow, Barrier or Input Leap setup": a path field and a button, with a live line for the
+    /// result. Nothing, in the same slot, while no other computer is on the desk.
+    fn import_view<'a>(&'a self, shown: bool) -> Element<'a, Message> {
+        if !shown {
+            return Space::new().into();
+        }
+        let go = small("Import setup…")
+            .named("Import setup from a Synergy, Deskflow, Barrier or Input Leap file")
+            .style(style::secondary)
+            .on_press_maybe((!self.import.path.trim().is_empty()).then_some(Message::Import));
+        column![
+            aside("Import a Synergy, Deskflow, Barrier or Input Leap setup: type the path of its config file"),
+            row![
+                field(
+                    text_input("synergy.conf", &self.import.path)
+                        .on_submit(Message::Import)
+                        .padding(10)
+                        .style(style::field),
+                    &self.import.path,
+                    Message::ImportPath
+                ),
+                go
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            live(aside(&self.import.said)),
+        ]
+        .spacing(6)
         .align_x(Alignment::Center)
         .into()
     }

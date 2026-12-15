@@ -1244,6 +1244,32 @@ fn a_new_desk_applies_at_once_while_local_and_keeps_the_cursor_on_this_screen() 
 }
 
 #[test]
+fn a_desk_with_other_monitors_of_ours_replaces_them_when_it_is_laid_out() {
+    // A display was plugged in: the Mac now has two monitors, announced in a new Desk.
+    let two = Desk {
+        version: 2,
+        author: PC,
+        screens: vec![
+            ds(MAC, 0, 720, 900),
+            DeskScreen {
+                name: "1:1".into(),
+                ..ds(MAC, 720, 720, 900)
+            },
+            ds(PC, 1440, 1920, 1080),
+        ],
+    };
+    let mut mac = engine(MAC);
+    mac.set_desk(&two).unwrap();
+    assert_eq!(mac.monitors(), [r(0, 0, 720, 900), r(720, 0, 720, 900)]);
+    // While the cursor is on the peer the old monitors stay until it is home.
+    let mut driving = driving();
+    driving.set_desk(&two).unwrap();
+    assert_eq!(driving.monitors(), [r(0, 0, 1440, 900)]);
+    driving.handle(Event::Escape, 10);
+    assert_eq!(driving.monitors(), [r(0, 0, 720, 900), r(720, 0, 720, 900)]);
+}
+
+#[test]
 fn a_desk_whose_origin_moved_keeps_the_local_position() {
     // The author's own computer sits at the origin: ours is placed after it, so our box origin is not 0.
     let mut pc = engine(PC);

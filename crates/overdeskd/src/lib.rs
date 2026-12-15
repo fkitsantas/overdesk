@@ -33,6 +33,7 @@ pub use controller::forward_notices;
 pub use env::{NoHome, escape_chord, load_identity, store_dir, this_os, try_store_dir};
 pub use overdesk_core::arrange::{Block, PlaceError, Placement};
 pub use overdesk_core::engine::Mode;
+pub use overdesk_core::synergy;
 pub use overdesk_net::discovery::vpn_active;
 pub use overdesk_net::session::Me;
 pub use overdesk_net::session::PeerHello;

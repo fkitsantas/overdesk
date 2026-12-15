@@ -7,10 +7,10 @@
 //! ([`DeskSync::local`]) returns a Desk to send. A Desk that came from the peer is never sent back,
 //! so two computers cannot keep re-adopting each other's copy.
 
-use overdesk_core::arrange::{Block, PlaceError, Placement, desk_for};
+use overdesk_core::arrange::{Block, PlaceError, Placement, Side, desk_for};
 use overdesk_proto::{Desk, PeerId};
 
-use crate::session::{DaemonError, Seen, adopt_desk};
+use crate::session::{Arrangement, DaemonError, Seen, adopt_desk};
 
 /// The most a peer's Desk may jump ahead of ours in version: a counter near the limit would make
 /// every edit of ours lose. The same as the Pro hub's.
@@ -20,6 +20,10 @@ pub(crate) const MAX_VERSION_JUMP: u64 = 1 << 20;
 /// that comes sooner is held, the newest replacing any held one, and taken when the gap has passed,
 /// so a drag that ends on its last Desk still lands, while a flood costs one adoption per gap.
 pub(crate) const DESK_GAP_MS: u64 = 100;
+
+/// How long, in milliseconds, a peer has to answer our new monitors with a Desk around them. A peer
+/// that never does (an older build) cannot take the change up live, so the session ends and agrees afresh.
+pub(crate) const ANSWER_MS: u64 = 5000;
 
 /// What became of a Desk from the peer.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +48,9 @@ pub(crate) struct DeskSync {
     taken_ms: Option<u64>,
     /// The newest Desk that came too soon (not yet checked: [`DeskSync::take_due`] does that).
     held: Option<Desk>,
+    /// When we announced new monitors that no adopted Desk fits yet. Until then a Desk the peer wrote
+    /// for our older ones is stale, not an error.
+    awaiting_ms: Option<u64>,
 }
 
 impl DeskSync {
@@ -56,6 +63,7 @@ impl DeskSync {
             desk: desk.clone(),
             taken_ms: None,
             held: None,
+            awaiting_ms: None,
         })
     }
 
@@ -79,7 +87,20 @@ impl DeskSync {
             }
             return Ok(Heard::Held);
         }
-        Ok(Heard::Adopted(self.adopt(desk, now_ms)?))
+        match self.adopt(desk, now_ms) {
+            Err(DaemonError::DeskMismatch) if self.awaiting_ms.is_some() => Ok(Heard::Stale),
+            adopted => Ok(Heard::Adopted(adopted?)),
+        }
+    }
+
+    /// When the peer's answer to our new monitors is overdue, in the clock of `now_ms`; `None` while none is awaited.
+    pub(crate) fn answer_due(&self) -> Option<u64> {
+        self.awaiting_ms.map(|t| t.saturating_add(ANSWER_MS))
+    }
+
+    /// Whether the peer has let [`ANSWER_MS`] pass without a Desk around our new monitors.
+    pub(crate) fn unanswered(&self, now_ms: u64) -> bool {
+        self.answer_due().is_some_and(|due| due <= now_ms)
     }
 
     /// When a held Desk may be taken, in the clock of `now_ms`; `None` while nothing is held.
@@ -100,15 +121,52 @@ impl DeskSync {
         let Some(desk) = self.held.take().filter(|d| d.outranks(&self.desk)) else {
             return Ok(None);
         };
-        self.adopt(desk, now_ms).map(Some)
+        match self.adopt(desk, now_ms) {
+            Err(DaemonError::DeskMismatch) if self.awaiting_ms.is_some() => Ok(None),
+            adopted => adopted.map(Some),
+        }
     }
 
     /// Checks `desk` ([`adopt_desk`]) and makes it the one in force, taken from the peer at `now_ms`.
     fn adopt(&mut self, desk: Desk, now_ms: u64) -> Result<Desk, DaemonError> {
         let desk = adopt_desk(desk, (self.me.0, &self.me.1), (self.peer.0, &self.peer.1))?;
         self.taken_ms = Some(now_ms);
+        self.awaiting_ms = None;
         self.desk = desk.clone();
         Ok(desk)
+    }
+
+    /// This computer's monitors are now `mine`, at `now_ms`. `false` when they are the ones already agreed. Nothing is
+    /// authored here: the peer writes the Desk around them once it hears of them, and a Desk it wrote
+    /// before that (or a held one) no longer fits, so it is dropped.
+    pub(crate) fn mine_changed(&mut self, mine: Block, now_ms: u64) -> bool {
+        if self.me.1 == mine {
+            return false;
+        }
+        self.me.1 = mine;
+        self.held = None;
+        self.awaiting_ms = Some(now_ms);
+        true
+    }
+
+    /// The peer's monitors are now `theirs`: the Desk around them, one version past ours and authored by
+    /// this computer, which becomes the one in force. The other computer keeps its place when the
+    /// saved placement still fits, else it goes to the right. `None` when they are the monitors already agreed.
+    ///
+    /// # Errors
+    /// [`PlaceError`] when no placement of the two computers can be written (the caller ends the session).
+    pub(crate) fn peer_changed(&mut self, theirs: Block) -> Result<Option<Desk>, PlaceError> {
+        if self.peer.1 == theirs {
+            return Ok(None);
+        }
+        let before = Seen::of(&self.desk, self.me.0, self.peer.0).and_then(|s| s.placement());
+        let arrangement = before.map_or(Arrangement::Side(Side::Right), Arrangement::Saved);
+        let placement = arrangement.resolve(&self.me.1, &theirs);
+        let desk = desk_for(self.me.0, self.peer.0, &self.me.1, &theirs, placement, Some(&self.desk))?;
+        self.peer.1 = theirs;
+        self.held = None;
+        self.desk = desk.clone();
+        Ok(Some(desk))
     }
 
     /// The Desk for the user's arrangement `placement`, one version past ours and authored by this

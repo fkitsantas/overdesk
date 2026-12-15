@@ -194,7 +194,7 @@ async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
         ..Display::new(1920, 1080)
     });
     let base = Layout::read_now(&*platform);
-    let (tx, mut rx) = oneshot::channel();
+    let (tx, mut rx) = unbounded_channel();
     let _watch = AbortOnDrop(tokio::spawn(watch_display(
         platform.clone(),
         base,
@@ -208,10 +208,17 @@ async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
     }
     assert!(rx.try_recv().is_err(), "no change, no report");
     platform.width.store(2560, std::sync::atomic::Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(5), rx)
+    let now = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("reported")
         .expect("sent");
+    assert_eq!(now.size, Some((2560, 1080)));
+    // The new layout is the baseline now: it is not reported again, and the next change is.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rx.try_recv().is_err(), "reported once");
+    platform.width.store(1920, std::sync::atomic::Ordering::SeqCst);
+    let back = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert_eq!(back.unwrap().unwrap().size, Some((1920, 1080)));
 }
 
 #[test]
@@ -308,7 +315,7 @@ async fn a_display_read_that_panics_does_not_end_the_watching() {
         size: Some((1920, 1080)),
         monitors: Vec::new(),
     };
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = unbounded_channel();
     let _watch = AbortOnDrop(tokio::spawn(watch_display(
         platform.clone(),
         base,
@@ -317,7 +324,7 @@ async fn a_display_read_that_panics_does_not_end_the_watching() {
     )));
     // The first read panics; the watcher goes on to the next, which now differs from the start.
     platform.0.store(2560, std::sync::atomic::Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(5), rx)
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("still watching")
         .expect("reported");

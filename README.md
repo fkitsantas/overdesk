@@ -97,7 +97,9 @@ marked as private by password managers are never shared. No accounts, no cloud.
 #### 🧭 Finds your computers by itself
 Nearby devices appear by name, each with its operating system's logo (Apple, Windows, Linux, Android; drawn in the text colour, with the name on hover). Pair once; after a restart, sleep or a dropped Wi-Fi
 they find each other and reconnect on their own. Uneven screens line up, even laptops
-beside taller monitors, and you arrange them on your desk: drag the other computer's screens to any edge of yours, or move them with the keyboard. A paired
+beside taller monitors, and you arrange them on your desk: drag the other computer's screens to any edge of yours, or move them with the keyboard. Coming from another tool? Under the desk, **Import a Synergy, Deskflow,
+Barrier or Input Leap setup** reads its config file (type the path) and puts the other computer on the side
+that file gives; the computer names must match. A paired
 device that is switched off still appears under **Paired devices**, where you can forget it;
 the other computer is told, so it forgets you too. Need bigger text? Ctrl (Cmd on a Mac) with
 plus, minus or 0 zooms the window.

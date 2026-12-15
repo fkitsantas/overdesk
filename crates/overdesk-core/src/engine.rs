@@ -240,6 +240,19 @@ pub fn inject_for(msg: Control, from_os: Os, to_os: Os) -> Option<Inject> {
     }
 }
 
+/// This computer's monitors as `switcher` has them, local to its box, whose top-left is the origin of its screen.
+fn local_monitors(switcher: &Switcher) -> Vec<Rect> {
+    switcher
+        .mine
+        .iter()
+        .map(|r| Rect {
+            x: r.x.saturating_sub(switcher.mine_box.x),
+            y: r.y.saturating_sub(switcher.mine_box.y),
+            ..*r
+        })
+        .collect()
+}
+
 impl Engine {
     /// An engine for `me` and its `peer`, each with its OS, on the Desk's screens: this device's monitors
     /// (the real ones, so the cursor leaves from, and arrives on, a real monitor; see [`exit_push`]) are
@@ -251,16 +264,7 @@ impl Engine {
     pub fn new(me: (PeerId, Os), peer: (PeerId, Os), desk: &Desk) -> Result<Self, LayoutError> {
         let (mine, theirs) = desk_sides(desk, me.0, peer.0)?;
         let switcher = Switcher::new(mine, theirs)?;
-        // The monitors are local to this computer's box, whose top-left is the origin of its screen.
-        let monitors = switcher
-            .mine
-            .iter()
-            .map(|r| Rect {
-                x: r.x.saturating_sub(switcher.mine_box.x),
-                y: r.y.saturating_sub(switcher.mine_box.y),
-                ..*r
-            })
-            .collect();
+        let monitors = local_monitors(&switcher);
         Ok(Self {
             me: me.0,
             peer: peer.0,
@@ -283,8 +287,9 @@ impl Engine {
     /// once, with the cursor where it was on this screen; while it is on the peer (`Driving`) or
     /// the peer drives it (`Driven`) the newest Desk is held, and takes effect at the end of the
     /// first event after which the engine is `Local` again, so the cursor and held keys never
-    /// move under a rectangle. This computer's monitors must be the ones it was made with, only
-    /// placed elsewhere (the daemon checks that before it asks).
+    /// move under a rectangle. Either computer's monitors may differ from the ones the engine was
+    /// made with (a display was plugged in or out); [`Engine::monitors`] follows once the Desk is laid.
+    /// The daemon checks the Desk against what the two computers announced before it asks.
     ///
     /// # Errors
     /// A [`LayoutError`] as for [`Engine::new`]; the Desk in force is kept.
@@ -307,6 +312,7 @@ impl Engine {
         if let Some((x, y)) = here {
             switcher.set_mine(x, y);
         }
+        self.monitors = local_monitors(&switcher);
         self.switcher = switcher;
         self.laid = self.laid.wrapping_add(1);
     }

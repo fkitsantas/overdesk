@@ -438,16 +438,36 @@ async fn a_display_that_cannot_be_read_in_time_announces_the_starting_size() {
 }
 
 #[tokio::test]
-async fn monitors_that_could_not_be_read_in_time_are_agreed_again_once_they_can_be() {
+async fn monitors_that_could_not_be_read_in_time_are_announced_once_they_can_be() {
     // The first reading is too late; the session's own readings find another size than was announced.
     let rig = Rig::default();
     rig.width.store(2000, Ordering::SeqCst);
     rig.slow_read.store(true, Ordering::SeqCst);
-    let (_, rx, ended, _release) = held_session_as("late-display", rig, "far", SHORT_READ).await;
-    tokio::time::timeout(Duration::from_secs(20), ended)
+    let heard = Arc::default();
+    let (_, rx, ended, _release) =
+        held_session_hearing("late-display", rig, "far", SHORT_READ, Arc::clone(&heard)).await;
+    tokio::select! {
+        () = ended => panic!("the session ended instead of announcing the monitors"),
+        () = announced(&heard, 2000) => {}
+    }
+    assert!(
+        matches!(rx.borrow().phase, Phase::Connected { .. }),
+        "the link stays up"
+    );
+}
+
+/// Waits until the far end has heard of monitors that are `width` wide.
+async fn announced(heard: &std::sync::Mutex<Vec<Control>>, width: u32) {
+    let said = || {
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, Control::Monitors { list } if list.first().is_some_and(|r| r.w == width)))
+    };
+    tokio::time::timeout(Duration::from_secs(20), crate::testing::wait_for("the monitors", said))
         .await
-        .expect("the session ends to announce the real monitors");
-    assert_eq!(rx.borrow().phase, Phase::Idle);
+        .expect("announced");
 }
 
 #[tokio::test]
@@ -560,12 +580,38 @@ impl Platform for Rig {
 
 /// The far end of a session named `name` that sets it up and keeps it until `release` is sent
 /// (for good if it is only dropped).
-async fn hold(far: Link, name: &str, release: tokio::sync::oneshot::Receiver<()>) {
+/// Every control message it receives meanwhile is added to `heard`.
+async fn hold(
+    far: Link,
+    name: &str,
+    release: tokio::sync::oneshot::Receiver<()>,
+    heard: Arc<std::sync::Mutex<Vec<Control>>>,
+) {
     let fp = far.peer_fingerprint();
     let me = Me::new(name, Os::Windows, 100, 100);
-    let _session = establish(far, move |f| *f == fp, &me, Side::Left, None, vec![]).await;
-    if release.await.is_err() {
-        std::future::pending::<()>().await;
+    let mut session = establish(far, move |f| *f == fp, &me, Side::Left, None, vec![])
+        .await
+        .ok();
+    let mut release = std::pin::pin!(release);
+    loop {
+        let next = async {
+            match &mut session {
+                Some(s) => s.rx.recv_control().await.ok(),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            r = &mut release => {
+                if r.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
+            msg = next => match msg {
+                Some(msg) => heard.lock().unwrap().push(msg),
+                None => session = None,
+            },
+        }
     }
 }
 
@@ -588,6 +634,22 @@ async fn held_session_as(
     impl Future<Output = ()>,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    held_session_hearing(name, rig, far_name, read_timeout, Arc::default()).await
+}
+
+/// [`held_session_as`] with what the far end receives collected in `heard`.
+async fn held_session_hearing(
+    name: &str,
+    rig: Rig,
+    far_name: &str,
+    read_timeout: Duration,
+    heard: Arc<std::sync::Mutex<Vec<Control>>>,
+) -> (
+    Arc<Shared>,
+    watch::Receiver<AppState>,
+    impl Future<Output = ()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let (shared, rx, _dir) = shared(name, rig);
     let (release, released) = tokio::sync::oneshot::channel();
     let far_name = far_name.to_owned();
@@ -603,7 +665,7 @@ async fn held_session_as(
         tokio::select! {
             () = &mut run => {}
             // The far end let the session go; the attempt still has to see it end.
-            () = hold(far, &far_name, released) => run.await,
+            () = hold(far, &far_name, released, heard) => run.await,
         }
     };
     (shared, rx, ended, release)
@@ -655,21 +717,23 @@ async fn a_session_that_the_user_has_left_before_it_starts_publishes_nothing() {
 }
 
 #[tokio::test]
-async fn a_display_that_changes_ends_the_session_quietly_so_it_is_agreed_again() {
+async fn a_display_that_changes_is_announced_to_the_peer_and_the_session_stays_up() {
     let rig = Rig::default();
     rig.width.store(1000, Ordering::SeqCst);
-    let (_, mut rx, ended) = held_session("display", rig.clone()).await;
+    let heard = Arc::default();
+    let (_, mut rx, ended, _release) =
+        held_session_hearing("display", rig.clone(), "far", READ_TIMEOUT, Arc::clone(&heard)).await;
     let driver = async {
         until(&mut rx, "Connected", |s| matches!(s.phase, Phase::Connected { .. })).await;
         rig.width.store(2000, Ordering::SeqCst);
-        std::future::pending::<()>().await;
+        announced(&heard, 2000).await;
     };
     tokio::select! {
-        ended = tokio::time::timeout(Duration::from_secs(10), ended) => ended.expect("the session ends"),
-        () = driver => unreachable!(),
+        () = ended => panic!("the session ended"),
+        () = driver => {}
     }
     let state = rx.borrow().clone();
-    assert_eq!((state.phase, state.notice), (Phase::Idle, None), "no error, no loss");
+    assert!(matches!(state.phase, Phase::Connected { .. }) && state.notice.is_none());
 }
 
 #[tokio::test]

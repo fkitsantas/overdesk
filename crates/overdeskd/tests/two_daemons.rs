@@ -531,22 +531,54 @@ async fn plain_moves_are_filtered_only_while_the_engine_is_local() {
 }
 
 #[tokio::test]
-async fn a_display_change_ends_the_session_as_its_own_ending_not_a_loss() {
-    let (a, _b) = pair_sessions().await;
-    // The screen width changes under the running session.
+async fn a_display_change_is_laid_out_by_both_computers_without_dropping_the_link() {
+    let (a, b) = pair_sessions().await;
+    // A's screen is narrower later; B's platform reports no display at all.
     let platform = Display::new(1440, 900);
-    let width = platform.width.clone();
-    let (_local, capture) = tokio::sync::mpsc::unbounded_channel();
+    let (width, filter) = (platform.width.clone(), platform.move_filter.clone());
+    let (a_local, a_capture) = tokio::sync::mpsc::unbounded_channel();
+    let (_b_local, b_capture) = tokio::sync::mpsc::unbounded_channel();
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let seen = modes.clone();
     // The starting layout is read here, before the width changes, not whenever the task first runs.
     let layout = Layout::read_now(&platform);
-    let task = tokio::spawn(run_with(a, capture, platform, layout, |_| {}, |_| {}));
-    width.store(1000, std::sync::atomic::Ordering::SeqCst);
-    // Two readings in a row, two seconds apart.
-    let ended = tokio::time::timeout(Duration::from_secs(10), task)
+    let a_task = tokio::spawn(run_with(
+        a,
+        a_capture,
+        platform,
+        layout,
+        move |m| seen.lock().unwrap().push(m),
+        |_| {},
+    ));
+    let b_task = tokio::spawn(run(b, b_capture, Recording::default(), |_| {}));
+    width.store(1000, Ordering::SeqCst);
+    // Two readings in a row, two seconds apart, then the peer writes the Desk and A takes it.
+    let narrow = || {
+        filter
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.len() == 1 && m[0].w == 1000)
+    };
+    tokio::time::timeout(Duration::from_secs(15), wait_for("the new monitors laid out", narrow))
         .await
-        .expect("the session ends")
+        .expect("laid out");
+    // The right edge is now at 999: pushing there hands the cursor over, which 1439 no longer would.
+    a_local
+        .send(Captured::Moved {
+            dx: 5,
+            dy: 0,
+            x: 999,
+            y: 450,
+        })
         .unwrap();
-    assert_eq!(ended, overdeskd::Ended::Display);
+    wait_for("the cursor crosses at the new edge", || {
+        modes.lock().unwrap().contains(&Mode::Driving)
+    })
+    .await;
+    assert!(!a_task.is_finished() && !b_task.is_finished(), "the link stayed up");
+    a_task.abort();
+    b_task.abort();
 }
 
 #[tokio::test]

@@ -288,3 +288,66 @@ fn a_desk_that_is_not_ours_to_start_from_is_refused() {
     let d = first(LO, HI);
     assert!(DeskSync::new(&d, LO, PeerId([7; 16])).is_none());
 }
+
+#[test]
+fn new_monitors_of_ours_are_written_into_the_desk_by_the_peer_and_adopted_by_us() {
+    for (a, b) in [(LO, HI), (HI, LO)] {
+        let (mut ours, mut theirs) = pair(a, b);
+        // A's second monitor was plugged in below the first.
+        let wider = Block::new(vec![rect(0, 0, 1000, 600), rect(0, 600, 1000, 600)]).unwrap();
+        assert!(ours.mine_changed(wider.clone(), 0));
+        assert!(!ours.mine_changed(wider.clone(), 0), "the same monitors are no change");
+        let desk = theirs.peer_changed(wider).unwrap().unwrap();
+        assert_eq!((desk.version, desk.author), (2, b));
+        assert_eq!(screens(&desk, a).len(), 2);
+        // B keeps its place against A's first monitor, and A takes the Desk (its monitors match its own).
+        assert_eq!(gap(&desk, a, b).0.abs(), 1000);
+        assert!(matches!(ours.incoming(desk.clone(), 0), Ok(Heard::Adopted(d)) if d == desk));
+    }
+}
+
+#[test]
+fn a_desk_written_before_the_peer_heard_of_our_new_monitors_is_stale_not_fatal() {
+    let (mut ours, mut theirs) = pair(LO, HI);
+    let stale = theirs.local(below(0)).unwrap().unwrap();
+    let wider = Block::new(vec![rect(0, 0, 1200, 600)]).unwrap();
+    assert!(ours.mine_changed(wider.clone(), 0));
+    assert!(matches!(ours.incoming(stale, 0), Ok(Heard::Stale)));
+    // The Desk written around the new monitors is still taken, and ends the wait.
+    let desk = theirs.peer_changed(wider).unwrap().unwrap();
+    assert!(matches!(ours.incoming(desk, 0), Ok(Heard::Adopted(_))));
+    assert_eq!(ours.answer_due(), None);
+}
+
+#[test]
+fn a_peer_that_never_answers_our_new_monitors_is_overdue_after_the_answer_time() {
+    let (mut ours, _) = pair(LO, HI);
+    assert!(!ours.unanswered(u64::MAX));
+    assert!(ours.mine_changed(Block::new(vec![rect(0, 0, 1200, 600)]).unwrap(), 1000));
+    assert!(!ours.unanswered(1000 + ANSWER_MS - 1));
+    assert!(ours.unanswered(1000 + ANSWER_MS));
+}
+
+#[test]
+fn the_monitors_already_agreed_write_no_desk() {
+    let (mut ours, _) = pair(LO, HI);
+    let same = Block::new(vec![rect(0, 0, 800, 600)]).unwrap();
+    assert!(matches!(ours.peer_changed(same), Ok(None)));
+}
+
+#[test]
+fn the_peers_new_monitors_replace_its_old_ones_in_a_desk_one_version_on() {
+    let (mut ours, _) = pair(LO, HI);
+    let below_ours = ours.local(below(0)).unwrap().unwrap();
+    // Its one monitor is now two in a column, and the saved placement still fits.
+    let theirs = Block::new(vec![rect(0, 0, 800, 300), rect(0, 300, 800, 300)]).unwrap();
+    let desk = ours.peer_changed(theirs).unwrap().unwrap();
+    assert_eq!((desk.version, desk.author), (below_ours.version + 1, LO));
+    assert_eq!(screens(&desk, HI).len(), 2);
+    // The Desk passes the rules the other computer applies.
+    let (me, other) = (
+        Block::new(vec![rect(0, 0, 1000, 600)]).unwrap(),
+        Block::new(screens(&desk, HI)).unwrap(),
+    );
+    assert!(adopt_desk(Desk { author: LO, ..desk }, (HI, &other), (LO, &me)).is_ok());
+}

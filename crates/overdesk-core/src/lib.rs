@@ -5,6 +5,7 @@
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 pub mod arrange;
 pub mod engine;
+pub mod synergy;
 
 pub use overdesk_proto::Rect;
 use overdesk_proto::{Desk, MAX_MONITORS, Os, PeerId};

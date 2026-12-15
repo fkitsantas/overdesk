@@ -91,3 +91,48 @@ fn copying_while_not_waiting_changes_nothing() {
     form.copied("AB12-CD34");
     assert!(matches!(form, Activation::Idle));
 }
+
+/// A setup file in a scratch folder, and the import form pointing at it.
+fn imported(text: &str) -> (ImportForm, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("synergy.conf");
+    std::fs::write(&file, text).unwrap();
+    let form = ImportForm {
+        path: format!(" \"{}\" ", file.display()),
+        said: String::new(),
+    };
+    (form, dir)
+}
+
+const SETUP: &str = "section: screens\n me:\n STUDIO:\n third:\nend\nsection: links\n me:\n  up = studio\nend\n";
+
+#[test]
+fn an_import_arranges_the_other_computer_on_the_side_the_file_gives_and_says_what_it_left_out() {
+    let state = crate::tests::desk_state(Some(true));
+    let desk = state.desk.as_ref().unwrap();
+    let (mut form, _dir) = imported(SETUP);
+    let command = form.run(desk, "me", &mut Moves::default());
+    let Some(Command::Arrange { placement, .. }) = command else {
+        panic!("nothing to send: {}", form.said)
+    };
+    assert_eq!(placement.side, Side::Above);
+    assert_eq!(form.said, "Matched me and Studio. Ignored: third.");
+}
+
+#[test]
+fn an_import_that_cannot_be_used_sends_nothing_and_says_why() {
+    let state = crate::tests::desk_state(Some(true));
+    let desk = state.desk.as_ref().unwrap();
+    let mut moves = Moves::default();
+    let (mut form, _dir) = imported(SETUP);
+    assert!(form.run(desk, "someone else", &mut moves).is_none());
+    assert_eq!(form.said, "No screen in the file has the name of this computer.");
+    form.path = "/no/such/overdesk-setup".into();
+    assert!(form.run(desk, "me", &mut moves).is_none());
+    assert!(form.said.starts_with("The file could not be read"), "{}", form.said);
+    let (mut bad, _dir) = imported("nonsense");
+    assert!(bad.run(desk, "me", &mut moves).is_none());
+    assert_eq!(bad.said, "Line 1 is not in the format of a setup file.");
+    let alone = crate::tests::desk_state(None);
+    assert!(form.run(alone.desk.as_ref().unwrap(), "me", &mut moves).is_none());
+}

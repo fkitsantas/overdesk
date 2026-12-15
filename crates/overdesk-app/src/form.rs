@@ -3,8 +3,14 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use iced::Task;
+use std::io::Read;
 
+use iced::Task;
+use overdeskd::controller::{Command, DeskView};
+use overdeskd::synergy::{self, NoMatch, Setup};
+use overdeskd::{Placement, Side};
+
+use super::moves::{Moves, Seats};
 use super::sys::{lan_ip, parse_address};
 use super::{ActivationStart, Message};
 
@@ -42,6 +48,85 @@ impl AddressForm {
     /// The address typed, if it is one that can be dialed.
     pub(super) fn target(&self) -> Option<SocketAddrV4> {
         parse_address(&self.address)
+    }
+}
+
+/// "Import a Synergy, Deskflow, Barrier or Input Leap setup": the path typed, and what the last import said.
+#[derive(Default)]
+pub(super) struct ImportForm {
+    /// The path of the setup file, as typed.
+    pub(super) path: String,
+    /// What the last import did or why it did not, shown in a live line until the next one.
+    pub(super) said: String,
+}
+
+/// The first of `side` against any monitor of this computer where the other computer's first monitor fits.
+fn fitting(desk: &DeskView, side: Side) -> Option<Placement> {
+    let other = desk.other.as_ref()?;
+    (0..desk.me.monitors.len())
+        .filter_map(|mine| u8::try_from(mine).ok())
+        .map(|mine| Placement {
+            mine,
+            side,
+            theirs: 0,
+            offset: 0,
+        })
+        .find(|&p| desk.place(other.id, p).is_some())
+}
+
+/// The words of a setup that did not fit.
+const fn why(no: &NoMatch) -> &'static str {
+    match no {
+        NoMatch::NoMe => "No screen in the file has the name of this computer.",
+        NoMatch::NoOther => "No screen in the file has the name of the other computer.",
+        NoMatch::NoLink => "The file does not link this computer and the other one.",
+    }
+}
+
+impl ImportForm {
+    /// Reads the file at the typed path and arranges the desk's other computer on the side the setup gives,
+    /// as the Move button would. The command to send, when it fits; what happened is in [`ImportForm::said`].
+    pub(super) fn run(&mut self, desk: &DeskView, me: &str, moves: &mut Moves) -> Option<Command> {
+        let result = self.read(desk, me);
+        let (placement, said) = match result {
+            Ok(found) => found,
+            Err(e) => {
+                self.said = e;
+                return None;
+            }
+        };
+        let other = desk.other.as_ref()?;
+        let command = moves.arranged(desk, other.id, placement);
+        self.said = said;
+        Some(command)
+    }
+
+    /// Where the setup puts the other computer, and the sentence that says which names matched and which were left out.
+    fn read(&self, desk: &DeskView, me: &str) -> Result<(Placement, String), String> {
+        let other = desk
+            .other
+            .as_ref()
+            .ok_or("There is no other computer on the desk yet.")?;
+        let path = self.path.trim().trim_matches('"');
+        if path.is_empty() {
+            return Err("Type the path of the setup file first.".to_owned());
+        }
+        // A pipe or device would block the window; only a plain file is read.
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return Err("The file could not be read: it is not a file.".to_owned());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(synergy::MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("The file could not be read: {e}."))?;
+        let setup: Setup = synergy::parse(&bytes).map_err(|e| e.to_string())?;
+        let found = setup.place(me, &other.name).map_err(|n| why(&n).to_owned())?;
+        let placement = fitting(desk, found.side).ok_or("The other computer does not fit on that side of this one.")?;
+        let mut said = format!("Matched {me} and {}.", other.name);
+        if !found.ignored.is_empty() {
+            said += &format!(" Ignored: {}.", found.ignored.join(", "));
+        }
+        Ok((placement, said))
     }
 }
 

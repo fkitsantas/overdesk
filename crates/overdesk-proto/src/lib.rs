@@ -349,7 +349,10 @@ pub enum Control {
         Vec<u8>,
     ),
     /// The sender's monitors, in its own box coordinates (the box's top-left is the origin).
-    /// Every version 2 peer sends it right after [`Control::Hello`].
+    /// Every version 2 peer sends it right after [`Control::Hello`], and again whenever its
+    /// monitors change while connected: the box is the one around the list, so the new size
+    /// travels with it. The receiver then authors a new [`Control::Desk`] around the new monitors
+    /// and the link stays up.
     Monitors {
         /// One rectangle per monitor, at most [`MAX_MONITORS`].
         #[serde(

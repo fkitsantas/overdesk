@@ -1753,7 +1753,9 @@ fn a_paired_computer_has_a_show_on_desk_button_ticked_when_it_is_the_one_shown()
     });
     let mut ui = page(&app);
     assert!(has(&mut ui, "✓ On the desk") && has(&mut ui, "Show on desk"));
-    let sent = press(app.view(), "Show on desk");
+    // The page, not a default-sized window: the import row under the desk pushes this button below the fold.
+    ui.click("Show on desk").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
     assert!(matches!(sent_command(&sent), Command::ShowDesk(Some(id)) if *id == other.id));
     let items = reading_of(&app);
     let state = |name: &str| {

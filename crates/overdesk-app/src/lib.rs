@@ -30,7 +30,7 @@ mod tray;
 mod view;
 
 use ext::Request;
-use form::{Activation, AddressForm};
+use form::{Activation, AddressForm, ImportForm};
 use host::HostMsg;
 pub use launch::{claim_single_instance, run, run_with};
 
@@ -428,6 +428,8 @@ struct App {
     theme: ThemeMode,
     /// The address fallback.
     form: AddressForm,
+    /// The setup import on the desk.
+    import: ImportForm,
     /// The computer picked up from the keyboard, and what the desk's live line says.
     moves: moves::Moves,
     /// The ribbon animation's position, 0.0..1.0, a function of time (see [`Message::Frame`]).
@@ -581,6 +583,10 @@ enum Message {
     Minimized(bool),
     /// The address field changed.
     Address(String),
+    /// The path of a setup file to import changed.
+    ImportPath(String),
+    /// The user asked to import the setup at the typed path.
+    Import,
     /// The Move button of a computer on the desk: picks it up, or drops it where it is.
     Move(PeerId),
     /// An arrow key or a step button while a computer is picked up: the way, and whether Shift made it a fine step.
@@ -633,6 +639,7 @@ impl App {
             screen,
             theme,
             form: AddressForm::new(),
+            import: ImportForm::default(),
             moves: moves::Moves::default(),
             phase: 0.0,
             epoch: Instant::now(),
@@ -1024,7 +1031,19 @@ impl App {
                 }
             }
             Message::Address(a) => (self.form.address, self.form.declined) = (a, false),
+            Message::ImportPath(p) => (self.import.path, self.import.said) = (p, String::new()),
+            Message::Import => {
+                let Screen::Running { state, .. } = &self.screen else {
+                    return Task::none();
+                };
+                let command = state
+                    .desk
+                    .as_ref()
+                    .and_then(|d| self.import.run(d, &state.name, &mut self.moves));
+                self.send_some(command);
+            }
             Message::Move(peer) => {
+                self.import.said.clear(); // the desk is changing: the import line would go stale
                 let command = desk_of(&self.screen).and_then(|d| self.moves.press(d, peer));
                 self.send_some(command);
                 // A pointer or a voice picked it up: the button takes the focus, so Enter drops it as the line says.

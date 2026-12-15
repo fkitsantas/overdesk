@@ -216,7 +216,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 ## 14. Performance checks (added 2026-11-29, round 5)
 
 - [ ] **14.1 Idle Wayland clipboard (Linux VM, Wayland).** Steps: connect, copy a long text, leave both computers idle for a minute while watching `top`. Expected: Overdesk stays near 0% CPU; copying a new text still reaches the other computer within about a second.
-- [ ] **14.2 Monitor plugged in mid-session (Mac).** Steps: while connected, plug in or unplug a display, or change the resolution, then push the cursor to the shared edge. Expected: within a few seconds the session reconnects by itself and the edge follows the new layout (round 16: a display change restarts the session).
+- [ ] **14.2 Monitor plugged in mid-session (Mac).** Steps: while connected, plug in or unplug a display, or change the resolution, then push the cursor to the shared edge. Expected: within a few seconds the edge follows the new layout while the session stays connected (it never shows "Connecting" or drops keys and buttons you hold).
 - [ ] **14.3 Busy Wayland injector (Linux VM, Wayland).** Steps: drive the VM from the Mac, move the mouse fast in circles for several seconds, then stop and point at a small target. Expected: the cursor lands where it should, with no lasting offset.
 
 ## 15. Two computers at once (added 2026-11-30, round 7)
@@ -301,7 +301,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 
 ## 24. Review round 16 (added 2026-11-30)
 
-- [ ] **24.1 Monitor plugged in mid-session.** Steps: while connected, plug in or unplug a display. Expected: the link drops briefly and reconnects on its own within a few seconds; the screen edges match the new layout.
+- [ ] **24.1 Monitor plugged in mid-session.** Steps: while connected, plug in or unplug a display. Expected: the session stays connected and the screen edges match the new layout within a few seconds; the other computer's place against this one is kept when it still fits, else it moves to the right. Repeat with the other computer plugging a display in or out. With a Pro hub as the other computer the link drops briefly and reconnects instead.
 - [ ] **24.2 Linux desktop restart (Wayland/X11).** Steps: while Overdesk runs, restart the compositor or log out and in. Expected: crossing to the other computer works again without restarting Overdesk.
 - [ ] **24.3 Windows in a VM or over Remote Desktop.** Steps: run Overdesk in a Hyper-V/VMware guest or an RDP session and push the cursor at the shared edge. Expected: the cursor crosses; motion reaches the other computer.
 - [ ] **24.4 Pen or touch screen (Windows).** Steps: move with a pen or touch to the edge. Expected: same as 24.3.
@@ -546,3 +546,7 @@ Setup: a paired phone with "Let this phone act as a touchpad and keyboard" on, i
 
 ## 45. Start failures (Windows, added 2026-12-14)
 - [ ] **45.1 No profile folder shows a message (Windows release build).** Setup: a release build of Overdesk, started from a Command Prompt with `APPDATA`, `LOCALAPPDATA` and `USERPROFILE` unset (`set APPDATA=` and so on, then the full path to the exe). Steps: start it. Expected: a message box titled "Overdesk" with the text that names the missing folder, and the app ends when it is closed; no window and no tray icon appear. If it fails, record: what showed (nothing, or a console line).
+
+## 46. Importing a Synergy, Deskflow, Barrier or Input Leap setup (added 2026-12-15)
+- [ ] **46.1 Import puts the other computer on the file's side.** Setup: two paired computers on the desk; a text file with `section: screens`, one screen named like each computer (differently cased, or an alias), a third screen, and a `section: links` that sets `right = <other>` on this computer's screen. Steps: under the desk type the file's path into the field (also with the path in quotes) and press Enter or "Import setup…"; repeat with `left`, `up` and `down`. Expected: the other computer moves to that side and the live line says "Matched … Ignored: <third screen>."; with a screen reader the field, the button ("Import a Synergy, Deskflow, Barrier or Input Leap setup") and the live line are all announced. If it fails, record: the file and what the line said.
+- [ ] **46.2 Bad files say why.** Steps: import a path that does not exist, a binary file, a file over 128 KiB, a file with a stray word on line 1, and a file whose names match neither computer. Expected: a sentence for each, no crash, and the desk unchanged.

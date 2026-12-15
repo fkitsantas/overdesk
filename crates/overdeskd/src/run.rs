@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use overdesk_core::Rect;
-use overdesk_core::arrange::Placement;
+use overdesk_core::arrange::{Block, Placement};
 use overdesk_core::engine::{Action, Engine, Event, Inject, Local, Mode};
 use overdesk_net::transport::{CloseReason, Closer, LinkRx, LinkTx, MotionRx, MotionSender, NetError};
 use overdesk_platform::input::Captured;
 use overdesk_proto::log;
 use overdesk_proto::{Control, Desk};
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel};
 use tokio::sync::oneshot;
 
 use crate::clipboard::{ClipboardPump, Reading};
@@ -34,7 +34,7 @@ pub enum Ended {
     PeerLeft,
     /// The link was lost (network, sleep, crash); reconnecting is worthwhile.
     Lost,
-    /// This computer's screens changed, so the session ends to be agreed again on the new layout.
+    /// This computer's screens changed in a way the open session cannot take up, so it ends to be agreed again on the new layout.
     Display,
     /// The peer closed the link because it forgot this device. Act on it only if the peer is pinned.
     Forgotten,
@@ -118,6 +118,18 @@ impl Layout {
                 PANICKED.warn_once(format_args!("reading the display failed ({e}); using an empty layout"));
                 Self::default()
             })
+    }
+
+    /// The monitors as a block (the whole screen as one monitor when none are listed), as they are announced.
+    /// `None` when there is nothing usable in it.
+    fn block(&self) -> Option<Block> {
+        let list = if self.monitors.is_empty() {
+            let (w, h) = self.size?;
+            vec![Rect::whole(w, h)]
+        } else {
+            self.monitors.clone()
+        };
+        Block::new(list).ok()
     }
 
     /// Whether the platform had nothing to say yet (no size or a zero one, no monitors): Wayland
@@ -225,13 +237,24 @@ fn step(
     let (before, laid) = (engine.mode(), engine.laid());
     scratch.clear();
     engine.handle_into(event, epoch.elapsed().as_millis() as u64, scratch);
-    if engine.laid() != laid {
+    let relaid = engine.laid() != laid;
+    if relaid {
         platform.set_neighbours(Some(engine.neighbours()));
+    }
+    if relaid || engine.mode() != before {
+        publish_filter(engine, platform);
     }
     if engine.mode() != before {
         on_mode(engine.mode());
     }
     before
+}
+
+/// Tells the platform which plain local moves the engine can do without (see [`Platform::set_move_filter`]).
+/// Plain moves matter to the engine only while it is `Local`: in `Driven` a local move is the takeover, and
+/// `Driving` swallows. So every mode change withdraws or restores the filter, and a new Desk may change its monitors.
+fn publish_filter(engine: &Engine, platform: &dyn Platform) {
+    platform.set_move_filter(matches!(engine.mode(), Mode::Local).then(|| engine.monitors()));
 }
 
 /// Sorts what the engine made while a send is pending: sends join the `queue` in order, and
@@ -335,17 +358,16 @@ enum Step {
     Skip,
     /// Every source of events is gone.
     Stop,
-    /// The display layout changed since the session was agreed.
-    Display,
+    /// The display layout changed to this one since the session was agreed.
+    Display(Layout),
     /// The user arranged the other computer anew.
     Arrange(Placement),
     /// A Desk held for coming too soon may be taken now.
     DeskDue,
 }
 
-/// Compares the display layout with `layout` every `period` and fires `changed` on a
-/// lasting difference. Its own task: a slow display server (X11) stalls only this, never input.
-async fn watch_display(platform: DynPlatform, mut layout: Layout, period: Duration, changed: oneshot::Sender<()>) {
+/// Compares the display layout with `layout` every `period` and sends each lasting difference down `changed`. Its own task: a slow display server (X11) stalls only this, never input.
+async fn watch_display(platform: DynPlatform, mut layout: Layout, period: Duration, changed: UnboundedSender<Layout>) {
     let mut seen = None;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -353,10 +375,13 @@ async fn watch_display(platform: DynPlatform, mut layout: Layout, period: Durati
         tick.tick().await;
         // A failed reading is empty, which `changed_twice` never counts.
         let now = Layout::read_dyn(platform.clone()).await;
-        if changed_twice(&mut seen, &mut layout, now) {
-            log::info("the display layout changed; reconnecting to announce it");
-            let _ = changed.send(());
-            return;
+        if changed_twice(&mut seen, &mut layout, now.clone()) {
+            // The new layout is the baseline from here on, so the next change is reported once more.
+            layout = now.clone();
+            seen = None;
+            if changed.send(now).is_err() {
+                return;
+            }
         }
     }
 }
@@ -376,9 +401,9 @@ struct Sources {
     motion_open: bool,
     /// The peer's control messages, queued by [`read_control`].
     queue: Receiver<Event>,
-    /// Fires when [`watch_display`] saw a lasting change.
-    display_changed: oneshot::Receiver<()>,
-    /// Whether `display_changed` may still fire (a oneshot must not be polled after it completed).
+    /// The layouts [`watch_display`] saw take hold.
+    display_changed: UnboundedReceiver<Layout>,
+    /// Whether `display_changed` may still deliver.
     display_open: bool,
     /// The user's arrangements from the controller.
     edits: UnboundedReceiver<Placement>,
@@ -442,10 +467,13 @@ impl Sources {
                 Step::DeskDue
             }
             Some(now) = clip.next_reading() => Step::Reading(now),
-            r = &mut self.display_changed, if self.display_open => {
-                self.display_open = false;
-                if r.is_ok() { Step::Display } else { Step::Skip }
-            }
+            l = self.display_changed.recv(), if self.display_open => l.map_or_else(
+                || {
+                    self.display_open = false;
+                    Step::Skip
+                },
+                Step::Display,
+            ),
         }
     }
 }
@@ -463,7 +491,8 @@ fn trace(on: bool, line: impl FnOnce() -> String) {
 /// (also if the session panics or is aborted). `on_mode` hears every cursor-mode change and
 /// `on_notice` each problem worth telling the user (a copy too large to share). Returns why it ended.
 /// `layout` is what this device announced in the session's `Hello` and Desk, read before it was
-/// set up (see [`Layout::read_dyn`]); a lasting change from it ends the session.
+/// set up (see [`Layout::read_dyn`]); a lasting change from it is announced to the peer, and the session ends
+/// ([`Ended::Display`]) only if the new layout cannot be laid out.
 #[cfg(feature = "testing")]
 pub async fn run_with(
     session: Session,
@@ -527,6 +556,7 @@ fn lay(engine: &mut Engine, platform: &dyn Platform, desk: &Desk, on_desk: &mut 
     }
     if engine.laid() != laid {
         platform.set_neighbours(Some(engine.neighbours()));
+        publish_filter(engine, platform);
     }
     on_desk(desk);
     None
@@ -556,18 +586,7 @@ pub(crate) async fn run_session(
     let _cleanup = Cleanup(platform.clone());
     // The screen edges that have the peer's screen across them; an edge without one needs no guard.
     platform.set_neighbours(Some(engine.neighbours()));
-    platform.set_move_filter(Some(engine.monitors()));
-    // Plain moves matter to the engine only while it is `Local` (see `Platform::set_move_filter`);
-    // in `Driven` a local move is the takeover, and `Driving` swallows. So every mode change
-    // withdraws or restores the filter, here and in `SessionLoop::flush`, before anything else hears of it.
-    let monitors = engine.monitors().to_vec();
-    let mut on_mode = {
-        let platform = platform.clone();
-        move |mode: Mode| {
-            platform.set_move_filter(matches!(mode, Mode::Local).then_some(&monitors[..]));
-            hear_mode(mode);
-        }
-    };
+    publish_filter(&engine, &*platform);
     // Control messages are read by their own task and queue here; local input and motion
     // datagrams are cancel-safe and are awaited by the loop directly, with no task or channel
     // hop between them and the engine.
@@ -575,7 +594,7 @@ pub(crate) async fn run_session(
     let (why, mut ended) = oneshot::channel();
     // Why a send found the link down, in case the reader has not reported yet.
     let mut from_send = None;
-    let (display_tx, display_changed) = oneshot::channel();
+    let (display_tx, display_changed) = tokio::sync::mpsc::unbounded_channel();
     let sources = Sources {
         local,
         carry: None,
@@ -589,9 +608,8 @@ pub(crate) async fn run_session(
         edits_open: true,
         desk_due: None,
     };
-    // The screen size and monitors this session was agreed on: the peer was told them, and the
-    // protocol has no message to change them mid-session, so a change ends the session and the
-    // reconnect announces the new layout.
+    // The screen size and monitors this session was agreed on: a lasting change is announced to the peer,
+    // which writes a new Desk around it, so the link stays up.
     let _display = AbortOnDrop(tokio::spawn(watch_display(
         platform.clone(),
         layout,
@@ -613,14 +631,14 @@ pub(crate) async fn run_session(
         scratch: Vec::new(),
         epoch,
         send_timeout,
-        on_mode: &mut on_mode,
+        on_mode: hear_mode,
         platform: &*platform,
     };
     let ms = || epoch.elapsed().as_millis() as u64;
     loop {
         lp.sources.desk_due = sync
             .as_ref()
-            .and_then(DeskSync::due)
+            .and_then(|s| s.due().into_iter().chain(s.answer_due()).min())
             .map(|due| tokio::time::Instant::from_std(epoch + Duration::from_millis(due)));
         let event = match lp.sources.next(&mut clip).await {
             Step::Event(event) => event,
@@ -643,6 +661,11 @@ pub(crate) async fn run_session(
                 continue;
             }
             Step::DeskDue => {
+                if sync.as_ref().is_some_and(|s| s.unanswered(ms())) {
+                    log::warn("the peer did not lay out our new monitors, so the session ends");
+                    from_send = Some(Ended::Display);
+                    break;
+                }
                 match sync.as_mut().map(|s| s.take_due(ms())) {
                     Some(Ok(Some(desk))) => {
                         if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
@@ -668,9 +691,26 @@ pub(crate) async fn run_session(
             }
             Step::Skip => continue,
             Step::Stop => break,
-            Step::Display => {
-                from_send = Some(Ended::Display);
-                break;
+            Step::Display(now) => {
+                match (sync.as_mut(), now.block()) {
+                    (Some(sync), Some(mine)) => {
+                        if sync.mine_changed(mine.clone(), ms()) {
+                            log::info("the display layout changed; telling the peer");
+                            let list = mine.monitors().to_vec();
+                            lp.actions.push_back(Action::Send(Control::Monitors { list }));
+                            if let Some(e) = lp.flush().await {
+                                from_send = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    // Arranging is off for this session, or the new layout is unusable: the reconnect agrees afresh.
+                    _ => {
+                        from_send = Some(Ended::Display);
+                        break;
+                    }
+                }
+                continue;
             }
         };
         // What the peer sends is judged by the rules in `rearrange`, and never sent back.
@@ -684,6 +724,36 @@ pub(crate) async fn run_session(
                 }
                 Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
                 _ => {}
+            }
+            continue;
+        }
+        // The peer's monitors changed: the Desk around them is ours to write.
+        if let Event::Peer(Control::Monitors { list }) = event {
+            match sync.as_mut().map(|s| {
+                Block::new(list)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| s.peer_changed(b).map_err(|e| e.to_string()))
+            }) {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(desk))) => {
+                    if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                        from_send = ended;
+                        break;
+                    }
+                    lp.actions.push_back(Action::Send(Control::Desk(desk)));
+                    if let Some(e) = lp.flush().await {
+                        from_send = Some(e);
+                        break;
+                    }
+                }
+                other => {
+                    log::warn(format_args!(
+                        "the peer's new monitors cannot be laid out ({}), so the session ends",
+                        other.and_then(Result::err).unwrap_or_else(|| "arranging is off".into())
+                    ));
+                    from_send = Some(Ended::Display);
+                    break;
+                }
             }
             continue;
         }
