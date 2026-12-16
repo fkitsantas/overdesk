@@ -1678,9 +1678,21 @@ fn pressing_move_sends_the_move_message_and_a_held_computer_reads_as_on_with_its
     use crate::a11y::{Kind, State};
     let app = with_studio(Some(true));
     let sent = press(app.view(), "Move Studio");
-    assert!(matches!(sent.as_slice(), [Message::Move(id)] if *id == Id([2; 16])));
+    assert!(
+        sent.is_empty(),
+        "hidden until Tab reaches it: a click passes through ({sent:?})"
+    );
+    assert!(
+        reading_of(&app).iter().any(|i| i.label.starts_with("Move Studio")),
+        "a screen reader still finds it"
+    );
     let mut app = app;
     let _ = app.apply(Message::Move(Id([2; 16])));
+    let sent = press(app.view(), "✓ Move Studio");
+    assert!(
+        matches!(sent.as_slice(), [Message::Move(id)] if *id == Id([2; 16])),
+        "picked up, it shows and a click drops it"
+    );
     let items = reading_of(&app);
     let held = items
         .iter()

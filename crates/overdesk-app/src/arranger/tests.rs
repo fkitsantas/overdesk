@@ -195,6 +195,37 @@ fn dragging_the_other_computer_over_this_one_and_letting_go_sends_where_it_snapp
 }
 
 #[test]
+fn a_click_without_a_drag_picks_the_other_computer_up_and_one_on_this_computer_does_nothing() {
+    let blocks = vec![me(), right_of_both()];
+    let (_, rects) = laid(&blocks);
+    let tapped = Placement {
+        mine: 9,
+        side: Side::Left,
+        theirs: 9,
+        offset: 9,
+    };
+    let mut plain = rig(arranger(blocks.clone()));
+    let mut map = arranger(blocks);
+    map.on_tap = Some(Box::new(move |peer| (peer, tapped)));
+    let mut rig = rig(map);
+    let mine = centre(rects[1]);
+    rig.move_to(mine.x, mine.y);
+    press(&mut rig);
+    release(&mut rig);
+    assert!(rig.msgs.is_empty(), "this computer is never picked up");
+    let other = centre(rects[2]);
+    rig.move_to(other.x, other.y);
+    press(&mut rig);
+    rig.move_to(other.x + 2.0, other.y); // inside the slop: still a click
+    release(&mut rig);
+    assert_eq!(rig.msgs, vec![(PeerId([2; 16]), tapped)]);
+    plain.move_to(other.x, other.y);
+    press(&mut plain);
+    release(&mut plain);
+    assert!(plain.msgs.is_empty(), "without on_tap a click does nothing");
+}
+
+#[test]
 fn a_drag_shows_where_it_will_land_before_the_drop() {
     let blocks = vec![me(), right_of_both()];
     let (scale, rects) = laid(&blocks);

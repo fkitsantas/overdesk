@@ -622,3 +622,20 @@ pub(crate) fn focus_ids<'a, M>(
         .operate(&mut rig.tree, Layout::new(&rig.node), &rig.r, &mut ids);
     ids.0
 }
+
+#[test]
+fn a_focus_only_control_shows_and_is_pressed_only_while_the_keyboard_has_it() {
+    let dark = brand_dark();
+    let mut rig = control(|fx| fx.hover(8.0, true).activate(|| 7).focus_only(true));
+    assert_eq!(rig.pixels(&dark).at(IN.0 as u32, IN.1 as u32), BG, "hidden at rest");
+    rig.move_to(IN.0, IN.1);
+    assert_eq!(
+        rig.pixels(&dark).at(IN.0 as u32, IN.1 as u32),
+        BG,
+        "the pointer over it shows nothing"
+    );
+    rig.run(focusable::focus_next());
+    assert_ne!(rig.pixels(&dark).at(IN.0 as u32, IN.1 as u32), BG, "Tab shows it");
+    rig.send(key(keyboard::key::Named::Enter, false));
+    assert_eq!(rig.msgs, [7], "and Enter presses it");
+}

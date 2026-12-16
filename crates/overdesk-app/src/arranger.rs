@@ -3,7 +3,7 @@
 //! numbers them, each computer is one block, and the screen with the cursor glows teal while light flows
 //! along the ribbon where two blocks touch. This computer's block (the first) never moves; any other can
 //! be dragged by pointer to any outer edge of any monitor, snapping live to a valid [`Placement`], and
-//! the drop is published. The keyboard and screen reader path is real buttons beside the canvas (see
+//! the drop is published; a click without a drag picks it up for the step buttons, for a pointer that cannot drag. The keyboard and screen reader path is real buttons beside the canvas (see
 //! `App::moves`), because a canvas has no accessibility tree. The widget holds no tier logic: it draws
 //! the blocks it is given and snaps a dragged one the way the caller's [`Snap`] says (by default against the first).
 
@@ -54,6 +54,8 @@ pub struct Arranger<'a, M> {
     pub on_arrange: Box<dyn Fn(PeerId, Placement) -> M + 'a>,
     /// Where a dragged computer lands, when the caller has its own policy; `None` snaps against the first block and sends `on_arrange`.
     pub snap: Option<Snap<'a, M>>,
+    /// What a click on a movable computer without a drag sends: it picks it up (and puts it down) as Move does.
+    pub on_tap: Option<Box<dyn Fn(PeerId) -> M + 'a>>,
 }
 
 impl<'a, M> Arranger<'a, M> {
@@ -68,6 +70,7 @@ impl<'a, M> Arranger<'a, M> {
             grabbed: None,
             on_arrange: Box::new(on_arrange),
             snap: None,
+            on_tap: None,
         }
     }
 }
@@ -421,8 +424,13 @@ impl<M> Arranger<'_, M> {
     }
 
     /// The pointer came up: over the canvas a drag that went somewhere is published; anywhere else it is undone.
+    /// A press that never became a drag is a click: [`Arranger::on_tap`].
     fn drop_at(&self, state: &mut ArrangerState, bounds: Rectangle, cursor: Cursor) -> Option<canvas::Action<M>> {
-        let drag = state.drag.take().filter(|d| d.active)?;
+        let drag = state.drag.take()?;
+        if !drag.active {
+            let tap = self.on_tap.as_ref().filter(|_| cursor.is_over(bounds))?;
+            return Some(canvas::Action::publish(tap(drag.peer)).and_capture());
+        }
         let moved = |s: &Spot<M>| {
             self.blocks
                 .iter()

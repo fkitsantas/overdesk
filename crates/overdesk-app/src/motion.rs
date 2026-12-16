@@ -199,6 +199,8 @@ pub struct Fx<'a, M> {
     flag: Option<Flag>,
     /// For a screen reader: what the field sends when its text is set.
     on_input: Option<Box<dyn Fn(String) -> M + 'a>>,
+    /// Drawn, and the pointer's, only while the keyboard has it: a control for the keyboard and screen readers alone.
+    focus_only: bool,
 }
 
 impl<'a, M> Fx<'a, M> {
@@ -217,7 +219,20 @@ impl<'a, M> Fx<'a, M> {
             named: None,
             flag: None,
             on_input: None,
+            focus_only: false,
         }
+    }
+
+    /// Hides the content until Tab reaches it (the way a web page's skip link shows): a screen reader still
+    /// finds and presses it, and the pointer passes through it while it is hidden. Its space is kept.
+    pub fn focus_only(mut self, on: bool) -> Self {
+        self.focus_only = on;
+        self
+    }
+
+    /// Whether it is hidden now: [`Fx::focus_only`] and the keyboard is elsewhere.
+    fn unseen(&self, tree: &Tree) -> bool {
+        self.focus_only && !tree.state.downcast_ref::<State>().focused
     }
 
     /// Tells a screen reader to skip the content: it only decorates (a letter in a circle).
@@ -389,6 +404,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         if self.on_input.is_some() && crate::zoom_key(event).is_some() {
             return;
         }
+        if self.unseen(tree) && matches!(event, Event::Mouse(_) | Event::Touch(_)) {
+            return;
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -475,6 +493,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self.unseen(tree) {
+            return mouse::Interaction::None;
+        }
         self.content
             .as_widget()
             .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
@@ -492,6 +513,9 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
     ) {
         use iced::advanced::Renderer as _;
         use iced::advanced::image::Renderer as _;
+        if self.unseen(tree) {
+            return;
+        }
         let bounds = layout.bounds();
         let now = Instant::now();
         let cover = self.fade.map(|f| {

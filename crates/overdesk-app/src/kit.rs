@@ -47,6 +47,8 @@ pub struct Button<'a, M> {
     selected: Option<crate::a11y::State>,
     /// What a screen reader calls it, when the text shown is not the whole of it.
     named: Option<String>,
+    /// Shown only while the keyboard has it ([`Fx::focus_only`]).
+    focus_only: bool,
 }
 
 /// A button around `content`, not yet pressable.
@@ -58,6 +60,7 @@ pub fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
         id: None,
         selected: None,
         named: None,
+        focus_only: false,
     }
 }
 
@@ -98,6 +101,12 @@ impl<'a, M: 'a> Button<'a, M> {
         self
     }
 
+    /// Hidden until Tab reaches it, when `on`: for a control the pointer has another way to do ([`Fx::focus_only`]).
+    pub fn focus_only(mut self, on: bool) -> Self {
+        self.focus_only = on;
+        self
+    }
+
     /// The look at rest; hover and press are the wash's.
     pub fn style(mut self, style: impl Fn(&Theme, widget::button::Status) -> widget::button::Style + 'a) -> Self {
         let look: Look<'a> = std::rc::Rc::new(style);
@@ -124,7 +133,10 @@ impl<'a, M: Clone + 'a> Button<'a, M> {
 
 impl<'a, M: Clone + 'a> From<Button<'a, M>> for Element<'a, M> {
     fn from(b: Button<'a, M>) -> Self {
-        let mut fx = Fx::new(b.inner).hover(PILL, b.press.is_some()).button(b.selected);
+        let mut fx = Fx::new(b.inner)
+            .hover(PILL, b.press.is_some())
+            .button(b.selected)
+            .focus_only(b.focus_only);
         if let Some(id) = b.id {
             fx = fx.id(id);
         }

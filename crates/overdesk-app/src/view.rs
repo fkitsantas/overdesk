@@ -792,6 +792,7 @@ impl App {
         let blocks = self.moves.blocks(desk);
         let reading = crate::arranger::reading(&blocks);
         let mut map = Arranger::new(blocks, Message::Arrange);
+        map.on_tap = Some(Box::new(Message::Move));
         // The cursor is on the other computer only while it drives; light runs while the cursor is away from this one.
         map.focus = Some(match (mode, desk.other.as_ref()) {
             (Mode::Driving, Some(o)) => o.id,
@@ -849,7 +850,7 @@ impl App {
     }
 
     /// "Move {name}": picks the other computer up for the arrow keys and the step buttons under it, and drops it.
-    /// Named by where it sits.
+    /// Named by where it sits. Hidden until Tab reaches it or the computer is picked up: the pointer drags, or clicks the computer.
     fn move_button<'a>(&self, desk: &DeskView, o: &BlockView) -> Element<'a, Message> {
         let held = self.moves.held() == Some(o.id);
         let movable = Moves::placement_of(desk, o).is_some();
@@ -857,6 +858,7 @@ impl App {
             .id(MOVE_BUTTON)
             .named(format!("Move {}", crate::arranger::sits(o, desk.me.monitors.len())))
             .switch(held)
+            .focus_only(!held)
             .style(style::segment(held))
             .on_press_maybe(movable.then_some(Message::Move(o.id)));
         column![go, nudges(&o.name, held).map(|m| m.0)]
