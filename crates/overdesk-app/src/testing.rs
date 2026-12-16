@@ -154,6 +154,8 @@ impl tray::TrayMenu for FakeTray {
 pub(crate) struct Edition {
     /// The licence email, if licensed.
     pub(crate) licensed_to: Option<String>,
+    /// What [`Extension::pro`] says: whether Pro is on right now.
+    pub(crate) pro: bool,
 }
 
 impl Extension for Edition {
@@ -171,13 +173,16 @@ impl Extension for Edition {
         })
     }
     fn pro(&self) -> bool {
-        true
+        self.pro
     }
 }
 
 /// An unlicensed [`Edition`].
 pub(crate) fn edition() -> Edition {
-    Edition { licensed_to: None }
+    Edition {
+        licensed_to: None,
+        pro: true,
+    }
 }
 
 /// What the app's boot is given, with a controller that never starts.

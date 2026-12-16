@@ -676,9 +676,25 @@ fn the_notice_of_the_controller_and_of_the_app_each_have_a_dismiss() {
 }
 
 fn edition(licensed_to: Option<&str>) -> Edition {
+    // A licence that is not running (removed, or its lease not started): the case with "Activate again".
     Edition {
         licensed_to: licensed_to.map(str::to_owned),
+        pro: false,
     }
+}
+
+#[test]
+fn with_pro_on_the_licence_row_only_says_who_it_is_licensed_to() {
+    let app = idle(|_| {});
+    let on = Edition {
+        licensed_to: Some("k@example.org".into()),
+        pro: true,
+    };
+    let mut ui = simulator(app.licence_view(&on));
+    assert!(has(&mut ui, "Pro, licensed to k@example.org"));
+    assert!(!has(&mut ui, "Activate again") && !has(&mut ui, "Activate Pro"));
+    let button = Some(iced::advanced::widget::Id::new(LICENCE_BUTTON));
+    assert!(!crate::motion::tests::focus_ids(app.licence_view(&on)).contains(&button));
 }
 
 #[test]
@@ -1485,6 +1501,7 @@ fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
     assert_eq!(seen(&app), 1, "idle");
     let licensed = Edition {
         licensed_to: Some("a@b.c".into()),
+        pro: false,
     };
     assert_eq!(
         focus_ids(app.licence_view(&licensed))

@@ -700,8 +700,9 @@ impl App {
             .wrap()
             .align_x(Alignment::Center)
             .into(),
-            // Activate again: a computer removed from the licence, or a switch to another account (which,
-            // like any activation, ends with "Restart to finish": the running licence changes on restart).
+            // Pro on: only who it is licensed to. Another account means removing this computer on overdesk.org first.
+            (None, Some(email)) if ext.pro() => licensee(email).into(),
+            // Activate again: a licence that is not running, such as a computer removed from it.
             (None, Some(email)) => pair(
                 licensee(email).into(),
                 small("Activate again")
