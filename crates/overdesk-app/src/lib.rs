@@ -337,12 +337,18 @@ fn window_settings(zoom: f32) -> iced::window::Settings {
             titlebar_transparent: true,
             fullsize_content_view: true,
         },
+        // Windows: opened hidden, because the screen reader's adapter must subclass it before it is first shown
+        // (iced would show it at once); `host` attaches the adapter, then shows it.
+        visible: !SHOW_AFTER_ATTACH,
         // macOS takes the bundle's icon; elsewhere the window's is the one on its taskbar button.
         #[cfg(not(target_os = "macos"))]
         icon: window_icon(),
         ..iced::window::Settings::default()
     }
 }
+
+/// Whether the window opens hidden and is shown once the screen reader is attached (Windows; see `window_settings`).
+const SHOW_AFTER_ATTACH: bool = cfg!(windows);
 
 /// The app icon for the window's title bar and taskbar button.
 #[cfg(not(target_os = "macos"))]

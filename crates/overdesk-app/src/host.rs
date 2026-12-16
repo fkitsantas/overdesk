@@ -204,8 +204,14 @@ impl App {
         } else {
             Task::none()
         };
+        let show = if super::SHOW_AFTER_ATTACH {
+            iced::window::set_mode(id, iced::window::Mode::Windowed)
+        } else {
+            Task::none()
+        };
         opened
             .then(|_| a11y::attach())
+            .chain(show)
             .chain(iced::window::gain_focus(id))
             .chain(room)
     }

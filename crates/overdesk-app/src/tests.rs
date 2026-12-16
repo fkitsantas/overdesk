@@ -303,6 +303,8 @@ fn the_window_opens_at_the_designed_size_and_asks_before_it_closes() {
     );
     let w = window_settings(1.0);
     assert_eq!((w.size.width, w.size.height), (760.0, 720.0));
+    // Windows shows it only after the screen reader's adapter is attached, which must come first.
+    assert_eq!(w.visible, !cfg!(windows));
     let min = w.min_size.unwrap();
     assert_eq!((min.width, min.height), (640.0, 480.0));
     assert!(
