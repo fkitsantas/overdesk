@@ -262,3 +262,22 @@ fn a_file_that_grows_is_still_the_same_file() {
     ours.write_all(b"line\n").unwrap();
     assert!(same_file(&ours, &path));
 }
+
+#[test]
+fn causes_follow_the_chain_under_an_error() {
+    #[derive(Debug)]
+    struct Outer(std::io::Error);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error sending request")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    let e = Outer(std::io::Error::other("handshake failed"));
+    assert_eq!(super::causes(&e), "error sending request: handshake failed");
+    assert_eq!(super::causes(&std::io::Error::other("alone")), "alone");
+}

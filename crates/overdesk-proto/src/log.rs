@@ -64,6 +64,19 @@ pub fn warn(what: impl std::fmt::Display) {
     line("WARN", &what.to_string());
 }
 
+/// `e` and every error under it, `": "`-joined: "error sending request: connection error: ..." where `e`'s own text
+/// stops at "error sending request".
+pub fn causes(e: &dyn std::error::Error) -> String {
+    let mut said = e.to_string();
+    let mut next = e.source();
+    while let Some(cause) = next {
+        said.push_str(": ");
+        said.push_str(&cause.to_string());
+        next = cause.source();
+    }
+    said
+}
+
 /// Records something that happened: a lifecycle event or the outcome of an action.
 pub fn info(what: impl std::fmt::Display) {
     line("INFO", &what.to_string());

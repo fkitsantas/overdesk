@@ -1964,3 +1964,10 @@ fn the_reduce_motion_setting_is_read_again_only_after_the_gap() {
         "no gap: always"
     );
 }
+
+/// The taskbar button shows the app icon: the embedded PNG decodes into a window icon.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_window_carries_the_app_icon() {
+    assert!(window_icon().is_some());
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# zig's resource compiler in place of MinGW's windres, for embed-resource (RC=scripts/cross/zrc) when building a
+# Windows exe from a Mac. It takes the windres arguments embed-resource passes and writes the same COFF object.
+case "$1" in -V) echo "GNU windres (zig rc wrapper)"; exit 0 ;; esac
+in= out= inc=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --input) in=$2; shift ;;
+  --output) out=$2; shift ;;
+  --include-dir) inc+=(/i "$2"); shift ;;
+  -D) inc+=(/d "$2"); shift ;;
+  -I) inc+=(/i "$2"); shift ;;
+  esac
+  shift
+done
+# Relative paths in the .rc are resolved from its own folder, as windres does.
+cd "$(dirname "$in")" && exec zig rc /:output-format coff /:target x64 "${inc[@]}" /fo "$out" -- "$(basename "$in")"

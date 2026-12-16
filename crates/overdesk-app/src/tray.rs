@@ -163,13 +163,19 @@ fn status_text(state: &AppState) -> String {
 
 /// Decodes an embedded 8-bit RGBA PNG into a tray icon.
 fn decode(bytes: &[u8]) -> Result<Icon, String> {
+    let (rgba, width, height) = rgba(bytes)?;
+    Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())
+}
+
+/// An embedded 8-bit RGBA PNG's pixels, width and height.
+pub(crate) fn rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
         .map_err(|e| e.to_string())?;
-    let mut rgba = vec![0; reader.output_buffer_size().ok_or("tray icon too large")?];
+    let mut rgba = vec![0; reader.output_buffer_size().ok_or("icon too large")?];
     let frame = reader.next_frame(&mut rgba).map_err(|e| e.to_string())?;
     rgba.truncate(frame.buffer_size());
-    Icon::from_rgba(rgba, frame.width, frame.height).map_err(|e| e.to_string())
+    Ok((rgba, frame.width, frame.height))
 }
 
 #[cfg(test)]

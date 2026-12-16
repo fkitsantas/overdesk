@@ -341,8 +341,18 @@ fn window_settings(zoom: f32) -> iced::window::Settings {
             titlebar_transparent: true,
             fullsize_content_view: true,
         },
+        // macOS takes the bundle's icon; elsewhere the window's is the one on its taskbar button.
+        #[cfg(not(target_os = "macos"))]
+        icon: window_icon(),
         ..iced::window::Settings::default()
     }
+}
+
+/// The app icon for the window's title bar and taskbar button.
+#[cfg(not(target_os = "macos"))]
+fn window_icon() -> Option<iced::window::Icon> {
+    let (rgba, width, height) = tray::rgba(include_bytes!("../../../assets/brand/icons/app-icon-256.png")).ok()?;
+    iced::window::icon::from_rgba(rgba, width, height).ok()
 }
 
 /// The argument the login item passes: start hidden in the tray instead of opening the window.

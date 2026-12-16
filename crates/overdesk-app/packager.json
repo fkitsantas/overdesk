@@ -23,7 +23,8 @@
     "signingIdentity": "-"
   },
   "nsis": {
-    "installMode": "currentUser"
+    "installMode": "currentUser",
+    "installerIcon": "../../assets/brand/icons/app-icon.ico"
   },
   "deb": {
     "depends": [

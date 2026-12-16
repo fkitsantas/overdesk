@@ -2,7 +2,7 @@
 name = "overdesk-app"
 version.workspace = true
 edition.workspace = true
-build = "../../build/free_unix.rs"
+build = "../../build/app.rs"
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -63,6 +63,10 @@ preview = []
 
 [lints]
 workspace = true
+
+[build-dependencies]
+# Links the app icon into the Windows exe (build/app.rs).
+embed-resource = "3.0.12"
 
 [dev-dependencies]
 tempfile.workspace = true
