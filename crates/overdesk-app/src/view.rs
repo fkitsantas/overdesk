@@ -961,6 +961,8 @@ fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: boo
     column![
         title("Overdesk needs two permissions"),
         subtitle("macOS asks you to approve these once. Overdesk never records or stores what you type."),
+        // A replaced copy with another signature is a new app to macOS: the old switch shows on but no longer applies.
+        aside("Already on in System Settings? That was for the copy you replaced: select Overdesk, remove it with −, then add it again."),
         Space::new().height(8),
         item(
             input_monitoring,
