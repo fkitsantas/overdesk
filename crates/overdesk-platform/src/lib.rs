@@ -10,7 +10,7 @@ pub mod input;
 pub mod linux;
 pub mod mac;
 mod motion;
-#[cfg(any(windows, free_unix, test))]
+#[cfg(any(target_os = "macos", windows, free_unix, test))]
 mod scale;
 pub mod text;
 #[cfg(any(target_os = "macos", windows, free_unix, test))]

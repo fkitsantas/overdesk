@@ -42,9 +42,9 @@ pub(crate) const TAKEOVER_WINDOW_MS: u64 = 500;
 pub enum Local {
     /// Motion; `x`, `y` are where the OS cursor is, local to this device's screen.
     Move {
-        /// Relative horizontal motion in logical pixels, not limited by the screen edge.
+        /// Relative horizontal motion in Desk pixels, not limited by the screen edge.
         dx: i32,
-        /// Relative vertical motion in logical pixels, not limited by the screen edge.
+        /// Relative vertical motion in Desk pixels, not limited by the screen edge.
         dy: i32,
         /// OS cursor x after the move, local to this device's screen.
         x: i32,
@@ -106,18 +106,18 @@ pub enum Event {
 pub enum Inject {
     /// Move the cursor to `x`, `y` local to this device's screen.
     Move {
-        /// Target x in logical coordinates local to this device's screen.
+        /// Target x in pixels local to this device's screen.
         x: i32,
-        /// Target y in logical coordinates local to this device's screen.
+        /// Target y in pixels local to this device's screen.
         y: i32,
     },
     /// Move the cursor by `dx`, `dy` from where it is when this is performed, stopping at the
     /// monitors' edges. For a sender that does not know where the cursor is; the engine always
     /// does, and uses [`Inject::Move`].
     MoveBy {
-        /// Horizontal step in logical units, positive to the right.
+        /// Horizontal step in Desk pixels, positive to the right.
         dx: i32,
-        /// Vertical step in logical units, positive downwards.
+        /// Vertical step in Desk pixels, positive downwards.
         dy: i32,
     },
     /// Press or release a button at the current cursor position.
@@ -431,8 +431,8 @@ impl Engine {
                 }
                 // The OS cursor stops at a monitor edge; only a push off an edge with no
                 // monitor of ours directly across it can carry the cursor onto the peer. The position
-                // is the snapped one: the OS may report a point just off every monitor (rounded by
-                // the display scale), from which any move would look like an exit.
+                // is the snapped one: the OS may report a point just off every monitor (rounded from
+                // the OS's units, macOS points), from which any move would look like an exit.
                 let (push_x, push_y) = exit_push(&self.monitors, self.switcher.local(), (dx, dy));
                 if (push_x, push_y) == (0, 0) {
                     return;

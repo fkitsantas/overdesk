@@ -20,11 +20,10 @@ use objc2_core_graphics::{
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-use super::display::desktop_bounds;
+use super::display::map;
 use super::{Captured, INJECTED_TAG};
 use crate::input::{
-    CAPS_CODE, EscapeChord, Held, LocalDowns, Rect, Sink, Subpixel, UNITS_PER_NOTCH, Warning, passes_unforwarded,
-    to_local,
+    CAPS_CODE, EscapeChord, Held, LocalDowns, Sink, Subpixel, UNITS_PER_NOTCH, Warning, passes_unforwarded,
 };
 use crate::mac::events::{
     DockSample, DockSwipe, HID_DOCK_SWIPE, ModChange, forget_generic_downs, modifier_change, phase_from_cg,
@@ -489,17 +488,18 @@ fn translate(ty: CGEventType, ev: &CGEvent, ctx: &TapCtx) -> Option<(Held, bool)
         | CGEventType::LeftMouseDragged
         | CGEventType::RightMouseDragged
         | CGEventType::OtherMouseDragged => {
-            // The double fields keep sub-pixel motion that the integer fields round away.
+            // Points to pixels by the display the cursor is on, as the cursor itself moves there; the
+            // double fields keep sub-point motion that the integer fields round away.
+            let (map, at) = (map(), CGEvent::location(Some(ev)));
+            let k = map.scale_at((at.x, at.y));
             let (dx, dy) = ctx.sub.borrow_mut().feed(
-                CGEvent::double_value_field(Some(ev), CGEventField::MouseEventDeltaX),
-                CGEvent::double_value_field(Some(ev), CGEventField::MouseEventDeltaY),
+                CGEvent::double_value_field(Some(ev), CGEventField::MouseEventDeltaX) * k,
+                CGEvent::double_value_field(Some(ev), CGEventField::MouseEventDeltaY) * k,
             );
             let swallowing = ctx.swallow.load(Ordering::Relaxed);
             if (dx, dy) != (0, 0) && !ctx.tx.skips_move(dx, dy, swallowing) {
-                let Rect { x: ox, y: oy, .. } = desktop_bounds();
-                let origin = (ox, oy);
-                let at = CGEvent::location(Some(ev));
-                let (x, y) = (to_local(at.x as i32, origin.0), to_local(at.y as i32, origin.1));
+                let (x, y) = map.desk_of((at.x, at.y));
+                let (x, y) = (x as i32, y as i32);
                 // Far from every edge the engine has no use for a move: skip the send.
                 if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
                     send(Captured::Moved { dx, dy, x, y });

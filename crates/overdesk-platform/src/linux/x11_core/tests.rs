@@ -310,20 +310,20 @@ fn ctrl_alt_super_escape_completes_the_chord_even_when_not_forwarding() {
 }
 
 #[test]
-fn a_scaled_desktop_reports_the_cursor_in_logical_units() {
+fn the_cursor_is_reported_in_root_pixels_whatever_the_scale() {
     let (tx, _rx) = Sink::channel();
-    let map = Map::single(overdesk_proto::Rect::whole(3840, 2160), 144);
+    let map = Map::single(overdesk_proto::Rect::whole(3840, 2160));
     let got = move_report(&tx, None, (2, 2), &map, |_, _| unreachable!(), || (3000, 1500));
     assert_eq!(
         got,
         Some(Captured::Moved {
             dx: 2,
             dy: 2,
-            x: 2000,
-            y: 1000
+            x: 3000,
+            y: 1500
         })
     );
-    // Held while swallowing: warped back in pixels, reported in logical units.
+    // Held while swallowing: warped back and reported at the same pixel.
     let warped = std::cell::Cell::new(None);
     let got = move_report(
         &tx,
@@ -334,23 +334,16 @@ fn a_scaled_desktop_reports_the_cursor_in_logical_units() {
         || unreachable!(),
     );
     assert_eq!(warped.get(), Some((300, 150)));
-    assert!(matches!(got, Some(Captured::Moved { x: 200, y: 100, .. })));
+    assert!(matches!(got, Some(Captured::Moved { x: 300, y: 150, .. })));
 }
 
 #[test]
-fn raw_motion_is_scaled_to_logical_units_and_the_rest_carries_over() {
+fn raw_motion_is_whole_pixels_and_the_rest_carries_over() {
     let mut m = RawMotion::new(HashMap::new(), (1.0, 1.0));
-    m.set_dpi(144);
-    let v = [fixed(1, 0), fixed(-1, 0)];
+    let v = [fixed(0, 1 << 31), fixed(-1, 1 << 31)];
     let total = (0..300).fold((0, 0), |t, _| {
         let (x, y) = m.feed(9, &[0b11], &v);
         (t.0 + x, t.1 + y)
     });
-    assert_eq!(total, (200, -200), "300 pixels at 150% are 200 logical units");
-    m.set_dpi(0);
-    assert_eq!(
-        m.feed(9, &[0b11], &v),
-        (1, -1),
-        "a broken dpi is not a division by zero"
-    );
+    assert_eq!(total, (150, -150), "300 half pixels are 150 pixels");
 }

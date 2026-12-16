@@ -31,7 +31,7 @@ fn monitors_are_relative_to_the_corner_of_the_virtual_screen() {
 }
 
 #[test]
-fn the_cursor_is_inside_the_logical_desktop_box() {
+fn the_cursor_is_inside_the_desktop_box() {
     let (x, y) = cursor_local();
     let (w, h) = main_display_size();
     assert!((0..=w as i32).contains(&x) && (0..=h as i32).contains(&y), "{x},{y}");

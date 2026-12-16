@@ -424,7 +424,7 @@ pub(crate) const MONITORS_TIMEOUT: std::time::Duration = crate::transport::SETUP
 
 /// Sends `mine` as [`Control::Monitors`] and returns the peer's list, which the decode caps at
 /// [`overdesk_proto::MAX_MONITORS`] entries. Both sides send first, so neither waits on the other.
-/// Bounded by `MONITORS_TIMEOUT`; on timeout the link is closed. Every version 2 peer does this right
+/// Bounded by `MONITORS_TIMEOUT`; on timeout the link is closed. Every peer does this right
 /// after [`hello`].
 ///
 /// # Errors

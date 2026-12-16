@@ -270,7 +270,7 @@ pub(crate) struct Switcher {
     theirs_box: Rect,
     /// Whether the cursor is on the peer's screen.
     on_peer: bool,
-    /// Cursor position in global logical coordinates; always on a monitor of the computer that holds it.
+    /// Cursor position in global Desk pixels; always on a monitor of the computer that holds it.
     pos: (i32, i32),
 }
 
@@ -343,7 +343,7 @@ impl Switcher {
         (self.pos.0.saturating_sub(r.x), self.pos.1.saturating_sub(r.y))
     }
 
-    /// Moves the cursor by a relative delta in logical pixels. Leaving a monitor for a monitor of
+    /// Moves the cursor by a relative delta in Desk pixels. Leaving a monitor for a monitor of
     /// the other computer directly across the edge switches to it, at the same global coordinate;
     /// an edge with nothing across it clamps the cursor.
     pub fn move_by(&mut self, dx: i32, dy: i32) -> Move {

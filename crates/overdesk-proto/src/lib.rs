@@ -24,10 +24,12 @@ pub const MAX_SCREEN_SIDE: u32 = 65_535;
 /// Wire protocol revision announced in [`Control::Hello`]. Bumped on any change that
 /// makes old and new peers decode each other's frames differently, or that a peer must not
 /// be spoken to without. Version 2 is the per-monitor Desk: every peer must announce
-/// [`FEATURE_ARRANGE`] and send [`Control::Monitors`] right after its `Hello`, and a version 1 peer
-/// is refused by the `Hello` check on both sides. Optional extras are negotiated with the other
+/// [`FEATURE_ARRANGE`] and send [`Control::Monitors`] right after its `Hello`. Version 3 measures
+/// the Desk in native pixels (see [`Rect`]) instead of version 2's DPI-independent units, so the
+/// same numbers mean other sizes: an older peer is refused by the `Hello` check on both sides.
+/// Optional extras are negotiated with the other
 /// `FEATURE_*` bits of [`Control::Hello`], so a peer only sends what the other announced.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// [`Control::Hello`] feature bit: the peer types [`Control::KeyText`] (an Android TV).
 /// A sender must not send `KeyText` to a peer that did not announce it.
 pub const FEATURE_KEY_TEXT: u64 = 1;
@@ -45,7 +47,7 @@ pub const FEATURE_TRACKPAD: u64 = 16;
 /// [`Control::Hello`] feature bit: the sender understands [`Control::Lease`].
 pub const FEATURE_LEASE_BUILD: u64 = 32;
 /// [`Control::Hello`] feature bit: the peer takes [`Control::Monitors`] and mid-session
-/// [`Control::Desk`] edits. Mandatory in version 2: a peer that does not announce it is refused.
+/// [`Control::Desk`] edits. Mandatory since version 2: a peer that does not announce it is refused.
 pub const FEATURE_ARRANGE: u64 = 64;
 /// [`Control::Hello`] feature bit: the peer takes [`Control::Phone`]. A sender must not send
 /// `Phone` to a peer that did not announce it.
@@ -233,15 +235,15 @@ pub enum Control {
         name: String,
         /// Sender's operating system, used for modifier-key remapping.
         os: Os,
-        /// Width of the sender's screen in logical pixels.
+        /// Width of the sender's screen in pixels (see [`Rect`]).
         width: u32,
-        /// Height of the sender's screen in logical pixels.
+        /// Height of the sender's screen in pixels.
         height: u32,
         /// Optional capabilities the sender supports, as `FEATURE_*` bits. Unknown bits are
         /// ignored, so a newer peer can announce more than an older one understands.
         features: u64,
     },
-    /// Cursor focus moves to `peer`, at that peer's local logical coordinates. Motion
+    /// Cursor focus moves to `peer`, at that peer's local pixel coordinates. Motion
     /// datagrams of this focus period start at `seq`; older ones are stale.
     Focus {
         /// Peer that now holds the cursor.
@@ -348,8 +350,8 @@ pub enum Control {
         )]
         Vec<u8>,
     ),
-    /// The sender's monitors, in its own box coordinates (the box's top-left is the origin).
-    /// Every version 2 peer sends it right after [`Control::Hello`], and again whenever its
+    /// The sender's monitors in pixels, in its own box coordinates (the box's top-left is the
+    /// origin). Every peer sends it right after [`Control::Hello`], and again whenever its
     /// monitors change while connected: the box is the one around the list, so the new size
     /// travels with it. The receiver then authors a new [`Control::Desk`] around the new monitors
     /// and the link stays up.
@@ -643,7 +645,7 @@ pub struct ClipItem {
     pub size: u64,
 }
 
-/// One screen in the shared logical plane, owned by `peer`.
+/// One screen in the shared pixel plane (see [`Rect`]), owned by `peer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeskScreen {
     /// Device that owns and displays this screen.
@@ -652,13 +654,13 @@ pub struct DeskScreen {
     /// unique name; the open daemon does not look at it.
     #[serde(deserialize_with = "screen_name", serialize_with = "check_screen_name")]
     pub name: String,
-    /// Left edge in global logical coordinates.
+    /// Left edge in global Desk pixels.
     pub x: i32,
-    /// Top edge in global logical coordinates.
+    /// Top edge in global Desk pixels.
     pub y: i32,
-    /// Width in logical pixels; must be non-zero.
+    /// Width in pixels; must be non-zero.
     pub w: u32,
-    /// Height in logical pixels; must be non-zero.
+    /// Height in pixels; must be non-zero.
     pub h: u32,
 }
 
@@ -726,9 +728,9 @@ pub enum Pairing {
 pub struct Motion {
     /// Wrap-around sequence number; receivers drop anything not newer than the last.
     pub seq: u32,
-    /// Pointer x in logical coordinates local to the focused screen.
+    /// Pointer x in pixels local to the focused screen.
     pub x: i32,
-    /// Pointer y in logical coordinates local to the focused screen.
+    /// Pointer y in pixels local to the focused screen.
     pub y: i32,
 }
 

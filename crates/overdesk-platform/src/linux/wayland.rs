@@ -187,17 +187,26 @@ where
     Ok(done)
 }
 
-/// Desktop size in logical units (bounding box of all zones); `(0, 0)` until capture has read the zones.
+/// Desktop size in the compositor's units (bounding box of all zones); `(0, 0)` until capture has
+/// read the zones.
 ///
-/// Wayland needs no conversion here: InputCapture zones are the compositor's logical screen areas
-/// ("a logical representation of the physical screens", `GetZones` in the portal spec), libei
-/// motion is "in logical pixels" and RemoteDesktop absolute positions are in the stream's logical
-/// coordinate space. Read from the specs, not yet seen on a scaled screen.
+/// The Desk's unit is native pixels, but nothing here converts: InputCapture zones are the
+/// compositor's logical screen areas ("a logical representation of the physical screens",
+/// `GetZones` in the portal spec), libei motion is "in logical pixels" and RemoteDesktop absolute
+/// positions are in the stream's logical coordinate space. Nothing this adapter talks to says an
+/// output's scale: the zones carry none, injection goes through RemoteDesktop's D-Bus `Notify*` calls
+/// (no libei devices), and the only libei devices, InputCapture's, are relative pointers; libei's
+/// region scale (`reis` `Region::scale`) comes only with absolute-pointer devices.
+/// shortcut: on a scaled Wayland output the Desk shows logical sizes (1920 x 1080 at 150% reads
+/// 1280 x 720) and motion moves in logical pixels; upgrade by injecting through RemoteDesktop's
+/// `ConnectToEIS`, whose absolute-pointer device announces regions with their scale, matching them
+/// to the zones by offset, building a `crate::scale::Map` from them and converting sizes, positions
+/// and motion at this adapter's edge as macOS does (announcing the monitors again once known).
 pub fn main_display_size() -> (u32, u32) {
     PRIMARY.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or((0, 0))
 }
 
-/// The portal zones in logical units, relative to the desk box; empty until capture has read them.
+/// The portal zones in the compositor's units (see [`main_display_size`]), relative to the desk box; empty until capture has read them.
 pub fn monitors() -> Vec<Rect> {
     MONITORS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -446,7 +455,7 @@ impl Injector {
         with_pointer(|p| p.get()).unwrap_or((0.0, 0.0))
     }
 
-    /// Moves the pointer to a position in the desk box (logical units), as relative motion from where
+    /// Moves the pointer to a position in the desk box (the compositor's units), as relative motion from where
     /// it was last known to be.
     pub fn pointer(&mut self, x: f64, y: f64) {
         with_pointer(|p| p.move_to(x, y, &mut self.moves));
@@ -459,7 +468,7 @@ impl Injector {
         }
     }
 
-    /// Moves the pointer by a step in logical units. Sent as it is and never based on the tracked
+    /// Moves the pointer by a step in the compositor's units. Sent as it is and never based on the tracked
     /// position, which does not follow the user's own mouse; the compositor stops it at the monitors' edges.
     pub fn pointer_by(&mut self, dx: f64, dy: f64) {
         with_pointer(Pointer::stepped);

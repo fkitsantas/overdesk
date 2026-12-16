@@ -94,7 +94,8 @@ impl Notches {
 }
 
 /// Carries fractional mouse deltas between events so slow, precise trackpad and
-/// Magic Mouse motion is not rounded away.
+/// Magic Mouse motion is not rounded away. Windows reports whole pixels, the Desk's unit, so it has none.
+#[cfg(any(target_os = "macos", free_unix, test))]
 #[derive(Debug, Default)]
 pub(crate) struct Subpixel {
     // Fixed point in 1/1024 px: float remainders drift (0.2 - 1.2 != -1.0).
@@ -104,6 +105,7 @@ pub(crate) struct Subpixel {
     ry: i64,
 }
 
+#[cfg(any(target_os = "macos", free_unix, test))]
 impl Subpixel {
     /// Adds one event's fractional delta (points) and returns the whole points that are
     /// now due, keeping the fractional rest for the next call.
@@ -128,7 +130,7 @@ impl Subpixel {
 /// box is a device's "screen" on the Desk: capture reports positions relative to its origin and
 /// injection adds the origin back, so OS origins may be negative. The monitors need not fill it;
 /// these rectangles give the engine the holes.
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(free_unix, test))]
 pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
     let (ox, oy) = Rect::bounding(rects).map_or((0, 0), |b| (b.x, b.y));
     rects
@@ -142,7 +144,7 @@ pub(crate) fn box_relative(rects: &[Rect]) -> Vec<Rect> {
 }
 
 /// Global OS coordinates to box-relative ones (`origin` is the box's top-left).
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(free_unix, test))]
 pub(crate) fn to_local(global: i32, origin: i32) -> i32 {
     global.saturating_sub(origin)
 }
@@ -202,26 +204,26 @@ pub(crate) fn cursor_after<P>(posted: Option<(P, Instant)>, now: Instant, cursor
 }
 
 /// Whether the pixel at `p` is inside `z`.
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(free_unix, test))]
 pub(crate) fn contains(z: &Rect, p: (f64, f64)) -> bool {
     p.0 >= f64::from(z.x) && p.0 < z.right() as f64 && p.1 >= f64::from(z.y) && p.1 < z.bottom() as f64
 }
 
 /// The nearest point inside `z`; its edge if it has no pixel, as that must not panic the injector thread.
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(free_unix, test))]
 pub(crate) fn clamp(z: &Rect, p: (f64, f64)) -> (f64, f64) {
     let within = |v: f64, lo: i32, end: i64| v.clamp(lo.into(), (end - 1).max(lo.into()) as f64);
     (within(p.0, z.x, z.right()), within(p.1, z.y, z.bottom()))
 }
 
 /// The square of the distance from `p` to `q`, enough to compare two distances.
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(free_unix, test))]
 pub(crate) fn distance(p: (f64, f64), q: (f64, f64)) -> f64 {
     (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
 }
 
 /// Nearest point of any zone to `p`: `p` itself when inside one.
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(free_unix, test))]
 pub(crate) fn clamp_to_zones(zones: &[Rect], p: (f64, f64)) -> (f64, f64) {
     if zones.iter().any(|z| contains(z, p)) {
         return p;
@@ -397,14 +399,14 @@ impl MoveFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Captured {
     /// Relative motion plus where the system cursor is now (relative to the capture origin, see `to_local`), so the
-    /// engine never dead-reckons the local cursor. All in logical units (see `Rect`): the adapter has
-    /// already divided OS pixels by the screen's scale.
+    /// engine never dead-reckons the local cursor. All in the Desk's pixels (see `Rect`): the adapter
+    /// has already converted the OS's units (macOS points) by the display's scale.
     Moved {
-        /// Horizontal motion since the previous event, in logical units, positive to
+        /// Horizontal motion since the previous event, in pixels, positive to
         /// the right. Taken from the hardware delta, not from the
         /// difference between cursor positions, so it keeps flowing at screen edges.
         dx: i32,
-        /// Vertical motion since the previous event, in logical units, positive downwards.
+        /// Vertical motion since the previous event, in pixels, positive downwards.
         dy: i32,
         /// Current horizontal cursor position relative to the desktop's top-left corner.
         x: i32,

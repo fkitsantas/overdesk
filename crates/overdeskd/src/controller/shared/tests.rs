@@ -382,7 +382,7 @@ async fn moving_an_offline_computer_saves_the_place_shows_it_and_is_offered_at_t
     }
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(
-        saved.contains("\tabove\t0:above:1:0\t0,0,100,50;100,0,100,50\t1\t\n"),
+        saved.contains("\tabove\t0:above:1:0\t0,0,100,50;100,0,100,50\t1\t\tpx\n"),
         "{saved:?}"
     );
     // What does not fit, or is nobody's, changes nothing.

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The virtual screen and the process's DPI awareness. Everything this adapter reports or accepts
-//! (sizes, monitors, cursor positions, motion) is in logical units, as the protocol documents.
+//! (sizes, monitors, cursor positions, motion) is in each monitor's own pixels, as the protocol
+//! documents.
 //!
-//! Design. The process is per-monitor DPI aware (v2), so the OS speaks physical pixels on one
-//! virtual screen, but each monitor has its own scale (`GetDpiForMonitor`, effective dpi / 96),
-//! so physical pixels cannot be divided by one number. [`Screens`] keeps a piecewise map instead
-//! (see `crate::scale`): each monitor gets a logical rectangle (its size divided by its scale)
-//! and the primary stays at the origin; a monitor that adjoins a placed one is put flush against
-//! it, slid along the edge by the physical offset in the placed monitor's scale, as Windows'
-//! arrangement view draws monitors at their scaled size. A point is converted by the monitor
-//! that holds it (the nearest one in a hole); motion is scaled by the monitor the cursor is on.
-//! The logical desktop box starts at 0,0, so coordinates are box-relative as before. The
-//! conversion happens here, at the boundary: capture reports logical, injection takes logical.
+//! Design. The process is per-monitor DPI aware (v2), so the OS speaks real pixels on one virtual
+//! screen, whatever each monitor's scale: a 1920 x 1080 laptop at 125% is 1920 x 1080, as in
+//! Windows' display settings. [`Screens`] keeps a map of the monitors (see `crate::scale`) with
+//! one pixel per pixel: it moves the virtual screen's corner to 0,0, so coordinates are
+//! box-relative, and keeps a point on the monitor nearest it (a hole has none).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
@@ -20,8 +16,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows_sys::Win32::UI::HiDpi::{
-    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
-    GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
+    SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -30,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::input::{Rect, Stamped, Warning};
-use crate::scale::Map;
+use crate::scale::{Map, Scale};
 
 /// Makes this process report coordinates in real pixels, not DPI-virtualised ones.
 /// Process-wide, set once; a refusal is returned by every call.
@@ -70,7 +66,7 @@ pub(super) struct Screens {
     /// The virtual screen (bounding box of all monitors) in global pixels; its origin is
     /// negative when a monitor sits left of or above the primary one.
     pub(super) virt: Rect,
-    /// Pixels to logical units and back.
+    /// Global pixels to desktop-box pixels and back.
     pub(super) map: Map,
 }
 
@@ -100,22 +96,19 @@ fn read_screens() -> Screens {
             h: GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
         }
     };
-    /// What `EnumDisplayMonitors` finds: up to [`MAX`] monitors with their dpi, no allocation.
+    /// What `EnumDisplayMonitors` finds: up to [`MAX`] monitors, no allocation.
     struct Found {
         /// How many are filled in.
         n: usize,
-        /// Each monitor's rectangle in pixels and effective dpi.
-        list: [(Rect, u32); MAX],
+        /// Each monitor's rectangle in pixels, at one pixel per pixel.
+        list: [(Rect, Scale); MAX],
     }
     /// Most monitors that count (the protocol's limit).
     const MAX: usize = 16;
     /// `EnumDisplayMonitors` callback: appends the monitor to the `Found` in `data`.
-    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the `&mut Found` passed below, alive for the whole call; `r` is valid.
         let (found, r) = unsafe { (&mut *(data as *mut Found), &*r) };
-        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-        // SAFETY: two valid out-pointers; on failure they stay 0, which `Map` takes as 100%.
-        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
         if found.n < MAX {
             let rect = Rect {
                 x: r.left,
@@ -123,14 +116,14 @@ fn read_screens() -> Screens {
                 w: (r.right - r.left) as u32,
                 h: (r.bottom - r.top) as u32,
             };
-            found.list[found.n] = (rect, dpi_x);
+            found.list[found.n] = (rect, (1, 1));
             found.n += 1;
         }
         1
     }
     let mut found = Found {
         n: 0,
-        list: [(virt, 96); MAX],
+        list: [(virt, (1, 1)); MAX],
     };
     // SAFETY: the callback only runs during this call and `found` outlives it.
     unsafe {
@@ -141,7 +134,7 @@ fn read_screens() -> Screens {
             &mut found as *mut _ as LPARAM,
         )
     };
-    // Nothing listed: the virtual screen as one monitor at 100%.
+    // Nothing listed: the virtual screen as one monitor.
     let map = Map::tiled(&found.list[..found.n.max(1)]);
     Screens { virt, map }
 }
@@ -160,13 +153,13 @@ pub(super) fn primary_screen() -> Rect {
     }
 }
 
-/// Desktop size in logical units: the box around all monitors, this PC's screen on the Desk.
+/// Desktop size in pixels: the box around all monitors, this PC's screen on the Desk.
 pub fn main_display_size() -> (u32, u32) {
     // Cached, like `monitors`, so a layout read asks the OS once and both describe one reading.
     screens().map.size()
 }
 
-/// Each monitor's rectangle in logical units, relative to the desktop box (see [`main_display_size`]).
+/// Each monitor's rectangle in pixels, relative to the desktop box (see [`main_display_size`]).
 pub fn monitors() -> Vec<Rect> {
     screens().map.rects().collect()
 }
@@ -187,9 +180,9 @@ pub(super) fn cursor_pixels() -> (i32, i32) {
     (at.x, at.y)
 }
 
-/// The system cursor in logical, desktop-box-relative units.
+/// The system cursor in desktop-box-relative pixels.
 pub(super) fn cursor_local() -> (i32, i32) {
-    screens().map.logical_point(cursor_pixels())
+    screens().map.desk_point(cursor_pixels())
 }
 
 #[cfg(test)]

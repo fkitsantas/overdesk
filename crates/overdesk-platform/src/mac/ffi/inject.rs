@@ -11,9 +11,9 @@ use objc2_core_graphics::{
 };
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
-use super::display::{desktop_bounds, displays};
+use super::display::map;
 use super::{INJECTED_TAG, MacError, permissions};
-use crate::input::{Notches, Pressed, Rect, cap_scroll, clamp_to_zones, cursor_after, tracked_injector};
+use crate::input::{Notches, Pressed, cap_scroll, cursor_after, tracked_injector};
 use crate::mac::events::{ClickCounter, FLAG_CAPS, MoveKind, flags_for, key_flags, move_kind, phase_to_cg};
 use crate::mac::keymap::code_to_vk;
 use crate::typing::{typed, utf16_chunks};
@@ -200,15 +200,13 @@ impl Injector {
         deliver(ev);
     }
 
-    /// Moves the pointer to desktop-box coordinates (points, top-left origin).
+    /// Moves the pointer to desktop-box coordinates (pixels, top-left origin), at the point of the
+    /// display that holds them.
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let Rect { x: ox, y: oy, w, h } = desktop_bounds();
-        // The system cursor stops at the displays' edge, so the stored position must too, or
-        // clicks and drags would be posted at a point the cursor can never be at. shortcut: the
-        // bounding box, not each display's shape; refine for L-shaped layouts.
-        let (x, y) = (x + f64::from(ox), y + f64::from(oy));
-        let clamp = |v: f64, lo: i32, len: u32| v.clamp(f64::from(lo), f64::from(lo) + f64::from(len.max(1) - 1));
-        let (x, y) = (clamp(x, ox, w), clamp(y, oy, h));
+        // Kept on a display (the nearest one in a gap): the system cursor stops at the displays'
+        // edges, so the stored position must too, or clicks and drags would be posted at a point
+        // the cursor can never be at.
+        let (x, y) = map().os_of((x, y));
         let (dx, dy) = (x - self.pos.x, y - self.pos.y);
         (self.pos, self.moved) = (CGPoint { x, y }, Some(Instant::now()));
         let (ty, button) = match move_kind(self.buttons.as_slice()) {
@@ -243,22 +241,24 @@ impl Injector {
         })
     }
 
-    /// Moves the pointer by a step from where the cursor is, stopping at the displays' edges.
+    /// Moves the pointer by a step in pixels from where the cursor is, stopping at the displays' edges.
     pub fn pointer_by(&mut self, dx: f64, dy: f64) {
         // Also what `pointer` takes the event's deltas from, so apps that read those see this step.
         self.pos = self.at();
-        let Rect { x: ox, y: oy, .. } = desktop_bounds();
-        // Each display's shape and not only the box: steps into a gap would add up unseen, and the
-        // cursor would stand still until as many came back.
-        let (x, y) = clamp_to_zones(&displays(), (self.pos.x + dx, self.pos.y + dy));
-        self.pointer(x - f64::from(ox), y - f64::from(oy));
+        let map = map();
+        // Pixels to points by the display the cursor is on, as the cursor moves there. Only the
+        // target goes through the map: a cursor on a display's last point is its last pixel, and a
+        // step of one pixel back from there would land on that point again. A target in a gap
+        // goes to the nearest display, so steps into it never add up unseen.
+        let k = map.scale_at((self.pos.x, self.pos.y));
+        let (x, y) = map.desk_of((self.pos.x + dx / k, self.pos.y + dy / k));
+        self.pointer(x, y);
     }
 
-    /// Where the system cursor actually is now (desktop-box points).
+    /// Where the system cursor actually is now (desktop-box pixels).
     pub fn cursor() -> (f64, f64) {
         let p = system_cursor().unwrap_or(CGPoint { x: 0.0, y: 0.0 });
-        let Rect { x: ox, y: oy, .. } = desktop_bounds();
-        (p.x - f64::from(ox), p.y - f64::from(oy))
+        map().desk_of((p.x, p.y))
     }
 
     /// Ends the gestures and the scroll left open, if any. An end carries no movement: the last Changed

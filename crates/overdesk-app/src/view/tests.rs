@@ -1618,7 +1618,7 @@ fn with_no_computer_to_show_the_desk_says_a_paired_one_appears_there() {
     let items = reading_of(&alone);
     assert!(
         items.iter().any(|i| i.kind == crate::a11y::Kind::Text
-            && i.label == "Desk. Your monitors: 1 is 1600 by 900, 2 is 2560 by 1440."),
+            && i.label == "Desk. Your monitors: 1 is 1600 by 900 pixels, 2 is 2560 by 1440 pixels."),
         "{:?}",
         items.iter().map(|i| &i.label).collect::<Vec<_>>()
     );
@@ -1634,7 +1634,7 @@ fn a_reader_hears_the_desk_the_move_button_by_where_the_computer_sits_and_a_live
     assert!(
         find(
             Kind::Text,
-            "Desk. Your monitors: 1 is 1600 by 900, 2 is 2560 by 1440. Studio, right of your monitor 2."
+            "Desk. Your monitors: 1 is 1600 by 900 pixels, 2 is 2560 by 1440 pixels. Studio, right of your monitor 2."
         )
         .is_some(),
         "the map in words"

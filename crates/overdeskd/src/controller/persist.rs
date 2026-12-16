@@ -18,7 +18,7 @@ use super::Side;
 use crate::Arrangement;
 
 /// The file in the store folder with one line per paired computer, tab-separated and in this order:
-/// hex id, name, OS id, side, placement, monitors, last, address. A field that is not known yet is empty.
+/// hex id, name, OS id, side, placement, monitors, last, address, unit. A field that is not known yet is empty.
 ///
 /// Only the first four existed in the first format, and a reader takes the fields it knows and ignores
 /// any after them, so an older build still reads its side word from a newer file. The side is written
@@ -26,8 +26,14 @@ use crate::Arrangement;
 /// ([`Arrangement::Side`]) without being rewritten. The placement is `mine:side:theirs:offset` (see
 /// [`Placement`]) and the monitors are `x,y,w,h` each, `;` between, box-relative; `last` counts up
 /// from 1 with each computer that connects, so the highest is the most recent. The address is
-/// `a.b.c.d:port`.
+/// `a.b.c.d:port`. The unit is [`UNIT`]: offsets and monitors are in native pixels. A line without it
+/// is from a build that measured the Desk in DPI-independent units, whose numbers mean other sizes:
+/// its offset is read as 0 (the same monitors still face each other, starting level) and its monitors
+/// as unknown until the computer announces them again, so nothing is shifted by a stale number.
 pub(super) const PEERS_FILE: &str = "peers.txt";
+
+/// The last field of a line whose offset and monitors are native pixels (see [`PEERS_FILE`]).
+const UNIT: &str = "px";
 
 /// What is remembered of one paired computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,6 +125,12 @@ fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
             let monitors = f.next().map(parse_monitors).unwrap_or_default();
             let last = f.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
             let address = f.next().and_then(|s| s.trim().parse().ok());
+            // An older unit: the same monitor pair, but neither its offset nor its sizes.
+            let (placement, monitors) = if f.next().is_some_and(|u| u.trim() == UNIT) {
+                (placement, monitors)
+            } else {
+                (placement.map(|p| Placement { offset: 0, ..p }), Vec::new())
+            };
             Some((
                 id,
                 Known {
@@ -155,7 +167,7 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
                 .join(";");
             let address = k.address.map_or_else(String::new, |a| a.to_string());
             format!(
-                "{}\t{}\t{os}\t{side}\t{placement}\t{monitors}\t{}\t{address}\n",
+                "{}\t{}\t{os}\t{side}\t{placement}\t{monitors}\t{}\t{address}\t{UNIT}\n",
                 id.to_hex(),
                 k.name,
                 k.last

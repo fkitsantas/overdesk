@@ -848,7 +848,7 @@ fn monitors_are_pinned_on_the_wire_and_the_version_and_bit_are_new() {
         [0, 0, 0, 8, 13, 1, 0, 1, 0x80, 0x0F, 0xB8, 0x08]
     );
     assert_eq!(encode_frame(&monitors(vec![])).unwrap(), [0, 0, 0, 2, 13, 0]);
-    assert_eq!((PROTOCOL_VERSION, FEATURE_ARRANGE, MAX_MONITORS), (2, 64, 16));
+    assert_eq!((PROTOCOL_VERSION, FEATURE_ARRANGE, MAX_MONITORS), (3, 64, 16));
 }
 
 #[test]

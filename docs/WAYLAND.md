@@ -26,7 +26,7 @@ an edge pixel (`x >= w-1 && dx > 0`, and so on) and the delta pushes outward. So
 
 - An InputCapture `Activated` becomes one ordinary `Captured::Moved { dx, dy, x, y }`: a unit push outward across the
   barrier's edge, with `x, y` on the edge of the zone that barrier lies on, relative to the desk box (the bounding box
-  of all zones, in logical units).
+  of all zones, in the compositor's logical units).
 - Barriers go on the outer edges of the union of all zones that have a neighbouring screen: along each zone's own
   edge, where no other zone lies directly across. Beside a taller monitor that includes the notch a shorter one
   leaves, so a computer placed there is reached from both. The portal denies a barrier that spans two zones, so each
@@ -148,7 +148,7 @@ portals; if they are unavailable the error says so and that XWayland/X11 is not 
   Sway and Hyprland only receive and share the clipboard. RemoteDesktop with EIS: GNOME and Plasma 6.0+.
 - The compositor, not Overdesk, decides when capture starts; the release position is only a hint.
 - Absolute pointer motion needs a ScreenCast stream; relative motion with a tracked position is used (see Injection).
-- Fractional scaling: zones and motion are in logical units, like everything the engine sees, so nothing is converted.
+- Fractional scaling: zones and motion stay in the compositor's logical units, as nothing Overdesk uses gives a zone's scale (libei's region scale comes only with an absolute-pointer device, which injecting through RemoteDesktop's `ConnectToEIS` instead of its D-Bus calls would provide). The rest of the desk is in native pixels, so a scaled Wayland screen is smaller on the desk than its pixels; see the `shortcut:` in `linux/wayland.rs`.
 - The escape chord must be read from EIS keys while captured.
 - Clipboard: receiving works everywhere. Sending works on KDE (6.7+), Sway (1.11+) and Hyprland, which have a
   data-control protocol (`ext-data-control-v1`, else `wlr-data-control`): the offered MIME types are read, and a copy

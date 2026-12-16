@@ -257,7 +257,7 @@ fn a_blocked_pinch_keeps_ctrl_tracked_so_it_is_released() {
 }
 
 #[test]
-fn the_cursor_is_read_inside_the_logical_desktop_box() {
+fn the_cursor_is_read_inside_the_desktop_box() {
     let (w, h) = crate::win::ffi::main_display_size();
     let (x, y) = Injector::cursor();
     assert!(

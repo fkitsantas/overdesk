@@ -112,10 +112,10 @@ fn the_map_is_read_out_with_every_monitor_numbered_and_where_the_other_computer_
     let said = reading(&[me(), right_of_both()]);
     assert_eq!(
         said,
-        "Desk. Your monitors: 1 is 1600 by 900, 2 is 2560 by 1440. Laptop, right of your monitor 2."
+        "Desk. Your monitors: 1 is 1600 by 900 pixels, 2 is 2560 by 1440 pixels. Laptop, right of your monitor 2."
     );
     let lone = reading(&[block(1, "Mac", vec![r(0, 0, 1440, 900)], true)]);
-    assert_eq!(lone, "Desk. Your screen is 1440 by 900.");
+    assert_eq!(lone, "Desk. Your screen is 1440 by 900 pixels.");
     let away = reading(&[me(), other_at((4160, 0), false)]);
     assert!(away.ends_with("Laptop, offline, right of your monitor 2."), "{away}");
     assert_eq!(reading(&[]), "Desk. ");

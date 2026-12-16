@@ -322,18 +322,12 @@ fn relative(dx: i32, dy: i32) -> RAWMOUSE {
     m
 }
 
-/// What a move of `d` pixels becomes at the logical point `at` on this PC's own monitors (unchanged at 100%).
-fn logical(at: (i32, i32), (dx, dy): (i32, i32)) -> (i32, i32) {
-    let (fx, fy) = screens().map.delta(at, dx, dy);
-    Subpixel::default().feed(fx, fy)
-}
-
 #[test]
 fn a_relative_move_is_forwarded_at_the_spot_the_cursor_is_held() {
     let (_swallow, rx) = install(true);
     CTX.with_borrow_mut(|c| c.as_mut().unwrap().pinned = Some((40, 50)));
     mouse_report(relative(7, -3), false, Instant::now());
-    let (dx, dy) = logical((40, 50), (7, -3));
+    let (dx, dy) = (7, -3); // pixels, the Desk's unit, at any scale
     assert_eq!(sent(&rx), [Captured::Moved { dx, dy, x: 40, y: 50 }]);
     mouse_report(relative(0, 0), false, Instant::now());
     assert!(sent(&rx).is_empty(), "no movement, nothing to say");
@@ -355,7 +349,7 @@ fn an_absolute_device_reports_the_change_since_its_last_position() {
     assert_eq!(
         sent(&rx),
         [Captured::Moved {
-            dx: logical((0, 0), (moved, 0)).0,
+            dx: moved,
             dy: 0,
             x: 0,
             y: 0
@@ -509,7 +503,7 @@ fn a_curve_value_is_five_points_of_exactly_forty_bytes() {
 }
 
 #[test]
-fn the_pointer_model_falls_back_to_plain_scaling_and_leaves_the_dpi_to_the_monitor() {
+fn the_pointer_model_falls_back_to_plain_scaling_with_no_dpi_factor() {
     let plain = Ballistics::new(10, false, None);
     assert_eq!(ballistics_from(None, None, None), plain, "nothing readable");
     assert_eq!(
@@ -595,7 +589,7 @@ fn an_absolute_report_for_the_virtual_desktop_spans_every_monitor() {
     assert_eq!(
         sent(&rx),
         [Captured::Moved {
-            dx: logical((0, 0), (moved, 0)).0,
+            dx: moved,
             dy: 0,
             x: 0,
             y: 0

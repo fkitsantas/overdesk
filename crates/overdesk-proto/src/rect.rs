@@ -3,20 +3,22 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A screen or monitor rectangle in a global desktop plane, always in logical (DPI-independent)
-/// units: 1 unit is a macOS point, a Windows pixel at 100% (96 dpi), an X11 pixel at `Xft.dpi` 96, a
-/// Wayland compositor's logical pixel. Every platform adapter converts at its boundary, so a
-/// rectangle, a cursor position or a motion means the same on every computer; only the
-/// platform-internal helpers (such as the Windows pixel layout) hold OS pixels.
+/// A screen or monitor rectangle in a global desktop plane, always in each monitor's native
+/// pixels, the sizes the OS's own display settings show: a 1920 x 1080 laptop at 125% is
+/// 1920 x 1080, a Retina display its backing pixels (3024 x 1964 for 1512 x 982 points). The
+/// scale setting changes nothing here. Every platform adapter converts at its boundary (macOS
+/// from points, display by display), so a rectangle, a cursor position or a motion means the
+/// same on every computer; only platform-internal helpers hold OS units. One exception: a scaled
+/// Wayland output is in the compositor's logical pixels, as the portals give no scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
-    /// Left edge in global logical coordinates.
+    /// Left edge in global pixels.
     pub x: i32,
-    /// Top edge in global logical coordinates.
+    /// Top edge in global pixels.
     pub y: i32,
-    /// Width in logical pixels.
+    /// Width in pixels.
     pub w: u32,
-    /// Height in logical pixels.
+    /// Height in pixels.
     pub h: u32,
 }
 
@@ -26,13 +28,13 @@ impl Rect {
         Self { x: 0, y: 0, w, h }
     }
 
-    /// Exclusive right edge (`x + w`) in global logical coordinates.
+    /// Exclusive right edge (`x + w`) in global pixels.
     // i64 so x + w cannot overflow; check_rect guarantees results fit i32.
     pub fn right(&self) -> i64 {
         self.x as i64 + self.w as i64
     }
 
-    /// Exclusive bottom edge (`y + h`) in global logical coordinates.
+    /// Exclusive bottom edge (`y + h`) in global pixels.
     pub fn bottom(&self) -> i64 {
         self.y as i64 + self.h as i64
     }

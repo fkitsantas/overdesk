@@ -40,7 +40,7 @@ pub struct Injector {
     buttons: Pressed<Button>,
     /// Carries the fraction of a Ctrl+wheel step between pinch events.
     pinch: Notches,
-    /// Where (logical, desktop-box-relative) and when this injector last moved the pointer.
+    /// Where (desktop-box pixels) and when this injector last moved the pointer.
     moved: Option<((i32, i32), Instant)>,
 }
 
@@ -201,17 +201,17 @@ impl Injector {
         })
     }
 
-    /// Where the system cursor is now (logical, desktop-box-relative).
+    /// Where the system cursor is now (desktop-box pixels).
     pub fn cursor() -> (f64, f64) {
         let (x, y) = cursor_local();
         (f64::from(x), f64::from(y))
     }
 
-    /// Moves the pointer to a logical, desktop-box-relative position. The monitor that holds it
+    /// Moves the pointer to a desktop-box position in pixels. The monitor that holds it
     /// gives its pixel; `MOUSEEVENTF_VIRTUALDESK` maps 0..=65535 across the whole virtual screen.
     pub fn pointer(&mut self, x: f64, y: f64) {
         let Screens { virt, map } = screens(); // cached for about a second, so a hot-plugged monitor is picked up within that
-        let (px, py) = map.physical_point((x as i32, y as i32));
+        let (px, py) = map.os_point((x as i32, y as i32));
         let (ax, ay) = absolute(px.saturating_sub(virt.x), py.saturating_sub(virt.y), virt.w, virt.h);
         LAST_WARP.store((u64::from(ax as u16) << 16) | u64::from(ay as u16), Ordering::Relaxed);
         let sent = send_inputs(&[mouse_input(
@@ -221,7 +221,7 @@ impl Injector {
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )]);
         // The pixel's own point: past the monitors' edges the cursor stops there.
-        self.moved = sent.then(|| (map.logical_point((px, py)), Instant::now()));
+        self.moved = sent.then(|| (map.desk_point((px, py)), Instant::now()));
     }
 
     /// Moves the pointer by a step from where the cursor is (see `cursor_after`), stopping at the

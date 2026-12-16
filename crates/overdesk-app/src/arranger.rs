@@ -193,7 +193,7 @@ pub(crate) fn offset_words(p: Placement) -> Option<String> {
 
 /// The map in words, for a screen reader: each monitor's number and size, and where the other computer sits.
 pub(crate) fn reading(blocks: &[BlockView]) -> String {
-    let size = |r: &Rect| format!("{} by {}", r.w, r.h);
+    let size = |r: &Rect| format!("{} by {} pixels", r.w, r.h);
     let mut said = String::from("Desk. ");
     if let Some(me) = blocks.first() {
         match me.monitors.as_slice() {

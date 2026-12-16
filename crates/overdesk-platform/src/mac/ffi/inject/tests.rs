@@ -90,37 +90,34 @@ fn every_posted_event_is_tagged_as_ours() {
 }
 
 #[test]
-fn the_pointer_moves_inside_the_desktop_box_and_stops_at_its_edge() {
-    let Rect { x: ox, y: oy, w, h } = desktop_bounds();
+fn the_pointer_goes_to_the_point_of_its_pixel_and_stops_on_a_display() {
+    let map = map();
     let mut inj = injector();
-    inj.pointer(10.0, 20.0);
+    let (x, y) = map.desk_of((10.0, 20.0));
+    inj.pointer(x, y);
     let ev = one();
     assert_eq!(ty(&ev), CGEventType::MouseMoved);
     let at = CGEvent::location(Some(&ev));
-    assert_eq!((at.x, at.y), (f64::from(ox) + 10.0, f64::from(oy) + 20.0));
+    assert_eq!((at.x, at.y), (10.0, 20.0));
     let (px, py) = (at.x, at.y);
     inj.pointer(1.0e9, -1.0e9);
     let ev = one();
     let at = CGEvent::location(Some(&ev));
+    assert_eq!((at.x, at.y), map.os_of((1.0e9, -1.0e9)), "kept on the nearest display");
     assert_eq!(
+        map.os_of(map.desk_of((at.x, at.y))),
         (at.x, at.y),
-        (f64::from(ox) + f64::from(w - 1), f64::from(oy)),
-        "clamped to the box corner"
+        "a point on a display"
     );
     let dx = CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaX);
     let dy = CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaY);
-    assert_eq!((dx, dy), (at.x - px, at.y - py));
-    assert!(h > 0);
+    assert_eq!((dx, dy), (at.x - px, at.y - py), "deltas in points, as macOS speaks");
 }
 
 #[test]
-fn the_cursor_is_read_in_desktop_box_coordinates() {
-    let Rect { x, y, .. } = desktop_bounds();
-    CURSOR.set(CGPoint {
-        x: f64::from(x) + 7.0,
-        y: f64::from(y) + 9.0,
-    });
-    assert_eq!(Injector::cursor(), (7.0, 9.0));
+fn the_cursor_is_read_in_desktop_box_pixels() {
+    CURSOR.set(CGPoint { x: 7.0, y: 9.0 });
+    assert_eq!(Injector::cursor(), map().desk_of((7.0, 9.0)));
 }
 
 /// A point of the main display, whose corner is 0,0 in global points.
@@ -143,8 +140,8 @@ fn a_click_lands_where_the_user_left_the_cursor_and_right_after_a_move_where_tha
         assert_eq!(CGEvent::location(Some(&ev)), main_display(50.0, 60.0));
     }
     // The system has not moved its cursor yet when the click follows a move at once.
-    let Rect { x: ox, y: oy, .. } = desktop_bounds();
-    inj.pointer(200.0 - f64::from(ox), 210.0 - f64::from(oy));
+    let (x, y) = map().desk_of((200.0, 210.0));
+    inj.pointer(x, y);
     inj.moved = Some(Instant::now() + Duration::from_secs(60)); // a slow test machine is no pause
     inj.button(Button::Left, true);
     let press = posted().remove(1);
@@ -169,29 +166,40 @@ fn a_step_starts_from_the_users_cursor_and_the_next_one_from_there() {
     a_while_later(&mut inj);
     posted();
     CURSOR.set(main_display(50.0, 60.0));
+    // Steps in pixels are points divided by the display's scale (two on Retina).
+    let map = map();
+    let k = map.scale_at((50.0, 60.0));
     inj.pointer_by(3.0, -4.0);
     let ev = one();
-    assert_eq!(CGEvent::location(Some(&ev)), main_display(53.0, 56.0));
+    assert_eq!(
+        CGEvent::location(Some(&ev)),
+        main_display(50.0 + 3.0 / k, 60.0 - 4.0 / k)
+    );
     assert_eq!(
         CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaX),
-        3.0
+        3.0 / k
     );
     assert_eq!(
         CGEvent::double_value_field(Some(&ev), CGEventField::MouseEventDeltaY),
-        -4.0
+        -4.0 / k
     );
     inj.moved = Some(Instant::now() + Duration::from_secs(60)); // the system's cursor still lags
     inj.pointer_by(1.0, 1.0);
-    assert_eq!(CGEvent::location(Some(&one())), main_display(54.0, 57.0));
+    assert_eq!(
+        CGEvent::location(Some(&one())),
+        main_display(50.0 + 4.0 / k, 60.0 - 3.0 / k)
+    );
     // Past every display it stops on one, so the way back starts at once.
     inj.pointer_by(1.0e6, 1.0e6);
     let at = CGEvent::location(Some(&one()));
-    // A sleeping screen leaves no active display to land on (the Mac was left alone during the run).
-    let shown = displays();
-    assert!(
-        shown.is_empty() || shown.iter().any(|d| d.contains((at.x as i64, at.y as i64))),
-        "{at:?}"
+    assert_eq!(
+        map.os_of(map.desk_of((at.x, at.y))),
+        (at.x, at.y),
+        "{at:?} is on a display"
     );
+    // One pixel back from a display's last point moves off it.
+    inj.pointer_by(-1.0, 0.0);
+    assert!(CGEvent::location(Some(&one())).x < at.x);
 }
 
 #[test]

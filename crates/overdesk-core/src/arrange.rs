@@ -199,7 +199,7 @@ fn to_i32(v: i64) -> Result<i32, LayoutError> {
 }
 
 /// Where the other computer sits: its monitor `theirs` is on `side` of our monitor `mine`, and
-/// starts `offset` logical pixels further along the shared edge than ours does (down for `Left` and
+/// starts `offset` Desk pixels further along the shared edge than ours does (down for `Left` and
 /// `Right`, right for `Above` and `Below`). Valid only against the two [`Block`]s it was made for;
 /// [`Placement::origin`] says whether it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

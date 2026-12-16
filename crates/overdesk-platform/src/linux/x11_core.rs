@@ -115,7 +115,7 @@ pub(super) fn button_event(n: u32, pressed: bool, swallowing: bool) -> Option<Ca
     }
 }
 
-/// Decodes the raw motion events of every pointing device into whole logical units.
+/// Decodes the raw motion events of every pointing device into whole pixels.
 pub(super) struct RawMotion {
     /// Absolute source devices and their X and Y valuator ranges (see [`absolute_devices`]).
     absolute: Absolute,
@@ -125,8 +125,6 @@ pub(super) struct RawMotion {
     last_abs: HashMap<u16, (f64, f64)>,
     /// Carries the fractional part of accelerated motion between events.
     motion: Subpixel,
-    /// The desktop's dpi: pixels of motion become logical units of 96 per inch.
-    dpi: u32,
 }
 
 impl RawMotion {
@@ -137,7 +135,6 @@ impl RawMotion {
             screen,
             last_abs: HashMap::new(),
             motion: Subpixel::default(),
-            dpi: 96,
         }
     }
 
@@ -145,11 +142,6 @@ impl RawMotion {
     pub(super) fn set_devices(&mut self, absolute: Absolute) {
         self.last_abs.retain(|id, _| absolute.contains_key(id));
         self.absolute = absolute;
-    }
-
-    /// The desktop's scale changed (see `xft_dpi`).
-    pub(super) fn set_dpi(&mut self, dpi: u32) {
-        self.dpi = dpi.max(96); // never below 100%, and 0 is "not read"
     }
 
     /// The root window was resized.
@@ -162,7 +154,7 @@ impl RawMotion {
         self.last_abs.clear();
     }
 
-    /// The whole logical units due after a raw motion of source device `source` carrying `values` for the
+    /// The whole pixels due after a raw motion of source device `source` carrying `values` for the
     /// axes `mask` marks, keeping the fractional rest.
     pub(super) fn feed(&mut self, source: u16, mask: &[u32], values: &[Fp3232]) -> (i32, i32) {
         let (x, y) = (valuator(mask, values, 0), valuator(mask, values, 1));
@@ -179,12 +171,11 @@ impl RawMotion {
         } else {
             (x.unwrap_or(0.0), y.unwrap_or(0.0))
         };
-        let k = 96.0 / f64::from(self.dpi);
-        self.motion.feed(dx * k, dy * k)
+        self.motion.feed(dx, dy)
     }
 }
 
-/// What a raw move of `delta` whole logical units reports, or `None` when the engine has no use for it.
+/// What a raw move of `delta` whole pixels reports, or `None` when the engine has no use for it.
 /// While swallowing (`frozen` is where the cursor is held) it first calls `warp` to put the cursor
 /// back there (a core warp makes no raw event), so it never reaches a screen edge and stalls; the
 /// raw deltas keep flowing regardless. Otherwise `pointer` says where the cursor is.
@@ -210,8 +201,8 @@ pub(super) fn move_report(
         }
         None => pointer(),
     };
-    // The cursor in logical units, like the motion (`delta`, already scaled).
-    let (x, y) = map.logical_point((i32::from(x), i32::from(y)));
+    // The cursor in box pixels, like the motion.
+    let (x, y) = map.desk_point((i32::from(x), i32::from(y)));
     // Far from every edge the engine has no use for a move.
     tx.wants_move(dx, dy, x, y, frozen.is_some())
         .then_some(Captured::Moved { dx, dy, x, y })

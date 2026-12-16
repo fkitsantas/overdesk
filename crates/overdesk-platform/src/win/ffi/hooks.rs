@@ -30,12 +30,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use super::display::{cursor_local, cursor_pixels, ensure_dpi_aware, primary_screen, screens, virtual_screen};
+use super::display::{cursor_local, ensure_dpi_aware, primary_screen, virtual_screen};
 use super::window::{message_window, pump, quit_thread};
 use super::{Captured, INJECTED_TAG, WinError, XBUTTON2, wide};
 use crate::input::{
-    CAPS_CODE, EscapeChord, Held, IdleGuard, LocalDowns, Sink, Subpixel, abs_delta_unless_own, passes_unforwarded,
-    scale_abs,
+    CAPS_CODE, EscapeChord, Held, IdleGuard, LocalDowns, Sink, abs_delta_unless_own, passes_unforwarded, scale_abs,
 };
 use crate::win::events::{
     Ballistics, CapsTracker, held_buttons, hook_is_dead, is_fake_modifier_scan, is_touchpad_report, raw_button_edges,
@@ -73,11 +72,9 @@ struct HookCtx {
     /// Caps Lock as the keys that reached the OS leave it; see [`caps_lock_on`].
     caps: CapsTracker,
     /// While swallowing: where the cursor was when that began (it is held there, and the engine
-    /// ignores the position while driving), so a move does not ask Windows for it. Logical, like
-    /// everything this adapter reports.
+    /// ignores the position while driving), so a move does not ask Windows for it. Desktop-box
+    /// pixels, like everything this adapter reports.
     pinned: Option<(i32, i32)>,
-    /// The fraction of a logical unit a motion's scaling left over, carried to the next one.
-    carry: Subpixel,
 }
 
 /// Caps Lock as tracked by the capture thread: 1 on, 0 off, -1 not capturing (unknown).
@@ -607,23 +604,15 @@ fn send_motion(ctx: &mut HookCtx, dx: i32, dy: i32, absolute: bool, now: Instant
         ctx.ballistics.apply(dx, dy, dt_ms)
     };
     let swallowing = ctx.swallow.load(Ordering::Relaxed);
-    // Mid-screen and short: no need to read the cursor at all. (A pixel is never larger than a
-    // logical unit here, so judging the step in pixels only keeps more, never less.)
-    if ctx.tx.skips_move(dx, dy, swallowing) {
+    // Mid-screen and short: no need to read the cursor at all.
+    if (dx, dy) == (0, 0) || ctx.tx.skips_move(dx, dy, swallowing) {
         return;
     }
-    // One read of the cached map serves both the cursor and the delta: this runs per mouse report.
-    let map = screens().map;
+    // The motion is already in pixels, the Desk's unit: only the cursor needs the box's corner.
     let (x, y) = match ctx.pinned {
         Some(at) if swallowing => at,
-        _ => map.logical_point(cursor_pixels()),
+        _ => cursor_local(),
     };
-    // Pixels to logical units by the monitor the cursor is on, whose remainder rolls over.
-    let (fx, fy) = map.delta((x, y), dx, dy);
-    let (dx, dy) = ctx.carry.feed(fx, fy);
-    if (dx, dy) == (0, 0) {
-        return;
-    }
     // Far from every edge the engine has no use for a move: skip the send.
     if ctx.tx.wants_move(dx, dy, x, y, swallowing) {
         send(ctx, Captured::Moved { dx, dy, x, y });
@@ -642,8 +631,7 @@ fn curve_points(bytes: &[u8]) -> Option<[u32; 5]> {
 
 /// The pointer model from what the system reported: the speed slider (`None`: unreadable, so 10, no
 /// scaling), `SPI_GETMOUSE`'s `[threshold1, threshold2, acceleration]` (`None`: unreadable) and the
-/// curves. No DPI factor: `send_motion` divides by the scale of the monitor the cursor is on, the one
-/// DPI division (this model used to divide by the system DPI, which on uniform-DPI PCs is the same).
+/// curves. No DPI factor: the result is in pixels, the Desk's unit, whatever the monitor's scale.
 fn ballistics_from(speed: Option<i32>, accel: Option<[i32; 3]>, curve: Option<([u32; 5], [u32; 5])>) -> Ballistics {
     Ballistics::new(speed.unwrap_or(10), accel.is_some_and(|a| a[2] != 0), curve)
 }
@@ -695,7 +683,6 @@ fn install_ctx(tx: Sink, swallow: Arc<AtomicBool>) {
             last_abs: None,
             caps: CapsTracker::new(false), // seeded by `seed_caps`, once the thread has a message queue
             pinned: None,
-            carry: Subpixel::default(),
         })
     });
 }

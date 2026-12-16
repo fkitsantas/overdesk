@@ -241,10 +241,11 @@ fn a_swallowed_press_stays_out_of_local_apps_but_its_release_after_a_local_press
 }
 
 #[test]
-fn a_move_reports_its_delta_and_desktop_box_position() {
+fn a_move_reports_its_delta_and_desktop_box_position_in_pixels() {
     let (ctx, rx) = ctx(true);
-    let Rect { x: ox, y: oy, .. } = desktop_bounds();
-    let at = (f64::from(ox) + 40.0, f64::from(oy) + 30.0);
+    let at = (40.0, 30.0); // on the main display, at the origin of the global plane
+    let (map, k) = (map(), map().scale_at(at));
+    let (x, y) = map.desk_of(at);
     let ev = mouse_event(CGEventType::MouseMoved, CGMouseButton::Left, at);
     CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaX, 5.0);
     CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaY, -3.0);
@@ -255,11 +256,12 @@ fn a_move_reports_its_delta_and_desktop_box_position() {
     assert_eq!(
         sent(&rx),
         [Captured::Moved {
-            dx: 5,
-            dy: -3,
-            x: 40,
-            y: 30
-        }]
+            dx: (5.0 * k) as i32,
+            dy: (-3.0 * k) as i32,
+            x: x as i32,
+            y: y as i32
+        }],
+        "points times the display's scale"
     );
     // No movement, nothing to say.
     let still = mouse_event(CGEventType::MouseMoved, CGMouseButton::Left, at);
@@ -705,19 +707,23 @@ fn seeded_modifiers_count_towards_the_escape_chord_and_their_release_passes() {
 #[test]
 fn a_mid_screen_move_soon_after_another_is_dropped() {
     let (mut ctx, rx) = ctx(false);
+    // The main display's centre, in the middle of a 4000-pixel monitor.
+    let main = objc2_core_graphics::CGDisplayBounds(objc2_core_graphics::CGMainDisplayID());
+    let mid = (main.size.width / 2.0, main.size.height / 2.0);
+    let (map, k) = (map(), map().scale_at(mid));
+    let (x, y) = map.desk_of(mid);
     let filter = Arc::new(crate::input::MoveFilter::default());
-    filter.set(Some(&[Rect {
-        x: 0,
-        y: 0,
+    filter.set(Some(&[crate::input::Rect {
+        x: x as i32 - 2000,
+        y: y as i32 - 2000,
         w: 4000,
         h: 4000,
     }]));
     ctx.tx = ctx.tx.clone().with_move_filter(filter);
-    let Rect { x: ox, y: oy, .. } = desktop_bounds();
-    let mid = (f64::from(ox) + 2000.0, f64::from(oy) + 2000.0);
+    // `d` pixels, sent as the points that make them.
     let moved = |d: f64| {
         let ev = mouse_event(CGEventType::MouseMoved, CGMouseButton::Left, mid);
-        CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaX, d);
+        CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventDeltaX, d / k);
         let _ = passes(&ctx, CGEventType::MouseMoved, &ev);
         sent(&rx)
     };

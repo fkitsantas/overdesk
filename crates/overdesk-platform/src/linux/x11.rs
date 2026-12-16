@@ -40,7 +40,7 @@ use crate::input::{
     with_ctrl,
 };
 use crate::input::{EscapeChord, IdleGuard};
-use crate::scale::{Map, xft_dpi};
+use crate::scale::Map;
 use crate::typing::typed;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 
@@ -124,7 +124,8 @@ pub(super) fn has_xkb(conn: &RustConnection) -> Option<bool> {
 /// reading costs a connection to the server.
 const LAYOUT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The desktop as the engine sees it, in logical units (see [`xft_dpi`] for the scale).
+/// The desktop as the engine sees it: root-window pixels, the Desk's unit. `Xft.dpi` (the toolkits'
+/// one scale) does not change them, as the display settings show monitors in pixels too.
 #[derive(Default)]
 struct Layout {
     /// The root window, which spans every monitor: the desktop box, starting at 0,0.
@@ -132,10 +133,8 @@ struct Layout {
     /// The active RandR monitors, overlapping ones as one; empty without RandR, which leaves the
     /// root as one monitor.
     monitors: Vec<Rect>,
-    /// Root-window pixels to logical units and back.
+    /// Keeps points on the root window.
     map: Option<Map>,
-    /// The dpi behind `map`, for scaling motion.
-    dpi: u32,
 }
 
 /// Runs `f` on the one long-lived query connection (a polling caller does not reconnect each
@@ -192,25 +191,17 @@ fn layout_within(ttl: std::time::Duration) -> Arc<Layout> {
 /// One reading of the desktop on the query connection `conn` (root window `root`).
 fn read_layout(conn: &RustConnection, root: xproto::Window) -> Option<Layout> {
     let g = conn.get_geometry(root).ok()?.reply().ok()?;
-    let dpi = conn
-        .get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .and_then(|r| xft_dpi(&r.value))
-        .unwrap_or(96);
-    let map = Map::single(Rect::whole(g.width.into(), g.height.into()), dpi);
+    let map = Map::single(Rect::whole(g.width.into(), g.height.into()));
     let monitors = conn
         .randr_get_monitors(root, true)
         .ok()
         .and_then(|c| c.reply().ok())
         .map(|r| {
-            let rects = r.monitors.iter().map(|m| {
-                map.rect(Rect {
-                    x: i32::from(m.x),
-                    y: i32::from(m.y),
-                    w: u32::from(m.width),
-                    h: u32::from(m.height),
-                })
+            let rects = r.monitors.iter().map(|m| Rect {
+                x: i32::from(m.x),
+                y: i32::from(m.y),
+                w: u32::from(m.width),
+                h: u32::from(m.height),
             });
             merge_overlapping(rects.collect())
         })
@@ -219,24 +210,23 @@ fn read_layout(conn: &RustConnection, root: xproto::Window) -> Option<Layout> {
         size: map.size(),
         monitors,
         map: Some(map),
-        dpi,
     })
 }
 
-/// Desktop size in logical units: the root window, which spans every monitor (RandR places them
+/// Desktop size in pixels: the root window, which spans every monitor (RandR places them
 /// inside it), so this is the bounding box and root coordinates are already box-relative
 /// with the origin at 0,0. `(0, 0)` when no X server is reachable. Read at most once a second.
 pub fn main_display_size() -> (u32, u32) {
     layout().size
 }
 
-/// The active RandR monitors in logical box coordinates, overlapping ones as one; empty without
+/// The active RandR monitors in box pixels, overlapping ones as one; empty without
 /// RandR or a server, which leaves the root as one monitor. Read at most once a second.
 pub fn monitors() -> Vec<Rect> {
     layout().monitors.clone()
 }
 
-/// The conversion between root pixels and logical units now (the identity without a server).
+/// The root window's map now (the identity without a server).
 fn map() -> Map {
     layout().map.unwrap_or_else(Map::empty)
 }
@@ -448,7 +438,7 @@ struct Thread {
     keep_xtest: bool,
     /// Source device ids whose events are ours (XTest) and must not be captured again.
     ignore: HashSet<u16>,
-    /// Decodes raw motion into whole logical units (see [`RawMotion`]).
+    /// Decodes raw motion into whole pixels (see [`RawMotion`]).
     raw: RawMotion,
     /// Failsafe detector for the escape chord.
     chord: EscapeChord,
@@ -480,11 +470,11 @@ impl Thread {
                 Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
                     // A burst of motions costs one pointer query and one layout read, not one each.
                     let layout = layout_now();
-                    let (mut dx, mut dy) = self.feed(&e, layout.dpi);
+                    let (mut dx, mut dy) = self.feed(&e);
                     while let Ok(Some(next)) = self.conn.poll_for_event() {
                         match next {
                             Event::XinputRawMotion(e) if !self.ignore.contains(&e.sourceid) => {
-                                let (mx, my) = self.feed(&e, layout.dpi);
+                                let (mx, my) = self.feed(&e);
                                 (dx, dy) = (dx + mx, dy + my);
                             }
                             other => {
@@ -680,13 +670,12 @@ impl Thread {
             .map_or((0, 0), |p| (p.root_x, p.root_y))
     }
 
-    /// The whole logical units due after raw motion `e` at `dpi`, keeping the fractional rest.
-    fn feed(&mut self, e: &xinput::RawMotionEvent, dpi: u32) -> (i32, i32) {
-        self.raw.set_dpi(dpi);
+    /// The whole pixels due after raw motion `e`, keeping the fractional rest.
+    fn feed(&mut self, e: &xinput::RawMotionEvent) -> (i32, i32) {
         self.raw.feed(e.sourceid, &e.valuator_mask, &e.axisvalues)
     }
 
-    /// Reports raw motion of `dx`, `dy` whole logical units. While swallowing the cursor is warped back to its held spot
+    /// Reports raw motion of `dx`, `dy` whole pixels. While swallowing the cursor is warped back to its held spot
     /// (a core warp makes no raw event), so it never reaches a screen edge and stalls; the
     /// raw deltas keep flowing regardless. `layout` is the desktop read for this burst.
     fn moved(&mut self, dx: i32, dy: i32, layout: &Layout) -> bool {
@@ -821,11 +810,11 @@ impl Injector {
         }
     }
 
-    /// Where the system cursor is now (logical units); `(0, 0)` if no X server is reachable.
+    /// Where the system cursor is now (pixels); `(0, 0)` if no X server is reachable.
     pub fn cursor() -> (f64, f64) {
         let at = with_query(|conn, root| conn.query_pointer(root).ok()?.reply().ok())
             .map_or((0, 0), |p| (p.root_x.into(), p.root_y.into()));
-        let (x, y) = map().logical_point(at);
+        let (x, y) = map().desk_point(at);
         (f64::from(x), f64::from(y))
     }
 
@@ -840,20 +829,19 @@ impl Injector {
         self.check(self.conn.flush());
     }
 
-    /// Moves the pointer to a logical position (converted to root-window pixels).
+    /// Moves the pointer to a desk position in pixels, kept on the root window.
     pub fn pointer(&mut self, x: f64, y: f64) {
-        let (x, y) = map_now().physical_point((x.round() as i32, y.round() as i32));
+        let (x, y) = map_now().os_point((x.round() as i32, y.round() as i32));
         let clamp = |v: i32| v.clamp(0, i32::from(i16::MAX)) as i16;
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, clamp(x), clamp(y));
     }
 
-    /// Moves the pointer by a step in logical units. The server adds it to where the cursor is, without
+    /// Moves the pointer by a step in pixels. The server adds it to where the cursor is, without
     /// acceleration, and stops it at the monitors' edges as it does a mouse.
     pub fn pointer_by(&mut self, dx: f64, dy: f64) {
         /// `FakeInput`'s detail for a motion that is relative.
         const RELATIVE: u8 = 1;
-        let scale = f64::from(layout_now().dpi.max(96)) / 96.0; // 0 is "not read"
-        let (dx, dy) = self.steps.feed(dx * scale, dy * scale);
+        let (dx, dy) = self.steps.feed(dx, dy);
         let clamp = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         self.fake(xproto::MOTION_NOTIFY_EVENT, RELATIVE, clamp(dx), clamp(dy));
     }

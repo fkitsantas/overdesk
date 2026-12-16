@@ -203,7 +203,7 @@ fn a_new_line_round_trips_and_an_older_build_still_reads_its_side_word() {
     assert_eq!(
         text,
         format!(
-            "{}\tStudio\tmacos\tbelow\t1:below:0:-120\t0,0,1440,900;1440,100,800,600\t7\t192.168.1.20:4711\n",
+            "{}\tStudio\tmacos\tbelow\t1:below:0:-120\t0,0,1440,900;1440,100,800,600\t7\t192.168.1.20:4711\tpx\n",
             a.to_hex()
         )
     );
@@ -227,7 +227,10 @@ fn a_new_line_round_trips_and_an_older_build_still_reads_its_side_word() {
 fn bad_placements_and_monitors_read_as_nothing() {
     let a = PeerId([4; 16]);
     let line = |placement: &str, monitors: &str, last: &str| {
-        format!("{}\tn\tlinux\tleft\t{placement}\t{monitors}\t{last}\n", a.to_hex())
+        format!(
+            "{}\tn\tlinux\tleft\t{placement}\t{monitors}\t{last}\t\tpx\n",
+            a.to_hex()
+        )
     };
     for bad in [
         "",
@@ -281,7 +284,7 @@ fn bad_placements_and_monitors_read_as_nothing() {
     );
     for bad in ["x", "1.2.3.4", "1.2.3.4:99999", "[::1]:5"] {
         assert_eq!(
-            parse_peers(&format!("{}\t{bad}\n", line("", "", "1").trim_end()))[&a].address,
+            parse_peers(&format!("{}\tn\tlinux\tleft\t\t\t1\t{bad}\tpx\n", a.to_hex()))[&a].address,
             None,
             "{bad:?}"
         );
@@ -342,4 +345,32 @@ fn a_pro_address_save_keeps_the_rest_and_brings_no_one_back() {
     };
     assert_eq!(load_peers(&dir).unwrap(), BTreeMap::from([(a, want), (b, other)]));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_line_from_before_native_pixels_keeps_its_monitor_pair_but_not_its_numbers() {
+    let a = PeerId([9; 16]);
+    let old = format!(
+        "{}\tLaptop\twindows\tleft\t0:left:1:300\t0,0,1536,864\t3\t192.168.1.5:4711\n",
+        a.to_hex()
+    );
+    let k = &parse_peers(&old)[&a];
+    let level = Placement {
+        mine: 0,
+        side: Side::Left,
+        theirs: 1,
+        offset: 0,
+    };
+    assert_eq!(
+        k.arrangement(),
+        Arrangement::Saved(level),
+        "the offset was in the old unit"
+    );
+    assert!(
+        k.monitors.is_empty(),
+        "sizes in the old unit are learned again on connect"
+    );
+    assert_eq!((k.name.as_str(), k.last), ("Laptop", 3), "the rest is unit-free");
+    // Written back with the marker, it reads as it is.
+    assert_eq!(&parse_peers(&render_peers(&BTreeMap::from([(a, k.clone())])))[&a], k);
 }
