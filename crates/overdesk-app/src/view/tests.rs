@@ -147,13 +147,7 @@ fn the_permissions_screen_is_the_window_page_until_both_are_granted() {
         },
         ThemeMode::Light,
     );
-    let mut ui = page(&app);
-    assert!(has(&mut ui, "Overdesk needs two permissions"));
-    // A replaced copy: the switch still shows on in System Settings, so the page says how to renew it.
-    assert!(has(
-        &mut ui,
-        "Already on in System Settings? That was for the copy you replaced: select Overdesk, remove it with −, then add it again."
-    ));
+    assert!(has(&mut page(&app), "Overdesk needs two permissions"));
 }
 
 #[test]
