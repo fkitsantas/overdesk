@@ -146,7 +146,6 @@ impl crate::Extension for Licence {
     fn activate(&self) -> Option<crate::ActivationStart> {
         Some(crate::ActivationStart {
             url: "https://overdesk.org/activate".into(),
-            code: "AB12-CD34".into(),
             done: Box::pin(std::future::pending()),
         })
     }

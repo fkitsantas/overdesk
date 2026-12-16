@@ -286,11 +286,10 @@ fn the_open_edition_reports_itself_as_free_at_this_version() {
     );
     let start = ActivationStart {
         url: "https://example.org/secret-path".into(),
-        code: "AB12-CD34".into(),
         done: Box::pin(async { Ok(String::new()) }),
     };
     let shown = format!("{start:?}");
-    assert!(shown.contains("AB12-CD34") && !shown.contains("secret-path"), "{shown}");
+    assert!(!shown.contains("secret-path"), "{shown}");
 }
 
 #[test]
@@ -925,7 +924,7 @@ fn without_an_edition_activation_does_nothing_and_a_result_is_kept() {
     );
     assert!(matches!(&app.licence, form::Activation::Failed(e) if e == "no licence"));
     let _ = app.apply(Message::Activated(Ok("a@b.c".into())));
-    assert!(matches!(&app.licence, form::Activation::Activated(e) if e == "a@b.c"));
+    assert!(matches!(&app.licence, form::Activation::Activated));
     assert!(!app.pro, "the open edition has no Pro to switch on");
 }
 
@@ -1327,8 +1326,8 @@ fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition(
         "the wait, and the focus with its reveal"
     );
     assert!(matches!(app.licence, form::Activation::Waiting { .. }));
-    assert_eq!(app.apply(Message::CopyCode("1".into())).units(), 1);
-    assert!(matches!(app.licence, form::Activation::Waiting { copied: Some(_), .. }));
+    assert_eq!(app.apply(Message::CopyLink("1".into())).units(), 1);
+    assert!(matches!(app.licence, form::Activation::Waiting { copied: true, .. }));
     app.refresh_pro();
     assert!(app.pro);
 }

@@ -138,27 +138,25 @@ pub(super) enum Activation {
     Idle,
     /// Waiting for the browser; dropping this stops the wait.
     Waiting {
-        /// The code the page shows.
-        code: String,
         /// The page's address, always shown with a way to copy it: a browser that starts and then cannot open it
         /// (no default handler) reports nothing back, and the wait goes on.
         link: String,
-        /// What a live line says of the last copy, the code or the link: each in its own words, so the second is said too.
-        copied: Option<&'static str>,
+        /// Whether the link was copied, which a live line says.
+        copied: bool,
         /// Aborts the wait when dropped.
         _wait: iced::task::Handle,
     },
     /// The last activation failed, with a sentence for the user, until the next attempt.
     Failed(String),
-    /// Pro was activated in this run for this licence email (applies after a restart).
-    Activated(String),
+    /// Pro was activated in this run (applies after a restart).
+    Activated,
 }
 
 impl Activation {
     /// Waits for the licence of an Activate Pro that `started`: opens the browser page first.
     pub(super) fn start(&mut self, started: ActivationStart) -> Task<Message> {
-        // No code means no page: the activation could not start, and its reason is already on the way.
-        if started.code.is_empty() {
+        // No page: the activation could not start, and its reason is already on the way.
+        if started.url.is_empty() {
             *self = Self::Idle;
             return Task::perform(started.done, Message::Activated);
         }
@@ -168,18 +166,17 @@ impl Activation {
         let (task, handle) = Task::perform(started.done, Message::Activated).abortable();
         // Replacing a wait drops it, which aborts it.
         *self = Self::Waiting {
-            code: started.code,
             link: started.url,
-            copied: None,
+            copied: false,
             _wait: handle.abort_on_drop(),
         };
         task
     }
 
-    /// Notes that `text`, the code or the link, was copied.
-    pub(super) fn copied(&mut self, text: &str) {
-        if let Self::Waiting { code, copied, .. } = self {
-            *copied = Some(if text == code { "Code copied" } else { "Link copied" });
+    /// Notes that the link was copied.
+    pub(super) fn copied(&mut self) {
+        if let Self::Waiting { copied, .. } = self {
+            *copied = true;
         }
     }
 
@@ -193,7 +190,7 @@ impl Activation {
     /// The wait ended with the licensed email or why not.
     pub(super) fn finish(&mut self, result: Result<String, String>) {
         *self = match result {
-            Ok(email) => Self::Activated(email),
+            Ok(_) => Self::Activated,
             Err(e) => Self::Failed(e),
         };
     }

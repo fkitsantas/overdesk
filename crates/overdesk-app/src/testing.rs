@@ -168,7 +168,6 @@ impl Extension for Edition {
     fn activate(&self) -> Option<ActivationStart> {
         Some(ActivationStart {
             url: "http://activate.invalid/x".into(),
-            code: "AB12-CD34".into(),
             done: Box::pin(std::future::pending()),
         })
     }

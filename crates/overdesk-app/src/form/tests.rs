@@ -3,12 +3,12 @@ use crate::Extension;
 use crate::testing::edition;
 
 #[test]
-fn a_finished_activation_keeps_the_email_and_a_failed_one_the_reason() {
+fn a_finished_activation_is_activated_and_a_failed_one_keeps_the_reason() {
     let mut form = Activation::default();
     form.finish(Err("no Pro".into()));
     assert!(matches!(&form, Activation::Failed(e) if e == "no Pro"));
     form.finish(Ok("k@example.org".into()));
-    assert!(matches!(&form, Activation::Activated(e) if e == "k@example.org"));
+    assert!(matches!(&form, Activation::Activated));
 }
 
 #[test]
@@ -49,27 +49,18 @@ fn the_typed_address_is_a_target_only_when_it_can_be_dialed() {
 }
 
 #[test]
-fn starting_activation_waits_with_the_code_and_keeps_the_link_for_a_browser_that_would_not_open() {
+fn starting_activation_waits_and_keeps_the_link_for_a_browser_that_would_not_open() {
     let mut form = Activation::default();
     let _task = form.start(edition().activate().unwrap());
     match &form {
-        Activation::Waiting { code, link, copied, .. } => {
-            assert_eq!(code, "AB12-CD34");
+        Activation::Waiting { link, copied, .. } => {
             assert_eq!(link, "http://activate.invalid/x");
-            assert!(copied.is_none());
+            assert!(!copied);
         }
         _ => panic!("expected to be waiting"),
     }
-    for (text, said) in [
-        ("AB12-CD34", "Code copied"),
-        ("http://activate.invalid/x", "Link copied"),
-    ] {
-        form.copied(text);
-        assert!(
-            matches!(form, Activation::Waiting { copied: Some(s), .. } if s == said),
-            "{text}"
-        );
-    }
+    form.copied();
+    assert!(matches!(form, Activation::Waiting { copied: true, .. }));
     form.cancel();
     assert!(matches!(form, Activation::Idle), "cancelling a wait goes back to idle");
 }
@@ -78,17 +69,16 @@ fn starting_activation_waits_with_the_code_and_keeps_the_link_for_a_browser_that
 fn an_activation_that_could_not_start_opens_nothing_and_shows_no_wait() {
     let mut form = Activation::default();
     let _task = form.start(crate::ActivationStart {
-        url: "http://activate.invalid/x".into(),
-        code: String::new(),
+        url: String::new(),
         done: Box::pin(async { Err("no keychain".into()) }),
     });
-    assert!(matches!(form, Activation::Idle), "no code, no page and no Waiting row");
+    assert!(matches!(form, Activation::Idle), "no page and no Waiting row");
 }
 
 #[test]
 fn copying_while_not_waiting_changes_nothing() {
     let mut form = Activation::Idle;
-    form.copied("AB12-CD34");
+    form.copied();
     assert!(matches!(form, Activation::Idle));
 }
 

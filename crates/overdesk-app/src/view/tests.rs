@@ -684,14 +684,14 @@ fn edition(licensed_to: Option<&str>) -> Edition {
 }
 
 #[test]
-fn with_pro_on_the_licence_row_only_says_who_it_is_licensed_to() {
+fn with_pro_on_the_licence_row_only_says_it_is_active() {
     let app = idle(|_| {});
     let on = Edition {
         licensed_to: Some("k@example.org".into()),
         pro: true,
     };
     let mut ui = simulator(app.licence_view(&on));
-    assert!(has(&mut ui, "Pro, licensed to k@example.org"));
+    assert!(has(&mut ui, "Overdesk Pro is active") && !has(&mut ui, "k@example.org"));
     assert!(!has(&mut ui, "Activate again") && !has(&mut ui, "Activate Pro"));
     let button = Some(iced::advanced::widget::Id::new(LICENCE_BUTTON));
     assert!(!crate::motion::tests::focus_ids(app.licence_view(&on)).contains(&button));
@@ -711,7 +711,7 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     let licensed = edition(Some("k@example.org"));
     assert!(has(
         &mut simulator(app.licence_view(&licensed)),
-        "Pro, licensed to k@example.org"
+        "Overdesk Pro isn't active on this computer"
     ));
     assert!(matches!(
         press(app.licence_view(&licensed), "Activate again").as_slice(),
@@ -721,14 +721,17 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     drop(ui);
     let _ = app.licence.start(free.activate().unwrap());
     let mut waiting = simulator(app.licence_view(&free));
-    assert!(has(&mut waiting, "Finish in your browser: sign in and type the code "));
+    assert!(has(
+        &mut waiting,
+        "Finish in your browser: sign in and approve this computer."
+    ));
     assert!(has(
         &mut waiting,
         "If the browser did not open, open http://activate.invalid/x to activate."
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Copy link").as_slice(),
-        [Message::CopyCode(u)] if u == "http://activate.invalid/x"
+        [Message::CopyLink(u)] if u == "http://activate.invalid/x"
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Cancel").as_slice(),
@@ -744,7 +747,7 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
     app.licence.finish(Ok("k@example.org".into()));
     assert!(has(
         &mut simulator(app.licence_view(&free)),
-        "Pro, licensed to k@example.org"
+        "Overdesk Pro is activated"
     ));
     assert!(matches!(
         press(app.licence_view(&free), "Restart to finish").as_slice(),
@@ -832,9 +835,8 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
     let copy = |url: String| {
         let mut app = idle(|_| {});
         app.licence = Activation::Waiting {
-            code: "AB12-CD34".into(),
             link: url,
-            copied: None,
+            copied: false,
             _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
         };
         app.ext = Some(Arc::new(edition(None)));
@@ -847,37 +849,21 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
         short
     );
 
-    // The licence row: the address it is licensed to, and the widest code.
+    // The licence row's buttons.
     let row = |licence: Activation, licensed_to: Option<&str>, label: &str| {
         let mut app = idle(|_| {});
         app.licence = licence;
         app.ext = Some(Arc::new(edition(licensed_to)));
         button_width(app.view(), label)
     };
-    let again = |email: &str| row(Activation::Idle, Some(email), "Activate again");
-    let finish = |email: &str| row(Activation::Activated(email.into()), None, "Restart to finish");
-    let long = format!("{}@{}.example", "w".repeat(64), "m".repeat(60));
-    assert!(again("k@x.org") > 100.0 && finish("k@x.org") > 100.0);
-    assert_eq!(again(&long), again("k@x.org"));
-    assert_eq!(finish(&long), finish("k@x.org"));
-    let licensed = edition(Some(&long));
-    let app = idle(|_| {});
-    let items = crate::a11y::reading(app.licence_view(&licensed), iced::Size::new(560.0, 300.0));
-    let line = items.iter().find(|i| i.label.ends_with(&long)).expect("the address");
-    // More than the two lines that a break at the spaces alone would give, with the rest cut off.
-    assert!(line.bounds.height > 40.0, "{line:?}");
-    let stop = |code: &str| {
-        let waiting = Activation::Waiting {
-            code: code.into(),
-            link: String::new(),
-            copied: None,
-            _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
-        };
-        row(waiting, None, "Cancel")
+    assert!(row(Activation::Idle, Some("k@x.org"), "Activate again") > 100.0);
+    assert!(row(Activation::Activated, None, "Restart to finish") > 100.0);
+    let waiting = Activation::Waiting {
+        link: String::new(),
+        copied: false,
+        _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
     };
-    assert!(stop("1111-1111") > 50.0);
-    // Longer than a real code: the tests' font is narrower than the app's.
-    assert_eq!(stop(&"W".repeat(20)), stop("1111-1111"));
+    assert!(row(waiting, None, "Cancel") > 50.0);
 
     // The connected computer's name.
     let leave = |name: &str| {
@@ -907,6 +893,9 @@ impl Extension for Words {
     fn ui(&self) -> Option<&dyn ProUi> {
         Some(self)
     }
+    fn licensing(&self) -> bool {
+        true
+    }
 }
 
 impl ProUi for Words {
@@ -918,6 +907,7 @@ impl ProUi for Words {
             Slot::Nearby => "ext nearby",
             Slot::Address => "ext address",
             Slot::Settings => "ext settings",
+            Slot::Phones => "ext phones",
             Slot::Desk => "ext desk",
         };
         Some(text(word).into())
@@ -945,7 +935,14 @@ fn an_extension_adds_to_the_slots_of_the_idle_page_and_its_nearby_row_keeps_the_
     app.ext = Some(Arc::new(Words));
     app.form.open = true;
     let mut ui = page(&app);
-    for word in ["ext banner", "ext nearby", "ext address", "ext settings", "ext desk"] {
+    for word in [
+        "ext banner",
+        "ext nearby",
+        "ext address",
+        "ext phones",
+        "ext settings",
+        "ext desk",
+    ] {
         assert!(has(&mut ui, word), "{word}");
     }
     assert!(has(&mut ui, "Looking for computers on your network…"));
@@ -954,6 +951,29 @@ fn an_extension_adds_to_the_slots_of_the_idle_page_and_its_nearby_row_keeps_the_
     app.ext = Some(Arc::new(Words));
     let mut ui = page(&app);
     assert!(has(&mut ui, "ext nearby") && !has(&mut ui, "Looking for computers on your network…"));
+}
+
+#[test]
+fn the_phones_and_the_licence_row_come_after_the_pairing_parts_and_before_the_settings() {
+    let mut app = idle(|_| {});
+    app.ext = Some(Arc::new(Words));
+    app.form.open = true;
+    let items = crate::a11y::reading(app.view(), iced::Size::new(900.0, 2000.0));
+    let at = |label: &str| {
+        items
+            .iter()
+            .position(|i| i.label == label)
+            .unwrap_or_else(|| panic!("{label}: {items:?}"))
+    };
+    let order = [
+        at("ext nearby"),
+        at("ext address"),
+        at("ext phones"),
+        at("Activate Pro"),
+        at("Open at login: Off"),
+        at("ext settings"),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 }
 
 /// An extension with a button among the nearby devices.
@@ -1523,17 +1543,18 @@ fn the_licence_row_keeps_one_focus_id_in_every_state_and_copies_the_code() {
                 .any(|i| i.label.starts_with("Finish in your browser") && i.live)
         );
         let mut ui = simulator(app.licence_view(&edition));
-        ui.click("Copy code").expect("the code can be copied");
-        assert!(matches!(ui.into_messages().next(), Some(Message::CopyCode(c)) if c == "AB12-CD34"));
+        assert!(ui.find("Copy code").is_err(), "no code to copy");
+        ui.click("Copy link").expect("the link can be copied");
+        assert!(matches!(ui.into_messages().next(), Some(Message::CopyLink(c)) if c == "http://activate.invalid/x"));
     }
     app.licence = crate::form::Activation::Failed("no".into());
     assert_eq!(seen(&app), 1, "failed");
-    app.licence = crate::form::Activation::Activated("a@b.c".into());
+    app.licence = crate::form::Activation::Activated;
     assert_eq!(seen(&app), 1, "activated");
 }
 
 #[test]
-fn a_copy_is_confirmed_in_a_live_line_and_the_code_is_said_digit_by_digit() {
+fn the_wait_and_a_copy_are_said_in_live_lines() {
     let mut app = idle(|_| {});
     let free = edition(None);
     let _ = app.licence.start(free.activate().unwrap());
@@ -1544,16 +1565,13 @@ fn a_copy_is_confirmed_in_a_live_line_and_the_code_is_said_digit_by_digit() {
     let before = walk(&app);
     assert!(!before.iter().any(|i| i.label.contains("copied")));
     assert!(
-        before.iter().any(|i| i.live && i.label.contains("A B 1 2, C D 3 4")),
+        before
+            .iter()
+            .any(|i| i.live && i.label == "Finish in your browser: sign in and approve this computer."),
         "{before:?}"
     );
-    for (text, said) in [
-        ("AB12-CD34", "Code copied"),
-        ("http://activate.invalid/x", "Link copied"),
-    ] {
-        app.licence.copied(text);
-        assert!(walk(&app).iter().any(|i| i.live && i.label == said), "{said}");
-    }
+    app.licence.copied();
+    assert!(walk(&app).iter().any(|i| i.live && i.label == "Link copied"));
 }
 
 #[test]

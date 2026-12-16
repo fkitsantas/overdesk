@@ -159,7 +159,7 @@ pub trait Extension: Send + Sync {
     fn ui(&self) -> Option<&dyn ProUi> {
         None
     }
-    /// Whether the main page has the licence row (the licensee, or "Activate Pro"). The open app has none.
+    /// Whether the main page has the licence row (whether Pro is active, or "Activate Pro"). The open app has none.
     fn licensing(&self) -> bool {
         false
     }
@@ -167,8 +167,8 @@ pub trait Extension: Send + Sync {
     fn licensed_to(&self) -> Option<&str> {
         None
     }
-    /// Starts "Activate Pro": the page to open in the browser, the code it shows, and the wait for the
-    /// licence. `None` when this build cannot activate.
+    /// Starts "Activate Pro": the page to open in the browser and the wait for the licence. `None` when this
+    /// build cannot activate.
     fn activate(&self) -> Option<ActivationStart> {
         None
     }
@@ -226,6 +226,9 @@ pub enum Slot {
     Address,
     /// Rows under the app's own settings ("Open at login").
     Settings,
+    /// Under the computer-pairing parts of the idle page (nearby, paired, the address), above the licence row: the way to
+    /// the build's phones.
+    Phones,
     /// The desk of the idle page, in place of the app's own of two computers; `None` keeps it.
     Desk,
 }

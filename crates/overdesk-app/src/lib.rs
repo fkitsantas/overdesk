@@ -92,21 +92,17 @@ pub type SpawnFuture = Pin<
 >;
 
 /// An "Activate Pro" that has started: the browser page where the user signs in and approves
-/// this computer, the short code both screens show, and the wait for the licence to arrive.
+/// this computer, and the wait for the licence to arrive.
 pub struct ActivationStart {
-    /// The overdesk.org page to open.
+    /// The overdesk.org page to open; empty when the activation could not start (`done` then says why).
     pub url: String,
-    /// The code the page also shows ("AB12-CD34"), so the user can tell it is this request.
-    pub code: String,
     /// Resolves with the licensed email once the licence is stored, or why it was not (a sentence for the user).
     pub done: Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
 }
 
 impl std::fmt::Debug for ActivationStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ActivationStart")
-            .field("code", &self.code)
-            .finish_non_exhaustive()
+        f.debug_struct("ActivationStart").finish_non_exhaustive()
     }
 }
 
@@ -619,8 +615,8 @@ enum Message {
     Activate,
     /// The user stopped waiting for the browser.
     CancelActivate,
-    /// The user chose to copy the Activate Pro code, or the page's link when the browser would not open.
-    CopyCode(String),
+    /// The user chose to copy the Activate Pro page's link, for a browser that would not open.
+    CopyLink(String),
     /// The wait for the licence ended: the licensed email, or why not.
     Activated(Result<String, String>),
     /// Restart the app so newly granted permissions take effect.
@@ -1098,8 +1094,8 @@ impl App {
                     return Task::batch([self.licence.start(started), focus::to(view::LICENCE_BUTTON)]);
                 }
             }
-            Message::CopyCode(text) => {
-                self.licence.copied(&text);
+            Message::CopyLink(text) => {
+                self.licence.copied();
                 return iced::clipboard::write(text);
             }
             Message::CancelActivate => {

@@ -393,6 +393,10 @@ impl App {
             .width(Fill),
             self.paired_view(state),
             self.address_view(state),
+            // Always one child each, so a slot that comes and goes moves nothing after it and the focus stays put.
+            self.ext_view(Slot::Phones, state, None)
+                .unwrap_or_else(|| Space::new().into()),
+            self.licence_row(),
         ]
         .spacing(6)
         .align_x(Alignment::Center);
@@ -449,12 +453,17 @@ impl App {
             .align_x(Alignment::Center),
         );
         page = page.push(self.gestures_section(self.gestures_mac(None)));
+        page.into()
+    }
+
+    /// The licence row of a build that has one, else an empty space.
+    fn licence_row<'a>(&'a self) -> Element<'a, Message> {
         // Previews of the Pro app are for showing Pro in use, so they leave out the licence row.
         let pro_preview = cfg!(feature = "preview") && self.ext.as_ref().is_some_and(|e| e.ui().is_some());
-        if let Some(ext) = self.ext.as_deref().filter(|e| e.licensing() && !pro_preview) {
-            page = page.push(self.licence_view(ext));
+        match self.ext.as_deref().filter(|e| e.licensing() && !pro_preview) {
+            Some(ext) => self.licence_view(ext),
+            None => Space::new().into(),
         }
-        page.into()
     }
 
     /// How many devices are nearby, as a live line beside the heading: a screen reader says when the computer the user
@@ -662,12 +671,10 @@ impl App {
                 .align_x(Alignment::Center)
                 .into()
         };
-        // An address is one long word, which breaks between any two letters.
-        let licensee = |email: &str| aside(format!("Pro, licensed to {email}")).wrapping(text::Wrapping::WordOrGlyph);
         let (waiting, failed, link, copied) = match &self.licence {
-            Activation::Activated(email) => {
+            Activation::Activated => {
                 return pair(
-                    live(licensee(email)),
+                    live(aside("Overdesk Pro is activated")),
                     small("Restart to finish")
                         .id(LICENCE_BUTTON)
                         .style(style::primary)
@@ -676,20 +683,13 @@ impl App {
                         .into(),
                 );
             }
-            Activation::Waiting { code, link, copied, .. } => (Some(code), None, Some(link.as_str()), *copied),
-            Activation::Failed(e) => (None, Some(e.as_str()), None, None),
-            Activation::Idle => (None, None, None, None),
+            Activation::Waiting { link, copied, .. } => (true, None, Some(link.as_str()), *copied),
+            Activation::Failed(e) => (false, Some(e.as_str()), None, false),
+            Activation::Idle => (false, None, None, false),
         };
         let main: Element<'a, Message> = match (waiting, ext.licensed_to()) {
-            (Some(code), _) => row![
-                // The code is said digit by digit, like the pairing code, inside the one live sentence.
-                live(row![
-                    aside("Finish in your browser: sign in and type the code "),
-                    digits(aside(code.as_str()), code)
-                ]),
-                small("Copy code")
-                    .style(style::secondary)
-                    .on_press(Message::CopyCode(code.clone())),
+            (true, _) => row![
+                live(aside("Finish in your browser: sign in and approve this computer.")),
                 small("Cancel")
                     .id(LICENCE_BUTTON)
                     .style(style::secondary)
@@ -700,18 +700,18 @@ impl App {
             .wrap()
             .align_x(Alignment::Center)
             .into(),
-            // Pro on: only who it is licensed to. Another account means removing this computer on overdesk.org first.
-            (None, Some(email)) if ext.pro() => licensee(email).into(),
+            // Pro on: nothing to do here. Another account means removing this computer on overdesk.org first.
+            (false, Some(_)) if ext.pro() => aside("Overdesk Pro is active").into(),
             // Activate again: a licence that is not running, such as a computer removed from it.
-            (None, Some(email)) => pair(
-                licensee(email).into(),
+            (false, Some(_)) => pair(
+                aside("Overdesk Pro isn't active on this computer").into(),
                 small("Activate again")
                     .id(LICENCE_BUTTON)
                     .style(style::secondary)
                     .on_press(Message::Activate)
                     .into(),
             ),
-            (None, None) => pair(
+            (false, None) => pair(
                 small("Activate Pro")
                     .id(LICENCE_BUTTON)
                     .style(style::primary)
@@ -733,13 +733,13 @@ impl App {
                     ),
                     small("Copy link")
                         .style(style::secondary)
-                        .on_press(Message::CopyCode(url.to_owned())),
+                        .on_press(Message::CopyLink(url.to_owned())),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .into()
             }),
-            copied.map(|said| live(aside(said))),
+            copied.then(|| live(aside("Link copied"))),
         ]
         .into_iter()
         .flatten()
