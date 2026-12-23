@@ -351,3 +351,30 @@ fn the_peers_new_monitors_replace_its_old_ones_in_a_desk_one_version_on() {
     );
     assert!(adopt_desk(Desk { author: LO, ..desk }, (HI, &other), (LO, &me)).is_ok());
 }
+
+#[test]
+fn a_flood_of_monitor_lists_is_held_to_one_per_gap_and_the_newest_wins() {
+    let (mut ours, _) = pair(LO, HI);
+    let wide = |w| Block::new(vec![rect(0, 0, w, 600)]).unwrap();
+    assert!(ours.incoming_monitors(wide(900), 1_000).unwrap().is_some());
+    assert_eq!(ours.monitors_due(), None);
+    // Inside the gap: held, the last to arrive kept, even when it is the list already in force.
+    for w in [1100, 1200, 900] {
+        assert_eq!(ours.incoming_monitors(wide(w), 1_010), Ok(None));
+    }
+    assert_eq!(ours.peer.1, wide(900));
+    assert_eq!(ours.monitors_due(), Some(1_000 + DESK_GAP_MS));
+    assert_eq!(ours.take_due_monitors(1_000 + DESK_GAP_MS - 1), None);
+    assert_eq!(ours.take_due_monitors(1_000 + DESK_GAP_MS), Some(wide(900)));
+    assert_eq!(ours.monitors_due(), None);
+}
+
+#[test]
+fn a_monitor_list_after_the_gap_drops_an_older_held_one() {
+    let (mut ours, _) = pair(LO, HI);
+    let wide = |w| Block::new(vec![rect(0, 0, w, 600)]).unwrap();
+    ours.incoming_monitors(wide(900), 0).unwrap();
+    assert_eq!(ours.incoming_monitors(wide(1100), 1), Ok(None));
+    assert!(ours.incoming_monitors(wide(1200), DESK_GAP_MS).unwrap().is_some());
+    assert_eq!((ours.monitors_due(), ours.peer.1.clone()), (None, wide(1200)));
+}

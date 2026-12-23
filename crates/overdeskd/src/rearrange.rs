@@ -51,6 +51,10 @@ pub(crate) struct DeskSync {
     /// When we announced new monitors that no adopted Desk fits yet. Until then a Desk the peer wrote
     /// for our older ones is stale, not an error.
     awaiting_ms: Option<u64>,
+    /// When a monitor list from the peer was last taken.
+    monitors_ms: Option<u64>,
+    /// The newest monitor list that came too soon (see [`DeskSync::take_due_monitors`]).
+    held_monitors: Option<Block>,
 }
 
 impl DeskSync {
@@ -64,6 +68,8 @@ impl DeskSync {
             taken_ms: None,
             held: None,
             awaiting_ms: None,
+            monitors_ms: None,
+            held_monitors: None,
         })
     }
 
@@ -167,6 +173,36 @@ impl DeskSync {
         self.held = None;
         self.desk = desk.clone();
         Ok(Some(desk))
+    }
+
+    /// Takes a monitor list from the peer at `now_ms` ([`peer_changed`](Self::peer_changed)), at most one per
+    /// [`DESK_GAP_MS`]. One that comes sooner is held, the newest replacing any held one, and `None` is returned.
+    ///
+    /// # Errors
+    /// As [`peer_changed`](Self::peer_changed).
+    pub(crate) fn incoming_monitors(&mut self, theirs: Block, now_ms: u64) -> Result<Option<Desk>, PlaceError> {
+        if self.monitors_ms.is_some_and(|t| now_ms < t.saturating_add(DESK_GAP_MS)) {
+            self.held_monitors = Some(theirs);
+            return Ok(None);
+        }
+        // An older held list must not land after this one.
+        self.held_monitors = None;
+        self.monitors_ms = Some(now_ms);
+        self.peer_changed(theirs)
+    }
+
+    /// When a held monitor list may be taken; `None` while nothing is held.
+    pub(crate) fn monitors_due(&self) -> Option<u64> {
+        self.held_monitors.as_ref()?;
+        Some(self.monitors_ms.map_or(0, |t| t.saturating_add(DESK_GAP_MS)))
+    }
+
+    /// The held monitor list, once its time has come, for [`incoming_monitors`](Self::incoming_monitors).
+    pub(crate) fn take_due_monitors(&mut self, now_ms: u64) -> Option<Block> {
+        if self.monitors_due().is_none_or(|due| due > now_ms) {
+            return None;
+        }
+        self.held_monitors.take()
     }
 
     /// The Desk for the user's arrangement `placement`, one version past ours and authored by this

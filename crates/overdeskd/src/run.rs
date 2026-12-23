@@ -362,7 +362,7 @@ enum Step {
     Display(Layout),
     /// The user arranged the other computer anew.
     Arrange(Placement),
-    /// A Desk held for coming too soon may be taken now.
+    /// A Desk or monitor list held for coming too soon may be taken now.
     DeskDue,
 }
 
@@ -409,7 +409,7 @@ struct Sources {
     edits: UnboundedReceiver<Placement>,
     /// Whether `edits` may still deliver.
     edits_open: bool,
-    /// When a Desk held for coming too soon is due.
+    /// When a Desk or monitor list held for coming too soon is due.
     desk_due: Option<tokio::time::Instant>,
 }
 
@@ -638,7 +638,7 @@ pub(crate) async fn run_session(
     loop {
         lp.sources.desk_due = sync
             .as_ref()
-            .and_then(|s| s.due().into_iter().chain(s.answer_due()).min())
+            .and_then(|s| s.due().into_iter().chain(s.monitors_due()).chain(s.answer_due()).min())
             .map(|due| tokio::time::Instant::from_std(epoch + Duration::from_millis(due)));
         let event = match lp.sources.next(&mut clip).await {
             Step::Event(event) => event,
@@ -666,17 +666,24 @@ pub(crate) async fn run_session(
                     from_send = Some(Ended::Display);
                     break;
                 }
-                match sync.as_mut().map(|s| s.take_due(ms())) {
-                    Some(Ok(Some(desk))) => {
-                        if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                            from_send = ended;
-                            break;
+                // A held monitor list goes on as if it had just arrived; a held Desk is due on the next turn.
+                if let Some(theirs) = sync.as_mut().and_then(|s| s.take_due_monitors(ms())) {
+                    Event::Peer(Control::Monitors {
+                        list: theirs.monitors().to_vec(),
+                    })
+                } else {
+                    match sync.as_mut().map(|s| s.take_due(ms())) {
+                        Some(Ok(Some(desk))) => {
+                            if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                                from_send = ended;
+                                break;
+                            }
                         }
+                        Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
+                        _ => {}
                     }
-                    Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
-                    _ => {}
+                    continue;
                 }
-                continue;
             }
             Step::Reading(now) => {
                 if let Some(text) = clip.on_reading(now, on_notice) {
@@ -732,7 +739,7 @@ pub(crate) async fn run_session(
             match sync.as_mut().map(|s| {
                 Block::new(list)
                     .map_err(|e| e.to_string())
-                    .and_then(|b| s.peer_changed(b).map_err(|e| e.to_string()))
+                    .and_then(|b| s.incoming_monitors(b, ms()).map_err(|e| e.to_string()))
             }) {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(desk))) => {
