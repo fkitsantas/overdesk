@@ -12,6 +12,15 @@ use crate::arrange::Side;
 /// The most bytes read from a setup file; real ones are a few hundred.
 pub const MAX_BYTES: usize = 128 * 1024;
 
+/// The most bytes in a screen or alias name; a name is copied into every alias and link that uses it.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// The most screens read from a setup file.
+pub const MAX_SCREENS: usize = 64;
+
+/// The most aliases, and the most links, read from a setup file.
+pub const MAX_ENTRIES: usize = 1024;
+
 /// Why a setup file could not be read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImportError {
@@ -19,7 +28,7 @@ pub enum ImportError {
     TooBig,
     /// The file is not UTF-8 text.
     NotText,
-    /// A line, counted from 1, is not in the documented format.
+    /// A line, counted from 1, is not in the documented format or goes past a limit on names or entries.
     Malformed(usize),
     /// No screen is named in the file.
     NoScreens,
@@ -149,23 +158,31 @@ pub fn parse(bytes: &[u8]) -> Result<Setup, ImportError> {
         let known = matches!(open, "screens" | "aliases" | "links");
         if let Some(name) = line.strip_suffix(':').filter(|_| known) {
             let name = name.trim();
-            if name.is_empty() {
+            if name.is_empty() || name.len() > MAX_NAME_BYTES {
                 return Err(ImportError::Malformed(n));
             }
             if open == "screens" {
+                if setup.screens.len() == MAX_SCREENS {
+                    return Err(ImportError::Malformed(n));
+                }
                 setup.screens.push(name.to_owned());
             }
             block = Some(name.to_owned());
             continue;
         }
         match (open, &block) {
-            ("aliases", Some(screen)) => setup.aliases.push((line.to_owned(), screen.clone())),
+            ("aliases", Some(screen)) => {
+                if line.len() > MAX_NAME_BYTES || setup.aliases.len() == MAX_ENTRIES {
+                    return Err(ImportError::Malformed(n));
+                }
+                setup.aliases.push((line.to_owned(), screen.clone()));
+            }
             ("aliases" | "links", None) => return Err(ImportError::Malformed(n)),
             ("links", Some(from)) => {
                 let (key, to) = line.split_once('=').ok_or(ImportError::Malformed(n))?;
                 let side = direction(bare(key)).ok_or(ImportError::Malformed(n))?;
                 let to = bare(to);
-                if to.is_empty() {
+                if to.is_empty() || to.len() > MAX_NAME_BYTES || setup.links.len() == MAX_ENTRIES {
                     return Err(ImportError::Malformed(n));
                 }
                 setup.links.push(Link {

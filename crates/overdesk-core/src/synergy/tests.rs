@@ -80,3 +80,42 @@ fn a_link_set_on_this_computer_wins_over_a_turned_round_one() {
         Side::Above
     );
 }
+
+#[test]
+fn a_name_over_the_limit_is_refused_wherever_it_is() {
+    let file = |screen: &str, alias: &str, to: &str| {
+        let text = format!(
+            "section: screens\n {screen}:\nend\nsection: aliases\n {screen}:\n  {alias}\nend\nsection: links\n {screen}:\n  right = {to}\nend\n"
+        );
+        parse(text.as_bytes()).map(|_| ())
+    };
+    let (fits, long) = ("a".repeat(MAX_NAME_BYTES), "a".repeat(MAX_NAME_BYTES + 1));
+    assert_eq!(file(&fits, &fits, &fits), Ok(()));
+    assert_eq!(file(&long, "b", "c"), Err(ImportError::Malformed(2)));
+    assert_eq!(file("a", &long, "c"), Err(ImportError::Malformed(6)));
+    assert_eq!(file("a", "b", &long), Err(ImportError::Malformed(10)));
+}
+
+#[test]
+fn too_many_screens_aliases_or_links_are_refused() {
+    let screens = |count: usize| {
+        let text = format!("section: screens\n{}end\n", " a:\n".repeat(count));
+        parse(text.as_bytes()).map(|s| s.screens.len())
+    };
+    assert_eq!(screens(MAX_SCREENS), Ok(MAX_SCREENS));
+    // The header is line 1, so the screen one too many is on the line after the last that fits.
+    assert_eq!(screens(MAX_SCREENS + 1), Err(ImportError::Malformed(MAX_SCREENS + 2)));
+
+    for (section, entry) in [("aliases", "  b\n"), ("links", "  right = a\n")] {
+        let entries = |count: usize| {
+            let text = format!(
+                "section: screens\n a:\nend\nsection: {section}\n a:\n{}end\n",
+                entry.repeat(count)
+            );
+            parse(text.as_bytes()).map(|s| s.aliases.len() + s.links.len())
+        };
+        assert_eq!(entries(MAX_ENTRIES), Ok(MAX_ENTRIES));
+        // Five lines come before the first entry.
+        assert_eq!(entries(MAX_ENTRIES + 1), Err(ImportError::Malformed(MAX_ENTRIES + 6)));
+    }
+}
