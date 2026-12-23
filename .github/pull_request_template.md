@@ -35,7 +35,7 @@
 - [ ] No new dependency, or the PR says why the standard library and the existing ones aren't enough (licence must pass `cargo deny`).
 - [ ] Privacy holds: nothing logs or sends keystrokes, clipboard contents, PINs, keys, tokens or email addresses.
 - [ ] README.md and the docs are updated where behaviour or setup changed.
-- [ ] I have signed the [CLA](https://github.com/fkitsantas/overdesk/blob/main/CLA.md) (the CLA bot asks on your first pull request).
+- [ ] I have signed the [CLA](https://github.com/fkitsantas/overdesk/blob/main/CLA.md) with one comment on my first pull request.
 
 ## Screenshots or recordings
 

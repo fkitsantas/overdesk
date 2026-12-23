@@ -18,7 +18,7 @@ Thanks for helping. Bug reports, ideas and pull requests are all welcome.
    ./scripts/check-cross.sh   # platform code: clippy for Windows, Linux and FreeBSD from a Mac
    ```
 4. Fill in the pull request template, including where you tested it. Input differs per OS, so say which systems you ran it on, and for Linux and the BSDs whether it was X11 or Wayland.
-5. Before your first pull request is merged, the CLA bot asks you to sign the [Contributor License Agreement](CLA.md) with one comment.
+5. Before your first pull request is merged, sign the [Contributor License Agreement](CLA.md) by commenting on it: `I have read the CLA Document and I hereby sign the CLA`.
 
 ## How the code is written
 

@@ -170,7 +170,7 @@ cd overdesk
 cargo run --release -p overdesk-app   # the desktop app
 ```
 
-Pull requests into `main` run the same checks on macOS, Windows and Linux (**CI**), plus GitHub's CodeQL security scan; first-time contributors sign the [CLA](CLA.md) with one comment.
+Run `scripts/check.sh` (`scripts/check.ps1` on Windows) before opening a pull request: the maintainers run the same checks before merging. First-time contributors sign the [CLA](CLA.md) with one comment.
 
 Run the app on two computers on the same network. Each lists the other under **Nearby devices**:
 pick it, check that both screens show the same 6-digit code, and you're sharing. Push the
@@ -228,7 +228,7 @@ Free edition stays a complete product.
 Bug reports are welcome at **[overdesk.org/support](https://overdesk.org/support)** or as
 [GitHub issues](https://github.com/fkitsantas/overdesk/issues). Pull requests are welcome
 too: see **[CONTRIBUTING.md](CONTRIBUTING.md)** for the checks and conventions. Before your
-first one is merged you'll be asked to sign the [Contributor License Agreement](CLA.md).
+first one is merged, sign the [Contributor License Agreement](CLA.md) with one comment on it.
 Security problems go privately, as **[SECURITY.md](SECURITY.md)** explains.
 
 Overdesk is a clean-room project. Please don't copy code from Deskflow, Synergy, Barrier or
