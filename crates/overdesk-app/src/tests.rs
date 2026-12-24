@@ -1984,7 +1984,7 @@ impl crate::Extension for Saving {
 
 #[test]
 fn a_cancel_the_edition_refuses_keeps_the_wait_and_says_it_is_saving() {
-    let mut app = app("licence");
+    let mut app = app("licence-saving");
     let _wait = app.licence.start(crate::testing::edition().activate().unwrap());
     app.ext = Some(Arc::new(Saving));
     assert_eq!(app.apply(Message::CancelActivate).units(), 0, "no focus to move");
