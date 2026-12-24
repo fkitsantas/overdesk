@@ -730,7 +730,13 @@ impl Clipboard for NativePlatform {
 
     #[cfg(feature = "pro-clipboard")]
     fn set_clipboard_files(&self, files: &[PathBuf]) {
-        self.put(|c| c.set().file_list(files));
+        self.put(|c| {
+            // arboard's Windows file list adds CF_HDROP to whatever is there (its text and image empty the clipboard
+            // first), so the previous owner's formats stayed beside ours and a paste could still use them.
+            #[cfg(windows)]
+            c.clear()?;
+            c.set().file_list(files)
+        });
     }
 
     fn watch_clipboard(&self, on_change: Box<dyn Fn() + Send>) -> Option<Box<dyn Send>> {
