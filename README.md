@@ -160,7 +160,8 @@ The full design is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ## 🛠️ Build from source
 
-You need [Rust](https://rustup.rs); `rust-toolchain.toml` picks the toolchain.
+You need [Rust](https://rustup.rs); `rust-toolchain.toml` picks the toolchain. The check script also needs
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo install cargo-deny`).
 
 ```bash
 git clone https://github.com/fkitsantas/overdesk.git
@@ -215,10 +216,13 @@ cargo run --release -p overdesk-net --example latency
 | Native Magic Mouse, trackpad and keyboard feel | ✅ | ✅ |
 | Encrypted peer-to-peer, text clipboard | ✅ | ✅ |
 | Image and file clipboard | — | ✅ |
+| IPv6 networks, as well as IPv4 | — | ✅ |
 | Trackpad gestures (pinch, rotate) | — | ✅ |
 | Magic Mouse and trackpad gestures on a PC (two-finger double-tap, two-finger swipe), each mapped to an action you pick: Task View, switch desktop, Back and more | — | ✅ |
 | Android TV | — | ✅ |
 | Apple TV as a remote (keyboard, mouse and trackpad become its remote) | Listed, locked | ✅ |
+| Android, iPhone and iPad apps | — | Coming soon |
+| Individual help with setup and problems, by email ([support@overdesk.org](mailto:support@overdesk.org)) | — | ✅ |
 
 One payment, licensed to your email, for every computer you own. No subscription, and the
 Free edition stays a complete product.

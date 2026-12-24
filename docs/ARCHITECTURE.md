@@ -107,15 +107,14 @@ flowchart TB
 - `overdeskd` joins the crates: it uses `core` and `net` directly. Only the platform (`Platform`) and the
   clipboard (`Clipboard`) are traits, each with a fake for tests.
 
-## 6. Lazy clipboard
+## 6. Clipboard
 
-A peer whose clipboard changes **announces** the formats it holds (text, image, files).
-Bytes cross the wire only when another peer actually pastes, so copying a 50 MB image
-costs nothing until it's used.
+A peer that copies an image or files **announces** them first, so the receiver can check names and
+sizes against its limits before any bytes move.
 
 As shipped: text still travels inline as `Control::Clipboard`. Images and files use
 **offer / get**: the owner sends `ClipOffer { id, kind, items }` (names and sizes only),
-the receiver answers `ClipGet { id }` when the user pastes, and either side may send
+the receiver that accepts it answers `ClipGet { id }` at once, without asking the user, and either side may send
 `ClipCancel { id }`. The bytes then move on a **transfer stream**: a QUIC uni stream
 that starts with the 16-byte `id` followed by raw content and ends with the stream's
 finish. It is separate from the control stream and capped at one at a time, with a
@@ -243,7 +242,7 @@ Self-update ships in the official app only; builds from source update by rebuild
 | Wrap-safe sequence filter for motion | ✅ |
 | `Switcher`, held keys, ⌘↔Ctrl remap | ✅ |
 | Desk agreed at connect (dialer authors two screens, listener checks); replicated multi-device Desk is Pro | ✅ |
-| Lazy clipboard: text inline; image and file offer / get with transfer streams (Free is text only, images and files are Pro) | ✅ |
+| Clipboard: text inline; image and file offer / get with transfer streams (Free is text only, images and files are Pro) | ✅ |
 | Pairing exchange (commit-reveal, 6-digit code) | ✅ |
 | QUIC lanes: mutual TLS 1.3, control stream, motion datagrams | ✅ |
 | Saving device keys to disk, daemon | ✅ |
