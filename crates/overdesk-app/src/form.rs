@@ -143,6 +143,8 @@ pub(super) enum Activation {
         link: String,
         /// Whether the link was copied, which a live line says.
         copied: bool,
+        /// Whether a Cancel was refused because the licence is being saved: the row says so and Cancel is off.
+        saving: bool,
         /// Aborts the wait when dropped.
         _wait: iced::task::Handle,
     },
@@ -168,6 +170,7 @@ impl Activation {
         *self = Self::Waiting {
             link: started.url,
             copied: false,
+            saving: false,
             _wait: handle.abort_on_drop(),
         };
         task
@@ -177,6 +180,13 @@ impl Activation {
     pub(super) fn copied(&mut self) {
         if let Self::Waiting { copied, .. } = self {
             *copied = true;
+        }
+    }
+
+    /// Notes that the licence is being saved, so the wait can no longer be cancelled.
+    pub(super) fn saving(&mut self) {
+        if let Self::Waiting { saving, .. } = self {
+            *saving = true;
         }
     }
 

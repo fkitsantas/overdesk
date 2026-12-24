@@ -1972,3 +1972,23 @@ fn the_reduce_motion_setting_is_read_again_only_after_the_gap() {
 fn the_window_carries_the_app_icon() {
     assert!(window_icon().is_some());
 }
+
+/// An edition whose licence is being saved, so it refuses a Cancel.
+struct Saving;
+
+impl crate::Extension for Saving {
+    fn cancel_activation(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_cancel_the_edition_refuses_keeps_the_wait_and_says_it_is_saving() {
+    let mut app = app("licence");
+    let _wait = app.licence.start(crate::testing::edition().activate().unwrap());
+    app.ext = Some(Arc::new(Saving));
+    assert_eq!(app.apply(Message::CancelActivate).units(), 0, "no focus to move");
+    assert!(matches!(app.licence, form::Activation::Waiting { saving: true, .. }));
+    let _ = app.apply(Message::Activated(Ok("a@b.c".into())));
+    assert!(matches!(app.licence, form::Activation::Activated));
+}

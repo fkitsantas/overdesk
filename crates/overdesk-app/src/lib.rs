@@ -1105,8 +1105,12 @@ impl App {
                 return iced::clipboard::write(text);
             }
             Message::CancelActivate => {
-                self.licence.cancel();
-                return focus::to(view::LICENCE_BUTTON);
+                if self.ext.as_ref().is_none_or(|e| e.cancel_activation()) {
+                    self.licence.cancel();
+                    return focus::to(view::LICENCE_BUTTON);
+                }
+                // Refused: the button is now off and takes no focus; `Activated` gives it to the next one.
+                self.licence.saving();
             }
             Message::Activated(result) => {
                 self.licence.finish(result);

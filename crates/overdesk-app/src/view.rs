@@ -671,6 +671,7 @@ impl App {
                 .align_x(Alignment::Center)
                 .into()
         };
+        let saving = matches!(self.licence, Activation::Waiting { saving: true, .. });
         let (waiting, failed, link, copied) = match &self.licence {
             Activation::Activated => {
                 return pair(
@@ -683,17 +684,24 @@ impl App {
                         .into(),
                 );
             }
-            Activation::Waiting { link, copied, .. } => (true, None, Some(link.as_str()), *copied),
+            // While saving the browser is done with, so its link goes.
+            Activation::Waiting { link, copied, .. } => {
+                (true, None, (!saving).then_some(link.as_str()), *copied && !saving)
+            }
             Activation::Failed(e) => (false, Some(e.as_str()), None, false),
             Activation::Idle => (false, None, None, false),
         };
         let main: Element<'a, Message> = match (waiting, ext.licensed_to()) {
             (true, _) => row![
-                live(aside("Finish in your browser: sign in and approve this computer.")),
+                live(aside(if saving {
+                    "Saving your licence. This can no longer be cancelled."
+                } else {
+                    "Finish in your browser: sign in and approve this computer."
+                })),
                 small("Cancel")
                     .id(LICENCE_BUTTON)
                     .style(style::secondary)
-                    .on_press(Message::CancelActivate),
+                    .on_press_maybe((!saving).then_some(Message::CancelActivate)),
             ]
             .spacing(10)
             .align_y(Alignment::Center)

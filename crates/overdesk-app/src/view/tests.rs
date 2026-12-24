@@ -738,7 +738,24 @@ fn the_licence_row_offers_activation_and_then_the_wait_and_the_restart() {
         [Message::CancelActivate]
     ));
 
+    // A refused Cancel: the row says the licence is being saved, and Cancel is there but off.
     drop(waiting);
+    app.licence.saving();
+    let mut saving = simulator(app.licence_view(&free));
+    assert!(has(
+        &mut saving,
+        "Saving your licence. This can no longer be cancelled."
+    ));
+    assert!(has(&mut saving, "Cancel") && !has(&mut saving, "Copy link"));
+    assert!(press(app.licence_view(&free), "Cancel").is_empty());
+    let said = crate::a11y::reading(app.licence_view(&free), iced::Size::new(600.0, 400.0));
+    assert!(
+        said.iter()
+            .any(|i| i.kind == crate::a11y::Kind::Button && i.label == "Cancel" && !i.enabled),
+        "Cancel is still announced, as off"
+    );
+
+    drop(saving);
     app.licence.finish(Err("No licence for that email".into()));
     let mut failed = simulator(app.licence_view(&free));
     assert!(has(&mut failed, "No licence for that email") && has(&mut failed, "Activate Pro"));
@@ -837,6 +854,7 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
         app.licence = Activation::Waiting {
             link: url,
             copied: false,
+            saving: false,
             _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
         };
         app.ext = Some(Arc::new(edition(None)));
@@ -861,6 +879,7 @@ fn a_long_line_takes_nothing_from_the_one_button_beside_it() {
     let waiting = Activation::Waiting {
         link: String::new(),
         copied: false,
+        saving: false,
         _wait: iced::Task::<Message>::none().abortable().1.abort_on_drop(),
     };
     assert!(row(waiting, None, "Cancel") > 50.0);

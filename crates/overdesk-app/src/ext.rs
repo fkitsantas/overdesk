@@ -172,6 +172,11 @@ pub trait Extension: Send + Sync {
     fn activate(&self) -> Option<ActivationStart> {
         None
     }
+    /// The user chose Cancel while [`activate`](Self::activate) was waiting. `false` refuses it: the licence is
+    /// already being saved, which cannot be taken back, so the wait goes on to report the outcome.
+    fn cancel_activation(&self) -> bool {
+        true
+    }
     /// Whether Pro features are on right now: cheap, asked on every state the controller publishes.
     fn pro(&self) -> bool {
         false
