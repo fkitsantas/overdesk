@@ -578,8 +578,8 @@ fn a_window_that_loses_the_focus_asks_whether_it_was_minimised() {
     app.visible = false;
     assert_eq!(
         app.apply(Message::Focus(true)).units(),
-        if cfg!(free_unix) { 1 } else { 2 },
-        "no tray yet: probe again, and off Linux the reduce-motion setting is read again"
+        2,
+        "no tray yet: probe again, and read the reduce-motion setting, never read yet"
     );
     assert!(app.focused && app.visible);
     assert_eq!(app.apply(Message::Focus(false)).units(), 1, "asks the window");
