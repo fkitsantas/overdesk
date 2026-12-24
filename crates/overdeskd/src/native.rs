@@ -698,7 +698,19 @@ impl Clipboard for NativePlatform {
     // Callers bracket privacy (`read_checked`), and the writer's readback only records a hash.
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.board(|c| c.get_image()).ok()?;
+        static FAILED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
+        let img = match self.board(|c| c.get_image()) {
+            Ok(img) => {
+                FAILED.clear();
+                img
+            }
+            // Empty, or holding something other than an image.
+            Err(arboard::Error::ContentNotAvailable) => return None,
+            Err(e) => {
+                FAILED.warn_once(format_args!("could not read the image on the clipboard: {e}"));
+                return None;
+            }
+        };
         // The decode has happened, but a huge image is not copied on top of it.
         if !image_within_cap(img.width, img.height) {
             return None;
