@@ -725,7 +725,19 @@ impl Clipboard for NativePlatform {
     // Privacy is bracketed by the caller, as for the image.
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_files(&self) -> Option<Vec<PathBuf>> {
-        self.board(|c| c.get().file_list()).ok()
+        static FAILED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
+        match self.board(|c| c.get().file_list()) {
+            Ok(files) => {
+                FAILED.clear();
+                Some(files)
+            }
+            // Empty, or holding something other than files.
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(e) => {
+                FAILED.warn_once(format_args!("could not read the files on the clipboard: {e}"));
+                None
+            }
+        }
     }
 
     #[cfg(feature = "pro-clipboard")]
