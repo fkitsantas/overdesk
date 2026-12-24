@@ -672,3 +672,39 @@ async fn an_arrangement_whose_desk_cannot_be_sent_ends_the_session_as_lost() {
     );
     drop(b);
 }
+
+#[tokio::test]
+async fn a_monitor_list_that_comes_too_soon_is_laid_out_after_the_gap_and_the_newest_wins() {
+    let (a, mut b) = sessions().await;
+    let peer = a.peer;
+    // All three are waiting before A's loop first runs, so the last two are well inside the gap after the first.
+    for w in [900, 1100, 1200] {
+        let list = vec![Rect::whole(w, 600)];
+        b.tx.send_control(&Control::Monitors { list }).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (local, edit, seen, task) = running(a);
+    let widths = |desks: &[&Desk]| {
+        desks
+            .iter()
+            .filter_map(|d| d.screens.iter().find(|s| s.peer == peer).map(|s| s.w))
+            .collect::<Vec<_>>()
+    };
+    let sent = heard(&mut b, 500).await;
+    let relayed: Vec<&Desk> = sent
+        .iter()
+        .filter_map(|m| match m {
+            Control::Desk(d) => Some(d),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        widths(&relayed),
+        [900, 1200],
+        "one at once, then only the newest held one"
+    );
+    assert_eq!(widths(&seen.lock().unwrap().iter().collect::<Vec<_>>()), [900, 1200]);
+    assert!(!task.is_finished(), "the session goes on");
+    drop((edit, local, b));
+    assert!(task.await.is_ok());
+}
