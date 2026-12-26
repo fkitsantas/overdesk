@@ -50,6 +50,12 @@ pub fn to(id: impl Into<Id>) -> Task<Message> {
     crate::a11y::after(focus(id.into()).chain(reveal()))
 }
 
+/// Puts the focus on the page's first control, for a page whose controls the app cannot name (the extension's).
+pub fn first() -> Task<Message> {
+    // No control has the empty id: this first takes the focus from whatever inherited it, or the step would pass it on.
+    crate::a11y::after(focus(Id::new("")).chain(focus_next()).chain(reveal()))
+}
+
 /// [`to`] for the extension, whose strips sit above pages it does not draw: when no control named `id` is on
 /// this page, `main`, the page's main action, takes the focus instead of none.
 pub fn to_or(id: String, main: &'static str) -> Task<Message> {

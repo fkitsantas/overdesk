@@ -63,7 +63,7 @@ pub struct Nearby {
     /// add a forged address to a device's announcement, so an automatic dial that fails tries the next at once.
     pub addresses: Vec<SocketAddrV4>,
     /// When the listener first heard this device, as a count the caller sets (discovery leaves 0),
-    /// so the oldest can be told when too many are remembered and one has to go.
+    /// so the newest can be told when too many are remembered and one has to go.
     pub seen: u64,
 }
 

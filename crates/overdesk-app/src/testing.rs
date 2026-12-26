@@ -1,6 +1,7 @@
 //! What the tests share: running a task, a window and a tray that answer, and apps whose files go to a scratch folder.
 
 use super::*;
+use iced::advanced::widget::operation::Outcome;
 use iced::futures::StreamExt;
 use iced_test::runtime::{Action, task::into_stream};
 
@@ -57,23 +58,29 @@ pub(crate) fn run(task: Task<Message>) -> Ran {
 
 /// [`run`] for a task whose making needs the runtime (a timer): `make` is called inside it.
 pub(crate) fn run_with(make: impl FnOnce() -> Task<Message>) -> Ran {
-    drive(make, None, false)
+    drive(make, None, false, false)
 }
 
 /// [`run`] while the user types in a field of the page.
 pub(crate) fn run_typing(task: Task<Message>) -> Ran {
-    drive(|| task, None, true)
+    drive(|| task, None, true, false)
+}
+
+/// [`run`] on a page where a control with no name inherited the focus from the page before, and keeps it until an
+/// operation takes it away.
+pub(crate) fn run_carried(task: Task<Message>) -> Ran {
+    drive(|| task, None, false, true)
 }
 
 /// [`run`] with a window open: it answers the oldest-window query, says `minimized` when asked
 /// whether it is minimised, is 507x480 points when asked its size, on a monitor 1000 points wide, and `Ran::window` lists what the task asked of it.
 pub(crate) fn run_in_window(task: Task<Message>, minimized: Option<bool>) -> Ran {
-    drive(|| task, Some(minimized), false)
+    drive(|| task, Some(minimized), false, false)
 }
 
 /// Runs the task `make` returns; with `window` set, answers window queries as [`run_in_window`] says. With `typing` a
-/// field of the page has the focus.
-fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>, typing: bool) -> Ran {
+/// field of the page has the focus; with `carried`, see [`run_carried`].
+fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>, typing: bool, carried: bool) -> Ran {
     use iced_test::runtime::window::Action as W;
     let id = iced::window::Id::unique();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -82,6 +89,7 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>, typ
         .unwrap();
     rt.block_on(async {
         let mut ran = Ran::default();
+        let mut inherited = Probe(true);
         let mut stream = into_stream(make()).unwrap_or_else(|| Box::pin(iced::futures::stream::empty()));
         while let Some(action) = tokio::time::timeout(Duration::from_secs(10), stream.next())
             .await
@@ -90,16 +98,25 @@ fn drive(make: impl FnOnce() -> Task<Message>, window: Option<Option<bool>>, typ
             match action {
                 Action::Output(m) => ran.messages.push(m),
                 Action::Exit => ran.exited = true,
-                Action::Widget(mut op) => {
-                    for id in probed() {
-                        let mut probe = Probe(false);
-                        op.focusable(Some(&id.clone().into()), iced::Rectangle::default(), &mut probe);
-                        if probe.0 {
-                            ran.focused.push(id);
+                Action::Widget(op) => {
+                    // As the runtime does, run what an operation chains: a focus step counts the controls first.
+                    let mut next = Some(op);
+                    while let Some(mut op) = next.take() {
+                        for id in probed() {
+                            let mut probe = Probe(false);
+                            op.focusable(Some(&id.clone().into()), iced::Rectangle::default(), &mut probe);
+                            if probe.0 {
+                                ran.focused.push(id);
+                            }
+                        }
+                        let mut field = Probe(typing);
+                        let unnamed = if carried { &mut inherited } else { &mut field };
+                        op.focusable(None, iced::Rectangle::default(), unnamed);
+                        // Finishing also sends what it found to the task that asked.
+                        if let Outcome::Chain(then) = op.finish() {
+                            next = Some(then);
                         }
                     }
-                    op.focusable(None, iced::Rectangle::default(), &mut Probe(typing));
-                    drop(op.finish()); // sends what it found to the task that asked
                 }
                 Action::Window(w) if window.is_some() => match w {
                     W::GetOldest(reply) => drop(reply.send(Some(id))),

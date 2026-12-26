@@ -208,10 +208,21 @@ pub(super) fn reveal_command(file: &std::path::Path) -> std::process::Command {
 
 /// Starts `command` and waits for it on a short-lived thread, so it does not stay a zombie once it exits.
 /// An error also when the system refuses the thread (a spawn that panicked here would end the app from its window's
-/// loop): the child then keeps running, and is reaped when this process ends.
+/// loop): the child then keeps running, and is reaped when this process ends. On unix a failed exit is logged.
 pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Result<()> {
     let mut child = command.spawn()?;
+    // The name alone is logged: the arguments may hold an address with diagnostic facts in it.
+    #[cfg(unix)]
+    let program = command.get_program().to_owned();
     std::thread::Builder::new().spawn(move || {
+        #[cfg(unix)]
+        if let Ok(status) = child.wait()
+            && !status.success()
+        {
+            overdesk_proto::log::warn(format_args!("{} failed: {status}", program.display()));
+        }
+        // Explorer exits 1 on success, so there is nothing to learn from it.
+        #[cfg(not(unix))]
         let _ = child.wait();
     })?;
     Ok(())

@@ -2,7 +2,7 @@
 //! Hand test for the Linux X11 adapter. Never swallows input and always exits by itself.
 //!
 //!   cargo run -p overdesk-platform --example linux_probe -- listen [secs]   # print captured input (default 10 s)
-//!   cargo run -p overdesk-platform --example linux_probe -- inject   # draw a small square, scroll, tap Shift
+//!   cargo run -p overdesk-platform --example linux_probe -- inject   # draw a small square, left-click, scroll, tap Shift and A
 //!   cargo run -p overdesk-platform --example linux_probe -- roundtrip   # inject, then check capture saw it
 //!       (needs OVERDESK_X11_CAPTURE_XTEST=1: capture ignores XTest input otherwise)
 //!   cargo run -p overdesk-platform --example linux_probe -- swallow   # grab for 3 s, then release
@@ -35,7 +35,7 @@ fn main() {
         )
     }
 
-    /// Draws the square, a click, a scroll and a Shift tap with `inj`.
+    /// Draws the square, a click, a scroll and taps of Shift and A with `inj`.
     fn demo(inj: &mut Injector) {
         crate::common::square(|x, y| inj.pointer(x, y), Injector::cursor);
         inj.button(Button::Left, true);

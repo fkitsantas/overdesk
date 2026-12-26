@@ -26,19 +26,33 @@ fn dev(n: u8, paired: bool) -> NearbyDevice {
 }
 
 #[test]
-fn the_oldest_unpaired_device_makes_room_not_the_lowest_id() {
+fn a_flood_from_ever_new_addresses_never_displaces_an_established_device() {
     let mut found = BTreeMap::new();
-    let id = |n: u8| PeerId([n; 16]);
-    let first = 150u8;
-    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 1) {
-        apply_capped(&mut found, Change::Found(seen(first - n, "x")), &BTreeSet::new(), None);
+    // The established ones have the lowest ids, so eviction by id alone would take them.
+    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 40) {
+        apply_capped(&mut found, Change::Found(seen(n, "x")), &BTreeSet::new(), None);
     }
-    assert!(!found.contains_key(&id(first)), "the first heard is gone");
-    assert!(
-        found.contains_key(&id(first - MAX_UNPAIRED_NEARBY as u8)),
-        "the newest, lowest id, stays"
-    );
     assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
+    for n in 0..(MAX_UNPAIRED_NEARBY as u8 - 1) {
+        assert!(found.contains_key(&PeerId([n; 16])), "established device {n} stays");
+    }
+    assert!(
+        found.contains_key(&PeerId([MAX_UNPAIRED_NEARBY as u8 + 39; 16])),
+        "the newest is listed, in the place of the one before it"
+    );
+}
+
+#[test]
+fn ids_forged_with_a_devices_address_do_not_push_it_out() {
+    let mut found = BTreeMap::new();
+    apply_capped(&mut found, Change::Found(seen(1, "victim")), &BTreeSet::new(), None);
+    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 10) {
+        let mut forged = seen(100 + n, "forged");
+        forged.address = SocketAddrV4::new(*seen(1, "victim").address.ip(), 1000 + u16::from(n));
+        apply_capped(&mut found, Change::Found(forged), &BTreeSet::new(), None);
+    }
+    assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
+    assert!(found.contains_key(&PeerId([1; 16])), "the real device stays listed");
 }
 
 #[test]
@@ -56,17 +70,20 @@ fn unpaired_devices_are_capped_but_paired_ones_always_fit() {
         found.contains_key(&id(MAX_UNPAIRED_NEARBY as u8 + 9)),
         "the newest is listed, not ignored"
     );
-    assert!(!found.contains_key(&id(0)), "an older one made room");
+    assert!(
+        !found.contains_key(&id(MAX_UNPAIRED_NEARBY as u8 + 8)),
+        "the next newest made room"
+    );
     apply_capped(&mut found, Change::Found(seen(200, "mine")), &pins, None);
     assert!(found.contains_key(&id(200)), "a paired device is kept");
     // Re-announcing one already known is not a new entry.
-    apply_capped(&mut found, Change::Found(seen(70, "renamed")), &pins, None);
-    assert_eq!(found[&id(70)].name, "renamed");
-    apply_capped(&mut found, Change::Lost(id(70)), &pins, Some(id(71)));
-    assert!(!found.contains_key(&id(70)));
-    apply_capped(&mut found, Change::Lost(id(71)), &pins, Some(id(71)));
+    apply_capped(&mut found, Change::Found(seen(60, "renamed")), &pins, None);
+    assert_eq!(found[&id(60)].name, "renamed");
+    apply_capped(&mut found, Change::Lost(id(60)), &pins, Some(id(61)));
+    assert!(!found.contains_key(&id(60)));
+    apply_capped(&mut found, Change::Lost(id(61)), &pins, Some(id(61)));
     assert!(
-        found.contains_key(&id(71)),
+        found.contains_key(&id(61)),
         "a goodbye for the connected peer is ignored"
     );
 }

@@ -67,9 +67,11 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
 }
 
 /// Like [`apply`], but once [`MAX_UNPAIRED_NEARBY`] devices that are not paired are remembered, a new one
-/// displaces one of them: the oldest (first heard) of those at the IP address that has the most, so
+/// displaces one of them: the newest (first heard last) of those at the IP address that has the most, so
 /// announcements from a hostile network cannot grow the list without bound, a new real device is never
-/// ignored, and one address announcing many ids pushes out its own first. Paired devices are always kept,
+/// ignored, and one address announcing many ids pushes out its own. The address is only announced, so
+/// anyone can name another device's: the newest goes, so that no newcomer displaces an established entry.
+/// Paired devices are always kept,
 /// and a `Lost` for the `connected` peer is ignored: it is plainly there, and a forged goodbye
 /// must not hide it (the caller remembers it, see `Shared::drop_gone`). Returns what [`apply`] does.
 pub(super) fn apply_capped(
@@ -109,7 +111,7 @@ pub(super) fn apply_capped(
                         .values()
                         .filter(|p| !paired.contains(&p.id) && p.address.ip() == o.address.ip())
                         .count();
-                    (Reverse(there), o.seen)
+                    (Reverse(there), Reverse(o.seen))
                 })
                 .map(|o| o.id)
         {

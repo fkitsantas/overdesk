@@ -256,7 +256,9 @@ fn focusing_the_window_marks_it_visible() {
     let _ = app.apply(Message::Focus(true));
     assert!(app.visible);
 }
-use super::testing::{FakeTray, app, edition, run, run_in_window, run_typing, run_with, running, sent, state_of};
+use super::testing::{
+    FakeTray, app, edition, run, run_carried, run_in_window, run_typing, run_with, running, sent, state_of,
+};
 use overdesk_proto::{FEATURE_MAGIC_MOUSE, FEATURE_TRACKPAD};
 use overdeskd::controller::PeerView;
 use overdeskd::gestures::{GestureAction, Settings};
@@ -817,17 +819,29 @@ fn a_session_that_ends_under_an_extensions_page_leaves_the_focus_on_that_page() 
         let ran = run(app.update_for(Message::State(idle.clone()), false));
         assert!(ran.focused.is_empty(), "{:?}", ran.focused);
     }
-    // A code page covered it: its Cancel is gone, and the focus must not stay on whatever took that button's place.
-    let pairing = AppState {
-        phase: Phase::Pairing {
-            peer: "10.0.0.2".into(),
-            code: 7,
-        },
+    // A code, connecting or error page covered it: its button is gone, and the focus must not stay on whatever took
+    // that button's place. The page's first control takes it (the first one offered).
+    let pairing = Phase::Pairing {
+        peer: "10.0.0.2".into(),
+        code: 7,
+    };
+    let connecting = Phase::Connecting {
+        host: "10.0.0.2".into(),
+        inbound: false,
+    };
+    for phase in [pairing.clone(), connecting, Phase::Error("x".into())] {
+        let over = AppState { phase, ..idle.clone() };
+        let _ = app.update_for(Message::State(over), false);
+        let ran = run_carried(app.update_for(Message::State(idle.clone()), false));
+        assert_eq!(ran.focused, [view::STATUS_ACTION]);
+    }
+    app.focused = false;
+    let over = AppState {
+        phase: pairing,
         ..idle.clone()
     };
-    let _ = app.update_for(Message::State(pairing), false);
-    let ran = run(app.update_for(Message::State(idle), false));
-    assert_eq!(ran.focused, [view::ADDRESS_TOGGLE]);
+    let _ = app.update_for(Message::State(over), false);
+    assert!(run(app.update_for(Message::State(idle), false)).focused.is_empty());
 }
 
 #[test]

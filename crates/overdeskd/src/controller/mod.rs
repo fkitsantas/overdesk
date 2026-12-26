@@ -807,8 +807,9 @@ pub fn auto_addresses<A: Copy + Eq>(strikes: u32, good: Option<A>, announced: &[
 const RACE_STAGGER: Duration = Duration::from_millis(250);
 
 /// The first of `dials` to connect. They start in order, the next one `RACE_STAGGER` after the last or at once
-/// when one fails, and run side by side; the rest are dropped, which aborts them. The last error to come back
-/// when none connects.
+/// when one fails, and run side by side; the rest are dropped, which aborts them. When none connects, the last
+/// error to come back, except that what a device answered ([`NetError::NotThePairedDevice`] or
+/// [`NetError::Refused`]) is not replaced by a later failure: it says more than a silent address does.
 ///
 /// Not part of the stable API: Overdesk Pro's controller races its dials the same way.
 ///
@@ -832,7 +833,11 @@ where
         tokio::select! {
             Some(tried) = tries.join_next() => match tried {
                 Ok(Ok(link)) => return Ok(link),
-                Ok(Err(e)) => failed = e,
+                Ok(Err(e)) => {
+                    if !matches!(failed, NetError::NotThePairedDevice | NetError::Refused(_)) {
+                        failed = e;
+                    }
+                }
                 Err(e) => log::warn(format_args!("a dial's task failed: {e}")),
             },
             () = tokio::time::sleep(RACE_STAGGER), if dials.peek().is_some() => {}

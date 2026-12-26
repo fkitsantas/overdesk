@@ -1574,6 +1574,17 @@ async fn racing_dials_that_all_fail_end_with_the_last_error_and_a_dial_that_pani
     });
     let end = first_link(dials).await;
     assert!(matches!(&end, Err(NetError::Io(e)) if e == "dial 2"), "{:?}", end.err());
+    // A device answers, then a silent address times out: the answer is what the user needs to hear.
+    let dials = [(0, true), (500, false)].map(|(ms, answered)| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        Err(if answered {
+            NetError::NotThePairedDevice
+        } else {
+            NetError::Io("timed out".into())
+        })
+    });
+    let end = first_link(dials).await;
+    assert!(matches!(end, Err(NetError::NotThePairedDevice)), "{:?}", end.err());
     assert!(matches!(
         first_link(Vec::<std::future::Ready<_>>::new()).await,
         Err(NetError::Io(_))

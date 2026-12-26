@@ -231,17 +231,8 @@ pub(crate) fn sits(b: &BlockView, mine: usize) -> String {
 /// The region of the Desk the canvas shows: every monitor, and half the other computer's size around the first, so a block can be dragged to any side of it
 /// (the ghost may reach past the edge of the map). `None` with nothing to show.
 fn region(blocks: &[BlockView]) -> Option<[f32; 4]> {
-    let bounds = |b: &BlockView| {
-        b.monitors.iter().fold(None, |o: Option<[i64; 4]>, r| {
-            let [l, t, rt, bm] = o.unwrap_or([i64::MAX, i64::MAX, i64::MIN, i64::MIN]);
-            Some([
-                l.min(i64::from(r.x)),
-                t.min(i64::from(r.y)),
-                rt.max(r.right()),
-                bm.max(r.bottom()),
-            ])
-        })
-    };
+    let bounds =
+        |b: &BlockView| Rect::bounding(&b.monitors).map(|r| [i64::from(r.x), i64::from(r.y), r.right(), r.bottom()]);
     let me = bounds(blocks.first()?)?;
     let room = blocks[1..]
         .iter()

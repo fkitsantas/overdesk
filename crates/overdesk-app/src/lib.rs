@@ -861,7 +861,8 @@ impl App {
             let retried = matches!(key, ScreenKey::Failed | ScreenKey::Idle) && std::mem::take(&mut self.retried);
             let heir = match key {
                 // Back to idle from a connecting, pairing, connected, lost or error page: the button that ended it (Disconnect,
-                // Cancel, Done, OK) went with it, so the always-present address toggle takes the focus, not the window.
+                // Cancel, Done, OK) went with it, so the address toggle takes the focus, not the window. An extension's page
+                // has no such toggle: there its first control does.
                 // The same after Try again, but not after a plain start, where nobody has pressed anything. Nor when a
                 // session ended under an extension's page: that page stays as it was, with the focus on it.
                 ScreenKey::Idle if matches!(self.key, ScreenKey::Connected | ScreenKey::Lost) && self.on_ext_page() => {
@@ -884,7 +885,12 @@ impl App {
                 _ => None,
             };
             if let Some(id) = heir.filter(|_| self.focused) {
-                task = Task::batch([task, focus::to(id)]);
+                let landed = if id == view::ADDRESS_TOGGLE && self.on_ext_page() {
+                    focus::first()
+                } else {
+                    focus::to(id)
+                };
+                task = Task::batch([task, landed]);
                 sequenced = true; // the focus move ends in its own snapshot
             }
             (self.key, self.changed) = (key, Some(Instant::now()));
