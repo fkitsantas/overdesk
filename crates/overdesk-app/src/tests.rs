@@ -277,7 +277,7 @@ fn mac_peer(name: &str, features: u64) -> Phase {
 #[test]
 fn the_open_edition_reports_itself_as_free_at_this_version() {
     assert_eq!(
-        free_report(3),
+        free_report(),
         EditionReport {
             pro: false,
             version: env!("CARGO_PKG_VERSION"),

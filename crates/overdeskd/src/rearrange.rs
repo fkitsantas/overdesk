@@ -168,9 +168,10 @@ impl DeskSync {
         true
     }
 
-    /// The peer's monitors are now `theirs`: the Desk around them, one version past ours and authored by
-    /// this computer, which becomes the one in force. The other computer keeps its place when the
-    /// saved placement still fits, else it goes to the right. `None` when they are the monitors already agreed.
+    /// The peer's monitors are now `theirs`: the Desk around them, one version past the newest known (a held
+    /// one included, else the peer's copy of it would outrank or tie ours) and authored by this computer,
+    /// which becomes the one in force. The other computer keeps its place when that Desk's placement still
+    /// fits, else it goes to the right. `None` when they are the monitors already agreed.
     ///
     /// # Errors
     /// [`PlaceError`] when no placement of the two computers can be written (the caller ends the session).
@@ -178,10 +179,15 @@ impl DeskSync {
         if self.peer.1 == theirs {
             return Ok(None);
         }
-        let before = Seen::of(&self.desk, self.me.0, self.peer.0).and_then(|s| s.placement());
+        let prev = self
+            .held
+            .as_ref()
+            .filter(|h| h.outranks(&self.desk))
+            .unwrap_or(&self.desk);
+        let before = Seen::of(prev, self.me.0, self.peer.0).and_then(|s| s.placement());
         let arrangement = before.map_or(Arrangement::Side(Side::Right), Arrangement::Saved);
         let placement = arrangement.resolve(&self.me.1, &theirs);
-        let desk = desk_for(self.me.0, self.peer.0, &self.me.1, &theirs, placement, Some(&self.desk))?;
+        let desk = desk_for(self.me.0, self.peer.0, &self.me.1, &theirs, placement, Some(prev))?;
         self.peer.1 = theirs;
         self.held = None;
         self.desk = desk.clone();

@@ -122,7 +122,7 @@ pub struct EditionReport {
 }
 
 /// The open app's [`Extension::report`]: Free, at this crate's version, with no extra lines.
-pub fn free_report(_links: usize) -> EditionReport {
+pub fn free_report() -> EditionReport {
     EditionReport {
         pro: false,
         version: env!("CARGO_PKG_VERSION"),

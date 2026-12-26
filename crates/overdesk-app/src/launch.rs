@@ -28,7 +28,7 @@ pub fn run(spawn: Spawn) -> iced::Result {
 /// says about the edition. Its [`startup`](Extension::startup) runs first, before the window exists.
 pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Result {
     log_panics();
-    let report = extension.as_ref().map_or_else(|| free_report(0), |e| e.report(0));
+    let report = extension.as_ref().map_or_else(free_report, |e| e.report(0));
     overdesk_proto::log::info(format_args!(
         "Overdesk {} ({}) on {}, {}",
         report.version,

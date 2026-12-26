@@ -36,7 +36,8 @@ ignore = [
 
 [bans]
 multiple-versions = "allow"
-# rustls on aws-lc-rs only (built from source, for its post-quantum key exchange): no system TLS stack.
+# rustls on aws-lc-rs only (for its post-quantum key exchange): no system TLS stack. It is built from
+# source, except that Windows x64 without NASM uses the crate's prebuilt NASM objects.
 deny = [
     { crate = "openssl" },
     { crate = "openssl-sys" },

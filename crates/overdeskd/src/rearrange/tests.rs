@@ -419,3 +419,16 @@ fn a_monitor_list_after_the_gap_drops_an_older_held_one() {
     assert!(ours.incoming_monitors(wide(1200), DESK_GAP_MS).unwrap().is_some());
     assert_eq!((ours.monitors_due(), ours.peer.1.clone()), (None, wide(1200)));
 }
+
+#[test]
+fn new_monitors_from_the_peer_build_on_a_held_desk() {
+    let (mut ours, mut theirs) = pair(LO, HI);
+    let first_edit = theirs.local(below(50)).unwrap().unwrap();
+    ours.incoming(first_edit, 0).unwrap();
+    let last_drag = theirs.local(below(100)).unwrap().unwrap();
+    assert_eq!(ours.incoming(last_drag.clone(), 1).unwrap(), Heard::Held);
+    let wide = Block::new(vec![rect(0, 0, 900, 600)]).unwrap();
+    let desk = ours.peer_changed(wide).unwrap().expect("new monitors");
+    assert_eq!((desk.version, desk.author), (last_drag.version + 1, LO));
+    assert_eq!(gap(&desk, LO, HI), (-100, -600), "the peer's last drag is kept");
+}

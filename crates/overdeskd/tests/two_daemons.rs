@@ -127,6 +127,7 @@ async fn clipboard_text_follows_copies_without_echo() {
         a_fake.reads.load(Ordering::SeqCst) >= 2 && b_fake.reads.load(Ordering::SeqCst) >= 4
     })
     .await;
+    assert_eq!(*b_fake.clipboard.lock().unwrap(), None, "the baseline was sent");
     *a_fake.clipboard.lock().unwrap() = Some("hello".into());
     let b_clip = b_fake.clipboard.clone();
     wait_for("B to receive the text", || {
@@ -134,14 +135,13 @@ async fn clipboard_text_follows_copies_without_echo() {
     })
     .await;
 
-    // B changed locally after receiving; if A's text had echoed, this would be overwritten.
+    // A copy made on B after receiving goes back to A.
     *b_fake.clipboard.lock().unwrap() = Some("reply".into());
     let a_clip = a_fake.clipboard.clone();
     wait_for("A to receive the reply", || {
         a_clip.lock().unwrap().as_deref() == Some("reply")
     })
     .await;
-    assert_ne!(b_fake.clipboard.lock().unwrap().as_deref(), Some("before"));
 }
 
 #[tokio::test]

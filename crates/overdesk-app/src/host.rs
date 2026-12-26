@@ -268,9 +268,7 @@ impl App {
 
     /// What the build says about its edition now, `links` computers being linked.
     fn edition_report(&self, links: usize) -> EditionReport {
-        self.ext
-            .as_ref()
-            .map_or_else(|| free_report(links), |e| e.report(links))
+        self.ext.as_ref().map_or_else(free_report, |e| e.report(links))
     }
 
     /// Asks again whether a tray can be had, where the panel that hosts it may start after this app

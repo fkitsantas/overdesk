@@ -489,6 +489,20 @@ fn relaunch_command(exe: &std::path::Path, background: bool, mac: bool) -> std::
     }
 }
 
+/// Starts `cmd`, a [`relaunch_command`]. `open` only asks LaunchServices for the launch, so it is waited for and
+/// its failure returned; the app itself is left running.
+fn run_relaunch(mut cmd: std::process::Command) -> std::io::Result<()> {
+    if cmd.get_program() != "open" {
+        return cmd.spawn().map(drop);
+    }
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("open: {status}")))
+    }
+}
+
 /// Parses an IPv4 `ip:port`, or a bare IPv4 address on the default port.
 pub(super) fn parse_address(s: &str) -> Option<SocketAddrV4> {
     let s = s.trim();

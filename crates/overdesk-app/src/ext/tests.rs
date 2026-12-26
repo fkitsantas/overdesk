@@ -80,7 +80,7 @@ fn an_extension_and_its_screens_do_nothing_until_they_override() {
     assert!(Bare.licensed_to().is_none());
     assert!(Bare.activate().is_none());
     assert!(!Bare.pro());
-    assert_eq!(Bare.report(2), crate::free_report(2));
+    assert_eq!(Bare.report(2), crate::free_report());
     assert!(Bare.holding().is_none());
     Bare.nudge(overdeskd::Side::Left, true);
     Bare.cancel_move();

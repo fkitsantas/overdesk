@@ -320,6 +320,14 @@ fn a_relaunch_starts_the_same_program_and_a_login_copy_stays_in_the_tray() {
     assert_eq!(relaunch_command(bundled, false, false).get_program(), bundled);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bundle_that_launch_services_refuses_fails_the_relaunch() {
+    let exe = std::env::temp_dir().join(format!("overdesk-no-such-{}.app/Contents/MacOS/x", std::process::id()));
+    let error = run_relaunch(relaunch_command(&exe, false, true)).unwrap_err();
+    assert!(error.to_string().starts_with("open: "), "{error}");
+}
+
 #[test]
 fn inside_an_app_bundle_a_relaunch_goes_through_launch_services() {
     let exe = std::path::Path::new("/Applications/Overdesk.app/Contents/MacOS/overdesk");

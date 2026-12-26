@@ -226,6 +226,7 @@ Setup for 10.2 onward: a MacBook with an Apple Magic Mouse (or Magic Trackpad) a
 - [ ] **15.1 Crossing right after typing on the other computer.** Steps: type a key on the PC, then within a second push the Mac's cursor onto the PC. Expected: the cursor stays on (or comes back to) the Mac and the Mac's keyboard and mouse keep working; a second later the crossing works normally.
 - [ ] **15.2 Restart when started at login.** Steps: with Open at login on, log out and in so Overdesk starts in the tray, then trigger a restart (Restart after a permission change or an update). Expected: it comes back in the tray without opening its window. Then open the window from the tray and press "Restart to finish" (Pro, after activating) or "Reopen Overdesk" (Mac, on the permissions page). Expected: the window comes back. Also move a computer on the desk and press "Restart to finish" within a second. Expected: after the restart it is where it was moved to.
 - [ ] **15.3 Diagnostics twice.** Steps: choose Save diagnostics file twice. Expected: one `overdesk-diagnostics.txt` in Downloads, holding the newer report.
+- [ ] **15.4 A restart that macOS refuses (Mac).** Steps: run a throwaway copy of Overdesk.app from a scratch folder, and with one of its permissions off so it shows the permissions page. Rename that copy in Finder while it runs, then press "Reopen Overdesk". Expected: Overdesk stays open and says "Couldn't restart Overdesk. Quit and open it again." If it fails, record: whether it quit, and the log.
 
 ## 16. Final sweep (added 2026-11-30, round 10)
 

@@ -110,8 +110,10 @@ pub fn clipboard_is_private() -> bool {
     }
 }
 
-/// Starts watching CLIPBOARD ownership changes (X11 only; Wayland has no such event, so the
-/// caller polls). Dropping the result stops the watcher.
+/// Starts watching CLIPBOARD ownership changes (X11 only; on Wayland the caller polls). Dropping
+/// the result stops the watcher.
+// shortcut: no data-control selection watcher on Wayland, so each idle poll for images transfers and hashes
+// the whole PNG; write one if that traffic or its wakeups show up in a measurement or a report.
 pub fn watch_clipboard(on_change: Box<dyn Fn() + Send>) -> Option<x11::ClipboardGuard> {
     match kind() {
         SessionKind::X11 => x11::watch_clipboard(on_change),

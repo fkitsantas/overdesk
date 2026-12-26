@@ -28,7 +28,7 @@ png = "0.18.1"
 accesskit = "0.25.2"
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
-tray-icon = "0.28.0"
+tray-icon = { version = "0.28.0", default-features = false }
 
 # Each screen reader attaches to the window iced already made (src/a11y/os.rs): VoiceOver, NVDA/Narrator, Orca.
 [target.'cfg(target_os = "macos")'.dependencies]

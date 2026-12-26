@@ -9,8 +9,8 @@ use overdeskd::native::{self, NativePlatform};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Permission, controller_config, device_name, relaunch_command, relaunch_exe, serve, single_instance_in,
-    start_error_text,
+    Permission, controller_config, device_name, relaunch_command, relaunch_exe, run_relaunch, serve,
+    single_instance_in, start_error_text,
 };
 use crate::Spawn;
 use overdeskd::store_dir;
@@ -125,9 +125,7 @@ pub(crate) fn second_launches() -> impl iced::futures::Stream<Item = ()> {
 /// [`exit_after_relaunch`]; on failure this one must stay. With `background` the new copy starts in the tray.
 pub(crate) fn relaunch(background: bool) -> std::io::Result<()> {
     let exe = relaunch_exe(overdesk_proto::running_appimage(&overdesk_proto::current_exe()?))?;
-    relaunch_command(&exe, background, cfg!(target_os = "macos"))
-        .spawn()
-        .map(drop)
+    run_relaunch(relaunch_command(&exe, background, cfg!(target_os = "macos")))
 }
 
 /// Tells the user why the app cannot start, then ends the process with status 1. A Windows release build has no console,

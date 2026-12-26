@@ -182,8 +182,8 @@ pub trait Extension: Send + Sync {
         false
     }
     /// Describes the edition for diagnostics, given how many computers are linked now.
-    fn report(&self, links: usize) -> EditionReport {
-        free_report(links)
+    fn report(&self, _links: usize) -> EditionReport {
+        free_report()
     }
 
     /// Design review only: the fixed window state and extension state to render for the preview
