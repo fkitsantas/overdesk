@@ -937,6 +937,7 @@ fn loopback_engine() -> (Mdns, SocketAddrV4) {
         daemon: Mutex::new(daemon),
         prepared: Default::default(),
         replacements: Default::default(),
+        stopping: Default::default(),
         browsing: Default::default(),
         own: Default::default(),
     };
@@ -971,6 +972,10 @@ fn a_cache_too_full_to_replay_is_emptied_so_that_new_devices_are_heard_again() {
         sender.send_to(&forged_announcement(&id(i).to_hex()), at).unwrap();
         while !matches!(events.recv_timeout(wait).unwrap(), ServiceEvent::ServiceResolved(_)) {}
     }
+    // The flood check goes by the daemon's own names for its counts.
+    let counts = mdns.daemon().get_metrics().unwrap().recv_timeout(wait).unwrap();
+    assert!(cached_records(&counts) >= 1000, "{counts:?}");
+    assert!(held_timers(&counts) > 0, "{counts:?}");
     // Nobody reads this one, so the replay closes it.
     let unread = mdns.daemon().browse(SERVICE).unwrap();
     let deadline = Instant::now() + wait;
@@ -1170,7 +1175,7 @@ fn a_goodbye_whose_query_could_not_go_out_is_reported_after_its_grace_unless_nob
 #[test]
 fn the_cache_is_over_its_cap_by_the_sum_of_every_kind_of_record() {
     let now = Instant::now();
-    let metrics = |counts: &[(&str, i64)]| counts.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect();
+    let due = |counts: &[(&str, i64)]| restart_due(Some(&metrics(counts)), &mut 0, None, now);
     let kinds = [
         "cached-ptr",
         "cached-srv",
@@ -1186,27 +1191,44 @@ fn the_cache_is_over_its_cap_by_the_sum_of_every_kind_of_record() {
         } else {
             "cached-ptr"
         };
-        assert!(
-            restart_due(&metrics(&[(other, MAX_CACHED), (kind, 1)]), None, now),
-            "{kind}"
-        );
+        assert!(due(&[(other, MAX_CACHED), (kind, 1)]), "{kind}");
     }
-    let quiet = metrics(&[
+    let quiet = [
         ("cached-addr", MAX_CACHED),
         ("cache-refresh-addr", MAX_CACHED),
         ("respond", MAX_CACHED),
-    ]);
-    assert!(
-        !restart_due(&quiet, None, now),
-        "only cached records count, and the cap itself is allowed"
-    );
-    let flooded = metrics(&[("cached-addr", MAX_CACHED + 1)]);
-    assert!(!restart_due(
-        &flooded,
-        Some(now),
-        now + PURGE_GAP - Duration::from_millis(1)
-    ));
-    assert!(restart_due(&flooded, Some(now), now + PURGE_GAP));
+        ("timer", MAX_TIMERS),
+    ];
+    assert!(!due(&quiet), "only cached records count, and both caps are allowed");
+    for over in [("cached-addr", MAX_CACHED + 1), ("timer", MAX_TIMERS + 1)] {
+        let flooded = metrics(&[over]);
+        let soon = now + PURGE_GAP - Duration::from_millis(1);
+        assert!(!restart_due(Some(&flooded), &mut 0, Some(now), soon), "{over:?}");
+        assert!(
+            restart_due(Some(&flooded), &mut 0, Some(now), now + PURGE_GAP),
+            "{over:?}"
+        );
+    }
+}
+
+/// A daemon's metrics with these counts.
+fn metrics(counts: &[(&str, i64)]) -> HashMap<String, i64> {
+    counts.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect()
+}
+
+#[test]
+fn a_daemon_that_does_not_answer_three_checks_in_a_row_counts_as_flooded() {
+    let now = Instant::now();
+    let (quiet, mut missed) = (metrics(&[]), 0);
+    assert!(!restart_due(None, &mut missed, None, now));
+    assert!(!restart_due(None, &mut missed, None, now));
+    assert!(!restart_due(Some(&quiet), &mut missed, None, now));
+    assert!(!restart_due(None, &mut missed, None, now), "an answer starts over");
+    assert!(!restart_due(None, &mut missed, None, now));
+    assert!(restart_due(None, &mut missed, None, now), "the third in a row");
+    let soon = now + PURGE_GAP - Duration::from_millis(1);
+    assert!(!restart_due(None, &mut missed, Some(now), soon), "rate-limited too");
+    assert!(restart_due(None, &mut missed, Some(now), now + PURGE_GAP));
 }
 
 #[test]
@@ -1290,4 +1312,20 @@ fn announcements_are_registered_again_on_a_daemon_that_replaced_theirs() {
     mdns.replace(|| Ok(daemon)).expect("replaced");
     live.sync();
     assert_eq!(registered(&mdns), 1, "the new daemon has it too");
+}
+
+#[test]
+fn no_daemon_is_replaced_while_the_one_replaced_before_it_has_not_stopped() {
+    let (mdns, _) = loopback_engine();
+    let (still, running) = flume::bounded(1);
+    *mdns.0.stopping.relock() = Some(running);
+    let (daemon, _) = loopback_daemon();
+    assert!(
+        matches!(mdns.replace(|| Ok(daemon)), Err(mdns_sd::Error::Again)),
+        "one left behind at most"
+    );
+    drop(still);
+    let (daemon, _) = loopback_daemon();
+    mdns.replace(|| Ok(daemon))
+        .expect("the old one is gone, so a new one may come");
 }

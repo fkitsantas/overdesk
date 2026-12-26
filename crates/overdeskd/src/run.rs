@@ -555,9 +555,9 @@ pub(crate) struct Live<'a> {
     pub(crate) send_timeout: Duration,
 }
 
-/// Puts `desk` in place on the engine and platform, and tells `on_desk`. `false` when the engine
-/// cannot lay it out (`Some(Ended::Display)`): the two computers would then disagree, so the session
-/// ends (and the reconnect agrees afresh) instead of carrying on.
+/// Puts `desk` in place on the engine and platform, and tells `on_desk`. `Some(Ended::Display)` when the
+/// engine cannot lay it out: the two computers would then disagree, so the session ends (and the
+/// reconnect agrees afresh) instead of carrying on.
 fn lay(engine: &mut Engine, platform: &dyn Platform, desk: &Desk, on_desk: &mut dyn FnMut(&Desk)) -> Option<Ended> {
     let laid = engine.laid();
     if let Err(e) = engine.set_desk(desk) {

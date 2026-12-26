@@ -363,7 +363,7 @@ fn window_icon() -> Option<iced::window::Icon> {
 }
 
 /// The argument the login item passes: start hidden in the tray instead of opening the window.
-pub(crate) const BACKGROUND_ARG: &str = "--background";
+pub(crate) use overdesk_proto::relaunch::BACKGROUND_ARG;
 
 /// Whether this run was started at login, to sit in the tray.
 fn background() -> bool {

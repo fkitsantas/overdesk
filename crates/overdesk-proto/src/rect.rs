@@ -76,6 +76,13 @@ impl Rect {
         }
     }
 
+    /// Whether `n` is [`adjacent`](Self::adjacent) to this rectangle on any of its four sides.
+    pub fn touches(&self, n: &Rect) -> bool {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .any(|(sx, sy)| self.adjacent(n, sx, sy))
+    }
+
     /// The smallest rectangle holding all of `rects`, or `None` when there are none. A side too
     /// long for `u32`, which only rectangles past `i32` coordinates can make, is cut to `u32::MAX`.
     pub fn bounding(rects: &[Rect]) -> Option<Rect> {

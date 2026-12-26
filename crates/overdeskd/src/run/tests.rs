@@ -549,8 +549,8 @@ fn running(
 
 #[tokio::test]
 async fn an_arrangement_that_does_not_fit_and_desks_that_break_the_rules_are_refused_and_the_session_goes_on() {
-    use crate::rearrange::MAX_VERSION_JUMP;
     use overdesk_core::arrange::Side;
+    use overdesk_proto::MAX_VERSION_JUMP;
     let (a, mut b) = sessions().await;
     let ids = (a.me, a.peer);
     let (local, edit, seen, task) = running(a);

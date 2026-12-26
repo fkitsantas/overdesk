@@ -49,12 +49,24 @@ fn watching(guard: Option<Box<dyn Send>>) -> Option<ClipboardWatch> {
     guard.map(|_guard| ClipboardWatch { _guard })
 }
 
-/// Held around every use of the clipboard, by this crate and by its callers: macOS's pasteboard is not
+/// Held around this crate's and the daemons' uses of the clipboard: macOS's pasteboard is not
 /// thread-safe (two threads reading types at once corrupt its cache and abort the process).
+///
+/// shortcut: copy and paste in the app's window go through iced, on its main thread, without this lock,
+/// so one could still overlap a read here; closing that needs a lock inside iced's clipboard.
 pub fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
     use overdesk_proto::sync::Relock as _;
     static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     CLIPBOARD.relock()
+}
+
+/// Runs `f` inside an autorelease pool on macOS, and as it is elsewhere: what AppKit autoreleases is
+/// otherwise kept until the thread ends.
+pub fn autoreleased<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "macos")]
+    return objc2::rc::autoreleasepool(|_| f());
+    #[cfg(not(target_os = "macos"))]
+    f()
 }
 
 /// A counter that changes whenever the clipboard's contents do (macOS `changeCount`, Windows

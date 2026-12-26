@@ -460,49 +460,6 @@ fn relaunch_exe(appimage: Option<std::path::PathBuf>) -> std::io::Result<std::pa
         .map_or_else(overdesk_proto::current_exe, Ok)
 }
 
-/// The command that starts `exe` again, hidden in the tray when `background`. On a Mac (`mac`), inside a
-/// `.app` bundle it is `open -n` on the bundle.
-fn relaunch_command(exe: &std::path::Path, background: bool, mac: bool) -> std::process::Command {
-    let path = exe.to_string_lossy();
-    let bundle = if mac {
-        path.split_once(".app/Contents/MacOS/")
-            .map(|(prefix, _)| format!("{prefix}.app"))
-    } else {
-        None
-    };
-    match bundle {
-        Some(bundle) => {
-            let mut open = std::process::Command::new("open");
-            open.arg("-n").arg(bundle);
-            if background {
-                open.args(["--args", crate::BACKGROUND_ARG]);
-            }
-            open
-        }
-        None => {
-            let mut cmd = std::process::Command::new(exe);
-            if background {
-                cmd.arg(crate::BACKGROUND_ARG);
-            }
-            cmd
-        }
-    }
-}
-
-/// Starts `cmd`, a [`relaunch_command`]. `open` only asks LaunchServices for the launch, so it is waited for and
-/// its failure returned; the app itself is left running.
-fn run_relaunch(mut cmd: std::process::Command) -> std::io::Result<()> {
-    if cmd.get_program() != "open" {
-        return cmd.spawn().map(drop);
-    }
-    let status = cmd.status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!("open: {status}")))
-    }
-}
-
 /// Parses an IPv4 `ip:port`, or a bare IPv4 address on the default port.
 pub(super) fn parse_address(s: &str) -> Option<SocketAddrV4> {
     let s = s.trim();

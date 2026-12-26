@@ -8,13 +8,9 @@
 //! so two computers cannot keep re-adopting each other's copy.
 
 use overdesk_core::arrange::{Block, PlaceError, Placement, Side, desk_for};
-use overdesk_proto::{Desk, PeerId};
+use overdesk_proto::{Desk, MAX_VERSION_JUMP, PeerId};
 
 use crate::session::{Arrangement, DaemonError, Seen, adopt_desk};
-
-/// The most a peer's Desk may jump ahead of ours in version: a counter near the limit would make
-/// every edit of ours lose. The same as the Pro hub's.
-pub(crate) const MAX_VERSION_JUMP: u64 = 1 << 20;
 
 /// The least time between two Desks taken from the peer, in milliseconds (at most 10 a second). One
 /// that comes sooner is held, the newest replacing any held one, and taken when the gap has passed,

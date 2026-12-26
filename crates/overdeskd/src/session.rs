@@ -9,9 +9,7 @@ use overdesk_core::{LayoutError, check_rect, desk_sides};
 use overdesk_net::pairing::{Fingerprint, peer_id};
 use overdesk_net::session::{Me, PeerHello, SessionError, hello};
 use overdesk_net::transport::{CloseReason, Link, LinkRx, LinkTx, Role, SETUP_TIMEOUT};
-use overdesk_proto::{Control, Desk, FEATURE_ARRANGE, Os, PeerId, Rect, log};
-
-use crate::rearrange::MAX_VERSION_JUMP;
+use overdesk_proto::{Control, Desk, FEATURE_ARRANGE, MAX_VERSION_JUMP, Os, PeerId, Rect, log};
 
 /// Why a connection could not become a running session.
 #[derive(Debug, thiserror::Error)]
@@ -163,8 +161,7 @@ fn place_error(e: PlaceError) -> DaemonError {
 
 /// The width and height of the box around `block`, which is at the origin.
 fn box_size(block: &Block) -> (u32, u32) {
-    let far = |edge: fn(&Rect) -> i64| u32::try_from(block.monitors().iter().map(edge).max().unwrap_or(0)).unwrap_or(0);
-    (far(Rect::right), far(Rect::bottom))
+    Rect::bounding(block.monitors()).map_or((0, 0), |r| (r.w, r.h))
 }
 
 /// Trusts a pinned peer, exchanges `Hello`, and then each side's monitors; nothing else is sent, so
@@ -342,12 +339,7 @@ pub(crate) fn adopt_desk(incoming: Desk, me: (PeerId, &Block), peer: (PeerId, &B
     if mine.iter().any(|a| theirs.iter().any(|b| a.overlaps(b))) {
         return Err(LayoutError::Overlap.into());
     }
-    let touch = |a: &Rect, b: &Rect| {
-        [(1, 0), (-1, 0), (0, 1), (0, -1)]
-            .iter()
-            .any(|&(x, y)| a.adjacent(b, x, y))
-    };
-    if mine.iter().any(|a| theirs.iter().any(|b| touch(a, b))) {
+    if mine.iter().any(|a| theirs.iter().any(|b| a.touches(b))) {
         Ok(incoming)
     } else {
         Err(DaemonError::DeskApart)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The Overdesk wire types (see `docs/ARCHITECTURE.md`) and the small helpers every crate shares:
-//! logging, hex and percent coding, and finding the running executable.
+//! logging, hex and percent coding, finding the running executable and starting the app again.
 //!
 //! - Control lane: reliable stream of length-prefixed [`Control`] frames.
 //! - Motion lane: unreliable datagrams, one bare [`Motion`] each, newest wins via [`SeqGate`].
@@ -12,6 +12,7 @@ pub const DEFAULT_PORT: u16 = 24801;
 pub mod hex;
 pub mod log;
 mod rect;
+pub mod relaunch;
 pub mod sync;
 
 pub use rect::Rect;
@@ -20,6 +21,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Largest width or height, in pixels, a screen announced by a peer or placed on a Desk may have.
 pub const MAX_SCREEN_SIDE: u32 = 65_535;
+
+/// The most a peer's Desk may jump ahead of ours in version. An honest peer adds one per edit, so a
+/// bigger jump is hostile or broken: a counter near the limit would make every edit of ours lose.
+pub const MAX_VERSION_JUMP: u64 = 1 << 20;
 
 /// Wire protocol revision announced in [`Control::Hello`]. Bumped on any change that
 /// makes old and new peers decode each other's frames differently, or that a peer must not

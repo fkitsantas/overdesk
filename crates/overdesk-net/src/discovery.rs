@@ -63,7 +63,7 @@ pub struct Nearby {
     /// add a forged address to a device's announcement, so an automatic dial that fails tries the next at once.
     pub addresses: Vec<SocketAddrV4>,
     /// When the listener first heard this device, as a count the caller sets (discovery leaves 0),
-    /// so the oldest can be dropped first when too many are remembered.
+    /// so the oldest can be told when too many are remembered and one has to go.
     pub seen: u64,
 }
 
@@ -227,10 +227,10 @@ pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
 /// browser: one daemon thread and one set of sockets for all of them. Cloning shares it; the daemon
 /// shuts down when the last clone drops.
 ///
-/// The [`Advertiser`] replaces a daemon whose cache a flood has filled. Every stream of the old one
-/// then closes, and whoever still wants it browses again on [`Mdns::daemon`].
+/// The [`Advertiser`] replaces a daemon that a flood has filled or keeps from answering. Every stream of
+/// the old one then closes, and whoever still wants it browses again on [`Mdns::daemon`].
 ///
-/// shortcut: only an [`Advertiser`] counts the cache, so an engine that only browses is never replaced;
+/// shortcut: only an [`Advertiser`] checks for that, so an engine that only browses is never replaced;
 /// the app always announces. Count from the browse too if a build ever only browses.
 #[derive(Clone)]
 pub struct Mdns(Arc<Engine>);
@@ -242,6 +242,9 @@ struct Engine {
     daemon: Mutex<ServiceDaemon>,
     /// How often the daemon was replaced, so that what was registered on an old one is registered again.
     replacements: std::sync::atomic::AtomicUsize,
+    /// The exit answer of a replaced daemon that had not stopped yet; no further replacement while it runs on,
+    /// so a lasting flood leaves at most one daemon behind.
+    stopping: Mutex<Option<mdns_sd::Receiver<mdns_sd::DaemonStatus>>>,
     /// The live browser's interface selections, made again on a daemon that replaces this one.
     prepared: Mutex<Option<Prepare>>,
     /// Whether a browser is live.
@@ -274,18 +277,47 @@ fn select_interfaces(daemon: &ServiceDaemon) -> Result<(), mdns_sd::Error> {
 /// it, so one host could otherwise take all the memory. Far above what a busy office announces.
 const MAX_CACHED: i64 = 8192;
 
-/// How often the daemon's cache is counted.
+/// Most timers the daemon may hold before it is replaced. It adds two for every repeat of a record it
+/// already has and drops them only when due, at a time the sender chooses, so repeating one record grows
+/// its memory while the cached count stands still.
+const MAX_TIMERS: i64 = 65536;
+
+/// Checks in a row without an answer after which the daemon counts as flooded: one too busy to say
+/// what it holds would otherwise never be replaced.
+const MAX_MISSED: u8 = 3;
+
+/// How often the daemon is checked.
 const CHECK_GAP: Duration = Duration::from_secs(5);
 
-/// Whether the daemon is to be replaced at `now`: its `metrics` count more than [`MAX_CACHED`] cached
-/// records of all kinds, and the `last` replacement is at least [`PURGE_GAP`] old.
-fn restart_due(metrics: &HashMap<String, i64>, last: Option<Instant>, now: Instant) -> bool {
-    let cached: i64 = metrics
+/// The records of all kinds that the daemon's `metrics` count in its cache.
+fn cached_records(metrics: &HashMap<String, i64>) -> i64 {
+    metrics
         .iter()
         .filter(|(name, _)| name.starts_with("cached-"))
         .map(|(_, count)| *count)
-        .sum();
-    cached > MAX_CACHED && last.is_none_or(|t| now.duration_since(t) >= PURGE_GAP)
+        .sum()
+}
+
+/// The timers the daemon's `metrics` count.
+fn held_timers(metrics: &HashMap<String, i64>) -> i64 {
+    metrics.get("timer").copied().unwrap_or(0)
+}
+
+/// Whether the daemon is to be replaced at `now`. It is flooded when its `answer` counts more than
+/// [`MAX_CACHED`] cached records or [`MAX_TIMERS`] timers, or when this is the [`MAX_MISSED`]th check in
+/// a row without one (`missed` keeps that count); the `last` replacement must be at least [`PURGE_GAP`] old.
+fn restart_due(answer: Option<&HashMap<String, i64>>, missed: &mut u8, last: Option<Instant>, now: Instant) -> bool {
+    let flooded = match answer {
+        Some(metrics) => {
+            *missed = 0;
+            cached_records(metrics) > MAX_CACHED || held_timers(metrics) > MAX_TIMERS
+        }
+        None => {
+            *missed = missed.saturating_add(1);
+            *missed >= MAX_MISSED
+        }
+    };
+    flooded && last.is_none_or(|t| now.duration_since(t) >= PURGE_GAP)
 }
 
 impl Mdns {
@@ -306,6 +338,7 @@ impl Mdns {
             daemon: Mutex::new(daemon),
             prepared: Default::default(),
             replacements: Default::default(),
+            stopping: Default::default(),
             browsing: Default::default(),
             own: Default::default(),
         });
@@ -328,6 +361,14 @@ impl Mdns {
     /// gives in its place, with the same interface selections. The old one is kept if that fails.
     fn replace(&self, make: impl FnOnce() -> Result<ServiceDaemon, mdns_sd::Error>) -> Result<(), mdns_sd::Error> {
         let mut daemon = self.0.daemon.relock();
+        let mut stopping = self.0.stopping.relock();
+        if stopping
+            .as_ref()
+            .is_some_and(|r| matches!(r.try_recv(), Err(mdns_sd::TryRecvError::Empty)))
+        {
+            return Err(mdns_sd::Error::Again);
+        }
+        *stopping = None;
         let new = make()?;
         let selected = select_interfaces(&new).and_then(|()| {
             self.0
@@ -353,8 +394,16 @@ impl Mdns {
             let _ = new.shutdown();
             return Err(e);
         }
-        if let Ok(done) = stopped {
-            let _ = done.recv_timeout(ASK_GAP);
+        // shortcut: mdns-sd reads its sockets until they are empty before it takes a command, so a daemon that a
+        // flood keeps busy may not service Exit: it then runs on, with its memory, beside the new one until the
+        // flood lets up; `stopping` keeps it to one. Bounding the reads needs a patched mdns-sd, if the owner
+        // decides to carry one.
+        if let Ok(done) = stopped
+            && done
+                .recv_timeout(ASK_GAP)
+                .is_err_and(|e| e == mdns_sd::RecvTimeoutError::Timeout)
+        {
+            *stopping = Some(done);
         }
         *daemon = new;
         self.0.replacements.fetch_add(1, SeqCst);
@@ -362,19 +411,27 @@ impl Mdns {
     }
 
     /// [`Mdns::replace`]s the daemon if [`restart_due`] says so; `true` if it did, for the caller to
-    /// register on the new one at once. `last` is when it was last tried.
-    fn restart_if_flooded(&self, last: &mut Option<Instant>) -> bool {
-        let Ok(reply) = self.daemon().get_metrics() else {
-            return false; // busy: counted again at the next check
+    /// register on the new one at once. `last` is when it was last tried, `missed` the checks in a row
+    /// that got no answer.
+    fn restart_if_flooded(&self, last: &mut Option<Instant>, missed: &mut u8) -> bool {
+        let answer = match self.daemon().get_metrics() {
+            Ok(reply) => match reply.recv_timeout(ASK_GAP) {
+                Ok(metrics) => Some(metrics),
+                Err(mdns_sd::RecvTimeoutError::Timeout) => None,
+                Err(_) => return false, // the daemon is gone, not busy
+            },
+            Err(mdns_sd::Error::Again) => None,
+            Err(_) => return false,
         };
         let now = Instant::now();
-        if !reply.recv_timeout(ASK_GAP).is_ok_and(|m| restart_due(&m, *last, now)) {
+        if !restart_due(answer.as_ref(), missed, *last, now) {
             return false;
         }
         *last = Some(now);
         static FULL: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
-        FULL.warn_once("too many discovery records on this network; starting discovery over");
+        FULL.warn_once("too much discovery traffic on this network; starting discovery over");
         self.replace(ServiceDaemon::new)
+            .inspect(|()| *missed = 0) // the new daemon has missed nothing
             .inspect_err(|e| overdesk_proto::log::warn(format_args!("could not restart discovery: {e}")))
             .is_ok()
     }
@@ -779,15 +836,16 @@ impl Advertiser {
         };
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            // When the next look at the clock is due, when the cache was last counted, and when the
-            // daemon was last replaced.
+            // When the next look at the clock is due, when the daemon was last checked and when it was last
+            // replaced.
             let (mut due, mut counted, mut replaced) = (Instant::now() + RECHECK, Instant::now(), None);
+            let mut missed = 0; // checks in a row the daemon did not answer
             loop {
                 let msg = rx.recv_timeout(CHECK_GAP.min(due.saturating_duration_since(Instant::now())));
                 let mut restarted = false;
                 if counted.elapsed() >= CHECK_GAP {
                     counted = Instant::now();
-                    restarted = live.mdns.restart_if_flooded(&mut replaced);
+                    restarted = live.mdns.restart_if_flooded(&mut replaced, &mut missed);
                 }
                 match msg {
                     Ok(Msg::Named(open)) if open != live.pairing.is_some() => {
@@ -1091,7 +1149,7 @@ fn crowded(seen: &mut HashSet<String>, event: &ServiceEvent) -> bool {
 /// ([`BrowseGate::flush`]). The same is done, at most every [`PURGE_GAP`], when more than
 /// [`MAX_INSTANCES`] distinct instances were announced: the cache grows with every name a host makes up.
 ///
-/// A daemon replaced for a flooded cache ([`Mdns::replace`]) closes the stream too, and the browse starts
+/// A daemon replaced for a flood ([`Mdns::replace`]) closes the stream too, and the browse starts
 /// over on the new one the same way.
 ///
 /// shortcut: between two emptyings or replacements the cache still holds what was announced, up to what

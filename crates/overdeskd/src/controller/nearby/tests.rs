@@ -72,6 +72,24 @@ fn unpaired_devices_are_capped_but_paired_ones_always_fit() {
 }
 
 #[test]
+fn one_address_announcing_many_ids_pushes_out_only_its_own() {
+    let mut found = BTreeMap::new();
+    let real = [1u8, 2, 3];
+    for n in real {
+        apply_capped(&mut found, Change::Found(seen(n, "real")), &BTreeSet::new(), None);
+    }
+    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 10) {
+        let mut forged = seen(100 + n, "forged");
+        forged.address = SocketAddrV4::new(Ipv4Addr::new(10, 0, 9, 9), 1000 + u16::from(n));
+        apply_capped(&mut found, Change::Found(forged), &BTreeSet::new(), None);
+    }
+    assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
+    for n in real {
+        assert!(found.contains_key(&PeerId([n; 16])), "real device {n} stays listed");
+    }
+}
+
+#[test]
 fn only_the_lower_id_dials_a_paired_device() {
     let (none, left, now) = (BTreeMap::new(), BTreeSet::new(), Instant::now());
     let nearby = [dev(1, true), dev(5, false), dev(7, true), dev(9, true)];

@@ -111,3 +111,14 @@ fn bounding_spans_negative_origins_and_saturates() {
     ];
     assert_eq!(Rect::bounding(&wide).map(|b| b.w), Some(u32::MAX), "cut, never wrapped");
 }
+
+#[test]
+fn touches_is_adjacent_on_any_side() {
+    let a = Rect::whole(100, 100);
+    let at = |x, y| Rect { x, y, w: 50, h: 50 };
+    for n in [at(100, 0), at(-50, 0), at(0, 100), at(0, -50)] {
+        assert!(a.touches(&n), "{n:?}");
+    }
+    assert!(!a.touches(&at(100, 100)), "corner only");
+    assert!(!a.touches(&at(101, 0)), "a gap apart");
+}

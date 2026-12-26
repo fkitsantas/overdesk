@@ -616,7 +616,8 @@ impl NativePlatform {
         #[cfg(not(free_unix))]
         {
             let _one = overdesk_platform::clipboard_lock();
-            f(&mut arboard::Clipboard::new()?)
+            // arboard does not pool its macOS writes, and the writers' threads never drain a pool of their own.
+            overdesk_platform::autoreleased(|| f(&mut arboard::Clipboard::new()?))
         }
     }
 }

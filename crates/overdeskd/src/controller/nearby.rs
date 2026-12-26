@@ -2,6 +2,7 @@
 //! The devices heard on the network: folding discovery changes in, listing nearby and paired
 //! devices, and picking which one to dial.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use overdesk_net::discovery::{Change, Nearby};
@@ -65,9 +66,10 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
     }
 }
 
-/// Like [`apply`], but a device that is not paired displaces the oldest unpaired one (first heard) once
-/// [`MAX_UNPAIRED_NEARBY`] are remembered, so announcements from a hostile network cannot grow
-/// the list without bound and a new real device is never ignored. Paired devices are always kept,
+/// Like [`apply`], but once [`MAX_UNPAIRED_NEARBY`] devices that are not paired are remembered, a new one
+/// displaces one of them: the oldest (first heard) of those at the IP address that has the most, so
+/// announcements from a hostile network cannot grow the list without bound, a new real device is never
+/// ignored, and one address announcing many ids pushes out its own first. Paired devices are always kept,
 /// and a `Lost` for the `connected` peer is ignored: it is plainly there, and a forged goodbye
 /// must not hide it (the caller remembers it, see `Shared::drop_gone`). Returns what [`apply`] does.
 pub(super) fn apply_capped(
@@ -101,7 +103,14 @@ pub(super) fn apply_capped(
             && let Some(evict) = found
                 .values()
                 .filter(|o| !paired.contains(&o.id))
-                .min_by_key(|o| o.seen)
+                .min_by_key(|o| {
+                    // By IP address alone, so that changing the port does not evade it.
+                    let there = found
+                        .values()
+                        .filter(|p| !paired.contains(&p.id) && p.address.ip() == o.address.ip())
+                        .count();
+                    (Reverse(there), o.seen)
+                })
                 .map(|o| o.id)
         {
             found.remove(&evict);
@@ -164,9 +173,7 @@ pub fn paired_list<'a>(
 }
 
 /// What a device is called: the `saved` name, else the `announced` one, else its kind.
-/// Extension API used by Overdesk Pro.
-#[doc(hidden)]
-pub fn display_name(saved: Option<&str>, announced: &str, os: Os) -> String {
+fn display_name(saved: Option<&str>, announced: &str, os: Os) -> String {
     saved.map(str::to_owned).unwrap_or_else(|| {
         if announced.is_empty() {
             kind_name(Some(os))
