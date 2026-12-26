@@ -7,6 +7,7 @@ fn report(lines: &[&str]) -> EditionReport {
         pro: false,
         version: "0.1.0",
         lines: lines.iter().map(|l| (*l).to_owned()).collect(),
+        vpn: None,
     }
 }
 
@@ -313,6 +314,7 @@ fn the_file_has_its_header_lines_then_the_log_within_the_cap_once_scrubbed() {
             pro: true,
             version: "9.9.9",
             lines: vec!["licence: Pro".into()],
+            vpn: None,
         },
         lines: vec!["connection: idle".into()],
         peers: vec![],
@@ -445,6 +447,7 @@ fn the_support_link_carries_the_edition_the_system_and_the_peers() {
             pro: true,
             version: "2.0.1",
             lines: vec![],
+            vpn: None,
         },
         lines: vec![],
         peers: vec!["linux", "windows"],
@@ -494,6 +497,15 @@ fn a_saved_report_has_the_header_and_a_scrubbed_log_and_lands_where_asked() {
     );
     assert!(text.contains("t INFO dialled <ip> for <device>\n"), "{text}");
     assert!(text.contains("t WARN open ~/id failed\n"), "{text}");
+    // The edition's own VPN answer is what gets written; both values, so this computer's network cannot
+    // make the check pass by itself.
+    for vpn in [true, false] {
+        let mut facts = facts.clone();
+        facts.edition.vpn = Some(vpn);
+        let saved = save(&facts, "TestOS 1", &store, Some(downloads.clone())).unwrap();
+        let text = std::fs::read_to_string(&saved.path).unwrap();
+        assert!(text.contains(&format!("# vpn active: {vpn}\n")), "{text}");
+    }
     // With no Downloads folder the file goes to the store, and says so.
     let saved = save(&facts, "TestOS 1", &store, None).unwrap();
     assert_eq!(saved.path, store.join(FILE_NAME));

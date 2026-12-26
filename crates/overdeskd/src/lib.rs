@@ -21,12 +21,10 @@ pub mod testing;
 
 #[doc(hidden)]
 pub use clipboard::{
-    CLIPBOARD_TOO_LARGE, READ_RETRIES, RETRY_AFTER, WATCHER_RECHECK, baseline, change_count, read_checked_unless,
+    CLIPBOARD_TOO_LARGE, READ_RETRIES, READ_RETRY_AFTER, WATCHER_RECHECK, baseline, change_count, read_checked_unless,
     retrying,
 };
-pub use clipboard::{
-    ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, clipboard_moved, poll_interval, poll_interval_for, read_checked,
-};
+pub use clipboard::{ClipboardSync, LatestWriter, Pacer, WRITE_EVERY, clipboard_moved, poll_interval};
 pub use controller::Side;
 #[doc(hidden)]
 pub use controller::forward_notices;

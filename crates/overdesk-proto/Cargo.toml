@@ -18,7 +18,7 @@ serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
 
-# Exact file identity on Windows (volume and file index), so the log sees another process's rotation. Already in the tree.
+# Exact file identity on Windows (volume and file index), so the log sees another process's rotation.
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
 

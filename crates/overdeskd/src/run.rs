@@ -276,6 +276,16 @@ fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, p
 }
 
 impl SessionLoop<'_> {
+    /// Puts a Desk this computer wrote in place ([`lay`]) and sends it to the peer. `Some` ends the
+    /// session, for that reason; a Desk that cannot be laid out here is not sent.
+    async fn lay_and_send(&mut self, desk: Desk, on_desk: &mut (dyn FnMut(&Desk) + Send)) -> Option<Ended> {
+        if let ended @ Some(_) = lay(&mut self.engine, self.platform, &desk, on_desk) {
+            return ended;
+        }
+        self.actions.push_back(Action::Send(Control::Desk(desk)));
+        self.flush().await
+    }
+
     /// Performs the queued `actions` in order, and the ones local input makes while a send waits.
     /// A failed send does not stop the rest: the Swallow and Inject actions still to run are what
     /// hand input back to this device. Returns why the link is down, if a send found it so (the reader
@@ -645,13 +655,8 @@ pub(crate) async fn run_session(
             Step::Arrange(placement) => {
                 match sync.as_mut().map(|s| s.local(placement)) {
                     Some(Ok(Some(desk))) => {
-                        if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                        if let ended @ Some(_) = lp.lay_and_send(desk, on_desk).await {
                             from_send = ended;
-                            break;
-                        }
-                        lp.actions.push_back(Action::Send(Control::Desk(desk)));
-                        if let Some(e) = lp.flush().await {
-                            from_send = Some(e);
                             break;
                         }
                     }
@@ -743,13 +748,8 @@ pub(crate) async fn run_session(
             }) {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(desk))) => {
-                    if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
+                    if let ended @ Some(_) = lp.lay_and_send(desk, on_desk).await {
                         from_send = ended;
-                        break;
-                    }
-                    lp.actions.push_back(Action::Send(Control::Desk(desk)));
-                    if let Some(e) = lp.flush().await {
-                        from_send = Some(e);
                         break;
                     }
                 }

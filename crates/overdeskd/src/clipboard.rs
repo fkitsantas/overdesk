@@ -28,7 +28,7 @@ pub fn poll_interval<P: Clipboard + ?Sized>(p: &P) -> Duration {
 
 /// [`poll_interval`] for a change counter already read (`None`: the system has none), for callers
 /// that read it off the async workers.
-pub fn poll_interval_for(count: Option<i64>) -> Duration {
+pub(crate) fn poll_interval_for(count: Option<i64>) -> Duration {
     if count.is_some() {
         CLIPBOARD_POLL
     } else {
@@ -78,15 +78,12 @@ fn trusted_read<T: PartialEq>(
 /// landing mid-read: privacy, read, privacy again, with a change token (or a second read where
 /// the OS has none). `None` means skip this time. Blocks. Every outbound clipboard read, text,
 /// image or files, must go through this, in the open daemon and in the Pro hub alike.
-pub fn read_checked<P: Clipboard + ?Sized, T: PartialEq>(p: &P, read: impl Fn(&P) -> T) -> Option<T> {
-    read_checked_unless(p, read, |_| false, |_| false)
-}
-
-/// [`read_checked`], but a first reading for which `unsendable` holds is returned as it is, with
+///
+/// A first reading for which `unsendable` holds is returned as it is, with
 /// no re-read: a copy that can never be sent needs no change check, and reading a huge text
 /// twice per poll would spike memory. Likewise a first reading for which `unchanged` holds (it
 /// equals the last trusted one) is returned at once: nothing new can be sent, so an idle poll
-/// skips the stability read and the second privacy check. Public for the Pro hub's poll.
+/// skips the stability read and the second privacy check.
 pub fn read_checked_unless<P: Clipboard + ?Sized, T: PartialEq>(
     p: &P,
     read: impl Fn(&P) -> T,
@@ -347,7 +344,7 @@ pub const READ_RETRIES: u32 = 3;
 
 /// The pause before each such retry, and before the second look at an empty baseline.
 #[doc(hidden)]
-pub const RETRY_AFTER: Duration = Duration::from_millis(200);
+pub const READ_RETRY_AFTER: Duration = Duration::from_millis(200);
 
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input. `Err(false)` when the read was not
@@ -395,7 +392,7 @@ async fn read_clean(p: Arc<dyn Clipboard>, last: Option<Key>) -> Result<(Reading
     })
 }
 
-/// Makes `read` again up to [`READ_RETRIES`] times, [`RETRY_AFTER`] apart, while it fails with
+/// Makes `read` again up to [`READ_RETRIES`] times, [`READ_RETRY_AFTER`] apart, while it fails with
 /// `Err(true)` (worth trying again): the OS gives no second notice of a copy it could not be read
 /// for. `Err(false)` (a private or changing copy) is not retried. The Pro hub's reads use it too.
 #[doc(hidden)]
@@ -405,16 +402,17 @@ pub async fn retrying<T, F: Future<Output = Result<T, bool>>>(mut read: impl FnM
         if !matches!(r, Err(true)) {
             break;
         }
-        tokio::time::sleep(RETRY_AFTER).await;
+        tokio::time::sleep(READ_RETRY_AFTER).await;
         r = read().await;
     }
     r.ok()
 }
 
-/// The session's first look made twice: when the first reading is `empty`, it is
-/// read once more after [`RETRY_AFTER`], and the second is the baseline (no reading at all is returned as it is). The OS reports a read that
-/// timed out or failed (X11, Windows) as "nothing there" too, and taking that for empty would send the
-/// text that was on the clipboard before the session as a new copy. The Pro hub's baseline uses it too.
+/// The session's first look made twice: when the first reading is `empty`, it is read once more
+/// after [`READ_RETRY_AFTER`], and the second is the baseline (no reading at all is returned as it
+/// is). The OS reports a read that timed out or failed (X11, Windows) as "nothing there" too, and
+/// taking that for empty would send the text that was on the clipboard before the session as a new
+/// copy. The Pro hub's baseline uses it too.
 #[doc(hidden)]
 pub async fn baseline<T, F: Future<Output = Option<T>>>(
     mut read: impl FnMut() -> F,
@@ -424,7 +422,7 @@ pub async fn baseline<T, F: Future<Output = Option<T>>>(
     if !first.as_ref().is_some_and(&empty) {
         return first;
     }
-    tokio::time::sleep(RETRY_AFTER).await;
+    tokio::time::sleep(READ_RETRY_AFTER).await;
     read().await
 }
 

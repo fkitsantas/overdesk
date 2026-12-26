@@ -24,6 +24,8 @@ exceptions = [
 yanked = "deny"
 # Transitive crates count too, so an upstream that is abandoned shows up here.
 unmaintained = "all"
+# Likewise unsoundness: the default checks only the crates we depend on directly.
+unsound = "all"
 # Upstream-only: we cannot upgrade these ourselves. Recheck when iced, accesskit and ksni next release (2027-03-01).
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser: pulled by iced's fontdb; no replacement upstream yet" },

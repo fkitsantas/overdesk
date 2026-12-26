@@ -73,7 +73,7 @@ fn a_copy_too_big_to_send_is_not_read_twice() {
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     // A small text with no tokens is still confirmed by a second read.
     let p = held("ok".into());
-    assert!(read_checked(&*p, |q| q.try_clipboard_text()).is_some());
+    assert!(read_checked_unless(&*p, |q| q.try_clipboard_text(), |_| false, |_| false).is_some());
     assert_eq!(p.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -947,7 +947,7 @@ async fn a_read_that_keeps_failing_is_tried_the_limit_and_publishes_nothing() {
     let mut pump = ClipboardPump::start(p.clone());
     assert_eq!(pump.next_reading().await, Some(Reading::Text(some("A"))));
     (p.1.lock().unwrap().as_ref().unwrap())();
-    let wait = RETRY_AFTER * (READ_RETRIES + 2);
+    let wait = READ_RETRY_AFTER * (READ_RETRIES + 2);
     assert!(
         tokio::time::timeout(wait, pump.next_reading()).await.is_err(),
         "nothing published"

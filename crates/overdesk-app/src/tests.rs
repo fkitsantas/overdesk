@@ -281,7 +281,8 @@ fn the_open_edition_reports_itself_as_free_at_this_version() {
         EditionReport {
             pro: false,
             version: env!("CARGO_PKG_VERSION"),
-            lines: vec![]
+            lines: vec![],
+            vpn: None,
         }
     );
     let start = ActivationStart {

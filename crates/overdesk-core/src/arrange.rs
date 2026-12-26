@@ -35,7 +35,7 @@ impl Side {
     }
 
     /// The side facing this one.
-    const fn opposite(self) -> Self {
+    pub(crate) const fn opposite(self) -> Self {
         match self {
             Self::Left => Self::Right,
             Self::Right => Self::Left,

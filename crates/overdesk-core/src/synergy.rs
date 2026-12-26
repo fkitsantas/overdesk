@@ -114,16 +114,6 @@ fn uncommented(line: &str) -> &str {
     cut.map_or(line, |(i, _)| &line[..i])
 }
 
-/// The opposite side.
-const fn facing(s: Side) -> Side {
-    match s {
-        Side::Left => Side::Right,
-        Side::Right => Side::Left,
-        Side::Above => Side::Below,
-        Side::Below => Side::Above,
-    }
-}
-
 /// Reads a setup file's bytes.
 ///
 /// # Errors
@@ -243,7 +233,7 @@ impl Setup {
                 self.links
                     .iter()
                     .find(|l| joins(other_s, me_s, l))
-                    .map(|l| facing(l.side))
+                    .map(|l| l.side.opposite())
             });
         let ignored = self
             .screens

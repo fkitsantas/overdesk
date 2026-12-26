@@ -894,5 +894,9 @@ async fn connections_beyond_the_incoming_cap_are_refused_while_nobody_accepts() 
 /// quinn's defaults of 10 MiB per connection and 100 MiB in all.
 #[test]
 fn the_listener_buffers_little_for_connections_it_has_not_accepted() {
-    assert_eq!((INCOMING_BUFFER, INCOMING_BUFFER_TOTAL), (64 << 10, 1 << 20));
+    let (server, _, _) = endpoint_configs_gated(&Identity::generate().unwrap(), false, Arc::default()).unwrap();
+    // quinn has no getters for these; its Debug output is what shows they were set.
+    let built = format!("{server:?}");
+    assert!(built.contains("incoming_buffer_size: 65536,"), "{built}");
+    assert!(built.contains("incoming_buffer_size_total: 1048576,"), "{built}");
 }

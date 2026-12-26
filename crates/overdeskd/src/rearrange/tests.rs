@@ -329,6 +329,47 @@ fn a_peer_that_never_answers_our_new_monitors_is_overdue_after_the_answer_time()
 }
 
 #[test]
+fn both_computers_changing_monitors_at_once_leaves_neither_waiting() {
+    for (a, b) in [(LO, HI), (HI, LO)] {
+        let (mut sa, mut sb) = pair(a, b);
+        let wide = |w| Block::new(vec![rect(0, 0, w, 600)]).unwrap();
+        assert!(sa.mine_changed(wide(1200), 0));
+        assert!(sb.mine_changed(wide(900), 0));
+        // Each hears the other's monitors and writes a Desk before the other's Desk arrives.
+        let da = sa.incoming_monitors(wide(900), 0).unwrap().unwrap();
+        let db = sb.incoming_monitors(wide(1200), 0).unwrap().unwrap();
+        sa.incoming(db, 0).unwrap();
+        sb.incoming(da, 0).unwrap();
+        assert_eq!((sa.answer_due(), sb.answer_due()), (None, None));
+        assert_eq!(sa.desk, sb.desk);
+    }
+}
+
+#[test]
+fn a_held_answer_that_a_local_edit_passed_still_ends_the_wait() {
+    let (mut high, mut low) = pair(HI, LO);
+    let early = low.local(below(10)).unwrap().unwrap();
+    high.incoming(early, 0).unwrap();
+    let wider = Block::new(vec![rect(0, 0, 1200, 600)]).unwrap();
+    assert!(high.mine_changed(wider.clone(), 1));
+    let answer = low.peer_changed(wider).unwrap().unwrap();
+    assert_eq!(high.incoming(answer, 2).unwrap(), Heard::Held);
+    high.local(below(30)).unwrap().expect("a change");
+    assert_eq!(high.take_due(DESK_GAP_MS).unwrap(), None);
+    assert_eq!(high.answer_due(), None);
+}
+
+#[test]
+fn a_losing_desk_around_our_old_monitors_does_not_end_the_wait() {
+    let (mut high, mut low) = pair(HI, LO);
+    let old = low.local(below(10)).unwrap().unwrap();
+    high.local(below(30)).unwrap().expect("a change");
+    assert!(high.mine_changed(Block::new(vec![rect(0, 0, 1200, 600)]).unwrap(), 0));
+    assert_eq!(high.incoming(old, 0).unwrap(), Heard::Stale);
+    assert_eq!(high.answer_due(), Some(ANSWER_MS));
+}
+
+#[test]
 fn the_monitors_already_agreed_write_no_desk() {
     let (mut ours, _) = pair(LO, HI);
     let same = Block::new(vec![rect(0, 0, 800, 600)]).unwrap();

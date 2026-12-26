@@ -695,7 +695,7 @@ impl Clipboard for NativePlatform {
         self.put(|c| c.set_text(text));
     }
 
-    // Callers bracket privacy (`read_checked`), and the writer's readback only records a hash.
+    // Callers bracket privacy (`read_checked_unless`), and the writer's readback only records a hash.
     #[cfg(feature = "pro-clipboard")]
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         static FAILED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();

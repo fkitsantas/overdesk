@@ -116,6 +116,9 @@ pub struct EditionReport {
     pub version: &'static str,
     /// Extra lines for the diagnostics header, without the leading `# `. Never keys, tokens or emails.
     pub lines: Vec<String>,
+    /// Whether this edition finds a VPN active, or `None` to use the open app's test. An edition
+    /// with its own test fills it, so the report agrees with the app's connection hints.
+    pub vpn: Option<bool>,
 }
 
 /// The open app's [`Extension::report`]: Free, at this crate's version, with no extra lines.
@@ -124,6 +127,7 @@ pub fn free_report(_links: usize) -> EditionReport {
         pro: false,
         version: env!("CARGO_PKG_VERSION"),
         lines: Vec::new(),
+        vpn: None,
     }
 }
 

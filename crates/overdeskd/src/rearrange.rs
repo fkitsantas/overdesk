@@ -48,7 +48,7 @@ pub(crate) struct DeskSync {
     taken_ms: Option<u64>,
     /// The newest Desk that came too soon (not yet checked: [`DeskSync::take_due`] does that).
     held: Option<Desk>,
-    /// When we announced new monitors that no adopted Desk fits yet. Until then a Desk the peer wrote
+    /// When we announced new monitors that the peer has not yet written a Desk around. Until then a Desk the peer wrote
     /// for our older ones is stale, not an error.
     awaiting_ms: Option<u64>,
     /// When a monitor list from the peer was last taken.
@@ -82,6 +82,7 @@ impl DeskSync {
     /// The [`DaemonError`] of the first rule it breaks.
     pub(crate) fn incoming(&mut self, desk: Desk, now_ms: u64) -> Result<Heard, DaemonError> {
         if !desk.outranks(&self.desk) {
+            self.answered_by(&desk);
             return Ok(Heard::Stale);
         }
         if desk.version - self.desk.version > MAX_VERSION_JUMP {
@@ -124,12 +125,24 @@ impl DeskSync {
         if self.due().is_none_or(|due| due > now_ms) {
             return Ok(None);
         }
-        let Some(desk) = self.held.take().filter(|d| d.outranks(&self.desk)) else {
+        let Some(desk) = self.held.take() else {
             return Ok(None);
         };
+        if !desk.outranks(&self.desk) {
+            self.answered_by(&desk);
+            return Ok(None);
+        }
         match self.adopt(desk, now_ms) {
             Err(DaemonError::DeskMismatch) if self.awaiting_ms.is_some() => Ok(None),
             adopted => adopted.map(Some),
+        }
+    }
+
+    /// A Desk from the peer that lost to ours still ends the wait for its answer when it was written around
+    /// our new monitors, as happens when both computers change theirs at once.
+    fn answered_by(&mut self, desk: &Desk) {
+        if Seen::of(desk, self.me.0, self.peer.0).is_some_and(|s| s.mine == self.me.1) {
+            self.awaiting_ms = None;
         }
     }
 

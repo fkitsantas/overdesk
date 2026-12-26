@@ -455,7 +455,8 @@ fn save(facts: &Facts, osv: &str, store: &Path, downloads: Option<PathBuf>) -> R
     let logs = read_logs(&log::dir().map_or_else(|| store.join("logs"), Path::to_path_buf));
     let prefixes = [store, home.as_deref().unwrap_or(Path::new(""))];
     let clean = |text: &str| scrub(text, &prefixes, &facts.names);
-    let text = compose(facts, osv, &displays, overdeskd::vpn_active(), log::now(), &logs, clean);
+    let vpn = facts.edition.vpn.unwrap_or_else(overdeskd::vpn_active);
+    let text = compose(facts, osv, &displays, vpn, log::now(), &logs, clean);
     let mut dirs: Vec<(PathBuf, bool)> = downloads.into_iter().map(|d| (d, true)).collect();
     dirs.push((store.to_path_buf(), false));
     let (path, in_downloads) = write_first(&dirs, FILE_NAME, &text)?;

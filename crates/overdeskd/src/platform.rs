@@ -12,7 +12,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// The local clipboard. Every method has a default that touches nothing (tests, headless), so an
 /// implementation overrides only what its OS offers. [`Platform`] requires it, and code that only
-/// reads or writes the clipboard (the clipboard pump, `read_checked`) asks for just this.
+/// reads or writes the clipboard (the clipboard pump, `read_checked_unless`) asks for just this.
 pub trait Clipboard: Send + Sync + 'static {
     /// The clipboard's current text. `Some(None)` is a clipboard with no text (empty or holding
     /// something else); `None` is a read that failed (held by another app), which must never be
