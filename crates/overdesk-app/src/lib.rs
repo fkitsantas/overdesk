@@ -1294,8 +1294,6 @@ impl App {
     fn relaunch_failed(&mut self, e: &std::io::Error) -> Task<Message> {
         overdesk_proto::log::warn(format_args!("could not start a new copy: {e}"));
         self.notice = Some("Couldn't restart Overdesk. Quit and open it again.".into());
-        // The update is installed and nothing is left to retry, so "Updating..." must not stay.
-        self.status = None;
         // The notice is in the window, which may be hidden in the tray.
         Task::done(host::show())
     }

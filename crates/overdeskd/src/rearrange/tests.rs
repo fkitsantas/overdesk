@@ -360,6 +360,20 @@ fn a_held_answer_that_a_local_edit_passed_still_ends_the_wait() {
 }
 
 #[test]
+fn a_held_answer_that_the_peers_new_monitors_replaced_still_ends_the_wait() {
+    let (mut high, mut low) = pair(HI, LO);
+    let early = low.local(below(10)).unwrap().unwrap();
+    high.incoming(early, 0).unwrap();
+    let wider = Block::new(vec![rect(0, 0, 1200, 600)]).unwrap();
+    assert!(high.mine_changed(wider.clone(), 1));
+    let answer = low.peer_changed(wider).unwrap().unwrap();
+    assert_eq!(high.incoming(answer, 2).unwrap(), Heard::Held);
+    let theirs = Block::new(vec![rect(0, 0, 900, 600)]).unwrap();
+    high.peer_changed(theirs).unwrap().expect("new monitors");
+    assert_eq!(high.answer_due(), None);
+}
+
+#[test]
 fn a_losing_desk_around_our_old_monitors_does_not_end_the_wait() {
     let (mut high, mut low) = pair(HI, LO);
     let old = low.local(below(10)).unwrap().unwrap();

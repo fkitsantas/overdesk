@@ -11,6 +11,9 @@ diff <(echo "$locked") <(awk '/^MODCARGO_CRATES/{print $3 "-" $4}' packaging/ope
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+# The code only Overdesk Pro turns on: its own build does not lint or test it.
+cargo clippy --locked -p overdeskd --all-targets --features pro-clipboard,pro-typing -- -D warnings
+cargo test --locked -p overdeskd --features pro-clipboard,pro-typing
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 command -v cargo-deny >/dev/null || { echo "cargo-deny is not installed (cargo install cargo-deny): advisories and licences NOT checked" >&2; exit 1; }
 cargo deny check

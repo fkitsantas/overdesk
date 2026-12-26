@@ -244,7 +244,7 @@ pub enum Command {
     /// End the current session or attempt, or dismiss a result, and return to idle.
     Disconnect,
     /// Ends everything with a goodbye, before the process ends or is replaced; said once. With one session this
-    /// does what [`Command::Disconnect`] does.
+    /// does what [`Command::Disconnect`] does, and stops automatic reconnecting even when nothing was live.
     Quit,
     /// Clears the [`AppState::notice`].
     DismissNotice,

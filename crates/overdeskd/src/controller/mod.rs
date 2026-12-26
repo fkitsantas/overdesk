@@ -46,7 +46,7 @@ pub use model::{
     AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
 };
-pub use nearby::{nearby_list, paired_list, pick};
+pub use nearby::{nearby_list, paired_list, pick, victim};
 
 /// How long without a session before the higher id dials too, for the case where the lower one
 /// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
@@ -425,6 +425,11 @@ impl Supervisor {
                     // After the session's end, so it cannot add its own again. A later session lifts `suppressed`,
                     // and must not bring back a computer that is not even announced.
                     shared.good.relock().clear();
+                }
+                // No automatic dial may start under the goodbye. A process that survives its `Quit` (a failed
+                // restart) reconnects only after a manual Connect or an inbound session.
+                if matches!(cmd, Command::Quit) {
+                    self.suppressed = true;
                 }
             }
             Command::Forget(peer) => {

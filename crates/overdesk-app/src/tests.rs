@@ -948,7 +948,10 @@ fn a_relaunch_that_fails_keeps_the_app_and_brings_the_notice_forward() {
         button: Some(("Updating...".into(), false)),
     });
     let task = app.relaunch_failed(&std::io::Error::other("no such program"));
-    assert!(app.status.is_none());
+    assert!(
+        app.status.is_some(),
+        "the line is its owner's, and may offer a staged update"
+    );
     assert_eq!(
         app.notice.as_deref(),
         Some("Couldn't restart Overdesk. Quit and open it again.")

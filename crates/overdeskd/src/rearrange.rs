@@ -185,7 +185,10 @@ impl DeskSync {
         let placement = arrangement.resolve(&self.me.1, &theirs);
         let desk = desk_for(self.me.0, self.peer.0, &self.me.1, &theirs, placement, Some(prev))?;
         self.peer.1 = theirs;
-        self.held = None;
+        // Dropped for ours, but it may still be the answer to our new monitors.
+        if let Some(held) = self.held.take() {
+            self.answered_by(&held);
+        }
         self.desk = desk.clone();
         Ok(Some(desk))
     }

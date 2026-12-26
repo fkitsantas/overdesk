@@ -517,6 +517,15 @@ async fn quit_ends_a_live_session_as_disconnect_does() {
 }
 
 #[tokio::test]
+async fn quit_stops_reconnecting_even_with_nothing_live() {
+    let (mut sup, _rx) = backing_off("quit-idle", Phase::Idle);
+    sup.command(Command::Disconnect);
+    assert!(!sup.suppressed);
+    sup.command(Command::Quit);
+    assert!(sup.suppressed, "no dial may start under the goodbye");
+}
+
+#[tokio::test]
 async fn cancelling_a_stranger_before_its_code_shows_does_not_turn_off_reconnecting() {
     let inbound = || Phase::Connecting {
         host: "127.0.0.1".into(),

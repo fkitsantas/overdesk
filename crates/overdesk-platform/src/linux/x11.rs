@@ -1111,11 +1111,6 @@ tracked_injector!(Injector, drop, post = restore_spares);
 /// event, so it stays short.
 const TARGETS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// True when `targets` (the atoms the owner offers) contains the password-manager `hint`.
-fn offers_hint(targets: &[u32], hint: u32) -> bool {
-    hint != 0 && targets.contains(&hint)
-}
-
 /// What the privacy check keeps between copy events: one connection, one hidden window
 /// to receive answers on, and the atoms it needs.
 struct Probe {
@@ -1261,7 +1256,7 @@ fn connection_dead(e: &ReplyError) -> bool {
 /// list of atoms (format 32, type ATOM) a well-behaved owner sends, so it cannot be proven safe.
 fn targets_private(reply: &GetPropertyReply, hint: u32) -> bool {
     match reply.value32() {
-        Some(mut v) if reply.type_ == u32::from(AtomEnum::ATOM) => v.any(|a| offers_hint(&[a], hint)),
+        Some(mut v) if reply.type_ == u32::from(AtomEnum::ATOM) => v.any(|a| hint != 0 && a == hint),
         _ => true,
     }
 }
@@ -1355,7 +1350,7 @@ impl Drop for ClipboardGuard {
 
 #[cfg(test)]
 mod private_tests {
-    use super::{connection_dead, is_answer, offers_hint, targets_private};
+    use super::{connection_dead, is_answer, targets_private};
     use x11rb::errors::{ConnectionError, ReplyError};
     use x11rb::protocol::xproto::{AtomEnum, GetPropertyReply};
     #[test]
@@ -1375,13 +1370,6 @@ mod private_tests {
         assert!(!is_answer(&n, 5, 6, 9));
     }
 
-    #[test]
-    fn hint_is_found_only_when_interned_and_offered() {
-        assert!(offers_hint(&[10, 42, 7], 42));
-        assert!(!offers_hint(&[10, 7], 42));
-        assert!(!offers_hint(&[0, 7], 0)); // atom 0 = never interned
-    }
-
     fn reply(format: u8, type_: u32, atoms: &[u32]) -> GetPropertyReply {
         GetPropertyReply {
             format,
@@ -1399,6 +1387,7 @@ mod private_tests {
         let atom = u32::from(AtomEnum::ATOM);
         assert!(targets_private(&reply(32, atom, &[10, 42]), 42));
         assert!(!targets_private(&reply(32, atom, &[10, 7]), 42));
+        assert!(!targets_private(&reply(32, atom, &[0, 7]), 0)); // atom 0 = never interned
         assert!(targets_private(&reply(8, atom, &[]), 42)); // wrong format
         assert!(targets_private(&reply(32, u32::from(AtomEnum::STRING), &[10]), 42)); // wrong type
         assert!(targets_private(&reply(0, 0, &[]), 42)); // property missing

@@ -103,7 +103,14 @@ pub(super) fn apply_capped(
         if !found.contains_key(&n.id)
             && unpaired >= MAX_UNPAIRED_NEARBY
             && !paired.contains(&n.id)
-            && let Some(evict) = victim(found.values().filter(|o| !paired.contains(&o.id)).collect())
+            && let Some(evict) = victim(
+                found
+                    .values()
+                    .filter(|o| !paired.contains(&o.id))
+                    // By IP address alone, so that changing the port does not evade it.
+                    .map(|o| (o.id, *o.address.ip(), o.seen))
+                    .collect(),
+            )
         {
             found.remove(&evict);
         }
@@ -111,21 +118,22 @@ pub(super) fn apply_capped(
     apply(found, change)
 }
 
-/// Which of the `unpaired` devices makes room: see [`apply_capped`]. Without a random number, the one first
-/// heard last, so the cap still holds.
-fn victim(mut unpaired: Vec<&Nearby>) -> Option<PeerId> {
-    // By IP address alone, so that changing the port does not evade it.
+/// Which of the `unpaired` devices, each with its IP address and when it was first heard, makes room: see
+/// [`apply_capped`]. Without a random number, the one first heard last, so the cap still holds.
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn victim<K: Ord + Copy>(mut unpaired: Vec<(PeerId, K, u64)>) -> Option<PeerId> {
     let mut at = BTreeMap::new();
-    for o in &unpaired {
-        *at.entry(*o.address.ip()).or_insert(0_usize) += 1;
+    for (_, ip, _) in &unpaired {
+        *at.entry(*ip).or_insert(0_usize) += 1;
     }
     let most = at.values().copied().max()?;
-    unpaired.retain(|o| at[o.address.ip()] == most);
+    unpaired.retain(|(_, ip, _)| at[ip] == most);
     let evicted = match secrets::random().map(u64::from_le_bytes) {
         Some(r) => unpaired.get((r % unpaired.len() as u64) as usize),
-        None => unpaired.iter().max_by_key(|o| o.seen),
+        None => unpaired.iter().max_by_key(|(_, _, first)| *first),
     };
-    evicted.map(|o| o.id)
+    evicted.map(|(id, _, _)| *id)
 }
 
 /// The list the UI shows: sorted by name, each device marked paired when a pinned
