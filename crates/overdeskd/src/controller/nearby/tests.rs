@@ -113,7 +113,7 @@ fn list_is_sorted_by_name_and_deduplicated_by_id() {
     for n in [seen(1, "Zed"), seen(2, "Alpha"), seen(1, "Zed renamed")] {
         apply(&mut found, Change::Found(n));
     }
-    let names: Vec<_> = nearby_list(&found, &BTreeSet::new(), |_| None)
+    let names: Vec<_> = nearby_list(found.values(), &BTreeSet::new(), |_| None)
         .into_iter()
         .map(|d| d.name)
         .collect();
@@ -160,10 +160,10 @@ fn a_paired_device_has_the_saved_os_while_away_and_the_saved_one_wins_when_near(
 fn a_paired_device_that_announced_no_name_is_listed_by_its_saved_name_or_kind() {
     let mut found = BTreeMap::new();
     apply(&mut found, Change::Found(seen(1, "")));
-    let list = nearby_list(&found, &BTreeSet::new(), |_| Some("Desk"));
+    let list = nearby_list(found.values(), &BTreeSet::new(), |_| Some("Desk"));
     assert_eq!(list[0].name, "Desk");
     assert_eq!(
-        nearby_list(&found, &BTreeSet::new(), |_| None)[0].name,
+        nearby_list(found.values(), &BTreeSet::new(), |_| None)[0].name,
         "A paired Windows computer"
     );
 }
@@ -205,7 +205,7 @@ fn a_paired_device_is_listed_once_and_by_the_name_it_proved() {
     // Another stranger elsewhere is untouched, and the saved name beats the announced one.
     apply_capped(&mut found, Change::Found(seen(6, "Cafe")), &pins, None);
     assert_eq!(found.len(), 2);
-    let list = nearby_list(&found, &pins, |id| (*id == paired_id).then_some("Studio Mac"));
+    let list = nearby_list(found.values(), &pins, |id| (*id == paired_id).then_some("Studio Mac"));
     let names: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.paired)).collect();
     assert_eq!(names, [("Cafe", false), ("Studio Mac", true)]);
 }
@@ -216,7 +216,7 @@ fn lost_removes_the_entry() {
     apply(&mut found, Change::Found(seen(1, "A")));
     apply(&mut found, Change::Lost(PeerId([1; 16])));
     apply(&mut found, Change::Lost(PeerId([9; 16])));
-    assert!(nearby_list(&found, &BTreeSet::new(), |_| None).is_empty());
+    assert!(nearby_list(found.values(), &BTreeSet::new(), |_| None).is_empty());
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn paired_means_a_pin_starts_with_the_peer_id() {
     let mut fp = [0u8; 32];
     fp[..16].fill(1);
     fp[16..].fill(0xff); // the rest of the fingerprint must not matter
-    let list = nearby_list(&found, &BTreeSet::from([fp]), |_| None);
+    let list = nearby_list(found.values(), &BTreeSet::from([fp]), |_| None);
     assert_eq!(
         list.iter().map(|d| (d.name.as_str(), d.paired)).collect::<Vec<_>>(),
         [("Known", true), ("Stranger", false)]

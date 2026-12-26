@@ -1,7 +1,10 @@
 use std::sync::mpsc::channel;
 
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PostMessageW, WM_APP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GA_PARENT, GetAncestor, GetDesktopWindow, IsWindowVisible, PostMessageW, SendMessageW, WM_APP,
+    WM_ENDSESSION, WM_QUERYENDSESSION,
+};
 
 use super::*;
 
@@ -95,4 +98,28 @@ fn a_message_the_pump_does_not_take_reaches_its_window() {
 #[test]
 fn a_guard_without_a_window_destroys_nothing() {
     drop(WindowGuard(std::ptr::null_mut())); // no DestroyWindow on a null handle
+}
+
+#[test]
+fn a_hidden_top_level_window_runs_the_quit_only_when_the_session_really_ends() {
+    let ran = std::rc::Rc::new(Cell::new(0));
+    let count = ran.clone();
+    let window = session_end_window(move || count.set(count.get() + 1));
+    assert!(!window.0.is_null());
+    // SAFETY: plain queries about our own window.
+    unsafe {
+        assert_eq!(
+            GetAncestor(window.0, GA_PARENT),
+            GetDesktopWindow(),
+            "a message-only window hears nothing"
+        );
+        assert_eq!(IsWindowVisible(window.0), 0);
+    }
+    // SAFETY: sent to a window of this thread, which runs its procedure before returning.
+    let send = |msg, wparam| unsafe { SendMessageW(window.0, msg, wparam, 0) };
+    assert_ne!(send(WM_QUERYENDSESSION, 0), 0, "the session is never held up");
+    send(WM_ENDSESSION, 0); // cancelled
+    assert_eq!(ran.get(), 0);
+    send(WM_ENDSESSION, 1);
+    assert_eq!(ran.get(), 1);
 }

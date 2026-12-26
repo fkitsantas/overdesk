@@ -223,7 +223,7 @@ impl Drop for Executor {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 thread_local! {
     /// Where [`system_quit`] reaches the running controller. Weak: the controller ends when the app lets go of its sender.
     static COMMANDS: RefCell<Option<mpsc::WeakUnboundedSender<Command>>> = const { RefCell::new(None) };
@@ -237,9 +237,10 @@ fn say_goodbye(commands: &mpsc::UnboundedSender<Command>) -> bool {
     (0..2).all(|_| commands.send(Command::Disconnect).is_ok())
 }
 
-/// Cmd+Q, the Dock's Quit or a logout on a Mac: the process ends when this returns, and neither [`App::quit`] nor
-/// anything after the window's loop runs. So the same goodbyes are said here, and take no longer.
-#[cfg(target_os = "macos")]
+/// Cmd+Q, the Dock's Quit or a logout on a Mac, or the end of a Windows session: the process ends when this returns,
+/// and neither [`App::quit`] nor anything after the window's loop runs. So the same goodbyes are said here, and take no
+/// longer.
+#[cfg(any(target_os = "macos", windows))]
 fn system_quit(ext: Option<&dyn Extension>) {
     let commands = COMMANDS.with_borrow(|c| c.as_ref()?.upgrade());
     if commands.is_some_and(|c| say_goodbye(&c)) {
@@ -905,7 +906,7 @@ impl App {
                 if let Some(ext) = &self.ext {
                     ext.on_state(&state);
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 COMMANDS.set(Some(commands.downgrade()));
                 self.screen = Screen::Running { commands, state };
                 self.feed = Some(Feed {

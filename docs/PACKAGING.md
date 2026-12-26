@@ -2,7 +2,7 @@
 
 Uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) (pure Rust, v0.11.8).
 
-    cargo install cargo-packager --locked
+    cargo install cargo-packager --version 0.11.8 --locked
     scripts/package.sh        # release build + package for the host OS -> target/packages/
 
 - macOS: `Overdesk.app` and `Overdesk_<version>_<arch>.dmg`.
@@ -15,6 +15,15 @@ Uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) (pure Ru
 - Config: `crates/overdesk-app/packager.json` (a JSON file, passed inline by the script because cargo-packager 0.11.8 cannot load config files: it chdirs into the file path). Version is read from Cargo.
 - macOS Info.plist additions (`NSLocalNetworkUsageDescription`, `NSBonjourServices` `_overdesk._udp`, `LSMinimumSystemVersion` 11.0) live in `crates/overdesk-app/macos/Info.plist` and are merged in.
 - Icons: PNGs in `assets/brand/icons/` (from `app-icon-macos-1024.png`; one icon list for all platforms). The 1024 file must be named `...512@2x.png` or the icns step fails.
+
+## Downloaded packaging tools
+
+cargo-packager downloads some of its tools without checking them. `scripts/packaging-tools.sha256` names the files it may use (`scripts/packaging-tools.sh`, shared with the official build):
+
+- Linux: before packaging, the script itself downloads `AppRun`, `linuxdeploy`, `linuxdeploy-plugin-appimage` and the AppImage runtime (a fixed `type2-runtime` release, given to the plugin as `LDAI_RUNTIME_FILE` so it fetches none) into `~/.cache/.cargo-packager/AppImage/`, checks them before anything runs them, and checks them again afterwards. It needs `curl`.
+- Windows: NSIS `ApplicationID.dll` is checked after packaging. It is packed into the installer; cargo-packager fetches it only while packaging.
+
+The plugin comes from a rolling `continuous` release, so after an upstream refresh a fresh download is refused until the list is updated. Check the upstream release, and only if the change is expected, add the new file's `sha256sum` line (for `linuxdeploy` two lines: as downloaded and as a packaging run leaves it, with three header bytes zeroed).
 
 ## What's inside the installers
 
@@ -34,7 +43,7 @@ Nothing to install first: no Rust, no Visual C++ Redistributable, no .NET, no ex
   | Anything else | `Overdesk_<v>_<arch>.AppImage` | bundles the window-system libraries (`appimage.libs`) |
 
   The rpm and pacman lists name the same libraries as the deb.
-- **Linux build machine**: Ubuntu 22.04 with the window-system libraries installed (for the AppImage `libs` lookup), `libarchive-tools` (`bsdtar`, reads the rpm for the second `check_deps`) and `cargo-generate-rpm` (`scripts/package.sh` runs `cargo install cargo-generate-rpm --locked` if it is missing). `check_deps` runs on the release binary and again on the binary extracted from the rpm and the pacman tarball; it does not look inside the `.deb` or the AppImage.
+- **Linux build machine**: Ubuntu 22.04 with the window-system libraries installed (for the AppImage `libs` lookup), `libarchive-tools` (`bsdtar`, reads the rpm for the second `check_deps`) and `cargo-generate-rpm` (`scripts/package.sh` stops and names the install command, `cargo install cargo-generate-rpm --locked`, if it is missing). `check_deps` runs on the release binary and again on the binary extracted from the rpm and the pacman tarball; it does not look inside the `.deb` or the AppImage.
 
 ## Signing limits
 

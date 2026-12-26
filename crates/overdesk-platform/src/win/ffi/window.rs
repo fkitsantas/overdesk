@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Message-only windows and the message loop of a helper thread (capture, clipboard watch).
+//! Message-only windows and the message loop of a helper thread (capture, clipboard watch), and the hidden
+//! window that hears the Windows session end.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::thread::JoinHandle;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostThreadMessageW,
-    RegisterClassW, TranslateMessage, WM_QUIT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+    PostThreadMessageW, RegisterClassW, TranslateMessage, WM_ENDSESSION, WM_QUIT, WNDCLASSW,
 };
 
-use super::wide;
+use super::{ensure_dpi_aware, wide};
 
 /// Destroys a window when dropped; must drop on the thread that created it.
 pub(super) struct WindowGuard(pub(super) HWND);
@@ -31,6 +34,15 @@ pub(super) fn message_window(
     name: &str,
     proc_: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
 ) -> WindowGuard {
+    hidden_window(name, proc_, HWND_MESSAGE)
+}
+
+/// Registers window class `name` and creates a window of it, never shown, under `parent` (null: top-level).
+fn hidden_window(
+    name: &str,
+    proc_: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    parent: HWND,
+) -> WindowGuard {
     // The class name doubles as the window title. Registering a class that already exists (a
     // restarted thread) fails harmlessly: the earlier registration has the same window procedure.
     let class = wide(name);
@@ -45,7 +57,7 @@ pub(super) fn message_window(
     };
     // SAFETY: `wc` is fully initialised and its class name outlives the call.
     unsafe { RegisterClassW(&wc) };
-    // SAFETY: the class was registered above; a message-only parent needs no other state.
+    // SAFETY: the class was registered above; the parent is null or `HWND_MESSAGE`, and neither needs other state.
     WindowGuard(unsafe {
         CreateWindowExW(
             0,
@@ -56,12 +68,55 @@ pub(super) fn message_window(
             0,
             0,
             0,
-            HWND_MESSAGE,
+            parent,
             null_mut(),
             instance,
             null(),
         )
     })
+}
+
+thread_local! {
+    /// What [`session_end_window`]'s window runs. Leaked, not owned: the process may end from inside the call,
+    /// and a thread-local with a destructor would then free the closure while it runs.
+    static ON_SESSION_END: Cell<Option<&'static dyn Fn()>> = const { Cell::new(None) };
+}
+
+/// Runs `quit` on this thread when Windows ends the session (sign-out, restart, shut down) or the Restart
+/// Manager closes the app. Windows may end the process as soon as `quit` returns, so it finishes everything
+/// before it does. This thread must pump messages from then on; call it once per process.
+pub fn on_session_end(quit: impl Fn() + 'static) {
+    // Before the window: Windows refuses the change once the process has one.
+    let _ = ensure_dpi_aware(); // a refusal is reported to every caller; capture surfaces it
+    let window = session_end_window(quit);
+    if window.0.is_null() {
+        overdesk_proto::log::warn("could not listen for the end of the Windows session");
+    }
+    std::mem::forget(window); // lives as long as the process
+}
+
+/// The window behind [`on_session_end`]. Top-level, not message-only: the session's end is not sent to
+/// message-only windows.
+fn session_end_window(quit: impl Fn() + 'static) -> WindowGuard {
+    ON_SESSION_END.set(Some(Box::leak(Box::new(quit))));
+    hidden_window("OverdeskSessionEnd", session_end_proc, null_mut())
+}
+
+/// Window procedure of [`session_end_window`].
+unsafe extern "system" fn session_end_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_ENDSESSION {
+        // Zero: something else refused, and the session goes on.
+        if wparam != 0
+            && let Some(quit) = ON_SESSION_END.get()
+            // The callback is the app's code: a panic in it must not unwind into Windows.
+            && catch_unwind(AssertUnwindSafe(quit)).is_err()
+        {
+            overdesk_proto::log::warn("the session end callback panicked");
+        }
+        return 0;
+    }
+    // SAFETY: default handling with the arguments Windows gave us.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Pumps this thread's messages until `WM_QUIT`. `taken` sees each message first and returns

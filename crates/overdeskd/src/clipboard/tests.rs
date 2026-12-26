@@ -696,6 +696,32 @@ async fn a_private_copy_is_not_even_read() {
     assert_eq!(p.0.load(Ordering::SeqCst), 0);
 }
 
+/// A clipboard without a change counter where a private copy of the same text lands during the read.
+#[derive(Default)]
+struct TurnsPrivate(std::sync::atomic::AtomicBool);
+impl Clipboard for TurnsPrivate {
+    fn clipboard_is_private(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn try_clipboard_text(&self) -> Option<Option<String>> {
+        self.0.store(true, Ordering::SeqCst);
+        Some(some("secret"))
+    }
+}
+
+#[test]
+fn a_copy_that_turns_private_during_the_read_is_dropped() {
+    for unsendable in [false, true] {
+        let read = read_checked_unless(
+            &TurnsPrivate::default(),
+            Clipboard::try_clipboard_text,
+            |_| unsendable,
+            |_| false,
+        );
+        assert_eq!(read, None, "unsendable: {unsendable}");
+    }
+}
+
 /// A clipboard whose read panics.
 struct Panics;
 impl Clipboard for Panics {

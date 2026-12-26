@@ -113,14 +113,16 @@ pub(super) fn apply_capped(
 /// The list the UI shows: sorted by name, each device marked paired when a pinned
 /// fingerprint starts with its id (a [`PeerId`] is a fingerprint's first 16 bytes). A device is
 /// called `saved` if it has a saved name, else what it announced, else by its kind.
-pub fn nearby_list<'a>(
-    found: &BTreeMap<PeerId, Nearby>,
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn nearby_list<'a, 'n>(
+    found: impl IntoIterator<Item = &'n Nearby>,
     pins: &BTreeSet<Fingerprint>,
     saved: impl Fn(&PeerId) -> Option<&'a str>,
 ) -> Vec<NearbyDevice> {
     let paired: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
     let mut list: Vec<_> = found
-        .values()
+        .into_iter()
         .map(|n| NearbyDevice {
             // What a paired device told us over the authenticated link beats what it announced.
             name: display_name(saved(&n.id), &n.name, n.os),

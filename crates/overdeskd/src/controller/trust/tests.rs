@@ -728,6 +728,20 @@ async fn a_second_pairing_while_one_runs_is_turned_away_without_a_prompt() {
 }
 
 #[tokio::test]
+async fn a_stranger_who_dials_while_the_window_is_closed_is_refused_without_a_prompt() {
+    let (mut a, mut b) = linked().await;
+    let (book, dir) = book("closed-window");
+    let (wa, wb) = (PairingWindow::default(), PairingWindow::default());
+    // The dialer drives the exchange, so an acceptor that did not refuse would reach `show`.
+    let (_, rb) = tokio::join!(
+        pair_agreeing(&mut a, &book, &wa),
+        pair_with_user(&mut b, Direction::Inbound, &book, &wb, |_| panic!("a prompt"), || {}),
+    );
+    assert_eq!(rb, Err(Unpaired::Refused));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_pairing_that_cannot_be_saved_fails_here_but_not_for_the_peer() {
     let ((mut a, mut b), (book_a, dir_a), (book_b, dir_b)) = (linked().await, book("save-a"), book("save-b"));
     std::fs::remove_file(dir_a.join("pins.txt")).ok();

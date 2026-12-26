@@ -772,7 +772,7 @@ impl Shared {
         let paired_ids: BTreeSet<PeerId> = pins.iter().map(peer_id).collect();
         let peers = self.peers.relock();
         let name = |id: &PeerId| peers.get(id).map(|k| k.name.as_str()).filter(|n| !n.is_empty());
-        let list = nearby_list(&self.found.relock(), pins, name);
+        let list = nearby_list(self.found.relock().values(), pins, name);
         let paired = paired_list(pins, &list, name, |id| peers.get(id).and_then(|k| k.os));
         let idle = self.idle_desk(&peers, &paired_ids);
         self.state.send_if_modified(|s| {

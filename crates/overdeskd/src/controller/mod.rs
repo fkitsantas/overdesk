@@ -46,7 +46,7 @@ pub use model::{
     AppState, BlockView, Command, Config, DeskView, NearbyDevice, PAIRING_WINDOW, PairedDevice, PeerView, Phase, Side,
     StartError, UnknownSide, ends_attempt,
 };
-pub use nearby::{display_name, paired_list, pick};
+pub use nearby::{display_name, nearby_list, paired_list, pick};
 
 /// How long without a session before the higher id dials too, for the case where the lower one
 /// cannot be reached from outside (a firewall that drops inbound UDP) and never gets through.
@@ -411,7 +411,8 @@ impl Supervisor {
                     Phase::Connecting { inbound, .. } => self.stranger || (!inbound && self.aimed.is_none()),
                     _ => false,
                 };
-                // Closing a Lost or Error screen also ends the reconnect behind it.
+                // Ends a running automatic dial before the phase change hides it, so it is redialed at
+                // once; closing a Lost or Error screen does not stop reconnecting.
                 self.end_auto_dial();
                 let shared = &self.shared;
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);

@@ -15,6 +15,7 @@ pub use clipboard::{clipboard_change_count, clipboard_is_private, watch_clipboar
 pub use display::{ensure_dpi_aware, main_display_size, monitors};
 pub use hooks::{Capture, caps_lock_on};
 pub use inject::Injector;
+pub use window::on_session_end;
 
 pub use crate::input::Captured;
 

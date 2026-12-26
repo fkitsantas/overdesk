@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build release + package the Free Overdesk app for the host OS with cargo-packager.
-# Needs: cargo install cargo-packager --locked (Linux also cargo-generate-rpm, likewise). Output: target/packages/
+# Needs: cargo install cargo-packager --version 0.11.8 --locked (the tool checks follow what this version downloads);
+# Linux also curl and cargo install cargo-generate-rpm --locked. Output: target/packages/
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Fails the release if the binary needs anything beyond the OS's own libraries, so an
 # installer never asks the user to install a runtime. Allow-list per OS; see docs/PACKAGING.md.
 MACOS_MIN=11.0
+. scripts/packaging-tools.sh
 check_deps() { # <binary>
   local bin=$1 deps bad
   case "$(uname -s)" in
@@ -59,10 +61,17 @@ export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
 cargo build --release --locked -p overdesk-app
 case "$(uname -s)" in Darwin|Linux) EXE="";; MINGW* | MSYS* | CYGWIN*) EXE=.exe;; *) echo "Unsupported host $(uname -s)" >&2; exit 1;; esac
 check_deps "$PWD/target/release/overdesk$EXE"
+[ "$(uname -s)" != Linux ] || appimage_tools "$(uname -m)"
 cd crates/overdesk-app
 # Version comes from Cargo (workspace-inherited). Config is passed as raw JSON: cargo-packager 0.11.8 fails to load config *files* (it chdirs into the file path).
 case "$(uname -s)" in Darwin) FORMATS=app,dmg;; Linux) FORMATS=appimage,deb,pacman;; *) FORMATS=nsis;; esac
 cargo packager --release -f "$FORMATS" -c "$(sed "s/^{/{\"version\":\"$VERSION\",/" packager.json)"
+# The downloaded tools once more: they ran, and on Windows cargo-packager has only now fetched its own.
+case "$(uname -s)" in
+Darwin) ;;
+Linux) check_tools "$APPIMAGE_TOOLS_DIR" "${APPIMAGE_TOOLS[@]}" ;;
+*) check_tools "$LOCALAPPDATA/.cargo-packager" NSIS/Plugins/x86-unicode/ApplicationID.dll ;; # packed into the installer
+esac
 # macOS: the bundle must carry the hardened runtime (cargo-packager adds it, ad-hoc signing keeps it); without it
 # dyld honours DYLD_INSERT_LIBRARIES and a library could be injected into the genuine binary.
 if [ "$(uname -s)" = Darwin ]; then

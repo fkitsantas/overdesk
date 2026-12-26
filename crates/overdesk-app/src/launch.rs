@@ -59,6 +59,15 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
             super::system_quit(ext.as_deref());
         });
     }
+    #[cfg(windows)]
+    {
+        let ext = extension.clone();
+        overdesk_platform::win::ffi::on_session_end(move || {
+            super::system_quit(ext.as_deref());
+            // The Restart Manager (an installer) does not end the process itself, and the runtime has ended.
+            std::process::exit(0);
+        });
+    }
     let on_failure = extension.clone();
     let launch = Launch {
         spawn,

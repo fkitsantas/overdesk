@@ -181,7 +181,7 @@ fn dropping_the_executor_waits_for_what_a_task_does_as_it_ends() {
     assert_eq!(sent.try_recv(), Ok(()));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_controller() {
     use iced::Executor as _;
@@ -1901,7 +1901,7 @@ fn the_inbox_and_the_feed_are_the_same_subscription_while_they_are_the_same_rece
     assert_ne!(hash(&|s| feed(1).hash(s)), hash(&|s| feed(2).hash(s)));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn a_quit_by_the_system_with_no_controller_and_no_extension_just_ends() {
     system_quit(None); // nothing to say goodbye to, nobody to tell

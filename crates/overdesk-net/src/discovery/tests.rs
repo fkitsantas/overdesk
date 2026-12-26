@@ -286,7 +286,7 @@ static ENGINE: Mutex<()> = Mutex::new(());
 
 /// Announces `id` as `name` at `addr` through `mdns`'s daemon, as another device would; the instance name.
 fn announce(mdns: &Mdns, id: PeerId, name: &str, addr: Ipv4Addr) -> String {
-    announce_on(mdns.daemon(), id, name, addr)
+    announce_on(&mdns.daemon(), id, name, addr)
 }
 
 /// [`announce`] through any daemon.
@@ -551,6 +551,7 @@ fn an_announcement_the_daemon_refuses_is_not_kept_as_ours() {
         keys: BTreeSet::from([PairKey::from_bytes([9; 32])]),
         pairing: crate::secrets::random().map(PeerId),
         up: BTreeMap::new(),
+        on: 0,
     };
     let (_, again) = live.sync();
     assert!(!again, "a daemon that is gone is not asked again every second");
@@ -577,6 +578,7 @@ fn only_the_first_max_announced_paired_peers_are_announced() {
         keys: keys.clone(),
         pairing: None,
         up: BTreeMap::new(),
+        on: 0,
     };
     // A full daemon queue asks for another try; each one registers more.
     for _ in 0..50 {
@@ -613,7 +615,7 @@ fn the_network_watch_ends_once_it_is_told_to_stop() {
     let _one = ENGINE.relock();
     let mdns = loopback_engine().0;
     let (tx, rx) = mpsc::sync_channel::<()>(1);
-    watch_network(mdns.daemon(), tx, || (), Arc::new(AtomicBool::new(true))).unwrap();
+    watch_network(&mdns, tx, || (), Arc::new(AtomicBool::new(true))).unwrap();
     // Any daemon event wakes the watch, which sees the flag and ends, dropping its sender. Taking the loopback
     // interface away always sends one (an announcement needs a network that carries it).
     mdns.daemon().disable_interface(IfKind::LoopbackV4).unwrap();
@@ -719,13 +721,13 @@ fn a_browser_that_dropped_never_browses_again() {
     let mdns = loopback_engine().0;
     let gate = BrowseGate::default();
     assert!(
-        matches!(gate.rebrowse(mdns.daemon()), Ok(Some(_))),
+        matches!(gate.rebrowse(&mdns.daemon()), Ok(Some(_))),
         "a live browser may ask again"
     );
-    gate.close(mdns.daemon());
+    gate.close(&mdns.daemon());
     // The old thread cannot take the querier from whoever browses next: it is refused after the close,
     // and close and browse never interleave (one lock), so there is no window between them.
-    assert!(matches!(gate.rebrowse(mdns.daemon()), Ok(None)));
+    assert!(matches!(gate.rebrowse(&mdns.daemon()), Ok(None)));
     assert!(gate.flag().load(SeqCst));
 }
 
@@ -738,8 +740,7 @@ fn forwarded(
 ) -> (Arc<BrowseGate>, mpsc::Receiver<String>) {
     let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
     let gate = Arc::new(BrowseGate::default());
-    let daemon = mdns.daemon().clone();
-    forward_browse(daemon, gate.clone(), events, tx, |_| false, |id| id.to_hex(), map);
+    forward_browse(mdns.clone(), gate.clone(), events, tx, |_| false, |id| id.to_hex(), map);
     (gate, rx)
 }
 
@@ -753,7 +754,7 @@ fn a_stream_the_daemon_closed_is_browsed_again_until_the_browser_drops_or_the_da
     // A stream whose sender is gone, as mdns-sd leaves one that overflowed.
     let (gate, rx) = forwarded(&mdns, flume::bounded(1).1, started);
     assert_eq!(rx.recv_timeout(wait).as_deref(), Ok("started"), "browsing again");
-    gate.close(mdns.daemon());
+    gate.close(&mdns.daemon());
     while rx.recv_timeout(wait).is_ok() {}
     assert_eq!(rx.recv_timeout(wait), ended, "the browser dropped, so the thread ended");
     // A daemon that is gone is not asked for ever.
@@ -812,7 +813,7 @@ fn a_device_is_found_and_lost_by_one_id_or_not_at_all() {
         Ok(id(2).to_hex()),
         "gone under the id it was found by"
     );
-    gate.close(mdns.daemon());
+    gate.close(&mdns.daemon());
 }
 
 #[test]
@@ -842,7 +843,7 @@ fn a_device_heard_while_the_queue_is_full_is_still_reported() {
     for hex in &ids {
         assert_eq!(rx.recv_timeout(wait), Ok(format!("{hex}.{SERVICE}")));
     }
-    gate.close(mdns.daemon());
+    gate.close(&mdns.daemon());
 }
 
 #[test]
@@ -868,7 +869,7 @@ fn more_than_the_most_distinct_instances_empties_the_cache_by_browsing_again() {
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     announce(MAX_INSTANCES);
     assert_eq!(rx.recv_timeout(wait).as_deref(), Ok("started"), "browsing again");
-    gate.close(mdns.daemon());
+    gate.close(&mdns.daemon());
 }
 
 #[test]
@@ -931,6 +932,19 @@ fn forged_announcement(hex: &str) -> Vec<u8> {
 
 /// An engine of its own that hears nothing but this computer's loopback, and the address it hears it at.
 fn loopback_engine() -> (Mdns, SocketAddrV4) {
+    let (daemon, at) = loopback_daemon();
+    let engine = Engine {
+        daemon: Mutex::new(daemon),
+        prepared: Default::default(),
+        replacements: Default::default(),
+        browsing: Default::default(),
+        own: Default::default(),
+    };
+    (Mdns(Arc::new(engine)), at)
+}
+
+/// The daemon of a [`loopback_engine`].
+fn loopback_daemon() -> (ServiceDaemon, SocketAddrV4) {
     // The port was free a moment ago; if somebody took it meanwhile, another one is tried.
     let (daemon, port) = (0..20)
         .find_map(|_| {
@@ -942,12 +956,7 @@ fn loopback_engine() -> (Mdns, SocketAddrV4) {
         .expect("a free port");
     daemon.disable_interface(IfKind::All).unwrap();
     daemon.enable_interface(IfKind::LoopbackV4).unwrap();
-    let engine = Engine {
-        daemon,
-        browsing: Default::default(),
-        own: Default::default(),
-    };
-    (Mdns(Arc::new(engine)), SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+    (daemon, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
 
 #[test]
@@ -995,7 +1004,7 @@ fn a_cache_too_full_to_replay_is_emptied_so_that_new_devices_are_heard_again() {
         .filter(|e| matches!(e, ServiceEvent::ServiceResolved(_)))
         .count();
     assert_eq!(left, 1, "only the newcomer");
-    gate.close(mdns.daemon());
+    gate.close(&mdns.daemon());
 }
 
 #[test]
@@ -1060,6 +1069,7 @@ fn a_withdrawn_announcement_is_still_ours_until_its_goodbye_has_looped_back() {
         keys: BTreeSet::new(),
         pairing: None,
         up: BTreeMap::from([(gone, "not.registered".into())]),
+        on: 0,
     };
     mdns.0.own.relock().insert(gone, None);
     let (goodbyes, _) = live.sync();
@@ -1092,6 +1102,7 @@ fn a_withdrawal_the_daemon_has_no_room_for_is_kept_for_a_retry_and_one_it_refuse
         keys: BTreeSet::new(),
         pairing: None,
         up: BTreeMap::from([(id(1), format!("{HEX}.{SERVICE}"))]),
+        on: 0,
     };
     mdns.0.own.relock().insert(id(1), None);
     let (sent, again) = live.sync_with(|_| Err(mdns_sd::Error::Again));
@@ -1154,4 +1165,129 @@ fn a_goodbye_whose_query_could_not_go_out_is_reported_after_its_grace_unless_nob
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(tx.is_disconnected(), "the thread ended");
+}
+
+#[test]
+fn the_cache_is_over_its_cap_by_the_sum_of_every_kind_of_record() {
+    let now = Instant::now();
+    let metrics = |counts: &[(&str, i64)]| counts.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect();
+    let kinds = [
+        "cached-ptr",
+        "cached-srv",
+        "cached-addr",
+        "cached-txt",
+        "cached-nsec",
+        "cached-subtype",
+    ];
+    for kind in kinds {
+        // The others stay at the cap: only this kind takes the sum over it.
+        let other = if kind == "cached-ptr" {
+            "cached-srv"
+        } else {
+            "cached-ptr"
+        };
+        assert!(
+            restart_due(&metrics(&[(other, MAX_CACHED), (kind, 1)]), None, now),
+            "{kind}"
+        );
+    }
+    let quiet = metrics(&[
+        ("cached-addr", MAX_CACHED),
+        ("cache-refresh-addr", MAX_CACHED),
+        ("respond", MAX_CACHED),
+    ]);
+    assert!(
+        !restart_due(&quiet, None, now),
+        "only cached records count, and the cap itself is allowed"
+    );
+    let flooded = metrics(&[("cached-addr", MAX_CACHED + 1)]);
+    assert!(!restart_due(
+        &flooded,
+        Some(now),
+        now + PURGE_GAP - Duration::from_millis(1)
+    ));
+    assert!(restart_due(&flooded, Some(now), now + PURGE_GAP));
+}
+
+#[test]
+fn a_replaced_daemon_is_browsed_and_watched_in_its_turn_with_the_same_selections() {
+    let (mdns, _) = loopback_engine();
+    let wait = Duration::from_secs(20);
+    let prepared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = prepared.clone();
+    let (browser, rx) = Browser::start_with(
+        &mdns,
+        || "changed".to_owned(),
+        |id| id.to_hex(),
+        move |_| {
+            count.fetch_add(1, SeqCst);
+            Ok(())
+        },
+        |e| match e {
+            ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
+            _ => None,
+        },
+    )
+    .expect("browse");
+    let (daemon, at) = loopback_daemon();
+    mdns.replace(|| Ok(daemon)).expect("replaced");
+    assert_eq!(prepared.load(SeqCst), 2, "the browser's selections are made again");
+    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let name = format!("{}.{SERVICE}", id(7).to_hex());
+    let (mut heard, mut watched, mut up) = (false, false, true);
+    let deadline = Instant::now() + wait;
+    while !(heard && watched) {
+        assert!(Instant::now() < deadline, "heard: {heard}, watched: {watched}");
+        sender.send_to(&forged_announcement(&id(7).to_hex()), at).unwrap();
+        // An address going and coming back, until the watch has moved over and says so.
+        if !watched {
+            up = !up;
+            let daemon = mdns.daemon();
+            if up {
+                daemon.enable_interface(IfKind::LoopbackV4).unwrap();
+            } else {
+                daemon.disable_interface(IfKind::LoopbackV4).unwrap();
+            }
+        } else if !up {
+            up = true;
+            mdns.daemon().enable_interface(IfKind::LoopbackV4).unwrap();
+        }
+        while let Ok(change) = rx.recv_timeout(Duration::from_millis(200)) {
+            heard |= change == name;
+            watched |= change == "changed";
+            if heard && watched {
+                break;
+            }
+        }
+    }
+    drop(browser);
+}
+
+#[test]
+fn announcements_are_registered_again_on_a_daemon_that_replaced_theirs() {
+    let (mdns, _) = loopback_engine();
+    let mut live = Live {
+        ann: Announcement {
+            fp: [1; 32],
+            name: "Desk".into(),
+            os: Os::Linux,
+            port: 4433,
+        },
+        mdns: mdns.clone(),
+        keys: BTreeSet::new(),
+        pairing: Some(id(3)),
+        up: BTreeMap::new(),
+        on: 0,
+    };
+    let registered = |mdns: &Mdns| {
+        let metrics = mdns.daemon().get_metrics().unwrap();
+        let metrics = metrics.recv_timeout(Duration::from_secs(10)).unwrap();
+        metrics.get("register").copied().unwrap_or(0)
+    };
+    live.sync();
+    assert_eq!(registered(&mdns), 1);
+    let (daemon, _) = loopback_daemon();
+    mdns.replace(|| Ok(daemon)).expect("replaced");
+    live.sync();
+    assert_eq!(registered(&mdns), 1, "the new daemon has it too");
 }

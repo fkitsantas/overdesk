@@ -16,7 +16,7 @@ use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceEvent, Ser
 use overdesk_proto::sync::Relock;
 use overdesk_proto::{Os, PROTOCOL_VERSION, PeerId};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     sync::{
         Arc, Mutex,
@@ -226,14 +226,24 @@ pub fn is_tunnel(i: &if_addrs::Interface) -> bool {
 /// The mDNS engine, shared by the [`Advertiser`], the [`Browser`] and Overdesk Pro's Apple TV
 /// browser: one daemon thread and one set of sockets for all of them. Cloning shares it; the daemon
 /// shuts down when the last clone drops.
+///
+/// The [`Advertiser`] replaces a daemon whose cache a flood has filled. Every stream of the old one
+/// then closes, and whoever still wants it browses again on [`Mdns::daemon`].
+///
+/// shortcut: only an [`Advertiser`] counts the cache, so an engine that only browses is never replaced;
+/// the app always announces. Count from the browse too if a build ever only browses.
 #[derive(Clone)]
 pub struct Mdns(Arc<Engine>);
 
 /// The daemon, shut down on drop, whether a [`Browser`] is live on it, and the ids this process
 /// announces.
 struct Engine {
-    /// The daemon thread's handle.
-    daemon: ServiceDaemon,
+    /// The daemon thread's handle; locked while it is replaced.
+    daemon: Mutex<ServiceDaemon>,
+    /// How often the daemon was replaced, so that what was registered on an old one is registered again.
+    replacements: std::sync::atomic::AtomicUsize,
+    /// The live browser's interface selections, made again on a daemon that replaces this one.
+    prepared: Mutex<Option<Prepare>>,
     /// Whether a browser is live.
     browsing: std::sync::atomic::AtomicBool,
     /// The ids of our own announcements, so a browser skips what it hears of itself. A withdrawn id
@@ -245,8 +255,37 @@ struct Engine {
 impl Drop for Engine {
     /// Stops the daemon thread, which closes every event stream.
     fn drop(&mut self) {
-        let _ = self.daemon.shutdown();
+        let _ = self.daemon.relock().shutdown();
     }
+}
+
+/// What a browser sets up on a daemon before it browses (see [`Browser::start_with`]).
+type Prepare = Box<dyn Fn(&ServiceDaemon) -> Result<(), mdns_sd::Error> + Send>;
+
+/// Keeps tunnels and IPv6 off `daemon`: the selections every daemon of the engine starts with.
+fn select_interfaces(daemon: &ServiceDaemon) -> Result<(), mdns_sd::Error> {
+    daemon.disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
+    // IPv6 stays off (no multicast join, no AAAA announced): the open core is IPv4 only.
+    daemon.disable_interface(IfKind::IPv6)
+}
+
+/// Most records the daemon may cache before it is replaced. mdns-sd caps nothing and keeps an address,
+/// service or text record of any name for as long as its sender says, whether or not anyone browses for
+/// it, so one host could otherwise take all the memory. Far above what a busy office announces.
+const MAX_CACHED: i64 = 8192;
+
+/// How often the daemon's cache is counted.
+const CHECK_GAP: Duration = Duration::from_secs(5);
+
+/// Whether the daemon is to be replaced at `now`: its `metrics` count more than [`MAX_CACHED`] cached
+/// records of all kinds, and the `last` replacement is at least [`PURGE_GAP`] old.
+fn restart_due(metrics: &HashMap<String, i64>, last: Option<Instant>, now: Instant) -> bool {
+    let cached: i64 = metrics
+        .iter()
+        .filter(|(name, _)| name.starts_with("cached-"))
+        .map(|(_, count)| *count)
+        .sum();
+    cached > MAX_CACHED && last.is_none_or(|t| now.duration_since(t) >= PURGE_GAP)
 }
 
 impl Mdns {
@@ -261,24 +300,83 @@ impl Mdns {
         if let Some(engine) = live.upgrade() {
             return Ok(Self(engine));
         }
-        let engine = Engine {
-            daemon: ServiceDaemon::new()?,
+        let daemon = ServiceDaemon::new()?;
+        select_interfaces(&daemon)?;
+        let engine = Arc::new(Engine {
+            daemon: Mutex::new(daemon),
+            prepared: Default::default(),
+            replacements: Default::default(),
             browsing: Default::default(),
             own: Default::default(),
-        };
-        engine
-            .daemon
-            .disable_interface(IfKind::Predicate(IfPredicate::new(is_tunnel)))?;
-        // IPv6 stays off (no multicast join, no AAAA announced): the open core is IPv4 only.
-        engine.daemon.disable_interface(IfKind::IPv6)?;
-        let engine = Arc::new(engine);
+        });
         *live = Arc::downgrade(&engine);
         Ok(Self(engine))
     }
 
-    /// The daemon, for browsing or registering a service of its own.
-    pub fn daemon(&self) -> &ServiceDaemon {
-        &self.0.daemon
+    /// The daemon as it is now, for browsing or registering a service of its own. Ask again each
+    /// time rather than keeping it: a flooded one is replaced.
+    pub fn daemon(&self) -> ServiceDaemon {
+        self.0.daemon.relock().clone()
+    }
+
+    /// Runs `f` on the daemon, which is not replaced until `f` returns.
+    fn with_daemon<R>(&self, f: impl FnOnce(&ServiceDaemon) -> R) -> R {
+        f(&self.0.daemon.relock())
+    }
+
+    /// Shuts the daemon down, which empties its cache and closes its streams, and puts the one `make`
+    /// gives in its place, with the same interface selections. The old one is kept if that fails.
+    fn replace(&self, make: impl FnOnce() -> Result<ServiceDaemon, mdns_sd::Error>) -> Result<(), mdns_sd::Error> {
+        let mut daemon = self.0.daemon.relock();
+        let new = make()?;
+        let selected = select_interfaces(&new).and_then(|()| {
+            self.0
+                .prepared
+                .relock()
+                .as_ref()
+                .map_or(Ok(()), |prepare| prepare(&new))
+        });
+        if let Err(e) = selected {
+            let _ = new.shutdown();
+            return Err(e);
+        }
+        // A flood can keep the command queue full; a daemon that never took the command must not be let go.
+        let mut stopped = daemon.shutdown();
+        for _ in 0..20 {
+            if !matches!(stopped, Err(mdns_sd::Error::Again)) {
+                break;
+            }
+            std::thread::sleep(STALE_POLL);
+            stopped = daemon.shutdown();
+        }
+        if let Err(e @ mdns_sd::Error::Again) = stopped {
+            let _ = new.shutdown();
+            return Err(e);
+        }
+        if let Ok(done) = stopped {
+            let _ = done.recv_timeout(ASK_GAP);
+        }
+        *daemon = new;
+        self.0.replacements.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// [`Mdns::replace`]s the daemon if [`restart_due`] says so; `true` if it did, for the caller to
+    /// register on the new one at once. `last` is when it was last tried.
+    fn restart_if_flooded(&self, last: &mut Option<Instant>) -> bool {
+        let Ok(reply) = self.daemon().get_metrics() else {
+            return false; // busy: counted again at the next check
+        };
+        let now = Instant::now();
+        if !reply.recv_timeout(ASK_GAP).is_ok_and(|m| restart_due(&m, *last, now)) {
+            return false;
+        }
+        *last = Some(now);
+        static FULL: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
+        FULL.warn_once("too many discovery records on this network; starting discovery over");
+        self.replace(ServiceDaemon::new)
+            .inspect_err(|e| overdesk_proto::log::warn(format_args!("could not restart discovery: {e}")))
+            .is_ok()
     }
 
     /// Whether `id` is one of this process's own announcements, which a browser must not list.
@@ -576,6 +674,8 @@ struct Live {
     pairing: Option<PeerId>,
     /// The id and full DNS name of each instance registered now.
     up: BTreeMap<PeerId, String>,
+    /// The engine's count of replaced daemons when `up` was registered.
+    on: usize,
 }
 
 impl Live {
@@ -584,7 +684,7 @@ impl Live {
     /// daemon answers on once it has sent each goodbye, for a caller that must not end before that, and
     /// whether the daemon's queue was full for any of it, so the caller tries again soon.
     fn sync(&mut self) -> (Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>>, bool) {
-        let daemon = self.mdns.daemon().clone();
+        let daemon = self.mdns.daemon();
         self.sync_with(|full| daemon.unregister(full))
     }
 
@@ -593,6 +693,11 @@ impl Live {
         &mut self,
         unregister: impl Fn(&str) -> Result<mdns_sd::Receiver<mdns_sd::UnregisterStatus>, mdns_sd::Error>,
     ) -> (Vec<mdns_sd::Receiver<mdns_sd::UnregisterStatus>>, bool) {
+        let on = self.mdns.0.replacements.load(SeqCst);
+        if on != self.on {
+            self.on = on;
+            self.up.clear(); // the old daemon's registrations went with it
+        }
         let day = rid::today();
         let mut want: BTreeMap<PeerId, bool> = self
             .keys
@@ -670,12 +775,21 @@ impl Advertiser {
             keys: BTreeSet::new(),
             pairing: None,
             up: BTreeMap::new(),
+            on: 0,
         };
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let mut wait = RECHECK;
+            // When the next look at the clock is due, when the cache was last counted, and when the
+            // daemon was last replaced.
+            let (mut due, mut counted, mut replaced) = (Instant::now() + RECHECK, Instant::now(), None);
             loop {
-                match rx.recv_timeout(wait) {
+                let msg = rx.recv_timeout(CHECK_GAP.min(due.saturating_duration_since(Instant::now())));
+                let mut restarted = false;
+                if counted.elapsed() >= CHECK_GAP {
+                    counted = Instant::now();
+                    restarted = live.mdns.restart_if_flooded(&mut replaced);
+                }
+                match msg {
                     Ok(Msg::Named(open)) if open != live.pairing.is_some() => {
                         // A fresh random id for the pairing instance; none if the RNG fails (never a weaker id).
                         live.pairing = if open {
@@ -689,10 +803,11 @@ impl Advertiser {
                     // hold off the day's new ids by restarting the wait.
                     Ok(Msg::Named(_) | Msg::Keys(_)) => {}
                     Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !restarted && Instant::now() < due => continue,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 // A full daemon queue is tried again soon, not at the next recheck.
-                wait = if live.sync().1 { ASK_GAP } else { RECHECK };
+                due = Instant::now() + if live.sync().1 { ASK_GAP } else { RECHECK };
             }
             (live.keys, live.pairing) = (BTreeSet::new(), None);
             // The daemon has its own thread, and the process may end as soon as this one does.
@@ -863,7 +978,8 @@ impl BrowseGate {
     ///
     /// shortcut: this races the daemon's replay, and the daemon wins more often the more is cached (on an
     /// M-series Mac, about half the time with 3,000 devices and nearly always with 10,000), so a large
-    /// enough cache still is never emptied; upgrade once mdns-sd can cap its cache or empty it on request.
+    /// enough cache still is never emptied here and waits for the daemon to be replaced ([`MAX_CACHED`]);
+    /// upgrade once mdns-sd can cap its cache or empty it on request.
     ///
     /// Only for after an overflow or a flood of names: a device that then leaves without a goodbye is no longer reported gone.
     fn flush(&self, daemon: &ServiceDaemon) {
@@ -975,10 +1091,13 @@ fn crowded(seen: &mut HashSet<String>, event: &ServiceEvent) -> bool {
 /// ([`BrowseGate::flush`]). The same is done, at most every [`PURGE_GAP`], when more than
 /// [`MAX_INSTANCES`] distinct instances were announced: the cache grows with every name a host makes up.
 ///
-/// shortcut: between two emptyings the cache still holds what was announced, up to what [`PURGE_GAP`] lets
-/// a host send; upgrade once mdns-sd can cap its cache.
+/// A daemon replaced for a flooded cache ([`Mdns::replace`]) closes the stream too, and the browse starts
+/// over on the new one the same way.
+///
+/// shortcut: between two emptyings or replacements the cache still holds what was announced, up to what
+/// [`PURGE_GAP`] lets a host send; upgrade once mdns-sd can cap its cache.
 fn forward_browse<T: Send + 'static>(
-    daemon: ServiceDaemon,
+    mdns: Mdns,
     gate: Arc<BrowseGate>,
     events: mdns_sd::Receiver<ServiceEvent>,
     tx: mpsc::SyncSender<T>,
@@ -1002,7 +1121,7 @@ fn forward_browse<T: Send + 'static>(
             // new browse), and only then may another browse replace the current one (a pending ask
             // waits), so no stream is dropped with events still in it.
             if stale.is_none() && (holds.ask(now) || holds.jumped(today)) {
-                match gate.rebrowse(&daemon) {
+                match mdns.with_daemon(|d| gate.rebrowse(d)) {
                     Ok(Some(next)) => {
                         stale = Some(std::mem::replace(&mut events, next));
                         holds.day = Some(today);
@@ -1017,9 +1136,9 @@ fn forward_browse<T: Send + 'static>(
                 Err(()) => {
                     // The wait comes first, so that a flood that goes on costs one attempt per interval.
                     std::thread::sleep(ASK_GAP);
-                    gate.flush(&daemon);
+                    gate.flush(&mdns.daemon());
                     holds.restarted(Instant::now());
-                    match gate.rebrowse(&daemon) {
+                    match mdns.with_daemon(|d| gate.rebrowse(d)) {
                         Ok(Some(next)) => {
                             static OVERFLOWED: overdesk_proto::log::Latch = overdesk_proto::log::Latch::new();
                             OVERFLOWED.warn_once(
@@ -1035,9 +1154,9 @@ fn forward_browse<T: Send + 'static>(
             };
             if crowded(&mut seen, &event) && purged.is_none_or(|t| t.elapsed() >= PURGE_GAP) {
                 purged = Some(Instant::now());
-                gate.flush(&daemon);
+                gate.flush(&mdns.daemon());
                 holds.restarted(Instant::now());
-                match gate.rebrowse(&daemon) {
+                match mdns.with_daemon(|d| gate.rebrowse(d)) {
                     Ok(Some(next)) => events = next,
                     Ok(None) | Err(mdns_sd::Error::DaemonShutdown) => break,
                     Err(_) => {} // busy: the stopped stream closes and leads to the restart above
@@ -1118,14 +1237,15 @@ impl Browser {
     }
 
     /// [`Browser::start`] for a browser with its own kind of change `T` (Overdesk Pro's): `changed` and `lost` make the network-change and goodbye changes, `prepare` sets
-    /// the daemon up before the browse (an error ends the start), and `map` turns an announcement into
+    /// the daemon up before the browse (an error ends the start; a daemon that replaces it is set up the
+    /// same way), and `map` turns an announcement into
     /// a change. Same errors and one-at-a-time rule as `start`.
     #[doc(hidden)]
     pub fn start_with<T: Send + 'static>(
         mdns: &Mdns,
         changed: fn() -> T,
         lost: fn(PeerId) -> T,
-        prepare: impl FnOnce(&ServiceDaemon) -> Result<(), mdns_sd::Error>,
+        prepare: impl Fn(&ServiceDaemon) -> Result<(), mdns_sd::Error> + Send + 'static,
         map: impl FnMut(ServiceEvent) -> Option<T> + Send + 'static,
     ) -> Result<(Self, mpsc::Receiver<T>), DiscoveryError> {
         Self::start_watching(mdns, changed, lost, prepare, map, watch_network)
@@ -1137,7 +1257,7 @@ impl Browser {
         mdns: &Mdns,
         changed: fn() -> T,
         lost: fn(PeerId) -> T,
-        prepare: impl FnOnce(&ServiceDaemon) -> Result<(), mdns_sd::Error>,
+        prepare: impl Fn(&ServiceDaemon) -> Result<(), mdns_sd::Error> + Send + 'static,
         map: impl FnMut(ServiceEvent) -> Option<T> + Send + 'static,
         watch: Watch<T>,
     ) -> Result<(Self, mpsc::Receiver<T>), DiscoveryError> {
@@ -1145,20 +1265,21 @@ impl Browser {
             return Err(DiscoveryError::BrowserRunning);
         }
         let daemon = mdns.daemon();
-        let events = prepare(daemon)
+        let events = prepare(&daemon)
             .and_then(|()| daemon.browse(SERVICE))
             .inspect_err(|_| mdns.0.browsing.store(false, SeqCst))?;
         // Bounded: a flood of announcements must not grow memory while the UI is slow.
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
         let gate = Arc::new(BrowseGate::default());
-        if let Err(e) = watch(daemon, tx.clone(), changed, gate.flag()) {
+        if let Err(e) = watch(mdns, tx.clone(), changed, gate.flag()) {
             let _ = daemon.stop_browse(SERVICE);
             mdns.0.browsing.store(false, SeqCst);
             return Err(e.into());
         }
+        *mdns.0.prepared.relock() = Some(Box::new(prepare));
         let own = mdns.clone();
         forward_browse(
-            daemon.clone(),
+            mdns.clone(),
             gate.clone(),
             events,
             tx,
@@ -1177,7 +1298,7 @@ impl Browser {
 }
 
 /// What starts a browser's network watch: [`watch_network`], or a test's stand-in.
-type Watch<T> = fn(&ServiceDaemon, mpsc::SyncSender<T>, fn() -> T, Arc<AtomicBool>) -> Result<(), mdns_sd::Error>;
+type Watch<T> = fn(&Mdns, mpsc::SyncSender<T>, fn() -> T, Arc<AtomicBool>) -> Result<(), mdns_sd::Error>;
 
 /// Passes `change` on; `false` once the receiver is gone. A `lossy` change (a network
 /// change, which only makes a redial come sooner) is dropped on a full queue. Any other waits for room:
@@ -1196,26 +1317,37 @@ pub fn forward_with<T>(tx: &mpsc::SyncSender<T>, change: T, lossy: bool) -> bool
 
 /// Starts a thread that sends `changed()` on `tx` whenever an address of this computer comes or goes
 /// (the daemon rescans interfaces itself, every 5 s). It ends at the first event after
-/// `stop` is set, when the receiver drops, or when the daemon shuts down (a blocking wait: no idle wakeups).
+/// `stop` is set, when the receiver drops, or when the daemon shuts down for good: a replaced daemon is
+/// watched in turn (a blocking wait: no idle wakeups).
 ///
 /// # Errors
 ///
 /// [`mdns_sd::Error`] if the daemon refuses to be monitored.
 pub(crate) fn watch_network<T: Send + 'static>(
-    daemon: &ServiceDaemon,
+    mdns: &Mdns,
     tx: mpsc::SyncSender<T>,
     changed: fn() -> T,
     stop: Arc<AtomicBool>,
 ) -> Result<(), mdns_sd::Error> {
-    let monitor = daemon.monitor()?;
+    let mut monitor = mdns.daemon().monitor()?;
+    // Weak: a thread waiting for events must not keep the engine alive.
+    let engine = Arc::downgrade(&mdns.0);
     std::thread::spawn(move || {
-        while let Ok(event) = monitor.recv() {
-            if stop.load(SeqCst) {
-                break;
+        loop {
+            while let Ok(event) = monitor.recv() {
+                if stop.load(SeqCst) {
+                    return;
+                }
+                if matches!(event, DaemonEvent::IpAdd(_) | DaemonEvent::IpDel(_)) && !forward_with(&tx, changed(), true)
+                {
+                    return;
+                }
             }
-            if matches!(event, DaemonEvent::IpAdd(_) | DaemonEvent::IpDel(_)) && !forward_with(&tx, changed(), true) {
-                break;
-            }
+            // Closed: the daemon was replaced, or it shut down, which refuses a new monitor.
+            let Some(next) = engine.upgrade().and_then(|e| Mdns(e).daemon().monitor().ok()) else {
+                return;
+            };
+            monitor = next;
         }
     });
     Ok(())
@@ -1225,7 +1357,7 @@ impl Drop for Browser {
     /// Stops the browse, which closes the event stream and ends the event thread, and the network
     /// watch; the shared engine keeps running for the others.
     fn drop(&mut self) {
-        self.gate.close(self.mdns.daemon());
+        self.mdns.with_daemon(|d| self.gate.close(d));
         self.mdns.0.browsing.store(false, SeqCst);
     }
 }
