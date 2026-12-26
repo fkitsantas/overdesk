@@ -19,6 +19,8 @@ mod keystore;
 pub use keystore::helper_probe;
 #[doc(hidden)]
 pub use keystore::keychain_helper_main;
+#[doc(hidden)]
+pub use keystore::stdio_socket_detached;
 #[cfg(feature = "test-keystore")]
 #[doc(hidden)]
 pub use keystore::use_real as use_real_keystore;

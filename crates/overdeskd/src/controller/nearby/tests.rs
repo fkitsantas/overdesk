@@ -1,5 +1,4 @@
 use super::*;
-use overdesk_net::pairing::PairKey;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
@@ -180,37 +179,6 @@ fn every_kind_of_device_is_named_as_a_person_would_say_it() {
             "A paired Linux computer",
             "A paired Android device"
         ]
-    );
-}
-
-#[test]
-fn a_heard_announcement_is_mapped_to_the_paired_device_or_ignored() {
-    let (fp, key, mut rids) = ([7u8; 32], PairKey::from_bytes([3; 32]), Rids::default());
-    let pins = PinMap::from([(fp, Some(key))]);
-    let real = peer_id(&fp);
-    let heard = |id: PeerId, name: &str| Change::Found(Nearby { id, ..seen(1, name) });
-    let rotating = overdesk_net::discovery::rid::rid(&key, &fp, today());
-    // A paired device is listed under its permanent id, named or not.
-    for name in ["", "Desk"] {
-        let Some(Change::Found(n)) = recognise(&mut rids, &pins, heard(rotating, name)) else {
-            panic!("kept")
-        };
-        assert_eq!((n.id, n.name.as_str()), (real, name));
-    }
-    // A stranger counts only with a name (its pairing window is open).
-    let stranger = PeerId([9; 16]);
-    assert_eq!(recognise(&mut rids, &pins, heard(stranger, "")), None);
-    assert!(matches!(recognise(&mut rids, &pins, heard(stranger, "Cafe")), Some(Change::Found(n)) if n.id == stranger));
-    // Nobody announces a paired device's permanent id: it is someone posing as it.
-    assert_eq!(recognise(&mut rids, &pins, heard(real, "Desk")), None);
-    assert_eq!(recognise(&mut rids, &pins, Change::Lost(real)), None);
-    assert_eq!(
-        recognise(&mut rids, &pins, Change::Lost(rotating)),
-        Some(Change::Lost(real))
-    );
-    assert_eq!(
-        recognise(&mut rids, &pins, Change::NetworkChanged),
-        Some(Change::NetworkChanged)
     );
 }
 

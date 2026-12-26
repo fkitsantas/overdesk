@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
+use overdesk_proto::sync::Relock;
 use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows_sys::Win32::UI::HiDpi::{
@@ -170,7 +171,7 @@ pub(super) fn cursor_pixels() -> (i32, i32) {
     // would read as a corner of the screen and could trigger a handoff.
     static LAST: Mutex<POINT> = Mutex::new(POINT { x: 0, y: 0 });
     let mut at = POINT { x: 0, y: 0 };
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.relock();
     // SAFETY: writes one POINT.
     if unsafe { GetCursorPos(&mut at) } != 0 {
         *last = at;

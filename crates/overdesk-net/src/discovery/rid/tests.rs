@@ -112,3 +112,25 @@ fn yesterdays_goodbye_does_not_remove_a_device_that_announced_today() {
 fn the_id_is_pinned() {
     assert_eq!(rid(&KEY, &A, 5).to_hex(), "05e1b53a54ac427f36b3595df37a9450");
 }
+
+#[test]
+fn a_heard_change_is_mapped_to_the_paired_device_or_ignored() {
+    let (pins, real, mut rids) = (pins(A), peer_id(&A), Rids::default());
+    let rotating = rid(&KEY, &A, today());
+    // A device as a caller describes it: its id and name.
+    let heard = |id: PeerId, name: &'static str| Change::Found((id, name));
+    let mut said = |change| rids.recognise(&pins, change, |d: &mut (PeerId, &str)| (&mut d.0, !d.1.is_empty()));
+    // A paired device is listed under its permanent id, named or not.
+    for name in ["", "Desk"] {
+        assert_eq!(said(heard(rotating, name)), Some(heard(real, name)));
+    }
+    // A stranger counts only with a name (its pairing window is open).
+    let stranger = PeerId([9; 16]);
+    assert_eq!(said(heard(stranger, "")), None);
+    assert_eq!(said(heard(stranger, "Cafe")), Some(heard(stranger, "Cafe")));
+    // Nobody announces a paired device's permanent id: it is someone posing as it.
+    assert_eq!(said(heard(real, "Desk")), None);
+    assert_eq!(said(Change::Lost(real)), None);
+    assert_eq!(said(Change::Lost(rotating)), Some(Change::Lost(real)));
+    assert_eq!(said(Change::NetworkChanged), Some(Change::NetworkChanged));
+}

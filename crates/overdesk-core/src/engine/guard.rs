@@ -106,11 +106,19 @@ impl LocalGuard {
     /// in every mode, so a button pressed while driven still holds the drag guard until released.
     pub fn note(&mut self, event: &Event, local: bool, now_ms: u64) {
         match *event {
-            Event::Local(Local::Button { button, pressed }) => self.note_button(button, pressed, now_ms),
-            Event::Local(Local::Move { dx, dy, .. }) => self.note_move(now_ms, local.then_some((dx, dy))),
-            Event::Local(Local::Key { pressed: true, .. }) => self.note_key(now_ms),
+            Event::Local(ref input) => self.note_local(input, local, now_ms),
             // The failsafe chord is the way out of a stuck state, such as a release the hook lost.
             Event::Escape => self.escape(),
+            _ => {}
+        }
+    }
+
+    /// The part of [`note`](Self::note) about this device's own input, for a caller with its own event type.
+    pub fn note_local(&mut self, input: &Local, local: bool, now_ms: u64) {
+        match *input {
+            Local::Button { button, pressed } => self.note_button(button, pressed, now_ms),
+            Local::Move { dx, dy, .. } => self.note_move(now_ms, local.then_some((dx, dy))),
+            Local::Key { pressed: true, .. } => self.note_key(now_ms),
             _ => {}
         }
     }

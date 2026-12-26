@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use overdesk_proto::sync::Relock;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectionError, ReplyError};
@@ -31,6 +32,7 @@ use super::events::{mapped_button, merge_overlapping, unmapped_button, x_button}
 use super::ffi::LinuxError;
 use super::keymap::{set_xfree86_keycodes, x11_code_to_keycode as code_to_keycode};
 use super::keysym::{Batch, KeyMap, batch, runs, spare_syms, spares, still_lent};
+use super::wayland_core::PRIVATE_HINT;
 use super::x11_core::{
     Absolute, KeyReport, RawMotion, absolute_devices, button_event, capture_xtest, grab_events, is_repeat, key_report,
     move_report, raw_events, xtest_devices,
@@ -144,7 +146,7 @@ struct Layout {
 fn with_query<R>(f: impl FnOnce(&RustConnection, xproto::Window) -> Option<R>) -> Option<R> {
     /// The kept connection and its root window.
     static QUERY: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
-    let mut slot = QUERY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = QUERY.relock();
     if slot.is_none() {
         *slot = connect().ok();
     }
@@ -1138,7 +1140,7 @@ impl Probe {
         let (conn, root) = connect()?;
         let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(x11)?;
         let targets = conn.intern_atom(false, b"TARGETS").map_err(x11)?;
-        let hint = conn.intern_atom(false, b"x-kde-passwordManagerHint").map_err(x11)?;
+        let hint = conn.intern_atom(false, PRIVATE_HINT.as_bytes()).map_err(x11)?;
         let win = conn.generate_id().map_err(x11)?;
         input_only_window(&conn, win, root)?;
         let clipboard = clipboard.reply().map_err(x11)?.atom;
@@ -1216,7 +1218,7 @@ fn is_answer(n: &xproto::SelectionNotifyEvent, win: xproto::Window, selection: u
 pub fn clipboard_is_private() -> bool {
     /// The connection the check keeps between copy events, dropped when it fails.
     static CONN: Mutex<Option<Probe>> = Mutex::new(None);
-    let mut slot = CONN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = CONN.relock();
     // Twice: a kept connection that died (the server restarted) is replaced and asked again.
     for _ in 0..2 {
         if slot.is_none() {

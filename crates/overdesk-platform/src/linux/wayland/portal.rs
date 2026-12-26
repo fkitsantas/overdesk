@@ -61,8 +61,8 @@ pub(super) async fn arm(
     within(ic.enable(session, Default::default()))
         .await?
         .map_err(|e| e.to_string())?;
-    *PRIMARY.lock().unwrap_or_else(PoisonError::into_inner) = Some((primary.w, primary.h));
-    *MONITORS.lock().unwrap_or_else(PoisonError::into_inner) = box_relative(&list);
+    *PRIMARY.relock() = Some((primary.w, primary.h));
+    *MONITORS.relock() = box_relative(&list);
     Ok(list)
 }
 

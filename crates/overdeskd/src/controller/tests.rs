@@ -685,6 +685,25 @@ async fn a_network_change_does_not_override_a_manual_disconnect() {
     assert!(!sup.busy());
 }
 
+#[tokio::test]
+async fn a_computer_forgotten_before_its_dial_is_sent_nothing() {
+    let (mut sup, rx) = backing_off("forgotten-dial", Phase::Idle);
+    // Nothing was tried, so a VPN is not to blame.
+    Arc::get_mut(&mut sup.shared).unwrap().vpn = || true;
+    let there = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let std::net::SocketAddr::V4(at) = there.local_addr().unwrap() else {
+        panic!("IPv4")
+    };
+    // Expected as `OTHER`, which has no pin here.
+    dial(&sup.node, &sup.shared, vec![at], None, Some(OTHER), None)
+        .await
+        .unwrap();
+    there.set_nonblocking(true).unwrap();
+    assert!(there.recv_from(&mut [0; 1]).is_err(), "no packet left for it");
+    let unpaired = "This computer isn't paired with that one. Pair them first.";
+    assert_eq!(rx.borrow().phase, Phase::Error(unpaired.into()));
+}
+
 /// A failed dial to `OTHER`, automatic or manual, with a VPN up or not.
 async fn failed_dial(shared: &Arc<Shared>, auto: bool) {
     failed_dial_stale(shared, auto, false).await;
@@ -769,6 +788,8 @@ async fn a_paired_computer_with_a_lower_id_is_dialed_once_this_one_has_been_down
 #[tokio::test]
 async fn the_address_that_worked_last_and_the_announced_one_take_turns() {
     let (mut sup, _rx) = backing_off("turns", Phase::Idle);
+    // Paired: a dial to a computer with no pin sends nothing.
+    sup.shared.book.pin_blocking([2; 32], None).await.unwrap();
     let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
     let (good, announced) = (bind().await.unwrap(), bind().await.unwrap());
     let at = |s: &tokio::net::UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());

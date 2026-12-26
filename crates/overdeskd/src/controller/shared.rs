@@ -23,7 +23,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::model::{AppState, BlockView, DeskView, NearbyDevice, Phase};
-use super::nearby::{apply_capped, nearby_list, paired_list, recognise};
+use super::nearby::{apply_capped, nearby_list, paired_list};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
 use super::{READ_TIMEOUT, Side, blocking_within};
@@ -652,10 +652,14 @@ impl Shared {
 
     /// Reacts to one change heard on the network, reading the pins once: a change of this
     /// computer's own addresses wakes the redial, anything else is mapped to the real device behind it
-    /// (see [`recognise`]) and folded in by [`hear_with`](Self::hear_with), unless it is to be ignored.
+    /// (see [`Rids::recognise`]) and folded in by [`hear_with`](Self::hear_with), unless it is to be ignored.
     pub(super) fn on_change(&self, change: Change) {
         let (pins, keyed) = self.pins_and_keys();
-        let Some(change) = recognise(&mut self.rids.relock(), &keyed, change) else {
+        let Some(change) = self
+            .rids
+            .relock()
+            .recognise(&keyed, change, |n| (&mut n.id, !n.name.is_empty()))
+        else {
             return;
         };
         if change == Change::NetworkChanged {

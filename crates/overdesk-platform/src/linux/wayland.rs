@@ -16,8 +16,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ashpd::AppID;
@@ -27,6 +27,7 @@ use ashpd::desktop::input_capture::{
 };
 use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use futures_util::StreamExt;
+use overdesk_proto::sync::Relock;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
@@ -80,7 +81,7 @@ static RUNTIME: Mutex<Option<UnboundedSender<Job>>> = Mutex::new(None);
 
 /// Runs `f` on the shared pointer tracker.
 fn with_pointer<R>(f: impl FnOnce(&mut Pointer) -> R) -> R {
-    let mut g = POINTER.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = POINTER.relock();
     f(g.get_or_insert_with(Pointer::default))
 }
 
@@ -103,7 +104,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + 'static,
 {
-    let mut g = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = RUNTIME.relock();
     let mut job: Job = Box::new(move || {
         tokio::task::spawn_local(make());
     });
@@ -203,12 +204,12 @@ where
 /// to the zones by offset, building a `crate::scale::Map` from them and converting sizes, positions
 /// and motion at this adapter's edge as macOS does (announcing the monitors again once known).
 pub fn main_display_size() -> (u32, u32) {
-    PRIMARY.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or((0, 0))
+    PRIMARY.relock().unwrap_or((0, 0))
 }
 
 /// The portal zones in the compositor's units (see [`main_display_size`]), relative to the desk box; empty until capture has read them.
 pub fn monitors() -> Vec<Rect> {
-    MONITORS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    MONITORS.relock().clone()
 }
 
 /// Path of the stored RemoteDesktop restore token in the store folder `dir`.
@@ -325,11 +326,7 @@ impl Drop for Capture {
     fn drop(&mut self) {
         // Closing the channel ends the task, which closes the session.
         self.cmds = None;
-        let _ = self
-            .done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .recv_timeout(DROP_WAIT);
+        let _ = self.done.relock().recv_timeout(DROP_WAIT);
     }
 }
 

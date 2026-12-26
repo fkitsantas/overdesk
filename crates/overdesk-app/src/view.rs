@@ -548,7 +548,8 @@ impl App {
             d.paired,
             forget,
             // Asking first: the row offers only the answer to the question.
-            (!confirming).then(|| match d.paired {
+            (!confirming).then(|| match d.paired && !l.leaving {
+                // Not on a leaving row: it is offline by now, so the paired list may draw the same id.
                 true => row![show_button(state, d.id, &d.name), go].spacing(8).into(),
                 false => go.into(),
             }),

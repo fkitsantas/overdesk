@@ -52,8 +52,9 @@ fn watching(guard: Option<Box<dyn Send>>) -> Option<ClipboardWatch> {
 /// Held around every use of the clipboard, by this crate and by its callers: macOS's pasteboard is not
 /// thread-safe (two threads reading types at once corrupt its cache and abort the process).
 pub fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
+    use overdesk_proto::sync::Relock as _;
     static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    CLIPBOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    CLIPBOARD.relock()
 }
 
 /// A counter that changes whenever the clipboard's contents do (macOS `changeCount`, Windows

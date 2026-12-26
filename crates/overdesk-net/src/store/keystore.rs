@@ -374,6 +374,16 @@ pub fn keychain_helper_main() {
     }
 }
 
+/// Whether [`keychain_helper_main`] found a socket on stdin, stdout or stderr and pointed it at
+/// `/dev/null`, so that the program can put it in its log. Always false off macOS.
+#[doc(hidden)]
+pub fn stdio_socket_detached() -> bool {
+    STDIO_DETACHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What [`stdio_socket_detached`] reports.
+static STDIO_DETACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Tests only: sends this executable's helper child a request it refuses before any Keychain call
 /// (its account is no absolute path), so a test can run the whole exchange, challenge included,
 /// without the Keychain. Returns the helper's answer text, or why there was none.
@@ -527,9 +537,12 @@ mod imp {
             };
             // SAFETY: `detach_with` passes only a listed socket past stdio: inherited, and used by nothing here.
             let shut = |fd| unsafe { close(fd) } == 0;
-            // SAFETY: `detach_with` passes the open /dev/null and a listed socket on stdio; dup2 swaps `to` in
-            // one step and touches no memory.
-            let swap = |from, to| unsafe { dup2(from, to) } == to;
+            let swap = |from, to| {
+                super::super::STDIO_DETACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: `detach_with` passes the open /dev/null and a listed socket on stdio; dup2 swaps `to`
+                // in one step and touches no memory.
+                unsafe { dup2(from, to) == to }
+            };
             let null = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/null");
             if !detach_with(list, shut, swap, null) {
                 std::process::exit(1);

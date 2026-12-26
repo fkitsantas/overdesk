@@ -293,6 +293,29 @@ fn a_device_that_left_is_still_listed_but_offers_nothing_to_press() {
 }
 
 #[test]
+fn a_paired_device_that_left_adds_no_second_node_beside_its_line_in_the_paired_list() {
+    let mac = PairedDevice {
+        id: id_of(5),
+        name: "Ada's PC".into(),
+        os: Some(Os::Windows),
+        online: false,
+    };
+    let mut app = idle(|s| {
+        s.nearby = vec![device("Ada's PC", Os::Windows, 5, true)];
+        s.paired = vec![mac];
+    });
+    app.shown[0].leaving = true;
+    app.show_paired = true;
+    let items = crate::a11y::reading(app.view(), iced::Size::new(900.0, 3000.0));
+    let tree = crate::a11y::tree(&items, 1.0);
+    let mut seen = std::collections::HashSet::new();
+    // The screen reader adapter ends the process on a repeated node.
+    assert!(tree.nodes.iter().all(|(id, _)| seen.insert(*id)));
+    let shows = items.iter().filter(|i| i.label == "Show on desk, Ada's PC");
+    assert_eq!(shows.count(), 1, "the paired list's, and only that one");
+}
+
+#[test]
 fn forgetting_a_nearby_device_asks_first_and_the_question_offers_only_its_answers() {
     let mut app = idle(|s| s.nearby = vec![device("Kitchen Mac", Os::MacOs, 6, true)]);
     let sent = press(app.view(), "Forget");

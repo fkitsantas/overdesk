@@ -681,6 +681,7 @@ fn disconnect(shared: &Shared, active: &mut Option<AbortOnDrop>, suppressed: &mu
 /// Starts a dial in its own task, so a slow peer never blocks Disconnect. `auto` marks
 /// an automatic reconnect, whose failures are silent. A paired device is dialed at every one of
 /// `addresses`, raced in that order (see [`first_link`]); any other at the first only. `addresses` is never empty.
+/// An `expect`ed computer that is no longer paired is not dialed at all: the attempt fails.
 fn dial(
     node: &Arc<Node>,
     shared: &Arc<Shared>,
@@ -712,15 +713,17 @@ fn dial(
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
         // A paired device's certificate is checked in the handshake, before ours is sent.
-        let link = match expect.and_then(|id| task_shared.pin_of(id)) {
-            Some((peer, key)) => {
+        let link = match (expect, expect.and_then(|id| task_shared.pin_of(id))) {
+            (_, Some((peer, key))) => {
                 first_link(addresses.into_iter().map(|at| {
                     let node = node.clone();
                     async move { node.connect_paired(at, peer, key).await }
                 }))
                 .await
             }
-            None => typed(&node, &task_shared, address).await,
+            // Forgotten since it was picked. Not dialed as a stranger: whatever answers would get our certificate.
+            (Some(_), None) => Err(NetError::Untrusted),
+            (None, None) => typed(&node, &task_shared, address).await,
         };
         // `None`: what is saved for the peer (the right for one never connected). Read once the link is up, as
         // only then is it known which computer answers at a typed address.

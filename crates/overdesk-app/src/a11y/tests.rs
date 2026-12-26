@@ -43,16 +43,7 @@ fn the_reading_other_crates_test_with_is_the_walk_the_app_makes() {
 
 /// What `act` finds on the screen `rig` shows.
 pub(crate) fn walked<M>(rig: &mut Rig<'_, M>, act: Option<Do>) -> Vec<Item> {
-    let mut walk = Walk {
-        items: Vec::new(),
-        shift: 0.0,
-        act,
-        skip: false,
-        live: false,
-        heading: 0,
-        blank: false,
-        secret: false,
-    };
+    let mut walk = Walk { act, ..Walk::default() };
     rig.el
         .as_widget_mut()
         .operate(&mut rig.tree, Layout::new(&rig.node), &rig.r, &mut black_box(&mut walk));
@@ -667,16 +658,7 @@ fn the_window_is_placed_in_physical_pixels_or_not_at_all() {
 
 #[test]
 fn a_custom_operation_state_the_walk_does_not_know_is_left_alone() {
-    let mut walk = Walk {
-        items: Vec::new(),
-        shift: 0.0,
-        act: None,
-        skip: false,
-        live: false,
-        heading: 0,
-        blank: false,
-        secret: false,
-    };
+    let mut walk = Walk::default();
     Operation::<Vec<Item>>::custom(&mut walk, None, Rectangle::default(), &mut 5_u8);
     assert!(walk.items.is_empty());
 }

@@ -18,22 +18,13 @@ use super::Side;
 use crate::Arrangement;
 
 /// The file in the store folder with one line per paired computer, tab-separated and in this order:
-/// hex id, name, OS id, side, placement, monitors, last, address, unit. A field that is not known yet is empty.
+/// hex id, name, OS id, an empty column, placement, monitors, last, address. A field that is not known
+/// yet is empty, and a reader ignores any after these.
 ///
-/// Only the first four existed in the first format, and a reader takes the fields it knows and ignores
-/// any after them, so an older build still reads its side word from a newer file. The side is written
-/// from the placement; a line with a side and no placement is an old one, and is read as the side
-/// ([`Arrangement::Side`]) without being rewritten. The placement is `mine:side:theirs:offset` (see
-/// [`Placement`]) and the monitors are `x,y,w,h` each, `;` between, box-relative; `last` counts up
-/// from 1 with each computer that connects, so the highest is the most recent. The address is
-/// `a.b.c.d:port`. The unit is [`UNIT`]: offsets and monitors are in native pixels. A line without it
-/// is from a build that measured the Desk in DPI-independent units, whose numbers mean other sizes:
-/// its offset is read as 0 (the same monitors still face each other, starting level) and its monitors
-/// as unknown until the computer announces them again, so nothing is shifted by a stale number.
+/// The placement is `mine:side:theirs:offset` (see [`Placement`]) and the monitors are `x,y,w,h` each,
+/// `;` between, box-relative; offsets and monitors are in native pixels. `last` counts up from 1 with
+/// each computer that connects, so the highest is the most recent. The address is `a.b.c.d:port`.
 pub(super) const PEERS_FILE: &str = "peers.txt";
-
-/// The last field of a line whose offset and monitors are native pixels (see [`PEERS_FILE`]).
-const UNIT: &str = "px";
 
 /// What is remembered of one paired computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,9 +33,6 @@ pub struct Known {
     pub name: String,
     /// Its OS from an authenticated `Hello`.
     pub os: Option<Os>,
-    /// Which side its screen is on: what an older build wrote, still kept (and written, from the
-    /// placement when there is one) so that a downgrade reads it.
-    pub side: Option<Side>,
     /// Where its monitors sit against ours, as last agreed. Only the text is checked here; whether it
     /// fits the two computers' monitors as they are now is judged by [`Arrangement::resolve`].
     pub placement: Option<Placement>,
@@ -58,18 +46,15 @@ pub struct Known {
 }
 
 impl Known {
-    /// What the dialer authors the Desk from: the saved placement, else the old side word, else the right.
+    /// What the dialer authors the Desk from: the saved placement, else the right.
     pub fn arrangement(&self) -> Arrangement {
-        match (self.placement, self.side) {
-            (Some(p), _) => Arrangement::Saved(p),
-            (None, Some(side)) => Arrangement::Side(side),
-            (None, None) => Arrangement::Side(Side::Right),
-        }
+        self.placement
+            .map_or(Arrangement::Side(Side::Right), Arrangement::Saved)
     }
 
     /// Whether anything is known worth a line in the file.
     fn is_known(&self) -> bool {
-        !self.name.is_empty() || self.os.is_some() || self.side.is_some() || self.placement.is_some()
+        !self.name.is_empty() || self.os.is_some() || self.placement.is_some()
     }
 }
 
@@ -120,23 +105,16 @@ fn parse_peers(text: &str) -> BTreeMap<PeerId, Known> {
             let id = PeerId::from_hex(f.next()?)?;
             let name = sanitize_name(f.next().unwrap_or(""));
             let os = f.next().and_then(|s| Os::from_id(s.trim()));
-            let side = f.next().and_then(|s| s.trim().parse().ok());
+            f.next(); // the empty column
             let placement = f.next().and_then(parse_placement);
             let monitors = f.next().map(parse_monitors).unwrap_or_default();
             let last = f.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
             let address = f.next().and_then(|s| s.trim().parse().ok());
-            // An older unit: the same monitor pair, but neither its offset nor its sizes.
-            let (placement, monitors) = if f.next().is_some_and(|u| u.trim() == UNIT) {
-                (placement, monitors)
-            } else {
-                (placement.map(|p| Placement { offset: 0, ..p }), Vec::new())
-            };
             Some((
                 id,
                 Known {
                     name,
                     os,
-                    side,
                     placement,
                     monitors,
                     last,
@@ -155,7 +133,6 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
         .filter(|(_, k)| k.is_known())
         .map(|(id, k)| {
             let os = k.os.map_or("", Os::id);
-            let side = k.placement.map(|p| p.side).or(k.side).map_or("", Side::as_str);
             let placement = k.placement.map_or_else(String::new, |p| {
                 format!("{}:{}:{}:{}", p.mine, p.side.as_str(), p.theirs, p.offset)
             });
@@ -167,7 +144,7 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
                 .join(";");
             let address = k.address.map_or_else(String::new, |a| a.to_string());
             format!(
-                "{}\t{}\t{os}\t{side}\t{placement}\t{monitors}\t{}\t{address}\t{UNIT}\n",
+                "{}\t{}\t{os}\t\t{placement}\t{monitors}\t{}\t{address}\n",
                 id.to_hex(),
                 k.name,
                 k.last
@@ -253,11 +230,12 @@ pub fn save_address(dir: &Path, id: PeerId, address: SocketAddrV4) -> Result<(),
 }
 
 /// Saves `names` and `oses` as the whole of what is known of each computer, keeping the rest
-/// already saved (side, placement, monitors, rank, address), and drops a computer in neither. For Overdesk Pro, which keeps its own maps.
+/// already saved (placement, monitors, rank, address), and drops a computer in neither. For Overdesk Pro,
+/// which keeps its own maps.
 ///
 /// # Errors
 ///
-/// [`NetError::Io`] if it cannot be written, or if the saved sides cannot be read (nothing is
+/// [`NetError::Io`] if it cannot be written, or if the saved places cannot be read (nothing is
 /// written then, so they are not lost).
 ///
 /// Extension API used by Overdesk Pro.

@@ -4,10 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use overdesk_net::discovery::rid::{Rids, today};
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
-use overdesk_net::store::PinMap;
 use overdesk_proto::log::short_id;
 use overdesk_proto::{Os, PeerId};
 use tokio::time::Instant;
@@ -36,22 +34,6 @@ pub fn pick(
         .filter(|d| retry_after.get(&d.id).is_none_or(|t| now >= *t))
         .min_by_key(|d| d.id)
         .cloned()
-}
-
-/// Turns what was heard into a change about a real device: an announcement of a paired device is
-/// listed under its permanent id (its announced id rotates daily), one from a stranger under the
-/// id it announced, and only if it carries a name, which it does only while its pairing window is
-/// open. `None` for a stranger without a name, and for the goodbye of a paired device's older id.
-pub(super) fn recognise(rids: &mut Rids, pins: &PinMap, change: Change) -> Option<Change> {
-    let day = today();
-    match change {
-        Change::Found(n) => {
-            let id = rids.found(day, pins, n.id, !n.name.is_empty())?;
-            Some(Change::Found(Nearby { id, ..n }))
-        }
-        Change::Lost(id) => rids.lost(day, pins, id).map(Change::Lost),
-        Change::NetworkChanged => Some(change),
-    }
 }
 
 /// Folds one network change into the devices heard so far: a device is kept by id, so

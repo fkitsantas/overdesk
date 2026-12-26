@@ -443,11 +443,7 @@ fn support_url(facts: &Facts, osv: &str) -> String {
 /// Writes the diagnostics file into `downloads` (when this computer has one) or else `store`, with the
 /// log (read from the log folder, scrubbed) after the header; nothing is opened yet.
 fn save(facts: &Facts, osv: &str, store: &Path, downloads: Option<PathBuf>) -> Result<Saved, String> {
-    let displays = overdeskd::native::monitors()
-        .iter()
-        .map(|m| format!("{}x{}", m.w, m.h))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let displays = crate::sys::displays_text(&overdeskd::native::monitors());
     log::flush(); // a pending "repeated N times" belongs in what is read
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     // The scrub covers the header (the system, the network and the edition's lines can carry addresses and

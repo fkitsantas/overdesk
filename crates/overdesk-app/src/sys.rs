@@ -37,7 +37,7 @@ fn controller_config(name: Option<String>, (width, height): (u32, u32)) -> contr
 }
 
 /// The displays as the log lists them: "1440x900, 1920x1080".
-fn displays_text(monitors: &[overdesk_proto::Rect]) -> String {
+pub(super) fn displays_text(monitors: &[overdesk_proto::Rect]) -> String {
     monitors
         .iter()
         .map(|m| format!("{}x{}", m.w, m.h))

@@ -299,8 +299,8 @@ impl Dial {
     ) {
         let mut link = match link {
             Ok(l) => l,
-            // The other computer answered and said no: a VPN is not the cause, so no VPN hint.
-            Err(e @ (NetError::Refused(_) | NetError::NotThePairedDevice)) => {
+            // The other computer answered and said no, or was not dialed: a VPN is not the cause, so no VPN hint.
+            Err(e @ (NetError::Refused(_) | NetError::NotThePairedDevice | NetError::Untrusted)) => {
                 return self.fail(dial_failed(&e), RETRY_AFTER);
             }
             Err(e) => return self.unreachable(dial_failed(&e), RETRY_AFTER),

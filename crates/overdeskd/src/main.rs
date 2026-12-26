@@ -12,6 +12,8 @@
 //! since process exit always returns input to this device.
 //! Ctrl+C, and SIGTERM on Unix, quit the same way: with a goodbye, and every injected key released.
 //! `OVERDESK_HOME` overrides where the identity and pinned peers are stored.
+//! On macOS, stdin, stdout and stderr must each be a terminal, pipe or file: one that is a socket is
+//! pointed at `/dev/null` before anything runs, and a line in the log says so.
 
 #![cfg_attr(test, allow(clippy::missing_docs_in_private_items))] // test names document themselves
 use std::io::Write as _;
@@ -74,7 +76,8 @@ fn parse(mut a: impl Iterator<Item = String>, name: String) -> Result<Args, Stri
         Some("connect") => args.connect = Some(addr(a.next())?),
         _ => {
             return Err(
-                "usage: overdeskd listen [ADDR] | connect ADDR [--pair] [--headless] [--left|--right|--above|--below] [--name N] [--exit-after SECS]"
+                "usage: overdeskd listen [ADDR] | connect ADDR [--pair] [--headless] [--left|--right|--above|--below] [--name N] [--exit-after SECS]\n\
+                 On macOS, standard input, output and error must be a terminal, pipe or file, not a socket."
                     .into(),
             );
         }
@@ -357,6 +360,12 @@ async fn run() -> ExitCode {
         }
     };
     log::init(&dir);
+    if overdesk_net::store::stdio_socket_detached() {
+        // Never onto the socket: it is `/dev/null` by now, and the log file keeps the line.
+        log::warn(
+            "Standard input, output or error was a socket, so it was disconnected: use a terminal, pipe or file.",
+        );
+    }
     let name = default_name();
     let args = match parse(std::env::args().skip(1), name) {
         Ok(a) => a,

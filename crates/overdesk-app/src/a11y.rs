@@ -241,6 +241,7 @@ impl Do {
 }
 
 /// The operation that lists the screen. See the module docs.
+#[derive(Default)]
 struct Walk {
     /// What was met, in reading order.
     items: Vec<Item>,
@@ -564,16 +565,7 @@ pub fn reading<'a, M>(page: impl Into<iced::Element<'a, M>>, size: iced::Size) -
     let node = page
         .as_widget_mut()
         .layout(&mut tree, &renderer, &layout::Limits::new(iced::Size::ZERO, size));
-    let mut walk = Walk {
-        items: Vec::new(),
-        shift: 0.0,
-        act: None,
-        skip: false,
-        live: false,
-        heading: 0,
-        blank: false,
-        secret: false,
-    };
+    let mut walk = Walk::default();
     page.as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut black_box(&mut walk));
     walk.items
@@ -581,16 +573,7 @@ pub fn reading<'a, M>(page: impl Into<iced::Element<'a, M>>, size: iced::Size) -
 
 /// Lists the screen, and does `act` to the button it names.
 fn walk(act: Option<Do>) -> Task<Vec<Item>> {
-    operate(Walk {
-        items: Vec::new(),
-        shift: 0.0,
-        act,
-        skip: false,
-        live: false,
-        heading: 0,
-        blank: false,
-        secret: false,
-    })
+    operate(Walk { act, ..Walk::default() })
 }
 
 /// [`walk`] doing `act`, but only if the screen has a button for it (see [`acting`]).

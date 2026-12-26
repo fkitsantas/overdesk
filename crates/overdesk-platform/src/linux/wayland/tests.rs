@@ -1,6 +1,7 @@
 use std::sync::MutexGuard;
 
 use super::*;
+use std::sync::PoisonError;
 
 #[test]
 fn runs_of_motion_and_of_smooth_scroll_fold_but_nothing_else_does() {

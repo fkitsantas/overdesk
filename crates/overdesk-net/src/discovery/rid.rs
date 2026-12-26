@@ -4,6 +4,7 @@
 //! secret the two devices of a pair derived when they paired (see [`PairKey`]), which nobody who
 //! merely connected to either of them (and so holds their certificates) can compute.
 
+use super::Change;
 use crate::pairing::{Fingerprint, PairKey, peer_id, sha256};
 use crate::store::PinMap;
 use overdesk_proto::PeerId;
@@ -91,6 +92,29 @@ impl Rids {
                 Some(real)
             }
             None => (!self.permanent.contains(&heard)).then_some(heard),
+        }
+    }
+
+    /// Turns what was heard today into a change about a real device, by [`found`](Self::found) and
+    /// [`lost`](Self::lost): a paired device is listed under its permanent id (its announced id rotates
+    /// daily), a stranger under the id it announced, and only if it carries a name, which it does only
+    /// while its pairing window is open. `parts` gives the id in a device's description and whether it
+    /// has a name. `None` for a change that is to be ignored.
+    pub fn recognise<N>(
+        &mut self,
+        pins: &PinMap,
+        change: Change<N>,
+        parts: impl FnOnce(&mut N) -> (&mut PeerId, bool),
+    ) -> Option<Change<N>> {
+        let day = today();
+        match change {
+            Change::Found(mut device) => {
+                let (id, named) = parts(&mut device);
+                *id = self.found(day, pins, *id, named)?;
+                Some(Change::Found(device))
+            }
+            Change::Lost(id) => self.lost(day, pins, id).map(Change::Lost),
+            Change::NetworkChanged => Some(Change::NetworkChanged),
         }
     }
 }

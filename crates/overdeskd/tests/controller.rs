@@ -19,7 +19,6 @@ use overdesk_net::transport::{Identity, Node};
 use overdesk_platform::input::Captured;
 use overdesk_proto::Rect;
 use overdesk_proto::{Os, PeerId};
-use overdeskd::controller::trust::UnexpectedPeer;
 use overdeskd::controller::{AppState, Command, Config, DeskView, PeerView, Phase, StartError, spawn};
 use overdeskd::testing::{Display, Silent, remove_when_test_ends, wait_for};
 use overdeskd::{Admit, AdmitFuture, Clipboard, DaemonError, PeerHello, Platform, Side};
@@ -110,14 +109,14 @@ async fn pair_connect_and_lose_a_peer() {
     let mut saved = String::new();
     for _ in 0..200 {
         saved = std::fs::read_to_string(&peers).unwrap_or_default();
-        if saved.contains("\tright\t0:right:0:0\t0,0,1920,1080\t") {
+        if saved.contains("\t\t0:right:0:0\t0,0,1920,1080\t") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        saved.contains("\tright\t0:right:0:0\t0,0,1920,1080\t1"),
-        "saved side, placement, monitors and rank: {saved:?}"
+        saved.contains("\t\t0:right:0:0\t0,0,1920,1080\t1"),
+        "saved placement, monitors and rank: {saved:?}"
     );
 
     a_cmd.send(Command::Disconnect).unwrap();
@@ -302,7 +301,7 @@ async fn id_of(name: &str) -> PeerId {
 }
 
 #[tokio::test]
-async fn expecting_a_different_device_errors_and_never_pairs() {
+async fn expecting_a_device_that_is_not_pinned_errors_and_never_pairs() {
     let (a_cmd, mut a) = spawn(config("exp-a", Os::MacOs, 1440, 900), Silent).await.unwrap();
     let (b_cmd, b) = spawn(config("exp-b", Os::Windows, 1920, 1080), Silent).await.unwrap();
     let b_addr = b.borrow().address.unwrap();
@@ -316,7 +315,8 @@ async fn expecting_a_different_device_errors_and_never_pairs() {
         })
         .unwrap();
     let got = wait(&mut a, "A error", |p| matches!(p, Phase::Error(_))).await;
-    assert_eq!(got.phase, Phase::Error(UnexpectedPeer.to_string()));
+    let unpaired = "This computer isn't paired with that one. Pair them first.";
+    assert_eq!(got.phase, Phase::Error(unpaired.into()));
     // A round-trip on B (its command loop has handled everything sent so far) instead of a wait.
     b_cmd.send(Command::AllowPairing(false)).unwrap();
     b.clone().wait_for(|s| !s.pairing_open).await.unwrap();
@@ -950,7 +950,7 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
     );
     let peers = id_dir("side-a").join("peers.txt");
     for _ in 0..200 {
-        if std::fs::read_to_string(&peers).is_ok_and(|t| t.contains("\tleft")) {
+        if std::fs::read_to_string(&peers).is_ok_and(|t| t.contains(":left:")) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -968,7 +968,7 @@ async fn connecting_to_a_paired_device_without_a_side_keeps_the_side_it_was_save
         let desk = again.desk.unwrap();
         assert!(
             x_of(&desk.other.unwrap()) < x_of(&desk.me),
-            "{how}, no side picked: the saved side, not the default right"
+            "{how}, no side picked: the saved place, not the default right"
         );
     }
 }

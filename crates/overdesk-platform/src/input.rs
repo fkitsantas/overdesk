@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 mod gesture;
 pub use gesture::{Desktop, GestureAction};
 pub use overdesk_proto::Rect;
+use overdesk_proto::sync::Relock;
 use overdesk_proto::{Button, Gesture, Phase, ScrollUnit};
 
 /// Pixels of Mac trackpad or Magic Mouse scrolling that become one injected wheel notch (1/120 units:
@@ -283,7 +284,7 @@ pub(crate) struct IdleGuard(Arc<MoveFilter>, u64);
 #[cfg(any(windows, free_unix, target_os = "macos", test))]
 impl Drop for IdleGuard {
     fn drop(&mut self) {
-        let mut held = self.0.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.0.on_idle_change.0.relock();
         if held.as_ref().is_some_and(|(id, _)| *id == self.1) {
             *held = None;
         }
@@ -306,7 +307,7 @@ impl MoveFilter {
     /// affected) or that one does (`false`).
     pub fn set_idle(&self, idle: bool) {
         if self.idle.swap(idle, Ordering::AcqRel) != idle
-            && let Some((_, wake)) = &*self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner)
+            && let Some((_, wake)) = &*self.on_idle_change.0.relock()
         {
             wake();
         }
@@ -325,7 +326,7 @@ impl MoveFilter {
     pub(crate) fn watch_idle(self: &Arc<Self>, wake: Wake) -> IdleGuard {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        *self.on_idle_change.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, wake));
+        *self.on_idle_change.0.relock() = Some((id, wake));
         IdleGuard(self.clone(), id)
     }
 

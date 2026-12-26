@@ -8,7 +8,6 @@ fn peers_round_trip_and_survive_hostile_input() {
     let full = Known {
         name: "Office PC".into(),
         os: Some(Os::Windows),
-        side: Some(Side::Left),
         ..Known::default()
     };
     let peers = BTreeMap::from([(a, full.clone()), (b, Known::default())]);
@@ -45,7 +44,6 @@ fn one_write_round_trips() {
         Known {
             name: "Desk".into(),
             os: Some(Os::Linux),
-            side: Some(Side::Left),
             address: Some("192.168.1.7:4433".parse().unwrap()),
             ..Known::default()
         },
@@ -64,14 +62,14 @@ fn one_write_round_trips() {
 }
 
 #[test]
-fn pro_writes_keep_the_sides_and_drop_the_forgotten() {
+fn pro_writes_drop_the_forgotten() {
     let dir = scratch("peers-pro");
     let (a, b) = (PeerId([1; 16]), PeerId([2; 16]));
-    let side = Known {
-        side: Some(Side::Left),
+    let old = Known {
+        name: "Old".into(),
         ..Known::default()
     };
-    write_peers(&dir, &BTreeMap::from([(a, side.clone()), (b, side)])).unwrap();
+    write_peers(&dir, &BTreeMap::from([(a, old.clone()), (b, old)])).unwrap();
     write_names_oses(
         &dir,
         &BTreeMap::from([(a, "Desk".into())]),
@@ -85,7 +83,6 @@ fn pro_writes_keep_the_sides_and_drop_the_forgotten() {
         Known {
             name: "Desk".into(),
             os: Some(Os::MacOs),
-            side: Some(Side::Left),
             ..Known::default()
         }
     );
@@ -144,44 +141,8 @@ fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     Rect { x, y, w, h }
 }
 
-/// What the build before placements did with a line: its first four fields and nothing else.
-fn old_read(line: &str) -> (String, String, Option<Os>, Option<Side>) {
-    let mut f = line.split('\t');
-    let id = f.next().unwrap().to_owned();
-    let name = f.next().unwrap_or("").to_owned();
-    let os = f.next().and_then(|s| Os::from_id(s.trim()));
-    let side = f.next().and_then(|s| s.trim().parse().ok());
-    (id, name, os, side)
-}
-
 #[test]
-fn an_old_file_reads_as_its_side_and_is_not_rewritten_by_reading() {
-    let dir = scratch("peers-old");
-    let a = PeerId([1; 16]);
-    let old = format!("{}\tDesk\twindows\tabove\n", a.to_hex());
-    std::fs::write(dir.join(PEERS_FILE), &old).unwrap();
-    let got = &load_peers(&dir).unwrap()[&a];
-    assert_eq!(
-        (got.side, got.placement, got.monitors.is_empty(), got.last, got.address),
-        (Some(Side::Above), None, true, 0, None)
-    );
-    assert_eq!(
-        got.arrangement(),
-        Arrangement::Side(Side::Above),
-        "a side word maps through from_side"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join(PEERS_FILE)).unwrap(),
-        old,
-        "reading writes nothing"
-    );
-    // Nothing known at all still means the right.
-    assert_eq!(Known::default().arrangement(), Arrangement::Side(Side::Right));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn a_new_line_round_trips_and_an_older_build_still_reads_its_side_word() {
+fn a_line_round_trips_in_its_columns() {
     let a = PeerId([3; 16]);
     let placement = Placement {
         mine: 1,
@@ -192,8 +153,6 @@ fn a_new_line_round_trips_and_an_older_build_still_reads_its_side_word() {
     let known = Known {
         name: "Studio".into(),
         os: Some(Os::MacOs),
-        // The word an older build wrote earlier is superseded by the placement's.
-        side: Some(Side::Left),
         placement: Some(placement),
         monitors: vec![rect(0, 0, 1440, 900), rect(1440, 100, 800, 600)],
         last: 7,
@@ -203,34 +162,25 @@ fn a_new_line_round_trips_and_an_older_build_still_reads_its_side_word() {
     assert_eq!(
         text,
         format!(
-            "{}\tStudio\tmacos\tbelow\t1:below:0:-120\t0,0,1440,900;1440,100,800,600\t7\t192.168.1.20:4711\tpx\n",
+            "{}\tStudio\tmacos\t\t1:below:0:-120\t0,0,1440,900;1440,100,800,600\t7\t192.168.1.20:4711\n",
             a.to_hex()
         )
     );
     let back = &parse_peers(&text)[&a];
-    assert_eq!(
-        back,
-        &Known {
-            side: Some(Side::Below),
-            ..known
-        }
-    );
+    assert_eq!(back, &known);
     assert_eq!(back.arrangement(), Arrangement::Saved(placement));
-    assert_eq!(
-        old_read(text.trim_end()),
-        (a.to_hex(), "Studio".to_owned(), Some(Os::MacOs), Some(Side::Below)),
-        "the first four fields are the old format's"
-    );
+    // A side word in the empty column and a field after the last one are both ignored.
+    let extra = format!("{}\tpx\n", text.trim_end_matches('\n').replacen("\t\t", "\tbelow\t", 1));
+    assert_eq!(&parse_peers(&extra)[&a], &known);
+    // Nothing saved means the right.
+    assert_eq!(Known::default().arrangement(), Arrangement::Side(Side::Right));
 }
 
 #[test]
 fn bad_placements_and_monitors_read_as_nothing() {
     let a = PeerId([4; 16]);
     let line = |placement: &str, monitors: &str, last: &str| {
-        format!(
-            "{}\tn\tlinux\tleft\t{placement}\t{monitors}\t{last}\t\tpx\n",
-            a.to_hex()
-        )
+        format!("{}\tn\tlinux\t\t{placement}\t{monitors}\t{last}\t\n", a.to_hex())
     };
     for bad in [
         "",
@@ -246,8 +196,8 @@ fn bad_placements_and_monitors_read_as_nothing() {
         assert_eq!(k.placement, None, "{bad:?}");
         assert_eq!(
             k.arrangement(),
-            Arrangement::Side(Side::Left),
-            "{bad:?} falls back to the side word"
+            Arrangement::Side(Side::Right),
+            "{bad:?} falls back to the right"
         );
     }
     let sixteen = |n: usize| {
@@ -284,7 +234,7 @@ fn bad_placements_and_monitors_read_as_nothing() {
     );
     for bad in ["x", "1.2.3.4", "1.2.3.4:99999", "[::1]:5"] {
         assert_eq!(
-            parse_peers(&format!("{}\tn\tlinux\tleft\t\t\t1\t{bad}\tpx\n", a.to_hex()))[&a].address,
+            parse_peers(&format!("{}\tn\tlinux\t\t\t\t1\t{bad}\n", a.to_hex()))[&a].address,
             None,
             "{bad:?}"
         );
@@ -345,32 +295,4 @@ fn a_pro_address_save_keeps_the_rest_and_brings_no_one_back() {
     };
     assert_eq!(load_peers(&dir).unwrap(), BTreeMap::from([(a, want), (b, other)]));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn a_line_from_before_native_pixels_keeps_its_monitor_pair_but_not_its_numbers() {
-    let a = PeerId([9; 16]);
-    let old = format!(
-        "{}\tLaptop\twindows\tleft\t0:left:1:300\t0,0,1536,864\t3\t192.168.1.5:4711\n",
-        a.to_hex()
-    );
-    let k = &parse_peers(&old)[&a];
-    let level = Placement {
-        mine: 0,
-        side: Side::Left,
-        theirs: 1,
-        offset: 0,
-    };
-    assert_eq!(
-        k.arrangement(),
-        Arrangement::Saved(level),
-        "the offset was in the old unit"
-    );
-    assert!(
-        k.monitors.is_empty(),
-        "sizes in the old unit are learned again on connect"
-    );
-    assert_eq!((k.name.as_str(), k.last), ("Laptop", 3), "the rest is unit-free");
-    // Written back with the marker, it reads as it is.
-    assert_eq!(&parse_peers(&render_peers(&BTreeMap::from([(a, k.clone())])))[&a], k);
 }
