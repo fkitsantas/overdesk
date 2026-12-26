@@ -34,7 +34,7 @@ pub(super) fn message_window(
     // The class name doubles as the window title. Registering a class that already exists (a
     // restarted thread) fails harmlessly: the earlier registration has the same window procedure.
     let class = wide(name);
-    // SAFETY: Win32 setup on this thread; the class name outlives the window.
+    // SAFETY: a null module name asks for this program's own handle.
     let instance = unsafe { GetModuleHandleW(null()) };
     let wc = WNDCLASSW {
         lpfnWndProc: Some(proc_),

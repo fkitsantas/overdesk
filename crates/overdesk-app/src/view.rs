@@ -953,7 +953,9 @@ fn lockup(theme: ThemeMode) -> (image::Handle, (u32, u32)) {
 fn permissions_view<'a>(input_monitoring: bool, accessibility: bool, reopen: bool) -> Element<'a, Message> {
     let item = |granted: bool, name: &'a str, why: &'a str, which: Permission| {
         let state: Element<'a, Message> = if granted {
-            live(text("Granted").style(style::teal))
+            // Seen beside its row, but said alone: the spoken words name the permission.
+            let seen = Fx::new(text("Granted").style(style::teal)).decorative();
+            live(Fx::new(seen).says(format!("Granted, {name}")))
         } else {
             button(text("Open Settings"))
                 .named(format!("Open Settings, {name}"))

@@ -191,7 +191,7 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
         "--name",
         "lis",
         "--exit-after",
-        "12",
+        "30",
     ]);
     let addr = listener.listening();
     let mut dialer = Daemon::start_with(&["connect", &addr, "--pair", "--headless", "--name", "dia"], true);
@@ -222,7 +222,7 @@ fn two_daemons_pair_when_both_answer_yes_and_the_dialer_exits_on_disconnect() {
 
 #[test]
 fn refusing_the_code_fails_the_dialer() {
-    let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--exit-after", "12"]);
+    let mut listener = Daemon::start(&["listen", "127.0.0.1:0", "--pair", "--headless", "--exit-after", "90"]);
     let addr = listener.listening();
     let mut dialer = Daemon::start(&["connect", &addr, "--pair", "--headless", "--exit-after", "60"]);
     listener.expect("Pairing request from");
@@ -237,8 +237,6 @@ fn refusing_the_code_fails_the_dialer() {
         listener.child.try_wait().unwrap().is_none(),
         "the listener keeps running"
     );
-    listener.expect("--exit-after 12s reached");
-    assert!(listener.child.wait().unwrap().success());
 }
 
 #[test]

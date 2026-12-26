@@ -67,8 +67,9 @@ pub use overdesk_proto::STABLE_LINK;
 
 /// What a session with `id` that ended with `ended` after `lived` does to the peer's failures in a row
 /// (`strikes`). A long one, or one the peer ended on purpose, wipes them and returns `None`; a link lost
-/// sooner counts as one more and returns the new count, which the caller turns into a wait. Shared with the
-/// Pro controller, so both reconnect by the same rule.
+/// sooner, or ended over the screen layout, counts as one more and returns the new count, which the caller
+/// turns into a wait: a peer that sends a layout that cannot be taken up is not redialed at once, over and
+/// over. Shared with the Pro controller, so both reconnect by the same rule.
 #[doc(hidden)] // Extension API used by Overdesk Pro.
 pub fn strike_after(
     strikes: &mut BTreeMap<PeerId, u32>,
@@ -76,7 +77,7 @@ pub fn strike_after(
     ended: crate::Ended,
     lived: Duration,
 ) -> Option<u32> {
-    if ended != crate::Ended::Lost || lived >= STABLE_LINK {
+    if !matches!(ended, crate::Ended::Lost | crate::Ended::Display) || lived >= STABLE_LINK {
         strikes.remove(&id);
         return None;
     }
@@ -84,6 +85,11 @@ pub fn strike_after(
     *n = n.saturating_add(1);
     Some(*n)
 }
+
+/// What the user is told, once, when a small file (a name, a side) cannot be saved.
+#[doc(hidden)] // Extension API used by Overdesk Pro.
+pub const SETTING_NOT_SAVED: &str =
+    "Couldn't save a setting. Overdesk keeps working, but may forget it after a restart.";
 
 /// Opens `window` until `until`, or closes it with `None`, and tells the UI through `state`. Shared
 /// with the Pro controller, which keeps its own state around the same window.
@@ -323,7 +329,8 @@ impl Shared {
     }
 
     /// A session with `id` has ended with `ended` after `lived`. A long one, or one the peer ended on purpose,
-    /// wipes the peer's failures; a link lost sooner counts as a failed dial and the automatic one waits.
+    /// wipes the peer's failures; a link lost sooner, or ended over the screen layout, counts as a failed dial and
+    /// the automatic one waits.
     pub(super) fn session_ended(&self, id: PeerId, ended: crate::Ended, lived: Duration) {
         let Some(strikes) = strike_after(&mut self.strikes.relock(), id, ended, lived) else {
             return;
@@ -740,9 +747,7 @@ impl Shared {
         if let Err(e) = result {
             log::warn(format_args!("could not save a setting: {e}"));
             if !self.save_warned.swap(true, Ordering::SeqCst) {
-                self.notify(
-                    "Couldn't save a setting. Overdesk keeps working, but may forget it after a restart.".into(),
-                );
+                self.notify(SETTING_NOT_SAVED.into());
             }
         }
     }

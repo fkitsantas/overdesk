@@ -33,7 +33,7 @@ use crate::{Arrangement, Platform};
 use dial::{Auto, Dial};
 use persist::load_peers;
 use shared::Shared;
-pub use shared::{STABLE_LINK, pairing_timer, pins_or_warn, set_pairing, strike_after};
+pub use shared::{SETTING_NOT_SAVED, STABLE_LINK, pairing_timer, pins_or_warn, set_pairing, strike_after};
 use trust::{Direction, PinBook};
 
 #[doc(hidden)]

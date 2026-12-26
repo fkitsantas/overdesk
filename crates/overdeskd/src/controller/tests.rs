@@ -1556,6 +1556,12 @@ fn the_strike_rule_counts_short_losses_and_forgets_on_a_long_or_polite_end() {
     strike_after(&mut strikes, OTHER, crate::Ended::Lost, short);
     assert_eq!(strike_after(&mut strikes, OTHER, crate::Ended::Lost, STABLE_LINK), None);
     assert!(strikes.is_empty());
+    assert_eq!(strike_after(&mut strikes, OTHER, crate::Ended::Display, short), Some(1));
+    assert_eq!(
+        strike_after(&mut strikes, OTHER, crate::Ended::Display, STABLE_LINK),
+        None
+    );
+    assert!(strikes.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

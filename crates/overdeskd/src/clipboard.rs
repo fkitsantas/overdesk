@@ -712,9 +712,14 @@ impl ClipboardPump {
     pub(crate) async fn next_reading(&mut self) -> Option<Reading> {
         loop {
             let closed = self.readings.closed.load(Ordering::SeqCst);
-            let first = self.readings.baseline.relock().take();
-            if let Some(r) = first.or_else(|| self.readings.slot.relock().take()) {
-                return Some(r);
+            let reading = {
+                // Held while the slot is taken: else the watcher could publish the baseline and a later
+                // copy in between, and the copy would be taken for the baseline.
+                let mut first = self.readings.baseline.relock();
+                first.take().or_else(|| self.readings.slot.relock().take())
+            };
+            if reading.is_some() {
+                return reading;
             }
             if closed {
                 return None;

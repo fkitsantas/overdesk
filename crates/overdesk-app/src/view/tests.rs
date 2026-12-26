@@ -1638,7 +1638,8 @@ fn the_permissions_state_and_the_reopen_line_are_live() {
         let items = crate::a11y::tests::walked(&mut rig, None);
         let live = |label: &str| items.iter().any(|i| i.live && i.label.starts_with(label));
         assert!(
-            live("Granted")
+            items.iter().any(|i| i.live && i.label == "Granted, Input Monitoring")
+                && items.iter().all(|i| i.label != "Granted")
                 && live(if reopen {
                     "Reopen Overdesk to finish"
                 } else {
