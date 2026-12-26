@@ -209,12 +209,10 @@ fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_control
     let ext = Finishes(said.clone());
     ex.spawn(async move {
         let announced = Announced(said);
-        // A page covers the session: the first command only closes it.
-        let mut answers = ["page closed", "left"].into_iter();
         while let Some(command) = rx.recv().await {
-            assert_eq!(command, Command::Disconnect);
+            assert_eq!(command, Command::Quit);
             tokio::time::sleep(Duration::from_millis(50)).await; // the goodbye, the release of the keys, the save
-            let _ = announced.0.send(answers.next().expect("two commands"));
+            let _ = announced.0.send("left");
         }
     });
     // A blocking task that never ends must not hold up a logout.
@@ -223,10 +221,7 @@ fn a_quit_by_the_system_says_every_goodbye_while_the_app_still_holds_the_control
     let started = Instant::now();
     system_quit(Some(&ext));
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(
-        heard.try_iter().collect::<Vec<_>>(),
-        ["page closed", "left", "withdrawn", "extension"]
-    );
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["left", "withdrawn", "extension"]);
     // What AppKit still tells the window after that finds a runtime that has ended, and the executor's drop nothing to do.
     ex.spawn(async {});
     assert!(matches!(app.screen, Screen::Running { .. }));

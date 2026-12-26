@@ -509,6 +509,14 @@ async fn cancelling_a_pairing_does_not_turn_off_reconnecting() {
 }
 
 #[tokio::test]
+async fn quit_ends_a_live_session_as_disconnect_does() {
+    let (mut sup, _rx) = backing_off("quit", connected_to(OTHER));
+    sup.command(Command::Quit);
+    assert!(sup.suppressed);
+    assert_eq!(sup.shared.state.borrow().phase, Phase::Idle);
+}
+
+#[tokio::test]
 async fn cancelling_a_stranger_before_its_code_shows_does_not_turn_off_reconnecting() {
     let inbound = || Phase::Connecting {
         host: "127.0.0.1".into(),

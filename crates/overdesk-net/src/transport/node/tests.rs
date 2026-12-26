@@ -60,6 +60,31 @@ async fn a_full_pool_evicts_only_what_has_outlived_the_grace() {
     assert!(enter(5, Duration::from_secs(60)).is_some());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evicted_handshake_is_dropped_at_once() {
+    let (_, mut server) = node();
+    // Long, so that only the eviction can end the setup in the time allowed below.
+    (server.handshake_timeout, server.setup_timeout) = (Duration::from_secs(60), Duration::from_secs(60));
+    let addr = server.local_addr().unwrap();
+    let (release, hang) = std::sync::mpsc::channel();
+    let (client, _dial) = stalled_handshake(addr, hang);
+    // Declared after the dial so that a failing test drops it first: the dial waits for the stalled verifier.
+    let release = release;
+    let setup = spawn_next_setup(&server).await;
+    // A pool of one: the next arrival pushes the stalled handshake out.
+    let other = Ipv4Addr::new(10, 0, 0, 9);
+    let newer = server
+        .admission
+        .enter_evicting(other, (1, 4), Duration::ZERO, |_| false);
+    assert!(newer.is_some());
+    let link = tokio::time::timeout(Duration::from_secs(10), setup)
+        .await
+        .expect("the evicted handshake was not dropped")
+        .unwrap();
+    assert!(matches!(link, Err(NetError::Closed(m)) if m.contains("handshake evicted")));
+    drop((release, client));
+}
+
 #[tokio::test]
 async fn untrusted_links_keep_their_slot_until_trusted() {
     let (_, server) = node();
@@ -386,14 +411,8 @@ impl rustls::client::danger::ServerCertVerifier for Hang {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_handshake_has_its_own_shorter_limit() {
-    let (_, mut server) = node();
-    // Setup may take long, but the handshake may not: it fails with the handshake's own message.
-    server.handshake_timeout = Duration::from_millis(200);
-    server.setup_timeout = Duration::from_secs(30);
-    let addr = server.local_addr().unwrap();
-    let (release, hang) = std::sync::mpsc::channel();
+/// A dial whose handshake stalls until `hang` is released or closed; dropping what is returned ends it.
+fn stalled_handshake(addr: SocketAddrV4, hang: std::sync::mpsc::Receiver<()>) -> (Endpoint, quinn::Connecting) {
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(crate::transport::provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -405,7 +424,20 @@ async fn the_handshake_has_its_own_shorter_limit() {
     client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(tls).unwrap(),
     )));
-    let _dial = client.connect(addr.into(), SERVER_NAME).unwrap();
+    let dial = client.connect(addr.into(), SERVER_NAME).unwrap();
+    (client, dial)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_handshake_has_its_own_shorter_limit() {
+    let (_, mut server) = node();
+    // Setup may take long, but the handshake may not: it fails with the handshake's own message.
+    server.handshake_timeout = Duration::from_millis(200);
+    server.setup_timeout = Duration::from_secs(30);
+    let addr = server.local_addr().unwrap();
+    let (release, hang) = std::sync::mpsc::channel();
+    let (_client, _dial) = stalled_handshake(addr, hang);
+    let release = release; // dropped before the dial, which waits for the stalled verifier
     let started = std::time::Instant::now();
     let link = server.accept().await.unwrap().await;
     assert!(matches!(link, Err(NetError::Closed(m)) if m.contains("handshake timed out")));

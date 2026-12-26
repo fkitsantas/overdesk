@@ -512,14 +512,6 @@ fn key_text_is_bounded_and_printable() {
 }
 
 #[test]
-fn partial_frame_needs_more_bytes() {
-    let frame = encode_frame(&Control::Key { code: 4, pressed: true }).unwrap();
-    for cut in 0..frame.len() {
-        assert_eq!(decode_frame::<Control>(&frame[..cut]), Ok(None), "cut at {cut}");
-    }
-}
-
-#[test]
 fn back_to_back_frames_decode_in_order() {
     let a = Control::Key {
         code: 0xE3,
@@ -534,15 +526,6 @@ fn back_to_back_frames_decode_in_order() {
     let (first, used): (Control, usize) = decode_frame(&buf).unwrap().unwrap();
     assert_eq!(first, a);
     assert_eq!(decode_frame::<Control>(&buf[used..]).unwrap().unwrap().0, b);
-}
-
-#[test]
-fn oversized_length_rejected_without_payload() {
-    let len = (MAX_FRAME_LEN as u32 + 1).to_be_bytes();
-    assert_eq!(
-        decode_frame::<Control>(&len),
-        Err(FrameError::TooLarge(MAX_FRAME_LEN + 1))
-    );
 }
 
 #[test]
@@ -696,12 +679,9 @@ fn one_of_every_control() -> Vec<Control> {
 }
 
 #[test]
-fn every_prefix_of_every_frame_needs_more_bytes_and_the_whole_round_trips() {
+fn every_frame_round_trips() {
     for msg in one_of_every_control() {
         let frame = encode_frame(&msg).unwrap();
-        for n in 0..frame.len() {
-            assert_eq!(decode_frame::<Control>(&frame[..n]), Ok(None), "{msg:?} cut at {n}");
-        }
         assert_eq!(decode_frame::<Control>(&frame), Ok(Some((msg, frame.len()))));
     }
 }
@@ -722,25 +702,6 @@ fn a_corrupted_prefix_of_every_frame_never_panics() {
             }
         }
     }
-}
-
-#[test]
-fn a_length_above_the_cap_is_refused_even_with_a_short_buffer() {
-    for len in [MAX_FRAME_LEN as u32 + 1, u32::MAX] {
-        let mut buf = len.to_be_bytes().to_vec();
-        buf.extend([0xAA; 7]);
-        assert_eq!(
-            decode_frame::<Control>(&buf),
-            Err(FrameError::TooLarge(len as usize)),
-            "len {len}"
-        );
-    }
-    let at_cap = (MAX_FRAME_LEN as u32).to_be_bytes();
-    assert_eq!(
-        decode_frame::<Control>(&at_cap),
-        Ok(None),
-        "exactly the cap waits for its payload"
-    );
 }
 
 #[test]

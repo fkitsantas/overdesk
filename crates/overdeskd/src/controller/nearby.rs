@@ -2,11 +2,11 @@
 //! The devices heard on the network: folding discovery changes in, listing nearby and paired
 //! devices, and picking which one to dial.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use overdesk_net::discovery::{Change, Nearby};
 use overdesk_net::pairing::{Fingerprint, peer_id};
+use overdesk_net::secrets;
 use overdesk_proto::log::short_id;
 use overdesk_proto::{Os, PeerId};
 use tokio::time::Instant;
@@ -67,10 +67,11 @@ pub fn apply(found: &mut BTreeMap<PeerId, Nearby>, change: Change) -> Option<Pee
 }
 
 /// Like [`apply`], but once [`MAX_UNPAIRED_NEARBY`] devices that are not paired are remembered, a new one
-/// displaces one of them: the newest (first heard last) of those at the IP address that has the most, so
-/// announcements from a hostile network cannot grow the list without bound, a new real device is never
-/// ignored, and one address announcing many ids pushes out its own. The address is only announced, so
-/// anyone can name another device's: the newest goes, so that no newcomer displaces an established entry.
+/// displaces one of them, so announcements from a hostile network cannot grow the list without bound and a new
+/// real device is never ignored. It is picked at random among those at the IP address that has the most (every
+/// such address, on a tie), so one address announcing many ids pushes out its own. The address is only
+/// announced, so anyone can name another device's, and a rule by age could be steered by the order of a flood:
+/// newest-first removes a device that appears during one, oldest-first one that was there before it.
 /// Paired devices are always kept,
 /// and a `Lost` for the `connected` peer is ignored: it is plainly there, and a forged goodbye
 /// must not hide it (the caller remembers it, see `Shared::drop_gone`). Returns what [`apply`] does.
@@ -102,23 +103,29 @@ pub(super) fn apply_capped(
         if !found.contains_key(&n.id)
             && unpaired >= MAX_UNPAIRED_NEARBY
             && !paired.contains(&n.id)
-            && let Some(evict) = found
-                .values()
-                .filter(|o| !paired.contains(&o.id))
-                .min_by_key(|o| {
-                    // By IP address alone, so that changing the port does not evade it.
-                    let there = found
-                        .values()
-                        .filter(|p| !paired.contains(&p.id) && p.address.ip() == o.address.ip())
-                        .count();
-                    (Reverse(there), Reverse(o.seen))
-                })
-                .map(|o| o.id)
+            && let Some(evict) = victim(found.values().filter(|o| !paired.contains(&o.id)).collect())
         {
             found.remove(&evict);
         }
     }
     apply(found, change)
+}
+
+/// Which of the `unpaired` devices makes room: see [`apply_capped`]. Without a random number, the one first
+/// heard last, so the cap still holds.
+fn victim(mut unpaired: Vec<&Nearby>) -> Option<PeerId> {
+    // By IP address alone, so that changing the port does not evade it.
+    let mut at = BTreeMap::new();
+    for o in &unpaired {
+        *at.entry(*o.address.ip()).or_insert(0_usize) += 1;
+    }
+    let most = at.values().copied().max()?;
+    unpaired.retain(|o| at[o.address.ip()] == most);
+    let evicted = match secrets::random().map(u64::from_le_bytes) {
+        Some(r) => unpaired.get((r % unpaired.len() as u64) as usize),
+        None => unpaired.iter().max_by_key(|o| o.seen),
+    };
+    evicted.map(|o| o.id)
 }
 
 /// The list the UI shows: sorted by name, each device marked paired when a pinned

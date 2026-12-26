@@ -1,6 +1,6 @@
 use super::*;
-use crate::Extension;
 use crate::testing::edition;
+use crate::{Extension, Screen};
 
 #[test]
 fn a_finished_activation_is_activated_and_a_failed_one_keeps_the_reason() {
@@ -96,12 +96,18 @@ fn imported(text: &str) -> (ImportForm, tempfile::TempDir) {
 
 const SETUP: &str = "section: screens\n me:\n STUDIO:\n third:\nend\nsection: links\n me:\n  up = studio\nend\n";
 
+/// An import from the button to the command, with the read done in place of the blocking pool.
+fn run(form: &mut ImportForm, desk: &DeskView, me: &str, moves: &mut Moves) -> Option<Command> {
+    let path = form.request(desk)?;
+    form.finish(desk, me, read_file(&path), moves)
+}
+
 #[test]
 fn an_import_arranges_the_other_computer_on_the_side_the_file_gives_and_says_what_it_left_out() {
     let state = crate::tests::desk_state(Some(true));
     let desk = state.desk.as_ref().unwrap();
     let (mut form, _dir) = imported(SETUP);
-    let command = form.run(desk, "me", &mut Moves::default());
+    let command = run(&mut form, desk, "me", &mut Moves::default());
     let Some(Command::Arrange { placement, .. }) = command else {
         panic!("nothing to send: {}", form.said)
     };
@@ -115,14 +121,57 @@ fn an_import_that_cannot_be_used_sends_nothing_and_says_why() {
     let desk = state.desk.as_ref().unwrap();
     let mut moves = Moves::default();
     let (mut form, _dir) = imported(SETUP);
-    assert!(form.run(desk, "someone else", &mut moves).is_none());
+    assert!(run(&mut form, desk, "someone else", &mut moves).is_none());
     assert_eq!(form.said, "No screen in the file has the name of this computer.");
     form.path = "/no/such/overdesk-setup".into();
-    assert!(form.run(desk, "me", &mut moves).is_none());
+    assert!(run(&mut form, desk, "me", &mut moves).is_none());
     assert!(form.said.starts_with("The file could not be read"), "{}", form.said);
     let (mut bad, _dir) = imported("nonsense");
-    assert!(bad.run(desk, "me", &mut moves).is_none());
+    assert!(run(&mut bad, desk, "me", &mut moves).is_none());
     assert_eq!(bad.said, "Line 1 is not in the format of a setup file.");
     let alone = crate::tests::desk_state(None);
-    assert!(form.run(alone.desk.as_ref().unwrap(), "me", &mut moves).is_none());
+    assert!(run(&mut form, alone.desk.as_ref().unwrap(), "me", &mut moves).is_none());
+    assert_eq!(form.said, "There is no other computer on the desk yet.");
+    form.path = " \"\" ".into();
+    assert!(run(&mut form, desk, "me", &mut moves).is_none());
+    assert_eq!(form.said, "Type the path of the setup file first.");
+}
+
+#[test]
+fn the_import_button_reads_the_file_off_the_window_thread_and_arranges_when_it_arrives() {
+    let (mut app, mut commands) = crate::testing::running("form-import");
+    let Screen::Running { state, .. } = &mut app.screen else {
+        unreachable!("the test app is running")
+    };
+    state.desk = crate::tests::desk_state(Some(true)).desk;
+    state.name = "me".into();
+    let (form, dir) = imported(SETUP);
+    app.import = form;
+    // The file appears only once the button has returned, so a read made by the button itself finds none.
+    let file = dir.path().join("synergy.conf");
+    std::fs::remove_file(&file).unwrap();
+    let ran = crate::testing::run_with(|| {
+        let read = app.apply(Message::Import);
+        std::fs::write(&file, SETUP).unwrap();
+        read
+    });
+    assert!(
+        crate::testing::sent(&mut commands).is_empty(),
+        "nothing is read by the button itself"
+    );
+    let [read @ Message::ImportRead(..)] = &ran.messages[..] else {
+        panic!("no read was started")
+    };
+    let typed = std::mem::replace(&mut app.import.path, "another".into());
+    let _ = app.apply(read.clone());
+    assert!(
+        crate::testing::sent(&mut commands).is_empty(),
+        "the field changed meanwhile"
+    );
+    app.import.path = typed;
+    let _ = app.apply(read.clone());
+    assert!(matches!(
+        crate::testing::sent(&mut commands)[..],
+        [Command::Arrange { .. }]
+    ));
 }

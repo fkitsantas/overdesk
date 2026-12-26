@@ -232,9 +232,7 @@ thread_local! {
 /// Ends every session with a goodbye: what the app says before its process ends or is replaced. `false`: the
 /// controller is gone.
 fn say_goodbye(commands: &mpsc::UnboundedSender<Command>) -> bool {
-    // Twice: with several computers connected (Pro), the first may only close a page shown over them (an error, a
-    // pairing), as that page's own Cancel does. The second then ends the sessions; with none left it does nothing.
-    (0..2).all(|_| commands.send(Command::Disconnect).is_ok())
+    commands.send(Command::Quit).is_ok()
 }
 
 /// Cmd+Q, the Dock's Quit or a logout on a Mac, or the end of a Windows session: the process ends when this returns,
@@ -604,6 +602,8 @@ enum Message {
     ImportPath(String),
     /// The user asked to import the setup at the typed path.
     Import,
+    /// The setup file at a typed path was read, or why it could not be.
+    ImportRead(String, Result<Vec<u8>, String>),
     /// The Move button of a computer on the desk: picks it up, or drops it where it is.
     Move(PeerId),
     /// An arrow key or a step button while a computer is picked up: the way, and whether Shift made it a fine step.
@@ -1056,14 +1056,23 @@ impl App {
             Message::Address(a) => (self.form.address, self.form.declined) = (a, false),
             Message::ImportPath(p) => (self.import.path, self.import.said) = (p, String::new()),
             Message::Import => {
-                let Screen::Running { state, .. } = &self.screen else {
-                    return Task::none();
-                };
-                let command = state
-                    .desk
-                    .as_ref()
-                    .and_then(|d| self.import.run(d, &state.name, &mut self.moves));
-                self.send_some(command);
+                if let Some(path) = desk_of(&self.screen).and_then(|d| self.import.request(d)) {
+                    let read = path.clone();
+                    return Task::perform(
+                        host::off_thread(move || form::read_file(&read), |e| Err(form::unread(e))),
+                        move |file| Message::ImportRead(path.clone(), file),
+                    );
+                }
+            }
+            Message::ImportRead(path, file) => {
+                // Dropped if the field changed while the read ran.
+                if path == self.import.path.trim().trim_matches('"')
+                    && let Screen::Running { state, .. } = &self.screen
+                    && let Some(desk) = &state.desk
+                {
+                    let command = self.import.finish(desk, &state.name, file, &mut self.moves);
+                    self.send_some(command);
+                }
             }
             Message::Move(peer) => {
                 self.import.said.clear(); // the desk is changing: the import line would go stale

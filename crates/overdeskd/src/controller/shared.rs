@@ -795,10 +795,10 @@ impl Shared {
     /// [`Shared::set`] and, in the same update, a notice (shown even if `generation` is stale, like
     /// [`Shared::notify`]), so the UI never sees the phase without its reason.
     pub(super) fn set_noticing(&self, generation: u64, phase: Phase, desk: Option<DeskView>, notice: Option<String>) {
-        let desk = desk.or_else(|| {
-            let paired = self.paired_ids();
-            self.idle_desk(&self.peers.relock(), &paired)
-        });
+        let paired = self.paired_ids();
+        // Held across the publish, as in `refresh_with`, so an older idle desk never overwrites a newer one.
+        let peers = self.peers.relock();
+        let desk = desk.or_else(|| self.idle_desk(&peers, &paired));
         self.state.send_if_modified(|s| {
             let mut changed = notice.is_some_and(|text| add_notice(&mut s.notice, text));
             // Checked under the state lock, so it is atomic with `begin`.
@@ -815,7 +815,8 @@ impl Shared {
     pub(super) fn begin(&self, phase: Phase) -> u64 {
         let mut generation = 0;
         let paired = self.paired_ids();
-        let idle = self.idle_desk(&self.peers.relock(), &paired);
+        let peers = self.peers.relock(); // held across the publish, as in `set_noticing`
+        let idle = self.idle_desk(&peers, &paired);
         self.state.send_if_modified(|s| {
             generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             let changed = s.phase != phase || s.desk != idle;

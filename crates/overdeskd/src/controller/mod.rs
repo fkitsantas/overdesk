@@ -402,7 +402,7 @@ impl Supervisor {
             Command::DismissNotice => {
                 shared.state.send_if_modified(|s| s.notice.take().is_some());
             }
-            Command::Disconnect => {
+            Command::Disconnect | Command::Quit => {
                 log::info("disconnect requested by the user");
                 let was = self.suppressed;
                 let pairing = match shared.state.borrow().phase {
@@ -416,7 +416,7 @@ impl Supervisor {
                 self.end_auto_dial();
                 let shared = &self.shared;
                 disconnect(shared, &mut self.active, &mut self.suppressed, Farewell::Leave);
-                // Quit and Restart send this and end the process before a placement's timer runs out.
+                // After `Quit` the process ends before a placement's timer runs out.
                 drop(tokio::spawn(shared.clone().flush_now()));
                 // Cancelling a pairing is not "leave me alone" for the computers already paired.
                 if pairing {

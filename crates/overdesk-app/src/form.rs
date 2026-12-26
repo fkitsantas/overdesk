@@ -84,50 +84,74 @@ const fn why(no: &NoMatch) -> &'static str {
 }
 
 impl ImportForm {
-    /// Reads the file at the typed path and arranges the desk's other computer on the side the setup gives,
-    /// as the Move button would. The command to send, when it fits; what happened is in [`ImportForm::said`].
-    pub(super) fn run(&mut self, desk: &DeskView, me: &str, moves: &mut Moves) -> Option<Command> {
-        let result = self.read(desk, me);
-        let (placement, said) = match result {
-            Ok(found) => found,
-            Err(e) => {
-                self.said = e;
-                return None;
-            }
+    /// The typed path, when there is another computer to place and something is typed; else
+    /// [`ImportForm::said`] says which is missing.
+    pub(super) fn request(&mut self, desk: &DeskView) -> Option<String> {
+        let path = self.path.trim().trim_matches('"');
+        let missing = if desk.other.is_none() {
+            "There is no other computer on the desk yet."
+        } else if path.is_empty() {
+            "Type the path of the setup file first."
+        } else {
+            return Some(path.to_owned());
         };
-        let other = desk.other.as_ref()?;
-        let command = moves.arranged(desk, other.id, placement);
-        self.said = said;
-        Some(command)
+        missing.clone_into(&mut self.said);
+        None
     }
 
-    /// Where the setup puts the other computer, and the sentence that says which names matched and which were left out.
-    fn read(&self, desk: &DeskView, me: &str) -> Result<(Placement, String), String> {
-        let other = desk
-            .other
-            .as_ref()
-            .ok_or("There is no other computer on the desk yet.")?;
-        let path = self.path.trim().trim_matches('"');
-        if path.is_empty() {
-            return Err("Type the path of the setup file first.".to_owned());
+    /// Arranges the desk's other computer on the side the setup in `file` (from [`read_file`]) gives, as the
+    /// Move button would. The command to send, when it fits; what happened is in [`ImportForm::said`].
+    pub(super) fn finish(
+        &mut self,
+        desk: &DeskView,
+        me: &str,
+        file: Result<Vec<u8>, String>,
+        moves: &mut Moves,
+    ) -> Option<Command> {
+        let other = desk.other.as_ref()?;
+        match file.and_then(|bytes| placed(&bytes, desk, me, &other.name)) {
+            Ok((placement, said)) => {
+                let command = moves.arranged(desk, other.id, placement);
+                self.said = said;
+                Some(command)
+            }
+            Err(e) => {
+                self.said = e;
+                None
+            }
         }
-        // A pipe or device would block the window; only a plain file is read.
-        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-            return Err("The file could not be read: it is not a file.".to_owned());
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|f| f.take(synergy::MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("The file could not be read: {e}."))?;
-        let setup: Setup = synergy::parse(&bytes).map_err(|e| e.to_string())?;
-        let found = setup.place(me, &other.name).map_err(|n| why(&n).to_owned())?;
-        let placement = fitting(desk, found.side).ok_or("The other computer does not fit on that side of this one.")?;
-        let mut said = format!("Matched {me} and {}.", other.name);
-        if !found.ignored.is_empty() {
-            said += &format!(" Ignored: {}.", found.ignored.join(", "));
-        }
-        Ok((placement, said))
     }
+}
+
+/// The bytes of the setup file at `path`, up to one over the parser's limit. It can block for as long as a
+/// network share takes to give up, so it never runs on the window's thread.
+pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    // A pipe or device would never end; only a plain file is read.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(unread("it is not a file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(synergy::MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(unread)?;
+    Ok(bytes)
+}
+
+/// The sentence for a setup file that could not be read.
+pub(super) fn unread(why: impl std::fmt::Display) -> String {
+    format!("The file could not be read: {why}.")
+}
+
+/// Where the setup in `bytes` puts `other`, and the sentence that says which names matched and which were left out.
+fn placed(bytes: &[u8], desk: &DeskView, me: &str, other: &str) -> Result<(Placement, String), String> {
+    let setup: Setup = synergy::parse(bytes).map_err(|e| e.to_string())?;
+    let found = setup.place(me, other).map_err(|n| why(&n).to_owned())?;
+    let placement = fitting(desk, found.side).ok_or("The other computer does not fit on that side of this one.")?;
+    let mut said = format!("Matched {me} and {other}.");
+    if !found.ignored.is_empty() {
+        said += &format!(" Ignored: {}.", found.ignored.join(", "));
+    }
+    Ok((placement, said))
 }
 
 /// The licence row of the official build.

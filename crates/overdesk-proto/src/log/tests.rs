@@ -201,13 +201,21 @@ fn identical_lines_in_a_row_are_written_once_then_counted() {
 
 #[test]
 fn a_latch_fires_once_until_cleared() {
-    let latch = Latch::default();
-    assert!(!latch.0.load(Ordering::Relaxed));
-    latch.warn_once("x");
-    assert!(latch.0.load(Ordering::Relaxed));
-    latch.warn_once("x");
+    // A warning is formatted only when it is logged, so the count of formats is the count of lines.
+    struct Counted(std::cell::Cell<u32>);
+    impl std::fmt::Display for Counted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.set(self.0.get() + 1);
+            f.write_str("x")
+        }
+    }
+    let (latch, what) = (Latch::default(), Counted(std::cell::Cell::new(0)));
+    latch.warn_once(&what);
+    latch.warn_once(&what);
+    assert_eq!(what.0.get(), 1);
     latch.clear();
-    assert!(!latch.0.load(Ordering::Relaxed));
+    latch.warn_once(&what);
+    assert_eq!(what.0.get(), 2);
 }
 
 #[test]

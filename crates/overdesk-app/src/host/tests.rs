@@ -233,8 +233,8 @@ fn open_at_login_known_at_start_is_shown() {
     assert!(!app.login);
 }
 
-/// What ends every session: Pro's controller answers the first one only by closing a page shown over them.
-const GOODBYE: [Command; 2] = [Command::Disconnect, Command::Disconnect];
+/// What ends every session before the process ends or is replaced.
+const GOODBYE: [Command; 1] = [Command::Quit];
 
 #[test]
 fn without_a_tray_closing_the_window_quits_and_with_one_it_only_hides() {

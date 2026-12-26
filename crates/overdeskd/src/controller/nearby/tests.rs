@@ -25,34 +25,55 @@ fn dev(n: u8, paired: bool) -> NearbyDevice {
     }
 }
 
-#[test]
-fn a_flood_from_ever_new_addresses_never_displaces_an_established_device() {
-    let mut found = BTreeMap::new();
-    // The established ones have the lowest ids, so eviction by id alone would take them.
-    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 40) {
-        apply_capped(&mut found, Change::Found(seen(n, "x")), &BTreeSet::new(), None);
-    }
-    assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
-    for n in 0..(MAX_UNPAIRED_NEARBY as u8 - 1) {
-        assert!(found.contains_key(&PeerId([n; 16])), "established device {n} stays");
-    }
-    assert!(
-        found.contains_key(&PeerId([MAX_UNPAIRED_NEARBY as u8 + 39; 16])),
-        "the newest is listed, in the place of the one before it"
-    );
+/// An announcement from `ip` under the id made of `n`.
+fn announced(n: u16, ip: Ipv4Addr) -> Nearby {
+    let mut id = [0xEE; 16];
+    id[..2].copy_from_slice(&n.to_be_bytes());
+    let mut forged = seen(0, "forged");
+    (forged.id, forged.address) = (PeerId(id), SocketAddrV4::new(ip, 1000 + n));
+    forged
+}
+
+/// In how many of 200 trials `real` is still listed after `before` forged announcements, its own and then `after`
+/// more, each from the address `ip` gives it; the list never passes the cap.
+fn survivals(before: u16, after: u16, ip: impl Fn(u16) -> Ipv4Addr) -> usize {
+    let real = seen(1, "real");
+    (0..200)
+        .filter(|_| {
+            let mut found = BTreeMap::new();
+            let mut hear = |n| {
+                apply_capped(&mut found, Change::Found(n), &BTreeSet::new(), None);
+                assert!(found.len() <= MAX_UNPAIRED_NEARBY);
+            };
+            (0..before).for_each(|n| hear(announced(n, ip(n))));
+            hear(real.clone());
+            (before..before + after).for_each(|n| hear(announced(n, ip(n))));
+            found.contains_key(&real.id)
+        })
+        .count()
 }
 
 #[test]
-fn ids_forged_with_a_devices_address_do_not_push_it_out() {
-    let mut found = BTreeMap::new();
-    apply_capped(&mut found, Change::Found(seen(1, "victim")), &BTreeSet::new(), None);
-    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 10) {
-        let mut forged = seen(100 + n, "forged");
-        forged.address = SocketAddrV4::new(*seen(1, "victim").address.ip(), 1000 + u16::from(n));
-        apply_capped(&mut found, Change::Found(forged), &BTreeSet::new(), None);
+fn no_order_of_a_flood_surely_pushes_a_device_out() {
+    let cap = MAX_UNPAIRED_NEARBY as u16;
+    let [a, b] = [0, 1].map(|net| move |n: u16| Ipv4Addr::new(10, net + 1, 0, n as u8));
+    let victims = |_| *seen(1, "real").address.ip();
+    // Each later announcement takes one of the 64 at random: eight leave it listed about 88 times in 100. It is
+    // surely listed right after its own announcement, and a flood that goes on long enough may still push it out.
+    for (case, kept) in [
+        (
+            "a flood, then the device, then more, each from its own address",
+            survivals(cap + 16, 8, a),
+        ),
+        (
+            "the device first, then a flood of addresses of their own",
+            survivals(0, cap + 8, b),
+        ),
+        ("ids forged with the device's address", survivals(0, cap + 8, victims)),
+        ("the same before and after it", survivals(cap + 16, 8, victims)),
+    ] {
+        assert!((100..200).contains(&kept), "{case}: listed in {kept} of 200");
     }
-    assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);
-    assert!(found.contains_key(&PeerId([1; 16])), "the real device stays listed");
 }
 
 #[test]
@@ -70,20 +91,17 @@ fn unpaired_devices_are_capped_but_paired_ones_always_fit() {
         found.contains_key(&id(MAX_UNPAIRED_NEARBY as u8 + 9)),
         "the newest is listed, not ignored"
     );
-    assert!(
-        !found.contains_key(&id(MAX_UNPAIRED_NEARBY as u8 + 8)),
-        "the next newest made room"
-    );
     apply_capped(&mut found, Change::Found(seen(200, "mine")), &pins, None);
     assert!(found.contains_key(&id(200)), "a paired device is kept");
-    // Re-announcing one already known is not a new entry.
-    apply_capped(&mut found, Change::Found(seen(60, "renamed")), &pins, None);
-    assert_eq!(found[&id(60)].name, "renamed");
-    apply_capped(&mut found, Change::Lost(id(60)), &pins, Some(id(61)));
-    assert!(!found.contains_key(&id(60)));
-    apply_capped(&mut found, Change::Lost(id(61)), &pins, Some(id(61)));
+    // Re-announcing one already known is not a new entry. Which were pushed out is chance: take two still listed.
+    let [a, b] = [0, 1].map(|i| found.keys().filter(|k| **k != id(200)).nth(i).unwrap().0[0]);
+    apply_capped(&mut found, Change::Found(seen(a, "renamed")), &pins, None);
+    assert_eq!(found[&id(a)].name, "renamed");
+    apply_capped(&mut found, Change::Lost(id(a)), &pins, Some(id(b)));
+    assert!(!found.contains_key(&id(a)));
+    apply_capped(&mut found, Change::Lost(id(b)), &pins, Some(id(b)));
     assert!(
-        found.contains_key(&id(61)),
+        found.contains_key(&id(b)),
         "a goodbye for the connected peer is ignored"
     );
 }
@@ -95,9 +113,9 @@ fn one_address_announcing_many_ids_pushes_out_only_its_own() {
     for n in real {
         apply_capped(&mut found, Change::Found(seen(n, "real")), &BTreeSet::new(), None);
     }
-    for n in 0..(MAX_UNPAIRED_NEARBY as u8 + 10) {
-        let mut forged = seen(100 + n, "forged");
-        forged.address = SocketAddrV4::new(Ipv4Addr::new(10, 0, 9, 9), 1000 + u16::from(n));
+    // Many more than the cap, so a rule that could take any device would surely have taken one of these.
+    for n in 0..1000 {
+        let forged = announced(n, Ipv4Addr::new(10, 0, 9, 9));
         apply_capped(&mut found, Change::Found(forged), &BTreeSet::new(), None);
     }
     assert_eq!(found.len(), MAX_UNPAIRED_NEARBY);

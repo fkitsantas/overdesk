@@ -918,14 +918,22 @@ fn forged_goodbye(hex: &str) -> Vec<u8> {
 
 /// An unsigned announcement of `hex`, complete enough to be resolved, that lives for days.
 fn forged_announcement(hex: &str) -> Vec<u8> {
+    announcement(hex, "pc.local", Ipv4Addr::new(192, 0, 2, 1), &[])
+}
+
+/// An unsigned announcement of `hex` at `ip` on the host `host`, with the `more` TXT entries besides its id.
+fn announcement(hex: &str, host: &str, ip: Ipv4Addr, more: &[String]) -> Vec<u8> {
     let full = format!("{hex}.{SERVICE}");
-    let srv = [&[0, 0, 0, 0, 0x11, 0x51][..], &dns_name("pc.local")].concat();
-    let txt = [&[35][..], b"id=", hex.as_bytes()].concat();
+    let srv = [&[0, 0, 0, 0, 0x11, 0x51][..], &dns_name(host)].concat();
+    let txt = std::iter::once(&format!("id={hex}"))
+        .chain(more)
+        .flat_map(|e| [&[e.len() as u8][..], e.as_bytes()].concat())
+        .collect();
     let records = [
         (SERVICE, 12, dns_name(&full)),
         (&full, 33, srv),
         (&full, 16, txt),
-        ("pc.local", 1, vec![192, 0, 2, 1]),
+        (host, 1, ip.octets().to_vec()),
     ];
     dns_response(400_000, &records)
 }
@@ -958,6 +966,28 @@ fn loopback_daemon() -> (ServiceDaemon, SocketAddrV4) {
     daemon.disable_interface(IfKind::All).unwrap();
     daemon.enable_interface(IfKind::LoopbackV4).unwrap();
     (daemon, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+#[test]
+fn the_browser_reports_no_device_at_an_address_off_our_lan() {
+    let (mdns, at) = loopback_engine();
+    let (_browser, rx) = Browser::start(&mdns).expect("browse");
+    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let txt = [format!("os={}", Os::Windows.id()), format!("v={PROTOCOL_VERSION}")];
+    let (public, private) = (PeerId([0x11; 16]), PeerId([0x22; 16]));
+    let far = announcement(&public.to_hex(), "far.local", Ipv4Addr::new(192, 0, 2, 1), &txt);
+    let near = announcement(&private.to_hex(), "near.local", Ipv4Addr::new(10, 255, 254, 253), &txt);
+    // Sent again until heard, the public one first each time; the daemon ignores a device while no browse is live.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let heard = loop {
+        sender.send_to(&far, at).unwrap();
+        sender.send_to(&near, at).unwrap();
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Change::Found(heard)) => break heard,
+            _ => assert!(Instant::now() < deadline, "never heard the device on our LAN"),
+        }
+    };
+    assert_eq!(heard.id, private);
 }
 
 #[test]

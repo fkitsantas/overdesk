@@ -193,7 +193,7 @@ async fn report<R: AsyncBufRead + Unpin>(
         tokio::select! {
             // Say goodbye first: the exit must release held injected keys, which a bare process exit skips.
             said = &mut exit => {
-                send(Command::Disconnect);
+                send(Command::Quit);
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 say!("{said}");
                 return Ok(());

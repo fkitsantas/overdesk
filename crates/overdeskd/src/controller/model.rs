@@ -243,6 +243,9 @@ pub enum Command {
     },
     /// End the current session or attempt, or dismiss a result, and return to idle.
     Disconnect,
+    /// Ends everything with a goodbye, before the process ends or is replaced; said once. With one session this
+    /// does what [`Command::Disconnect`] does.
+    Quit,
     /// Clears the [`AppState::notice`].
     DismissNotice,
     /// Forgets a paired device: any session with it ends, it is unpinned and it is not reconnected until paired again. Naming a device that is not paired removes nothing, though an attempt aimed at no known device ends.
