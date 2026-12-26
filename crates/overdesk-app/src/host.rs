@@ -331,7 +331,14 @@ impl App {
             Request::Notice(text) => self.notice = Some(text),
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
-            Request::Focus(id) => return crate::focus::to_or_status(id),
+            Request::Focus(id) => {
+                // The page for a failed start has its own main action.
+                let main = match self.screen {
+                    Screen::Failed(_) => crate::view::RETRY_BUTTON,
+                    _ => crate::view::STATUS_ACTION,
+                };
+                return crate::focus::to_or(id, main);
+            }
             Request::Disconnect => self.leave(),
             Request::Exit => self.exit_now(),
             Request::Refresh => {} // handling any message redraws the window

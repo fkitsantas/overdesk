@@ -65,6 +65,8 @@ impl App {
                     big("Quit").style(style::secondary).on_press(Message::Quit),
                 ]
                 .spacing(10),
+                // A downloaded update may be what mends the start, so its button is here too.
+                self.status_line(),
                 help_buttons(),
             ]
             .spacing(10)
@@ -362,6 +364,29 @@ impl App {
         section.into()
     }
 
+    /// A quiet line, only while the build's extension publishes one; said politely when its text changes. It is always
+    /// one child of the page, with the 8 px above and below it in the slot, so the controls after it keep their keyboard
+    /// focus when it appears.
+    fn status_line(&self) -> Element<'_, Message> {
+        let Some(line) = &self.status else {
+            return Space::new().height(8).into();
+        };
+        let mut status = row![live(aside(line.text.as_str()))]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        if let Some((label, enabled)) = &line.button {
+            status = status.push(
+                small(label.as_str())
+                    .style(style::secondary)
+                    .on_press_maybe((*enabled).then_some(Message::Host(HostMsg::ExtensionButton))),
+            );
+        }
+        column![Space::new().height(8), status, Space::new().height(8)]
+            .spacing(6)
+            .align_x(Alignment::Center)
+            .into()
+    }
+
     /// "Pair a device": the desk, the computers found on the network, and a collapsed fallback for typing an address.
     fn idle_view<'a>(&'a self, state: &'a AppState) -> Element<'a, Message> {
         let me = mid(&state.name);
@@ -400,26 +425,7 @@ impl App {
         ]
         .spacing(6)
         .align_x(Alignment::Center);
-        // A quiet line, only while the build's extension publishes one; said politely when its text changes. It is always one child of the page, with
-        // the 8 px above and below it in the slot, so the controls after it keep their keyboard focus when it appears.
-        page = page.push(if let Some(line) = &self.status {
-            let mut status = row![live(aside(line.text.as_str()))]
-                .spacing(10)
-                .align_y(Alignment::Center);
-            if let Some((label, enabled)) = &line.button {
-                status = status.push(
-                    small(label.as_str())
-                        .style(style::secondary)
-                        .on_press_maybe((*enabled).then_some(Message::Host(HostMsg::ExtensionButton))),
-                );
-            }
-            column![Space::new().height(8), status, Space::new().height(8)]
-                .spacing(6)
-                .align_x(Alignment::Center)
-                .into()
-        } else {
-            Element::from(Space::new().height(8))
-        });
+        page = page.push(self.status_line());
         // Quiet and last: a setting, not part of pairing.
         let login = if self.login {
             "Open at login: On"

@@ -51,15 +51,9 @@ pub fn to(id: impl Into<Id>) -> Task<Message> {
 }
 
 /// [`to`] for the extension, whose strips sit above pages it does not draw: when no control named `id` is on
-/// this page, the page's main action ([`crate::view::STATUS_ACTION`]) takes the focus instead of none.
-pub fn to_or_status(id: String) -> Task<Message> {
-    let fallback = operate(AnyFocused(false)).then(|any| {
-        if any {
-            Task::none()
-        } else {
-            focus(Id::new(crate::view::STATUS_ACTION))
-        }
-    });
+/// this page, `main`, the page's main action, takes the focus instead of none.
+pub fn to_or(id: String, main: &'static str) -> Task<Message> {
+    let fallback = operate(AnyFocused(false)).then(move |any| if any { Task::none() } else { focus(Id::new(main)) });
     crate::a11y::after(focus(Id::from(id)).chain(fallback).chain(reveal()))
 }
 

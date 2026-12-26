@@ -22,11 +22,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
-use super::Side;
 use super::model::{AppState, BlockView, DeskView, NearbyDevice, Phase};
 use super::nearby::{apply_capped, nearby_list, paired_list, recognise};
 use super::persist::{Known, write_peers};
 use super::trust::{PairingWindow, PinBook};
+use super::{READ_TIMEOUT, Side, blocking_within};
 use crate::platform::DynPlatform;
 use crate::session::Seen;
 use crate::task::AbortOnDrop;
@@ -523,7 +523,12 @@ impl Shared {
     pub(super) fn read_mine(self: &Arc<Self>) {
         let this = self.clone();
         drop(tokio::spawn(async move {
-            this.set_mine(crate::Layout::read_dyn(this.platform.clone()).await.monitors);
+            let platform = this.platform.clone();
+            let read = move || crate::Layout::read_now(&*platform);
+            // Under the reading guard: this is asked again and again, and a hung display server must not
+            // take one more thread each time.
+            let layout = blocking_within(&this.reading, READ_TIMEOUT, read, crate::Layout::default()).await;
+            this.set_mine(layout.monitors);
         }));
     }
 

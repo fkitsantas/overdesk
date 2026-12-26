@@ -155,6 +155,9 @@ pub trait Extension: Send + Sync {
     /// The app ends and [`run_with`](crate::run_with) will not return: Cmd+Q, the Dock's Quit or a logout on a
     /// Mac, or a relaunch on any system. The process ends right after, so what must be done is done before this returns.
     fn on_system_quit(&self) {}
+    /// The window could not run. The user is about to read why, in a message that may stay open for a long time,
+    /// and then the process ends with status 1: nothing may take this run for a healthy start.
+    fn on_start_failed(&self) {}
     /// The screens this build adds to the window, if any (see [`ProUi`]).
     fn ui(&self) -> Option<&dyn ProUi> {
         None

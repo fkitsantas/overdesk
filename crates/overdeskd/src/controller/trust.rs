@@ -584,6 +584,22 @@ impl PairingWindow {
         sent
     }
 
+    /// Who may come in: a pinned peer, or a stranger while pairing is open for its address, gets its `link` back.
+    /// Anyone else is turned away, and the error is what [`PairingWindow::turn_away`] has to tell the user. A
+    /// pinned peer is not admitted, so it uses up no admission.
+    ///
+    /// Extension API used by Overdesk Pro.
+    #[doc(hidden)]
+    pub fn admit_or_turn_away(&self, link: Link, pinned: bool) -> Result<Link, Option<String>> {
+        let at = link.remote_address();
+        if pinned || self.admit(at) {
+            return Ok(link);
+        }
+        // Deny by default: no prompt, no state change, nothing to probe.
+        super::log_sparse(|| format!("refused {}: not paired, pairing closed", at.ip().to_canonical()));
+        Err(self.turn_away(&link))
+    }
+
     /// Closes `link` from a stranger that may not pair. While the window is open but delayed it also
     /// returns what to tell the user, at most every `SPARSE` (any host can cause it).
     pub fn turn_away(&self, link: &Link) -> Option<String> {

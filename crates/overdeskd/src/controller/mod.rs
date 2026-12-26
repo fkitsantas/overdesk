@@ -579,15 +579,11 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
                         Err(e) => return log_sparse(|| format!("inbound setup failed: {e}")),
                     };
                     let pinned = shared.pins().contains(&link.peer_fingerprint());
-                    if !pinned && !shared.window.admit(link.remote_address()) {
-                        // Deny by default: no prompt, no state change, nothing to probe.
-                        log_sparse(|| format!("refused {}: not paired, pairing closed", link.remote_address().ip()));
-                        if let Some(notice) = shared.window.turn_away(&link) {
-                            shared.notify(notice);
-                        }
-                        return;
+                    match shared.window.admit_or_turn_away(link, pinned) {
+                        Ok(link) => queue_claim(&claims, link),
+                        Err(Some(notice)) => shared.notify(notice),
+                        Err(None) => {}
                     }
-                    queue_claim(&claims, link);
                 });
             }
             Some(link) = claims.recv() => ctl.claim(link, my_id),

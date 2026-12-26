@@ -111,6 +111,20 @@ fn the_failed_screen_offers_try_again_quit_and_the_help_buttons() {
 }
 
 #[test]
+fn a_failed_start_still_offers_the_extensions_status_line_and_its_button() {
+    let mut app = App::new(Screen::Failed("Port in use".into()), ThemeMode::Light);
+    app.status = Some(StatusLine {
+        text: "An update is ready.".into(),
+        button: Some(("Restart".into(), true)),
+    });
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "An update is ready."));
+    ui.click("Restart").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(matches!(sent.as_slice(), [Message::Host(HostMsg::ExtensionButton)]));
+}
+
+#[test]
 fn the_permissions_screen_asks_only_for_what_is_missing() {
     let mut ui = simulator(permissions_view(true, false, false));
     assert!(has(&mut ui, "Granted"));

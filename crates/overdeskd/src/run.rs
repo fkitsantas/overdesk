@@ -257,10 +257,10 @@ fn publish_filter(engine: &Engine, platform: &dyn Platform) {
     platform.set_move_filter(matches!(engine.mode(), Mode::Local).then(|| engine.monitors()));
 }
 
-/// Sorts what the engine made while a send is pending: sends join the `queue` in order, and
-/// everything else (Swallow, Inject) runs now, so a stalled send never delays handing input
-/// back to this device or taking it. Only the newest motion stays queued: a position is absolute, so
-/// an older one is worth nothing once a send that stalled recovers (it would be a burst of stale places).
+/// Sorts what the engine made: sends join the `queue` in order, and everything else (Swallow,
+/// Inject) runs now, so a stalled send never delays handing input back to this device or taking
+/// it. Only the newest motion stays queued: a position is
+/// absolute, so an older one is worth nothing once a send that stalled recovers (it would be a burst of stale places).
 fn route(made: &mut dyn Iterator<Item = Action>, queue: &mut VecDeque<Action>, platform: &dyn Platform) {
     for action in made {
         match action {
@@ -287,9 +287,9 @@ impl SessionLoop<'_> {
     }
 
     /// Performs the queued `actions` in order, and the ones local input makes while a send waits.
-    /// A failed send does not stop the rest: the Swallow and Inject actions still to run are what
-    /// hand input back to this device. Returns why the link is down, if a send found it so (the reader
-    /// task may not have stored its own result yet, so a deliberate leave must not be lost here).
+    /// A failed send does not stop the rest of the queue. Returns why the link is down, if a send
+    /// found it so (the reader task may not have stored its own result yet, so a deliberate leave
+    /// must not be lost here).
     ///
     /// A control send may take up to [`SEND_TIMEOUT`] against a peer that stopped reading. Local
     /// input is still handled meanwhile (sends it makes join the queue, the Swallow and Inject
@@ -786,7 +786,8 @@ pub(crate) async fn run_session(
                 format!("  -> {:?}", lp.scratch.iter().map(redact_action).collect::<Vec<_>>())
             });
         }
-        lp.actions.extend(lp.scratch.drain(..));
+        // Not a plain extend: crossing to the peer makes a send and then a Swallow, which must not wait for it.
+        route(&mut lp.scratch.drain(..), &mut lp.actions, &*platform);
         // A failed send ends the session after the local actions finish.
         let down = lp.flush().await;
         if lost || down.is_some() {

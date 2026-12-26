@@ -138,8 +138,11 @@ async fn a_listener_refuses_a_first_message_that_is_no_commitment_and_a_reveal_t
     assert!(matches!(r, Err(SessionError::Pairing(_))), "{r:?}");
     let (mut d, mut l) = links().await;
     let (r, ()) = tokio::join!(pair(&mut l, async |_| true), async {
+        let committed = std::time::Instant::now();
         d.send_pairing(&Pairing::Commit { digest: [7; 32] }).await.unwrap();
         assert!(matches!(d.recv_pairing().await, Ok(Pairing::Nonce { .. })));
+        // The pause that keeps a relay from trying many codes a second; load can only lengthen it.
+        assert!(committed.elapsed() >= super::NONCE_DELAY, "{:?}", committed.elapsed());
         d.send_pairing(&Pairing::Confirm).await.unwrap();
         let _ = d.recv_pairing().await;
     });

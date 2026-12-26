@@ -25,7 +25,9 @@ pub fn run(spawn: Spawn) -> iced::Result {
 }
 
 /// Opens the window as [`run`] does, with the `extension` when given: its screens, its licence row and what it
-/// says about the edition. Its [`startup`](Extension::startup) runs first, before the window exists.
+/// says about the edition. Its [`startup`](Extension::startup) runs first, before the window exists. A window loop that
+/// fails is told to the user and ends the process with status 1, after
+/// [`on_start_failed`](Extension::on_start_failed).
 pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Result {
     log_panics();
     let report = extension.as_ref().map_or_else(free_report, |e| e.report(0));
@@ -57,6 +59,7 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
             super::system_quit(ext.as_deref());
         });
     }
+    let on_failure = extension.clone();
     let launch = Launch {
         spawn,
         ext: extension,
@@ -78,9 +81,15 @@ pub fn run_with(spawn: Spawn, extension: Option<Arc<dyn Extension>>) -> iced::Re
         .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .default_font(INTER)
         .run();
-    // A window or graphics failure would otherwise reach only stderr, which a release build on Windows does not have.
+    // An event loop or runtime that cannot start would otherwise reach only stderr, which a release build on Windows does
+    // not have. (A window that cannot be made panics instead, which the log records.)
     if let Err(e) = &result {
         overdesk_proto::log::warn(format_args!("the window could not run: {e}"));
+        if let Some(ext) = &on_failure {
+            ext.on_start_failed();
+        }
+        overdesk_proto::log::flush();
+        sys::start_failed(&format!("Overdesk could not open its window: {e}"));
     }
     result
 }

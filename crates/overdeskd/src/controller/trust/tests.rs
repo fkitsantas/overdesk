@@ -587,6 +587,20 @@ async fn a_delayed_stranger_is_turned_away_and_the_user_told_only_once_in_a_whil
     assert_eq!(w.turn_away(&b), None, "then not again within the quiet spell");
 }
 
+#[tokio::test]
+async fn a_pinned_peer_comes_in_while_pairing_is_closed_and_a_stranger_does_not() {
+    let w = PairingWindow::default();
+    let (_a, b) = linked().await;
+    let at = b.remote_address();
+    assert!(w.admit_or_turn_away(b, true).is_ok(), "pinned");
+    assert!(!w.admitted(at), "a pinned peer uses no admission");
+    let (_a, b) = linked().await;
+    assert!(
+        matches!(w.admit_or_turn_away(b, false), Err(None)),
+        "stranger, window closed"
+    );
+}
+
 #[test]
 fn a_moved_device_skips_its_backoff_at_most_once_a_minute() {
     let (id, now) = (PeerId([7; 16]), Instant::now());

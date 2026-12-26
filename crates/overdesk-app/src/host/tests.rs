@@ -337,6 +337,15 @@ fn an_extension_focus_this_page_cannot_take_lands_on_the_pages_main_action() {
 }
 
 #[test]
+fn an_extension_focus_on_the_failed_page_lands_on_try_again() {
+    use crate::view;
+    let (mut app, _rx) = running("host-focus-failed");
+    app.screen = Screen::Failed("Port in use".into());
+    let asked = host(&mut app, HostMsg::Request(Request::Focus("open-phones".into())));
+    assert_eq!(run(asked).focused, [view::RETRY_BUTTON]);
+}
+
+#[test]
 fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
     let (mut app, mut rx) = running("host-requests");
     let ran = run(host(&mut app, HostMsg::Request(Request::ShowWindow)));

@@ -83,6 +83,41 @@ fn fresh(
     (shared, rx, dir, store)
 }
 
+#[tokio::test]
+async fn a_reading_for_the_idle_desk_waits_for_the_one_under_way() {
+    /// Counts how often its monitors were read.
+    #[derive(Default)]
+    struct Counted(AtomicU64);
+    impl crate::Clipboard for Counted {}
+    impl crate::Platform for Counted {
+        fn swallow(&self, _: bool) {}
+        fn inject(&self, _: overdesk_core::engine::Inject) {}
+        fn monitors(&self) -> Vec<Rect> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            vec![rect(0, 0, 800, 600)]
+        }
+    }
+    let (mut shared, _rx, dir, _store) = fresh("read-guard");
+    let counted = Arc::new(Counted::default());
+    shared.platform = counted.clone();
+    let shared = Arc::new(shared);
+    let held = shared.reading.clone().lock_owned().await;
+    shared.read_mine();
+    // Long enough for an unguarded read to reach the blocking pool; a correct one never does while this is held.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        counted.0.load(Ordering::SeqCst),
+        0,
+        "a second thread joined the reading"
+    );
+    drop(held);
+    while shared.mine.relock().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counted.0.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_address_a_peer_was_reached_at_is_tried_first_after_a_restart() {
     let (shared, _rx, dir, store) = fresh("good-saved");
