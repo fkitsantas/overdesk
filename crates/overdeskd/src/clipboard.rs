@@ -216,8 +216,8 @@ impl ClipboardSync {
         };
     }
 
-    /// Call only with proof that the clipboard changed after the start (its change counter moved): what is
-    /// read next is then a copy made during the session, not the one an unreadable start left there.
+    /// Call only for a start refused as private, once the clipboard's change counter has moved since: what is
+    /// read next is then taken for a copy made during the session, not the one that start left there.
     pub fn copied_since_start(&mut self) {
         self.baseline_unknown = false;
     }
@@ -445,9 +445,19 @@ pub async fn change_count(p: &Arc<dyn Clipboard>) -> Option<i64> {
         .flatten()
 }
 
+/// Whether the clipboard holds a private copy now, asked on the blocking pool like [`change_count`].
+/// A check that could not run says no. The Pro hub's baseline uses it too.
+#[doc(hidden)]
+pub async fn is_private(p: &Arc<dyn Clipboard>) -> bool {
+    let p = p.clone();
+    tokio::task::spawn_blocking(move || p.clipboard_is_private())
+        .await
+        .unwrap_or(false)
+}
+
 /// Publishes readings of the local clipboard to `readings`, a latest-wins slot. The first is the
-/// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly, which
-/// the flag of a later reading lifts where the change counter proves a new copy); later
+/// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly; where it
+/// was refused as private, the flag of a later reading lifts that once the change counter moves); later
 /// ones follow whenever it may have changed: on the watcher's notification (`watch` is held here so
 /// it stops with the task), else by polling.
 async fn watch_clipboard(
@@ -462,9 +472,11 @@ async fn watch_clipboard(
     // A change counter makes a tick nearly free; without one every tick reads the clipboard.
     let every = poll_interval_for(last);
     let first = tokio::time::timeout(BASELINE_TIMEOUT, baseline_reading(&platform)).await;
-    // Taken after the baseline: reading it can move the counter itself (Windows renders a delayed copy
-    // then), which is no new copy. None after a timeout, as that read may still be running.
-    let mut since = if first.is_ok() {
+    // Only a start refused as private can be lifted: after a failed or changing read nobody knows what
+    // was there, and the counter also moves when an app puts the same content back. The counter is taken
+    // after the baseline, as reading it can move it (Windows renders a delayed copy then), and never
+    // after a timeout, as that read may still be running.
+    let mut since = if matches!(first, Ok(None)) && is_private(&platform).await {
         change_count(&platform).await
     } else {
         None

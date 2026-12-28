@@ -753,9 +753,20 @@ async fn what_sat_there_at_the_start_is_not_sent_however_it_turns_readable() {
     unreadable_start(&mut pump).await;
     live.private.store(false, Ordering::SeqCst);
     assert_eq!(sent_after_notice(&live, &mut pump).await, None);
-    // The failed reads of the start moved the counter themselves, which is no copy.
+    // A start whose reads failed is not lifted: the first clean text is the baseline.
     let (live, mut pump) = counted(|l| l.failing.store(1 + READ_RETRIES as usize, Ordering::SeqCst));
     unreadable_start(&mut pump).await;
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    live.copy("url");
+    assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
+}
+
+#[tokio::test]
+async fn after_a_failed_start_a_moved_counter_does_not_make_what_sat_there_a_new_copy() {
+    let (live, mut pump) = counted(|l| l.failing.store(1 + READ_RETRIES as usize, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    // The app puts the same content back: the counter moves, but nobody copied anything.
+    live.copy("old");
     assert_eq!(sent_after_notice(&live, &mut pump).await, None);
     live.copy("url");
     assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
