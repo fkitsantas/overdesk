@@ -780,6 +780,39 @@ fn a_browse_started_over_gives_every_held_goodbye_its_full_grace_again() {
 }
 
 #[test]
+fn after_a_browse_started_over_a_silent_device_is_lost_and_an_answering_one_is_kept() {
+    let _one = ENGINE.relock();
+    let (mdns, at) = loopback_engine();
+    let (tx, events) = flume::unbounded();
+    let (gate, rx) = forwarded(&mdns, events, |e| match e {
+        ServiceEvent::ServiceResolved(svc) => Some(svc.fullname),
+        _ => None,
+    });
+    // The lower id is the answering one: goodbyes fall due in id order, so dropping it would be seen first.
+    let (answering, silent) = (id(1).to_hex(), id(2).to_hex());
+    let wait = Duration::from_secs(10);
+    for hex in [&answering, &silent] {
+        let txt = [("id", hex.as_str())];
+        let info = ServiceInfo::new(SERVICE, hex, "pc.local.", "192.0.2.1", 4433, &txt[..]).unwrap();
+        let svc = Box::new(info.as_resolved_service());
+        tx.send(ServiceEvent::ServiceResolved(svc)).unwrap();
+        assert_eq!(rx.recv_timeout(wait), Ok(format!("{hex}.{SERVICE}")));
+    }
+    drop(tx); // the stream closes, as on an overflow or a replaced daemon
+    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let deadline = Instant::now() + ASK_GAP + DOUBT_GRACE + wait;
+    loop {
+        sender.send_to(&forged_announcement(&answering), at).unwrap();
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(heard) if heard == silent => break,
+            Ok(heard) => assert_ne!(heard, answering, "a device that answers was reported gone"),
+            Err(_) => assert!(Instant::now() < deadline, "the silent device was never reported gone"),
+        }
+    }
+    gate.close(&mdns.daemon());
+}
+
+#[test]
 fn a_device_is_found_and_lost_by_one_id_or_not_at_all() {
     let _one = ENGINE.relock();
     let mdns = loopback_engine().0;

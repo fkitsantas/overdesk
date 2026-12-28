@@ -896,9 +896,12 @@ impl Drop for Advertiser {
 
 /// How long a goodbye is held while the devices are asked again; a real departure is reported this late.
 const GOODBYE_GRACE: Duration = Duration::from_secs(3);
-/// Most goodbyes held at once. A further one is ignored (neither held nor reported): under a flood a
+/// Most goodbyes heard that are held at once. A further one is ignored (neither held nor reported): under a flood a
 /// gone device may linger until a later removal or announcement, but a present one is never hidden.
 const MAX_HELD: usize = 32;
+/// How long a device heard before the daemon's cache was emptied has to answer the new browse. The browse
+/// asks at 0, 1, 3 and 7 s (mdns-sd doubles the gap), so one lost answer does not drop a device that is there.
+const DOUBT_GRACE: Duration = Duration::from_secs(10);
 
 /// Distinct announced instances after which the daemon's cache is emptied: honest networks hold a few
 /// devices, and mdns-sd caps nothing, so one host announcing endless names would grow every browser's memory.
@@ -913,11 +916,18 @@ const ASK_GAP: Duration = Duration::from_secs(1);
 /// How long a replaced browse stream is waited on before the current one is looked at.
 const STALE_POLL: Duration = Duration::from_millis(50);
 
-/// Goodbyes waiting out [`GOODBYE_GRACE`], and when the devices are to be asked again.
+/// Goodbyes waiting out their grace, and when the devices are to be asked again.
 #[derive(Default)]
 struct Holds {
-    /// Held goodbyes by id, each with the time it falls due, at most [`MAX_HELD`].
+    /// Held goodbyes by id, each with the time it falls due: at most [`MAX_HELD`] heard ones, and after a
+    /// restart one for everything in `known`.
     held: BTreeMap<PeerId, Instant>,
+    /// The ids passed on as found and not yet as gone. An emptied cache brings no goodbye for them, so
+    /// a restart holds one for each.
+    ///
+    /// shortcut: at most [`MAX_INSTANCES`], so a device first heard when a flood has filled the set is not
+    /// reported gone after a restart; count what the consumer still lists if that ever matters.
+    known: BTreeSet<PeerId>,
     /// When the last browse query went out.
     asked: Option<Instant>,
     /// When the next one is due, set by a goodbye that arrived after the last query was sent (the
@@ -945,6 +955,13 @@ impl Holds {
         self.held.remove(id);
     }
 
+    /// Notes that `id` was passed on as found.
+    fn found(&mut self, id: PeerId) {
+        if self.known.len() < MAX_INSTANCES {
+            self.known.insert(id);
+        }
+    }
+
     /// Takes the goodbyes due at `now`: nobody answered, so these devices are gone.
     fn due(&mut self, now: Instant) -> Vec<PeerId> {
         let gone: Vec<PeerId> = self
@@ -955,6 +972,7 @@ impl Holds {
             .collect();
         for id in &gone {
             self.held.remove(id);
+            self.known.remove(id);
         }
         gone
     }
@@ -984,9 +1002,11 @@ impl Holds {
 
     /// Notes that the browse is being started over at `now`, after its stream closed with events lost:
     /// the answers may have been among them, so everything held gets its full grace again, and the new
-    /// browse is the query due.
+    /// browse is the query due. The cache may have been emptied with it, so every device known is held
+    /// too, for [`DOUBT_GRACE`]: one that left without a goodbye would otherwise never be reported.
     fn restarted(&mut self, now: Instant) {
         self.held.values_mut().for_each(|at| *at = now + GOODBYE_GRACE);
+        self.held.extend(self.known.iter().map(|id| (*id, now + DOUBT_GRACE)));
         (self.asked, self.ask_at) = (Some(now), None);
     }
 
@@ -1039,7 +1059,8 @@ impl BrowseGate {
     /// enough cache still is never emptied here and waits for the daemon to be replaced ([`MAX_CACHED`]);
     /// upgrade once mdns-sd can cap its cache or empty it on request.
     ///
-    /// Only for after an overflow or a flood of names: a device that then leaves without a goodbye is no longer reported gone.
+    /// Only for after an overflow or a flood of names: mdns-sd then reports no removal for what it dropped, so the
+    /// caller asks after the devices itself ([`Holds::restarted`]).
     fn flush(&self, daemon: &ServiceDaemon) {
         let held = self.lock.relock();
         if self.stop.load(SeqCst) {
@@ -1150,7 +1171,8 @@ fn crowded(seen: &mut HashSet<String>, event: &ServiceEvent) -> bool {
 /// [`MAX_INSTANCES`] distinct instances were announced: the cache grows with every name a host makes up.
 ///
 /// A daemon replaced for a flood ([`Mdns::replace`]) closes the stream too, and the browse starts
-/// over on the new one the same way.
+/// over on the new one the same way. Either way every device passed on as found that does not announce
+/// again within [`DOUBT_GRACE`] is reported gone.
 ///
 /// shortcut: between two emptyings or replacements the cache still holds what was announced, up to what
 /// [`PURGE_GAP`] lets a host send; upgrade once mdns-sd can cap its cache.
@@ -1238,7 +1260,11 @@ fn forward_browse<T: Send + 'static>(
                     match announced.filter(|id| instance_id(&svc.fullname) == Some(*id) && !is_own(id)) {
                         Some(id) => {
                             holds.present(&id);
-                            map(event)
+                            let change = map(event);
+                            if change.is_some() {
+                                holds.found(id);
+                            }
+                            change
                         }
                         None => None,
                     }
@@ -1264,7 +1290,8 @@ impl Browser {
     /// Starts browsing for [`SERVICE`]. Devices other than this process's own announcements
     /// ([`Mdns::is_own`]) that pass validation are reported on the returned channel under the id they
     /// announced (see [`rid::Rids`] for mapping it to a paired device). A goodbye is unsigned, so a removal
-    /// is reported only when the device does not answer a fresh query within a few seconds. After the `Browser` drops,
+    /// is reported only when the device does not answer a fresh query within a few seconds; the same goes for
+    /// every device found, when discovery has had to start over. After the `Browser` drops,
     /// the channel closes once its network watch ends too: at the next network change, or at once
     /// when the engine shuts down (the last [`Mdns`] clone dropped).
     ///

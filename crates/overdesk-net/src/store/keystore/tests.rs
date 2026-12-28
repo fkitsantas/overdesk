@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use super::StoreWarning;
-#[cfg(any(free_unix, target_os = "macos"))]
+#[cfg(unix)]
 use super::Zeroizing;
-#[cfg(free_unix)]
+#[cfg(unix)]
 use super::finish_import;
 use super::{Plan, plan, ss_cleared, within};
 
@@ -283,7 +283,7 @@ fn helper_frames_round_trip_and_refuse_other_services() {
 
 /// The legacy file goes only when the OS store gave back the identical key; every other
 /// outcome keeps it and says why.
-#[cfg(free_unix)]
+#[cfg(unix)]
 #[test]
 fn an_import_deletes_key_der_only_after_an_identical_read_back() {
     let scratch = tempfile::tempdir().unwrap();
@@ -291,9 +291,9 @@ fn an_import_deletes_key_der_only_after_an_identical_read_back() {
     let file = dir.join("key.der");
     std::fs::write(&file, b"key").unwrap();
     let mut w = Vec::new();
-    finish_import(&dir, b"key", Ok(None), &mut w);
-    finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"other".to_vec()))), &mut w);
-    finish_import(&dir, b"key", Err("no".into()), &mut w);
+    finish_import(&file, b"key", Ok(None), &mut w);
+    finish_import(&file, b"key", Ok(Some(Zeroizing::new(b"other".to_vec()))), &mut w);
+    finish_import(&file, b"key", Err("no".into()), &mut w);
     assert!(file.exists());
     assert_eq!(
         w,
@@ -303,12 +303,12 @@ fn an_import_deletes_key_der_only_after_an_identical_read_back() {
             StoreWarning::ImportFailed("no".into())
         ]
     );
-    finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
+    finish_import(&file, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
     assert!(!file.exists());
     assert_eq!(w.len(), 3);
     // A key.der that will not go (a folder in its place) stays, and says why.
     std::fs::create_dir(&file).unwrap();
-    finish_import(&dir, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
+    finish_import(&file, b"key", Ok(Some(Zeroizing::new(b"key".to_vec()))), &mut w);
     assert!(
         file.exists() && matches!(w[3..], [StoreWarning::MigratedKeyFileKept(_)]),
         "{w:?}"

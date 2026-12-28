@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build release + package the Free Overdesk app for the host OS with cargo-packager.
 # Needs: cargo install cargo-packager --version 0.11.8 --locked (the tool checks follow what this version downloads);
-# Linux also curl and cargo install cargo-generate-rpm --locked. Output: target/packages/
+# cargo install --locked cargo-about --features cli; Linux also curl and cargo install cargo-generate-rpm --locked.
+# Output: target/packages/
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Fails the release if the binary needs anything beyond the OS's own libraries, so an
@@ -58,6 +59,8 @@ check_packaged() { # <dir of packages>
 VERSION=$(cargo pkgid -p overdesk-app | sed 's/.*[#@]//')
 # Oldest macOS the code supports: 11.0, the first release for Apple silicon and the default Rust uses for aarch64 macOS. Nothing in the code needs newer; see docs/PACKAGING.md.
 export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
+# Before the long build, so a missing tool or an unaccepted licence fails at once. packager.json ships the file.
+scripts/notices.sh . crates/overdesk-app target/THIRD-PARTY-NOTICES.txt
 cargo build --release --locked -p overdesk-app
 case "$(uname -s)" in Darwin|Linux) EXE="";; MINGW* | MSYS* | CYGWIN*) EXE=.exe;; *) echo "Unsupported host $(uname -s)" >&2; exit 1;; esac
 check_deps "$PWD/target/release/overdesk$EXE"
@@ -78,6 +81,11 @@ if [ "$(uname -s)" = Darwin ]; then
   signed=$(/usr/bin/codesign -dv ../../target/packages/Overdesk.app 2>&1) # not piped to grep -q: SIGPIPE fails pipefail
   grep -q 'flags=.*runtime' <<<"$signed" ||
     { echo "Release refused: Overdesk.app is not signed with the hardened runtime." >&2; exit 1; }
+  # cargo-packager skips a resource path that matches nothing without saying so.
+  for f in LICENSE THIRD-PARTY-NOTICES.txt; do
+    [ -s "../../target/packages/Overdesk.app/Contents/Resources/$f" ] ||
+      { echo "Release refused: Overdesk.app has no $f." >&2; exit 1; }
+  done
 fi
 # .rpm (Fedora, openSUSE, RHEL family): cargo-packager has no rpm format. Metadata is in this crate's Cargo.toml.
 if [ "$(uname -s)" = Linux ]; then

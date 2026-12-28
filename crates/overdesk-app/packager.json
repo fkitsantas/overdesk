@@ -22,6 +22,10 @@
     "infoPlistPath": "macos/Info.plist",
     "signingIdentity": "-"
   },
+  "resources": [
+    { "src": "../../LICENSE", "target": "LICENSE" },
+    { "src": "../../target/THIRD-PARTY-NOTICES.txt", "target": "THIRD-PARTY-NOTICES.txt" }
+  ],
   "nsis": {
     "installMode": "currentUser",
     "installerIcon": "../../assets/brand/icons/app-icon.ico"

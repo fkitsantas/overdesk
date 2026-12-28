@@ -91,6 +91,7 @@ assets = [
   { source = "assets/brand/icons/app-icon-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/overdesk.png", mode = "644" },
   { source = "assets/brand/icons/app-icon-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/overdesk.png", mode = "644" },
   { source = "LICENSE", dest = "/usr/share/licenses/overdesk/LICENSE", mode = "644", doc = false },
+  { source = "target/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/licenses/overdesk/THIRD-PARTY-NOTICES.txt", mode = "644", doc = false },
 ]
 
 [package.metadata.generate-rpm.requires]

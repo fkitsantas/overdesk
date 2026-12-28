@@ -3,6 +3,7 @@
 Uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) (pure Rust, v0.11.8).
 
     cargo install cargo-packager --version 0.11.8 --locked
+    cargo install --locked cargo-about --features cli
     scripts/package.sh        # release build + package for the host OS -> target/packages/
 
 - macOS: `Overdesk.app` and `Overdesk_<version>_<arch>.dmg`.
@@ -15,6 +16,12 @@ Uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) (pure Ru
 - Config: `crates/overdesk-app/packager.json` (a JSON file, passed inline by the script because cargo-packager 0.11.8 cannot load config files: it chdirs into the file path). Version is read from Cargo.
 - macOS Info.plist additions (`NSLocalNetworkUsageDescription`, `NSBonjourServices` `_overdesk._udp`, `LSMinimumSystemVersion` 11.0) live in `crates/overdesk-app/macos/Info.plist` and are merged in.
 - Icons: PNGs in `assets/brand/icons/` (from `app-icon-macos-1024.png`; one icon list for all platforms). The 1024 file must be named `...512@2x.png` or the icns step fails.
+
+## Third-party notices
+
+`scripts/package.sh` runs `scripts/notices.sh` before the build. It writes `target/THIRD-PARTY-NOTICES.txt` (never committed): the licence texts of the crates built into the app (`about.toml`, `about.hbs`, [cargo-about](https://github.com/EmbarkStudios/cargo-about)), the source address of option-ext (MPL-2.0) and the Inter font's licence. The release stops if cargo-about is missing or a crate's licence is not in `accepted` (keep it in step with `deny.toml`). A crate that publishes no licence file gets the licence's standard text, with its authors and source address beside its name. AWS-LC's `LICENSE` is shipped whole, pinned by checksum in `about.toml`: after an upgrade changes it, the release stops until the new file is read and the checksum updated.
+
+The file ships beside Overdesk's own `LICENSE`: through `resources` in `packager.json` (macOS `Overdesk.app/Contents/Resources`, the Windows install folder, `usr/lib/overdesk` in the .deb, pacman tarball and AppImage) and in `/usr/share/licenses/overdesk/` in the rpm. The source-built AUR, FreeBSD and OpenBSD recipes do not generate it.
 
 ## Downloaded packaging tools
 

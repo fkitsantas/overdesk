@@ -1,0 +1,54 @@
+# cargo-about: what goes into THIRD-PARTY-NOTICES.txt (scripts/notices.sh). `accepted` mirrors deny.toml (AGPL per crate, below).
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+# The desktop targets that are packaged, so crates for other systems are not listed.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-freebsd",
+]
+# Neither ends up in the binary.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Only Overdesk's own crates may be AGPL: the template leaves that licence out of the third-party list.
+[overdesk-app]
+accepted = ["AGPL-3.0-only"]
+[overdesk-core]
+accepted = ["AGPL-3.0-only"]
+[overdesk-net]
+accepted = ["AGPL-3.0-only"]
+[overdesk-platform]
+accepted = ["AGPL-3.0-only"]
+[overdesk-proto]
+accepted = ["AGPL-3.0-only"]
+[overdeskd]
+accepted = ["AGPL-3.0-only"]
+
+# AWS-LC's LICENSE names its copyright holders (OpenSSL, Google and others), which cargo-about's own reading
+# loses: ship the file whole. After an upgrade changes it, read it and update the checksum.
+[aws-lc-sys.clarify]
+license = "ISC"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+[aws-lc-rs.clarify]
+license = "ISC"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"

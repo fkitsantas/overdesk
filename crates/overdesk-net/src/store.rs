@@ -4,7 +4,7 @@
 //! The directory is 0700 on Unix. The certificate (`cert.der`) and the pins
 //! (`pins.txt`) are plain files; the private key is held by the OS where it can be: the
 //! macOS Keychain, a Windows DPAPI blob (`key.dpapi`), or the Secret Service on Linux, FreeBSD and OpenBSD.
-//! Other platforms keep `key.der` with mode 0600. On Linux, FreeBSD and OpenBSD a `key.der` kept while no
+//! iOS keeps it in the Keychain too. Other platforms keep `key.der` with mode 0600. On Linux, FreeBSD and OpenBSD a `key.der` kept while no
 //! Secret Service was reachable is moved into it later, and kept if that fails.
 //!
 //! `pins.txt` also holds each paired device's pairing key (the secret behind its rotating discovery
@@ -64,14 +64,14 @@ pub enum StoreWarning {
     /// or secret tries to delete it again.
     #[error("stale key file emptied but not removed, will retry: {0}")]
     StaleKeyFile(String),
-    /// The key was moved into the OS store but the old `key.der` could not be deleted.
-    #[error("key migrated but key.der not removed: {0}")]
+    /// The key or a named secret was moved into the OS store but its old file could not be deleted.
+    #[error("key migrated but its file not removed: {0}")]
     MigratedKeyFileKept(String),
-    /// The OS store accepted the key but did not give it back; `key.der` is kept.
-    #[error("key import did not read back; keeping key.der")]
+    /// The OS store accepted the key or secret but did not give it back; its file is kept.
+    #[error("key import did not read back; keeping its file")]
     ImportNotReadBack,
-    /// The OS store refused the key; `key.der` is kept.
-    #[error("key import failed, keeping key.der: {0}")]
+    /// The OS store refused the key or secret; its file is kept.
+    #[error("key import failed, keeping its file: {0}")]
     ImportFailed(String),
     /// A `key.der` that is not this device's key, or that others could have written, was left
     /// alone: the key in the system keyring stays in use.
@@ -525,7 +525,7 @@ impl Store {
         }
     }
 
-    /// Keeps `secret` under `name` in the same protected place as the device key: the macOS
+    /// Keeps `secret` under `name` in the same protected place as the device key: the macOS or iOS
     /// Keychain, a Windows DPAPI blob, the Secret Service on Linux, FreeBSD and OpenBSD, else a 0600 file. It replaces
     /// any earlier secret of that name. For small secrets other Overdesk modules own (a key seed);
     /// the device key itself is [`Store::identity`]'s.

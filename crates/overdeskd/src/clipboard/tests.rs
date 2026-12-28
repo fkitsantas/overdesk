@@ -395,7 +395,7 @@ async fn readings_are_latest_wins_taken_once_and_end_with_the_watcher() {
     pump.readings = readings.clone();
     let guard = CloseOnDrop(readings.clone());
     for i in 0..1000 {
-        readings.put(Reading::Text(Some(format!("t{i}"))));
+        readings.put(Reading::Text(Some(format!("t{i}"))), false);
     }
     assert_eq!(pump.next_reading().await, Some(Reading::Text(Some("t999".into()))));
     assert!(readings.slot.relock().is_none(), "taken, not cloned");
@@ -554,6 +554,12 @@ struct Live {
     hook: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// How many times the text was read.
     reads: std::sync::atomic::AtomicUsize,
+    /// Whether the copy is marked private.
+    private: AtomicBool,
+    /// How many reads still fail, each moving the counter as a delayed render does.
+    failing: std::sync::atomic::AtomicUsize,
+    /// How long the next read hangs before it moves the counter.
+    stall: Mutex<Duration>,
 }
 
 impl Live {
@@ -567,8 +573,24 @@ impl Live {
 }
 
 impl Clipboard for Live {
+    fn clipboard_is_private(&self) -> bool {
+        self.private.load(Ordering::SeqCst)
+    }
     fn try_clipboard_text(&self) -> Option<Option<String>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        let stall = std::mem::take(&mut *self.stall.lock().unwrap());
+        if !stall.is_zero() {
+            std::thread::sleep(stall);
+            *self.count.lock().unwrap().as_mut().unwrap() += 1;
+        }
+        if self
+            .failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            *self.count.lock().unwrap().as_mut().unwrap() += 1;
+            return None;
+        }
         Some(self.text.lock().unwrap().clone())
     }
     fn clipboard_change_count(&self) -> Option<i64> {
@@ -609,7 +631,7 @@ async fn a_copy_read_before_the_baseline_is_taken_does_not_replace_it() {
     live.copy("old");
     let mut pump = ClipboardPump::start(live.clone());
     let r = pump.readings.clone();
-    let landed = |want: &str| r.slot.relock().as_ref() == Some(&Reading::Text(some(want)));
+    let landed = |want: &str| r.slot.relock().as_ref() == Some(&(Reading::Text(some(want)), false));
     let wait = async |done: &dyn Fn() -> bool| {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !done() {
@@ -671,6 +693,126 @@ async fn an_unmoved_change_counter_costs_no_read() {
     assert_eq!(live.reads.load(Ordering::SeqCst), reads, "a tick read only the counter");
     live.copy("new");
     assert_eq!(pump.next_reading().await, Some(Reading::Text(some("new"))));
+}
+
+/// A watched clipboard with a change counter that holds "old" when a pump starts, after `set`.
+fn counted(set: impl Fn(&Live)) -> (Arc<Live>, ClipboardPump) {
+    let live = Arc::new(Live {
+        watched: true,
+        count: Mutex::new(Some(1)),
+        ..Live::default()
+    });
+    live.copy("old");
+    set(&live);
+    let pump = ClipboardPump::start(live.clone());
+    (live, pump)
+}
+
+/// Notifies the pump, and returns what it then sends; `None` too when nothing was read.
+async fn sent_after_notice(live: &Live, pump: &mut ClipboardPump) -> Option<String> {
+    (live.hook.lock().unwrap().as_ref().expect("the pump asked to be told"))();
+    let next = tokio::time::timeout(Duration::from_millis(500), pump.next_reading()).await;
+    pump.on_reading(next.ok()??, &mut |_| {})
+}
+
+/// The baseline of a start that could not be read, fed to the pump.
+async fn unreadable_start(pump: &mut ClipboardPump) {
+    let first = pump.next_reading().await.unwrap();
+    assert_eq!(first, Reading::Unreadable);
+    assert_eq!(pump.on_reading(first, &mut |_| {}), None);
+}
+
+#[tokio::test]
+async fn after_a_private_start_the_next_copy_is_sent_and_private_ones_never_are() {
+    let (live, mut pump) = counted(|l| l.private.store(true, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    live.copy("another secret");
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    assert_eq!(live.reads.load(Ordering::SeqCst), 0, "a private copy is not even read");
+    live.private.store(false, Ordering::SeqCst);
+    live.copy("url");
+    assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
+}
+
+#[tokio::test]
+async fn after_a_private_start_and_an_auto_clear_the_next_copy_is_sent() {
+    let (live, mut pump) = counted(|l| l.private.store(true, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    live.private.store(false, Ordering::SeqCst);
+    *live.text.lock().unwrap() = None;
+    *live.count.lock().unwrap() = Some(3);
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    live.copy("url");
+    assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
+}
+
+#[tokio::test]
+async fn what_sat_there_at_the_start_is_not_sent_however_it_turns_readable() {
+    // Looked private (a marker that could not be read), then reads as normal text, nothing copied.
+    let (live, mut pump) = counted(|l| l.private.store(true, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    live.private.store(false, Ordering::SeqCst);
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    // The failed reads of the start moved the counter themselves, which is no copy.
+    let (live, mut pump) = counted(|l| l.failing.store(1 + READ_RETRIES as usize, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    live.copy("url");
+    assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
+}
+
+#[tokio::test]
+async fn a_later_read_that_moves_the_counter_itself_is_no_new_copy() {
+    let (live, mut pump) = counted(|l| l.private.store(true, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    live.private.store(false, Ordering::SeqCst);
+    *live.stall.lock().unwrap() = Duration::from_millis(1);
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+    live.copy("url");
+    assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_read_that_timed_out_may_move_the_counter_later_and_sends_nothing() {
+    let late = BASELINE_TIMEOUT + Duration::from_millis(500);
+    let (live, mut pump) = counted(|l| *l.stall.lock().unwrap() = late);
+    unreadable_start(&mut pump).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent_after_notice(&live, &mut pump).await, None);
+}
+
+#[tokio::test]
+async fn a_reading_taken_before_the_copy_is_not_sent_on_its_proof() {
+    let (live, mut pump) = counted(|l| l.private.store(true, Ordering::SeqCst));
+    unreadable_start(&mut pump).await;
+    let r = pump.readings.clone();
+    let notify = || (live.hook.lock().unwrap().as_ref().expect("the pump asked to be told"))();
+    let wait = async |done: &dyn Fn() -> bool| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the watcher read it");
+    };
+    // What sat there all along is read, and waits in the slot while the user copies.
+    live.private.store(false, Ordering::SeqCst);
+    notify();
+    wait(&|| r.slot.relock().is_some()).await;
+    let failing = 1 + READ_RETRIES as usize;
+    live.failing.store(failing, Ordering::SeqCst);
+    live.copy("url");
+    notify();
+    // The counter has been seen to move, and the copy is not read yet.
+    wait(&|| live.failing.load(Ordering::SeqCst) < failing).await;
+    let old = pump.next_reading().await.unwrap();
+    assert_eq!(pump.on_reading(old, &mut |_| {}), None, "read before the copy");
+    // The reads of the copy failed; a later notice reads and sends it.
+    wait(&|| live.failing.load(Ordering::SeqCst) == 0).await;
+    tokio::time::sleep(READ_RETRY_AFTER).await;
+    assert_eq!(sent_after_notice(&live, &mut pump).await, some("url"));
 }
 
 /// A clipboard that is private, and counts reads.

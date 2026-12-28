@@ -1,0 +1,24 @@
+Third-party notices
+
+Overdesk includes the open-source software and the font listed below, each under the licence printed with it.
+{{#each licenses}}
+{{!-- Only Overdesk's own crates are AGPL, and Overdesk's own LICENSE ships beside this file. --}}
+{{#unless (eq id "AGPL-3.0-only")}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}  {{{crate.repository}}}
+{{#if crate.authors}}
+    Authors: {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{{this}}}{{/each}}
+{{/if}}
+{{#if (eq crate.name "option-ext")}}
+  Source code of option-ext: https://crates.io/crates/option-ext/{{crate.version}}
+{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/unless}}
+{{/each}}

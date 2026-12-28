@@ -151,7 +151,8 @@ pub struct ClipboardSync {
     /// Whether the last copy was too large to share and has not been reported yet.
     too_large: bool,
     /// Whether the starting clipboard could not be read cleanly (private, changing, unreadable):
-    /// the first clean text read then becomes the baseline instead of being sent.
+    /// the first clean text read then becomes the baseline instead of being sent, unless
+    /// [`copied_since_start`](Self::copied_since_start) says it was copied later.
     baseline_unknown: bool,
 }
 
@@ -168,7 +169,8 @@ impl ClipboardSync {
     }
 
     /// Starts when the clipboard could not be read cleanly. The copy sitting there may be a
-    /// secret, so the first text read becomes the baseline and is never sent.
+    /// secret, so the first text read becomes the baseline and is never sent, unless
+    /// [`copied_since_start`](Self::copied_since_start) says it was copied later.
     pub fn unknown() -> Self {
         Self {
             baseline_unknown: true,
@@ -212,6 +214,12 @@ impl ClipboardSync {
             remote: std::mem::take(&mut self.remote),
             ..Self::unknown()
         };
+    }
+
+    /// Call only with proof that the clipboard changed after the start (its change counter moved): what is
+    /// read next is then a copy made during the session, not the one an unreadable start left there.
+    pub fn copied_since_start(&mut self) {
+        self.baseline_unknown = false;
     }
 
     /// Feeds one local reading; returns the text to send if it is a new, sendable copy.
@@ -303,8 +311,9 @@ struct Readings {
     /// The session's first reading until taken: kept apart from `slot`, so a copy read right after
     /// it cannot replace it and then be taken for the baseline (never sent).
     baseline: Mutex<Option<Reading>>,
-    /// The newest later reading not yet taken.
-    slot: Mutex<Option<Reading>>,
+    /// The newest later reading not yet taken, with whether the change counter had by then shown a
+    /// copy made after the baseline: proof for this reading only, never for one read before it.
+    slot: Mutex<Option<(Reading, bool)>>,
     /// Wakes the reader; a permit is kept if it was not waiting.
     wake: Notify,
     /// Set when the watcher ends.
@@ -313,8 +322,8 @@ struct Readings {
 
 impl Readings {
     /// Replaces the reading not yet taken.
-    fn put(&self, r: Reading) {
-        *self.slot.relock() = Some(r);
+    fn put(&self, r: Reading, copied: bool) {
+        *self.slot.relock() = Some((r, copied));
         self.wake.notify_one();
     }
 }
@@ -437,7 +446,8 @@ pub async fn change_count(p: &Arc<dyn Clipboard>) -> Option<i64> {
 }
 
 /// Publishes readings of the local clipboard to `readings`, a latest-wins slot. The first is the
-/// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly); later
+/// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly, which
+/// the flag of a later reading lifts where the change counter proves a new copy); later
 /// ones follow whenever it may have changed: on the watcher's notification (`watch` is held here so
 /// it stops with the task), else by polling.
 async fn watch_clipboard(
@@ -451,8 +461,15 @@ async fn watch_clipboard(
     let mut last = change_count(&platform).await;
     // A change counter makes a tick nearly free; without one every tick reads the clipboard.
     let every = poll_interval_for(last);
-    let baseline = tokio::time::timeout(BASELINE_TIMEOUT, baseline_reading(&platform))
-        .await
+    let first = tokio::time::timeout(BASELINE_TIMEOUT, baseline_reading(&platform)).await;
+    // Taken after the baseline: reading it can move the counter itself (Windows renders a delayed copy
+    // then), which is no new copy. None after a timeout, as that read may still be running.
+    let mut since = if first.is_ok() {
+        change_count(&platform).await
+    } else {
+        None
+    };
+    let baseline = first
         .ok()
         .flatten()
         .unwrap_or_else(|| (Reading::Unreadable, key(&Reading::Unreadable)));
@@ -461,6 +478,8 @@ async fn watch_clipboard(
     readings.wake.notify_one();
     let mut pacer = Pacer::new(every, watch.is_none() && last.is_none());
     let mut watching = watch.is_some();
+    // Stays set, so a read that fails or is replaced does not take the proof with it.
+    let mut copied = false;
     loop {
         // The watcher's thread owns the other clone of `wake` (inside its callback), so when only
         // this task holds it the thread has ended (a lost X connection) and nothing will notify
@@ -480,9 +499,21 @@ async fn watch_clipboard(
                 continue;
             }
         }
+        // Asked before the read, so what is read is no older than the change seen.
+        if let Some(was) = since
+            && change_count(&platform).await.is_some_and(|c| c != was)
+        {
+            copied = true;
+            since = None;
+        }
         // Not a clean read (private, changing, failed): nothing is published, so a clipboard that
         // was merely held for a moment is not taken for cleared and its old text for a new copy.
-        let Some((reading, k)) = read_retrying(&platform, published).await else {
+        let read = read_retrying(&platform, published).await;
+        // Until a copy is proven, what this read moved itself (a delayed render) is not one.
+        if since.is_some() {
+            since = change_count(&platform).await;
+        }
+        let Some((reading, k)) = read else {
             pacer.observe(false);
             continue;
         };
@@ -491,7 +522,7 @@ async fn watch_clipboard(
         let changed = published != k;
         if changed {
             published = k;
-            readings.put(reading);
+            readings.put(reading, copied);
         }
         pacer.observe(changed);
     }
@@ -716,7 +747,14 @@ impl ClipboardPump {
                 // Held while the slot is taken: else the watcher could publish the baseline and a later
                 // copy in between, and the copy would be taken for the baseline.
                 let mut first = self.readings.baseline.relock();
-                first.take().or_else(|| self.readings.slot.relock().take())
+                first.take().or_else(|| {
+                    let (reading, copied) = self.readings.slot.relock().take()?;
+                    // Applied at the take: the caller feeds this reading before it takes another.
+                    if copied {
+                        self.sync.copied_since_start();
+                    }
+                    Some(reading)
+                })
             };
             if reading.is_some() {
                 return reading;

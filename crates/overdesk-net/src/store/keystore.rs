@@ -8,6 +8,10 @@
 //!   (headless, no session bus, keyring locked) the 0600 `key.der` file is used instead,
 //!   and a `key.der` from such a run is moved into the Secret Service on the next load
 //!   that finds one (stored, read back, then deleted; the key bytes never change).
+//! - iOS: a Keychain generic password in the access group the app shares with its extensions,
+//!   readable after the first unlock and never leaving the device. The account is the store
+//!   directory's name for the device key, and the hash of its `cert.der` for a named secret. The
+//!   files of the file store are moved in on the next load (stored, read back, then deleted).
 //! - Elsewhere: the plain `key.der` file with mode 0600.
 
 use std::path::Path;
@@ -16,12 +20,12 @@ use super::StoreWarning;
 use crate::transport::NetError;
 use zeroize::Zeroizing;
 
-/// Keychain service name of the device key on macOS.
-#[cfg(any(target_os = "macos", free_unix, test))]
+/// Keychain service name of the device key on macOS and iOS.
+#[cfg(any(target_os = "macos", target_os = "ios", free_unix, test))]
 const SERVICE: &str = "org.overdesk.Overdesk.device-key";
 
 /// Service name of the named secrets (`Store::save_secret`), apart from the device key's.
-#[cfg(any(target_os = "macos", free_unix, test))]
+#[cfg(any(target_os = "macos", target_os = "ios", free_unix, test))]
 const SECRETS: &str = "org.overdesk.Overdesk.secret";
 
 /// Deletes the `key.der` of `dir`, which only duplicates the key the OS store holds. A failed
@@ -42,7 +46,7 @@ pub(super) fn remove_stale_key_file(dir: &Path, w: &mut Vec<StoreWarning>) {
 /// warning is already given). It is seen by lstat, opened without creating, and seen again; the same
 /// inode both times means the descriptor is that plain file and not a link swapped in meanwhile.
 /// Gives whether the file was emptied.
-#[cfg(all(unix, any(free_unix, test)))]
+#[cfg(all(unix, any(free_unix, target_os = "ios", test)))]
 fn empty_plain_file(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(before) = std::fs::symlink_metadata(path) else {
@@ -59,19 +63,19 @@ fn empty_plain_file(path: &Path) -> bool {
         && file.set_len(0).is_ok()
 }
 
-/// Ends the move of a legacy `key.der` into the OS store. `read_back` is what reading the
-/// store after saving `key` gave: only the identical key lets the file go, and in every other
+/// Ends the move of a key or secret `file` into the OS store. `read_back` is what reading the
+/// store after saving `key` gave: only the identical bytes let the file go, and in every other
 /// case the file stays and the reason is a warning, so the key is never lost.
-#[cfg(free_unix)]
+#[cfg(any(free_unix, target_os = "ios", all(unix, test)))]
 pub(super) fn finish_import(
-    dir: &Path,
+    file: &Path,
     key: &[u8],
     read_back: Result<Option<Zeroizing<Vec<u8>>>, String>,
     w: &mut Vec<StoreWarning>,
 ) {
     match read_back {
         Ok(Some(back)) if back.as_slice() == key => {
-            if let Err(e) = std::fs::remove_file(dir.join("key.der")) {
+            if let Err(e) = std::fs::remove_file(file) {
                 w.push(StoreWarning::MigratedKeyFileKept(e.to_string()));
             }
         }
@@ -1260,7 +1264,7 @@ mod imp {
                     } else {
                         Err("the Secret Service did not take the key".to_owned())
                     };
-                    finish_import(dir, key, stored, w);
+                    finish_import(&dir.join("key.der"), key, stored, w);
                 }
                 Ok(file_key)
             }
@@ -1309,8 +1313,118 @@ mod imp {
     }
 }
 
+/// iOS: Keychain generic password, in-process. No access group is named: an item goes to the
+/// first `keychain-access-groups` entry of the process, which the app and its Share extension
+/// have in common, and reads search every group the process has.
+#[cfg(target_os = "ios")]
+mod imp {
+    use super::{NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing, empty_plain_file, file, finish_import};
+    use security_framework::access_control::{ProtectionMode, SecAccessControl};
+    use security_framework::base::Error;
+    use security_framework::passwords::{
+        PasswordOptions, delete_generic_password, get_generic_password, set_generic_password,
+        set_generic_password_options,
+    };
+
+    /// `errSecItemNotFound`.
+    const NOT_FOUND_CODE: i32 = -25300;
+
+    /// The Keychain service and account. The device key's account is the store folder's name, not
+    /// its path: iOS can give the app group's folder a new path, and the key must still be found.
+    ///
+    /// Items outlive a deleted app, the folder does not. A reinstall overwrites the device key,
+    /// but a named secret (a licence key, its token) belongs to the old one: its account is the
+    /// hash of `cert.der`, so a new identity never sees it. An error without a `cert.der`.
+    fn item(dir: &Path, name: Option<&str>) -> Result<(&'static str, String), NetError> {
+        let Some(name) = name else {
+            let folder = dir.file_name().unwrap_or_default().to_string_lossy();
+            return Ok((SERVICE, folder.into_owned()));
+        };
+        let Some(cert) = super::super::read_plain(&dir.join("cert.der"))? else {
+            return Err(NetError::Io("keychain: the store has no identity yet".into()));
+        };
+        let owner = overdesk_proto::hex::hex(&crate::pairing::fingerprint(&cert));
+        Ok((SECRETS, format!("{owner}#{name}")))
+    }
+
+    /// Wraps a Keychain error as [`NetError::Io`].
+    fn failed(e: Error) -> NetError {
+        NetError::Io(format!("keychain: {e}"))
+    }
+
+    /// The item's secret, `None` when there is none.
+    fn get(dir: &Path, name: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
+        let (service, account) = item(dir, name)?;
+        match get_generic_password(service, &account) {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(e) if e.code() == NOT_FOUND_CODE => Ok(None),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
+    /// Creates or updates the item. A new one can be read once the device has been unlocked after
+    /// a start (the app works in the background) and is never restored onto another device.
+    fn put(dir: &Path, name: Option<&str>, secret: &[u8]) -> Result<(), NetError> {
+        let (service, account) = item(dir, name)?;
+        // An update keeps the protection the item was made with; the query of one must not carry it.
+        if get(dir, name)?.is_some() {
+            return set_generic_password(service, &account, secret).map_err(failed);
+        }
+        let mut options = PasswordOptions::new_generic_password(service, &account);
+        let protection = ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly;
+        options.set_access_control(SecAccessControl::create_with_protection(Some(protection), 0).map_err(failed)?);
+        set_generic_password_options(secret, options).map_err(failed)
+    }
+
+    /// Backend of [`super::load`]. A file of the file store is newer than any item (one left by
+    /// an earlier install of the app), so it is used and moved in; it stays until that works.
+    pub(crate) fn load(
+        dir: &Path,
+        name: Option<&str>,
+        w: &mut Vec<StoreWarning>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, NetError> {
+        // An emptied file (a save could not delete it) is no secret.
+        let Some(secret) = file::load(dir, name, w)?.filter(|s| !s.is_empty()) else {
+            return get(dir, name);
+        };
+        let read_back = put(dir, name, &secret)
+            .and_then(|()| get(dir, name))
+            .map_err(|e| e.to_string());
+        finish_import(&file::path(dir, name), &secret, read_back, w);
+        Ok(Some(secret))
+    }
+
+    /// Backend of [`super::save`]: the Keychain only.
+    pub(crate) fn save(
+        dir: &Path,
+        name: Option<&str>,
+        secret: &[u8],
+        w: &mut Vec<StoreWarning>,
+    ) -> Result<(), NetError> {
+        put(dir, name, secret)?;
+        // A file left now would be taken for a newer secret: one that cannot go is emptied.
+        if let Err(e) = file::delete(dir, name) {
+            if !empty_plain_file(&file::path(dir, name)) {
+                return Err(e);
+            }
+            w.push(StoreWarning::StaleKeyFile(e.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Backend of [`super::delete`]: the item and any file not yet moved in.
+    pub(crate) fn delete(dir: &Path, name: Option<&str>) -> Result<(), NetError> {
+        file::delete(dir, name)?;
+        let (service, account) = item(dir, name)?;
+        match delete_generic_password(service, &account) {
+            Err(e) if e.code() != NOT_FOUND_CODE => Err(failed(e)),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Platforms with no OS key store: the file is the store.
-#[cfg(not(any(target_os = "macos", windows, free_unix)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows, free_unix)))]
 use file as imp;
 
 /// The 0600 `key.der` file.
@@ -1333,7 +1447,9 @@ mod file {
         Ok(super::super::read_plain(&path(dir, name))?.map(Zeroizing::new))
     }
 
-    /// Backend of [`super::save`]; a plain file has nothing to warn about.
+    /// Backend of [`super::save`]; a plain file has nothing to warn about. iOS only reads these
+    /// files, but for the test key store.
+    #[cfg(any(not(target_os = "ios"), all(feature = "test-keystore", not(test))))]
     pub(crate) fn save(
         dir: &Path,
         name: Option<&str>,
