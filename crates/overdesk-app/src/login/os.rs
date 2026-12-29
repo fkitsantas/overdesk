@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Writing the login item into the real user's login items (the LaunchAgent, the registry, the autostart
-//! file): the one thing the tests must not do. What it writes is decided and tested in the parent module
-//! (`item`, `desktop_entry`, `apply_default_with`).
+//! file): the one thing the tests must not do, so the Mac test calls it only in a child process whose
+//! `HOME` is a scratch folder. What it writes is decided and tested in the parent module
+//! (`item`, `launch_agent`, `desktop_entry`, `apply_default_with`).
 
 use super::is_enabled;
-#[cfg(not(free_unix))]
+#[cfg(windows)]
 use super::item;
+#[cfg(target_os = "macos")]
+use super::{agent_file, launch_agent};
 #[cfg(free_unix)]
 use super::{autostart_file, desktop_entry, launch_path};
-#[cfg(free_unix)]
+#[cfg(not(windows))]
 use std::path::Path;
 
 /// Registers or removes the login item.
@@ -29,7 +32,26 @@ pub fn set(on: bool) -> Result<(), String> {
 }
 
 /// Registers or removes the login item.
-#[cfg(not(free_unix))]
+#[cfg(target_os = "macos")]
+pub fn set(on: bool) -> Result<(), String> {
+    let file = agent_file()?;
+    if !on {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let exe = overdesk_proto::current_exe().map_err(|e| e.to_string())?;
+    // An app moved while running would register a path with nothing at it.
+    if !exe.exists() {
+        return Err(format!("the app is no longer at {}", exe.display()));
+    }
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    overdesk_net::store::write_private(&file, launch_agent(&exe).as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Registers or removes the login item.
+#[cfg(windows)]
 pub fn set(on: bool) -> Result<(), String> {
     let item = item()?;
     if on { item.enable() } else { item.disable() }.map_err(|e| e.to_string())

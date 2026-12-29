@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! "Open at login", per user and never admin: a LaunchAgent in `~/Library/LaunchAgents`
-//! on macOS, the `HKCU\...\Run` key on Windows (both through the `auto-launch` crate), an
-//! XDG autostart `.desktop` file in `~/.config/autostart` on Linux, FreeBSD and OpenBSD,
-//! written here because the crate ignores `XDG_CONFIG_HOME` and `Hidden=true` and does not support OpenBSD.
+//! on macOS and an XDG autostart `.desktop` file in `~/.config/autostart` on Linux, FreeBSD and OpenBSD,
+//! both written here; the `HKCU\...\Run` key on Windows, through the `auto-launch` crate.
 //! The login item passes `--background`, so the app starts hidden in the tray instead of opening its window
 //! at every login.
 //!
-//! macOS uses the LaunchAgent mode on purpose: it only writes a plist the user owns and
-//! works for an ad-hoc-signed app. The AppleScript mode would trigger an Automation
-//! permission prompt for System Events, and SMAppService needs a signed, notarised bundle.
+//! macOS uses a LaunchAgent on purpose: it is only a plist the user owns and works for an
+//! ad-hoc-signed app. A System Events login item would trigger an Automation permission
+//! prompt, and SMAppService needs a signed, notarised bundle.
 
 use std::path::Path;
 
 mod os;
 pub use os::{change, set};
 
-#[cfg(not(free_unix))]
-use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
+#[cfg(windows)]
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
 
 /// The login item's name: the app's bundle identifier, which is also the LaunchAgent label.
 const NAME: &str = "org.overdesk.Overdesk";
@@ -98,6 +97,49 @@ fn autostart_file() -> Result<std::path::PathBuf, String> {
     Ok(config.join("autostart").join(format!("{NAME}.desktop")))
 }
 
+/// `text` as the XML text of a plist `<string>`.
+#[cfg(any(test, target_os = "macos"))]
+fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The LaunchAgent's text for the program at `path`. Byte for byte what earlier versions wrote through the
+/// `auto-launch` crate, so a login item they made reads as ours.
+#[cfg(any(test, target_os = "macos"))]
+fn launch_agent(path: &Path) -> String {
+    let path = xml_text(&path.to_string_lossy());
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "  <dict>\n",
+            "  <key>Label</key>\n",
+            "  <string>{name}</string>\n",
+            "  <key>AssociatedBundleIdentifiers</key>\n",
+            "  <array></array>\n",
+            "  <key>ProgramArguments</key>\n",
+            "  <array><string>{path}</string><string>{arg}</string></array>\n",
+            "  <key>RunAtLoad</key>\n",
+            "  <true/>\n",
+            "  </dict>\n",
+            "</plist>"
+        ),
+        name = NAME,
+        path = path,
+        arg = crate::BACKGROUND_ARG
+    )
+}
+
+/// The LaunchAgent file, `~/Library/LaunchAgents/<NAME>.plist`.
+#[cfg(target_os = "macos")]
+fn agent_file() -> Result<std::path::PathBuf, String> {
+    let home = std::env::home_dir()
+        .filter(|p| p.is_absolute())
+        .ok_or("no home folder")?;
+    Ok(home.join("Library/LaunchAgents").join(format!("{NAME}.plist")))
+}
+
 /// The Windows Run value's program: quoted, so a space in the path (a user name) cannot
 /// split it into another program.
 #[cfg(any(test, windows))]
@@ -106,13 +148,13 @@ fn quoted(path: &str) -> String {
 }
 
 /// An error as the sentence the window shows.
-#[cfg(not(free_unix))]
+#[cfg(windows)]
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
 /// The login item for the running executable.
-#[cfg(not(free_unix))]
+#[cfg(windows)]
 fn item() -> Result<AutoLaunch, String> {
     overdesk_proto::current_exe()
         .map_err(text)
@@ -120,17 +162,14 @@ fn item() -> Result<AutoLaunch, String> {
 }
 
 /// The login item for the program at `exe`.
-#[cfg(not(free_unix))]
+#[cfg(windows)]
 fn item_for(exe: &Path) -> Result<AutoLaunch, String> {
     let appimage = overdesk_proto::running_appimage(exe);
-    let path = launch_path(exe, appimage.as_deref()).to_string_lossy();
-    #[cfg(windows)]
-    let path = quoted(&path);
+    let path = quoted(&launch_path(exe, appimage.as_deref()).to_string_lossy());
     AutoLaunchBuilder::new()
         .set_app_name(NAME)
         .set_app_path(&path)
         .set_args(&[crate::BACKGROUND_ARG])
-        .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
         .build()
         .map_err(text)
@@ -153,18 +192,22 @@ pub fn is_enabled() -> bool {
 }
 
 /// Whether Overdesk is registered to open at login.
-#[cfg(not(free_unix))]
+#[cfg(target_os = "macos")]
+pub fn is_enabled() -> bool {
+    agent_file().is_ok_and(|f| f.exists())
+}
+
+/// Whether Overdesk is registered to open at login.
+#[cfg(windows)]
 pub fn is_enabled() -> bool {
     // A login item that cannot be read is not on.
     item().ok().and_then(|i| i.is_enabled().ok()).unwrap_or(false)
 }
 
-/// Whether the LaunchAgent `plist` starts the program at `path`, which the crate writes into it as XML text.
+/// Whether the LaunchAgent `plist` starts the program at `path`.
 #[cfg(target_os = "macos")]
 fn names(plist: &str, path: &Path) -> bool {
-    let path = path.to_string_lossy();
-    let path = path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    plist.contains(&format!("<string>{path}</string>"))
+    plist.contains(&format!("<string>{}</string>", xml_text(&path.to_string_lossy())))
 }
 
 /// Whether the login item is on and may start another path than `program`. On Windows and the free systems writing
@@ -172,9 +215,8 @@ fn names(plist: &str, path: &Path) -> bool {
 /// Mac it does not, so a right LaunchAgent is never touched there.
 fn stale(program: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME")
-        && let Ok(plist) =
-            std::fs::read_to_string(std::path::PathBuf::from(home).join(format!("Library/LaunchAgents/{NAME}.plist")))
+    if let Ok(file) = agent_file()
+        && let Ok(plist) = std::fs::read_to_string(file)
         && names(&plist, program)
     {
         return false;

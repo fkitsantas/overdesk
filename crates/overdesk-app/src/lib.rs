@@ -1813,8 +1813,6 @@ async fn relay(mut rx: watch::Receiver<AppState>, out: &mut iced::futures::chann
 // Re-exported for the official build, which keeps its licence in the same folder as the identity.
 pub use ext::{Ctx, ExtMsg, Extension, Host, MenuItemSpec, Msg, ProUi, Slot, StatusLine};
 pub use overdeskd::store_dir;
-#[doc(hidden)]
-pub use sys::device_name;
 
 /// A fresh, empty folder for one test: the daemon's own helper.
 #[cfg(test)]

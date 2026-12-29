@@ -824,7 +824,8 @@ pub async fn pair_with_user(
 const MOVE_FORGIVE_EVERY: Duration = Duration::from_secs(60);
 
 /// Drops `id`'s dial backoff in `retry` because it was announced at a new address, at most once per
-/// `MOVE_FORGIVE_EVERY` (tracked in `forgiven`). Returns whether the backoff was dropped.
+/// `MOVE_FORGIVE_EVERY` (tracked in `forgiven`). With no backoff to drop, none of that allowance is used, so a first
+/// sighting does not hold back a later move. Returns whether the backoff was dropped.
 pub fn forgive_move(
     retry: &mut BTreeMap<PeerId, Instant>,
     forgiven: &mut BTreeMap<PeerId, Instant>,
@@ -834,10 +835,13 @@ pub fn forgive_move(
     if forgiven.get(&id).is_some_and(|t| now < *t + MOVE_FORGIVE_EVERY) {
         return false;
     }
+    if retry.remove(&id).is_none() {
+        return false;
+    }
     forgiven.insert(id, now);
     // Old entries only matter for one window; keep the map as small as the peers that moved.
     forgiven.retain(|_, t| now < *t + MOVE_FORGIVE_EVERY);
-    retry.remove(&id).is_some()
+    true
 }
 
 #[cfg(test)]

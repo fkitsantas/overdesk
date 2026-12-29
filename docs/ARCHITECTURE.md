@@ -204,7 +204,7 @@ managed corporate laptops.
   profile (already done: `~/Library/Application Support/Overdesk` on macOS,
   `%LOCALAPPDATA%\Overdesk Data` on Windows: local, never roamed, and apart from the install folder).
 - **Start at login per-user:** a user-owned LaunchAgent in `~/Library/LaunchAgents` on macOS
-  (the LaunchAgent mode of `auto-launch`: it needs no signed bundle and no Automation prompt),
+  (a plist the app writes itself: it needs no signed bundle and no Automation prompt),
   the `HKCU\…\Run` key on Windows, and an XDG autostart file in `~/.config/autostart` on
   Linux and the BSDs. Every one passes `--background`, so the app starts hidden in the tray.
 - **Input access without admin:**

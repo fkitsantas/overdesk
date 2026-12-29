@@ -605,6 +605,7 @@ async fn a_pinned_peer_comes_in_while_pairing_is_closed_and_a_stranger_does_not(
 fn a_moved_device_skips_its_backoff_at_most_once_a_minute() {
     let (id, now) = (PeerId([7; 16]), Instant::now());
     let (mut retry, mut forgiven) = (BTreeMap::new(), BTreeMap::new());
+    assert!(!forgive_move(&mut retry, &mut forgiven, id, now), "nothing to drop");
     retry.insert(id, now + Duration::from_secs(60));
     assert!(forgive_move(&mut retry, &mut forgiven, id, now));
     assert!(retry.is_empty());

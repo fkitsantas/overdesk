@@ -347,13 +347,11 @@ fn fits_frame(text: &str) -> bool {
 #[doc(hidden)]
 pub const CLIPBOARD_TOO_LARGE: &str = "That copy is too big to share (over 1 MB), so it stayed on this computer.";
 
-/// How many times a read that failed (the clipboard held by another app) is made again; the Pro hub's reads too.
-#[doc(hidden)]
-pub const READ_RETRIES: u32 = 3;
+/// How many times a read that failed (the clipboard held by another app) is made again.
+const READ_RETRIES: u32 = 3;
 
 /// The pause before each such retry, and before the second look at an empty baseline.
-#[doc(hidden)]
-pub const READ_RETRY_AFTER: Duration = Duration::from_millis(200);
+const READ_RETRY_AFTER: Duration = Duration::from_millis(200);
 
 /// One checked clipboard read on the blocking pool: the OS may hold the clipboard or the text
 /// may be large, and a slow read must never delay injecting input. `Err(false)` when the read was not
@@ -401,7 +399,7 @@ async fn read_clean(p: Arc<dyn Clipboard>, last: Option<Key>) -> Result<(Reading
     })
 }
 
-/// Makes `read` again up to [`READ_RETRIES`] times, [`READ_RETRY_AFTER`] apart, while it fails with
+/// Makes `read` again up to `READ_RETRIES` times, `READ_RETRY_AFTER` apart, while it fails with
 /// `Err(true)` (worth trying again): the OS gives no second notice of a copy it could not be read
 /// for. `Err(false)` (a private or changing copy) is not retried. The Pro hub's reads use it too.
 #[doc(hidden)]
@@ -418,7 +416,7 @@ pub async fn retrying<T, F: Future<Output = Result<T, bool>>>(mut read: impl FnM
 }
 
 /// The session's first look made twice: when the first reading is `empty`, it is read once more
-/// after [`READ_RETRY_AFTER`], and the second is the baseline (no reading at all is returned as it
+/// after `READ_RETRY_AFTER`, and the second is the baseline (no reading at all is returned as it
 /// is). The OS reports a read that timed out or failed (X11, Windows) as "nothing there" too, and
 /// taking that for empty would send the text that was on the clipboard before the session as a new
 /// copy. The Pro hub's baseline uses it too.

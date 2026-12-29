@@ -72,6 +72,25 @@ fn the_windows_run_value_is_quoted() {
 }
 
 #[test]
+fn the_launch_agent_is_what_earlier_versions_wrote() {
+    let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+  <key>Label</key>
+  <string>org.overdesk.Overdesk</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array></array>
+  <key>ProgramArguments</key>
+  <array><string>/Users/a &amp; &lt;b&gt;/o</string><string>--background</string></array>
+  <key>RunAtLoad</key>
+  <true/>
+  </dict>
+</plist>"#;
+    assert_eq!(launch_agent(Path::new("/Users/a & <b>/o")), expected);
+}
+
+#[test]
 fn linux_installs_and_appimage() {
     let mount = Path::new("/tmp/.mount_OverdeXYZ/usr/bin/overdesk");
     let image = Path::new("/home/a/Apps/Overdesk.AppImage");
@@ -164,7 +183,7 @@ fn a_failed_registration_is_retried_on_the_next_start() {
     let _ = std::fs::remove_dir_all(&store);
 }
 
-#[cfg(not(free_unix))]
+#[cfg(windows)]
 #[test]
 fn the_login_item_starts_this_program_hidden_in_the_tray() {
     let item = item().unwrap();
@@ -172,16 +191,13 @@ fn the_login_item_starts_this_program_hidden_in_the_tray() {
     assert_eq!(item.get_args(), [crate::BACKGROUND_ARG]);
     let exe = std::env::current_exe().unwrap();
     let shown = exe.to_string_lossy();
-    #[cfg(target_os = "macos")]
-    assert_eq!(item.get_app_path(), shown); // the crate makes it XML text itself
-    #[cfg(windows)]
     assert_eq!(item.get_app_path(), quoted(&shown));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn open_at_login_reads_the_launch_agent() {
-    // The crate finds `~/Library/LaunchAgents` through `$HOME`, which cannot change under parallel
+    // `~/Library/LaunchAgents` is found through `$HOME`, which cannot change under parallel
     // tests, so the test runs itself in a child process whose home is a scratch folder.
     const HOME: &str = "OVERDESK_LOGIN_TEST_HOME";
     let Some(home) = std::env::var_os(HOME) else {
@@ -213,6 +229,15 @@ fn open_at_login_reads_the_launch_agent() {
     assert!(is_enabled() && !stale(here), "right as it is, so never written again");
     std::fs::remove_file(&plist).unwrap();
     assert!(!is_enabled());
+    // Turning it on and off writes and removes that file, making the folder of a new account.
+    std::fs::remove_dir(&agents).unwrap();
+    set(true).unwrap();
+    let exe = overdesk_proto::current_exe().unwrap();
+    assert_eq!(std::fs::read_to_string(&plist).unwrap(), launch_agent(&exe));
+    assert!(is_enabled() && !stale(&exe));
+    set(false).unwrap();
+    assert!(!plist.exists());
+    set(false).unwrap(); // already off
 }
 
 #[test]
@@ -225,7 +250,7 @@ fn a_development_build_never_registers_itself_at_login() {
     assert!(!is_packaged(&exe, local.as_deref(), appimage.as_deref()), "{exe:?}");
 }
 
-#[cfg(not(free_unix))]
+#[cfg(windows)]
 #[test]
 fn a_failure_shows_as_its_own_sentence() {
     assert_eq!(text(std::io::Error::other("no such program")), "no such program");

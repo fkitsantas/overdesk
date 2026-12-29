@@ -137,7 +137,7 @@ impl DeskSync {
     /// A Desk from the peer that lost to ours still ends the wait for its answer when it was written around
     /// our new monitors, as happens when both computers change theirs at once.
     fn answered_by(&mut self, desk: &Desk) {
-        if Seen::of(desk, self.me.0, self.peer.0).is_some_and(|s| s.mine == self.me.1) {
+        if self.awaiting_ms.is_some() && Seen::of(desk, self.me.0, self.peer.0).is_some_and(|s| s.mine == self.me.1) {
             self.awaiting_ms = None;
         }
     }

@@ -474,6 +474,7 @@ pub fn tree(items: &[Item], scale: f32) -> TreeUpdate {
                 n.set_live(accesskit::Live::Polite);
                 n
             }
+            // shortcut: value only, no caret or character ranges; add TextRun and selection once iced exposes the cursor.
             Kind::Field => {
                 let mut n = Node::new(if item.secret {
                     Role::PasswordInput
