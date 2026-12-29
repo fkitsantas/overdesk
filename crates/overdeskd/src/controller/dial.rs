@@ -621,7 +621,7 @@ impl Dial {
             Ended::PeerLeft => {
                 shared.leave(peer_id);
                 if shared.drop_gone(peer_id) {
-                    // It is off the network already: no later loss would end the mark, and its next announcement is its return.
+                    // Its goodbye on the network came during the session, so it is off already: its next announcement is its return.
                     shared.left.relock().remove(&peer_id);
                 }
                 let who = if named { peer } else { "The other computer".to_owned() };

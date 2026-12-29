@@ -126,6 +126,14 @@ fn an_import_that_cannot_be_used_sends_nothing_and_says_why() {
     form.path = "/no/such/overdesk-setup".into();
     assert!(run(&mut form, desk, "me", &mut moves).is_none());
     assert!(form.said.starts_with("The file could not be read"), "{}", form.said);
+    assert!(
+        !form.said.contains("not a file"),
+        "a missing file says why: {}",
+        form.said
+    );
+    form.path = std::env::temp_dir().display().to_string();
+    assert!(run(&mut form, desk, "me", &mut moves).is_none());
+    assert_eq!(form.said, "The file could not be read: it is not a file.");
     let (mut bad, _dir) = imported("nonsense");
     assert!(run(&mut bad, desk, "me", &mut moves).is_none());
     assert_eq!(bad.said, "Line 1 is not in the format of a setup file.");

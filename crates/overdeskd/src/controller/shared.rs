@@ -137,8 +137,10 @@ pub(super) struct Shared {
     pub(super) dir: PathBuf,
     /// Closes the running session's connection with a deliberate "bye".
     pub(super) closer: Mutex<Option<Closer>>,
-    /// Peers that disconnected on purpose; not redialed until they leave and reappear
-    /// on the network, or the user connects manually.
+    /// Peers that disconnected on purpose; not redialed until a session with them starts again or the user
+    /// connects manually. Dropping off the network does not end this: goodbyes and announcements are
+    /// unauthenticated, and one that comes back would otherwise be connected against its own Disconnect.
+    /// Only a goodbye heard on the network during the session does: that one left the network as it quit.
     pub(super) left: Mutex<BTreeSet<PeerId>>,
     /// The address each paired peer's last session was dialed at: tried first, since an
     /// announcement on the network is unauthenticated and may be forged, and the only one for a peer
@@ -673,11 +675,6 @@ impl Shared {
             log::info(format_args!("network changed; VPN active: {}", (self.vpn)()));
             self.network.notify_one();
             return;
-        }
-        if let Change::Lost(id) = &change {
-            // Gone from the network: a later reappearance is a fresh start. Anyone on the LAN
-            // can forge the goodbye, which at worst reconnects a paired device that left.
-            self.left.relock().remove(id);
         }
         self.hear_with(&pins, change);
     }

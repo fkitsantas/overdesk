@@ -1081,7 +1081,7 @@ async fn by_address(name: &str) -> Supervisor {
 #[tokio::test]
 async fn a_computer_lost_at_a_typed_address_is_redialed_there_until_it_left_or_was_disconnected_or_forgotten() {
     let redials = |sup: &mut Supervisor| {
-        sup.shared.left.relock().clear(); // as a later Connect to another computer, or a loss on the network, does
+        sup.shared.left.relock().clear(); // as a later Connect to another computer does
         sup.suppressed = false; // as any later session does
         sup.aimed = None; // only a new dial aims again
         sup.auto_dial(PeerId([9; 16]), Instant::now());
@@ -1126,6 +1126,45 @@ async fn a_computer_lost_at_a_typed_address_is_redialed_there_until_it_left_or_w
     let mut sup = by_address("typed-forgot").await;
     sup.command(Command::Forget(OTHER));
     assert!(!redials(&mut sup), "forgotten, also before the files are written");
+}
+
+#[tokio::test]
+async fn a_computer_that_left_is_not_redialed_when_it_drops_off_the_network_and_returns() {
+    use overdesk_net::discovery::rid::{rid, today};
+    use overdesk_net::discovery::{Change, Nearby};
+    // A paired device announces a rotating id: a goodbye under its permanent one is ignored before it gets here.
+    let key = PairKey::from_bytes([7; 32]);
+    let announced = rid(&key, &[2; 32], today());
+    for left in [false, true] {
+        let mut sup = by_address(if left { "returned-left" } else { "returned" }).await;
+        sup.shared.book.pin_blocking([2; 32], Some(key)).await.unwrap();
+        let found = Change::Found(Nearby {
+            id: announced,
+            name: "peer".into(),
+            os: Os::Linux,
+            address: "127.0.0.1:9".parse().unwrap(),
+            addresses: Vec::new(),
+            seen: 0,
+        });
+        sup.shared.on_change(found.clone());
+        if left {
+            sup.shared.leave(OTHER);
+        }
+        sup.shared.on_change(Change::Lost(announced));
+        assert!(sup.shared.found.relock().is_empty(), "the goodbye is heard");
+        sup.shared.on_change(found);
+        // The lower id, which dials at once.
+        sup.auto_dial(PeerId([0; 16]), Instant::now());
+        assert_eq!(sup.aimed == Some(OTHER), !left, "left: {left}");
+    }
+}
+
+#[test]
+fn a_manual_connect_lists_each_address_once_with_a_full_batch_of_the_other_announced_ones() {
+    let announced: Vec<usize> = (0..ANNOUNCED_AT_ONCE + 3).collect();
+    let expected: Vec<usize> = [1, 0].into_iter().chain(2..ANNOUNCED_AT_ONCE + 2).collect();
+    assert_eq!(manual_addresses(Some(1), Some(0), &announced), expected);
+    assert_eq!(manual_addresses(Some(20), Some(20), &[20, 21, 21]), [20, 21]);
 }
 
 /// A platform whose monitors a test changes.
@@ -1422,6 +1461,32 @@ async fn a_stranger_turned_away_for_a_delay_makes_the_owner_hear_why() {
     );
     drop(commands);
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_inbound_link_the_caller_does_not_allow_is_dropped_before_it_spends_an_admission() {
+    use overdesk_net::transport::Identity;
+    let (sup, _rx) = backing_off("inbound-allow", Phase::Idle);
+    sup.shared.set_pairing(Some(Instant::now() + PAIRING_WINDOW));
+    sup.node.set_gate(|_, _| true);
+    let addr = sup.node.local_addr().unwrap();
+    let (claims_tx, mut claims) = mpsc::channel(1);
+    for allowed in [false, true] {
+        let stranger = Node::bind(&Identity::generate().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut from = None;
+        let inbound = async {
+            let setup = sup.node.accept_with(|_| false).await.unwrap();
+            let allow = |link: &Link| {
+                from = Some(link.remote_address());
+                allowed
+            };
+            let window = &sup.shared.window;
+            admit_inbound(setup, |_| false, window, &claims_tx, allow, |n| panic!("{n}")).await;
+        };
+        let (_link, ()) = tokio::join!(stranger.connect(addr), inbound);
+        assert_eq!(claims.try_recv().is_ok(), allowed);
+        assert_eq!(sup.shared.window.admitted(from.unwrap()), allowed);
+    }
 }
 
 #[tokio::test(start_paused = true)]

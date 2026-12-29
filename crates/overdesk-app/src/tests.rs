@@ -1342,6 +1342,14 @@ fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition(
     );
     assert!(matches!(app.licence, form::Activation::Waiting { .. }));
     assert_eq!(app.apply(Message::CopyLink("1".into())).units(), 1);
+    // On macOS the line waits for the write: it is not said for one that has not happened, or failed.
+    #[cfg(target_os = "macos")]
+    {
+        assert!(matches!(app.licence, form::Activation::Waiting { copied: false, .. }));
+        let _ = app.apply(Message::LinkCopied(Err("refused".into())));
+        assert!(matches!(app.licence, form::Activation::Waiting { copied: false, .. }));
+        let _ = app.apply(Message::LinkCopied(Ok(())));
+    }
     assert!(matches!(app.licence, form::Activation::Waiting { copied: true, .. }));
     app.refresh_pro();
     assert!(app.pro);

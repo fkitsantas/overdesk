@@ -183,11 +183,11 @@ fn a_named_stranger_is_listed_and_forgotten_when_it_leaves() {
         .map(|d| (d.name.clone(), d.paired, d.address.port()))
         .collect();
     assert_eq!(listed, [("Desk PC".to_string(), false, 5001)]);
-    // The goodbye of a device we were told had left clears that mark, and takes it off the list.
+    // The goodbye of a device we were told had left takes it off the list; the mark stays.
     let id = rx.borrow().nearby[0].id;
     shared.left.relock().insert(id);
     shared.on_change(Change::Lost(id));
-    assert!(!shared.left.relock().contains(&id));
+    assert!(shared.left.relock().contains(&id));
     assert!(rx.borrow().nearby.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -477,6 +477,20 @@ pub async fn rebase(p: &Arc<dyn Clipboard>, since: &mut Option<i64>) {
     }
 }
 
+/// The change count to lift a private start from (see [`proven`]), where the first read was `refused` and the
+/// clipboard is flagged private. Only such a start can be lifted: after a failed or changing read nobody knows what
+/// was there, and the counter also moves when an app puts the same content back. Call it after that read, as reading
+/// can move the counter (Windows renders a delayed copy then), and never after a timeout, as the read may still be
+/// running. The Pro hub uses it too.
+#[doc(hidden)]
+pub async fn private_start(board: &Arc<dyn Clipboard>, refused: bool) -> Option<i64> {
+    if refused && is_private(board).await {
+        change_count(board).await
+    } else {
+        None
+    }
+}
+
 /// Publishes readings of the local clipboard to `readings`, a latest-wins slot. The first is the
 /// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly; where it
 /// was refused as private, the flag of a later reading lifts that once the change counter moves); later
@@ -494,15 +508,7 @@ async fn watch_clipboard(
     // A change counter makes a tick nearly free; without one every tick reads the clipboard.
     let every = poll_interval_for(last);
     let first = tokio::time::timeout(BASELINE_TIMEOUT, baseline_reading(&platform)).await;
-    // Only a start refused as private can be lifted: after a failed or changing read nobody knows what
-    // was there, and the counter also moves when an app puts the same content back. The counter is taken
-    // after the baseline, as reading it can move it (Windows renders a delayed copy then), and never
-    // after a timeout, as that read may still be running.
-    let mut since = if matches!(first, Ok(None)) && is_private(&platform).await {
-        change_count(&platform).await
-    } else {
-        None
-    };
+    let mut since = private_start(&platform, matches!(first, Ok(None))).await;
     let baseline = first
         .ok()
         .flatten()

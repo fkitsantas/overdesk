@@ -127,7 +127,7 @@ impl ImportForm {
 /// network share takes to give up, so it never runs on the window's thread.
 pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
     // A pipe or device would never end; only a plain file is read.
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+    if !std::fs::metadata(path).map_err(unread)?.is_file() {
         return Err(unread("it is not a file"));
     }
     let mut bytes = Vec::new();

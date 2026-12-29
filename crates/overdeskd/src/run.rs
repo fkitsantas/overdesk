@@ -30,7 +30,7 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Why a session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
-    /// The peer disconnected on purpose; do not dial it again until it reappears.
+    /// The peer disconnected on purpose; do not dial it again (the controller says when that ends).
     PeerLeft,
     /// The link was lost (network, sleep, crash); reconnecting is worthwhile.
     Lost,

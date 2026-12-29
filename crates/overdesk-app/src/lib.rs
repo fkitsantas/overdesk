@@ -628,6 +628,9 @@ enum Message {
     CancelActivate,
     /// The user chose to copy the Activate Pro page's link, for a browser that would not open.
     CopyLink(String),
+    /// The link reached the clipboard, or why not.
+    #[cfg(target_os = "macos")]
+    LinkCopied(Result<(), String>),
     /// The wait for the licence ended: the licensed email, or why not.
     Activated(Result<String, String>),
     /// Restart the app so newly granted permissions take effect.
@@ -1121,18 +1124,24 @@ impl App {
                 }
             }
             Message::CopyLink(text) => {
-                self.licence.copied();
                 // On macOS the toolkit's write would skip the clipboard lock; elsewhere it is the window's own clipboard.
                 #[cfg(target_os = "macos")]
-                return Task::future(async move {
-                    if let Err(e) = overdeskd::native::copy_text(&text) {
-                        overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
-                    }
-                })
-                .discard();
+                return Task::perform(
+                    async move { overdeskd::native::copy_text(&text).map_err(|e| e.to_string()) },
+                    Message::LinkCopied,
+                );
+                // The toolkit's write reports no result, so the line is shown as it starts.
                 #[cfg(not(target_os = "macos"))]
-                return iced::clipboard::write(text);
+                {
+                    self.licence.copied();
+                    return iced::clipboard::write(text);
+                }
             }
+            #[cfg(target_os = "macos")]
+            Message::LinkCopied(result) => match result {
+                Ok(()) => self.licence.copied(),
+                Err(e) => overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}")),
+            },
             Message::CancelActivate => {
                 if self.ext.as_ref().is_none_or(|e| e.cancel_activation()) {
                     self.licence.cancel();

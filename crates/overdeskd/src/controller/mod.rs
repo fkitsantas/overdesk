@@ -355,24 +355,15 @@ impl Supervisor {
                 shared.reset_backoff(expect);
                 self.aimed = expect;
                 self.stranger = false;
-                // A paired device: the address that worked last, the one chosen, then the first announced
-                // batch, raced, so a forged address sorted first cannot make the user's Connect fail.
-                let mut addresses = vec![address];
-                if let Some(id) = expect {
-                    let good = shared.good.relock().get(&id).copied();
-                    let found = shared.found.relock();
-                    let announced = found.get(&id).map(|n| &n.addresses[..]).unwrap_or_default();
-                    addresses.clear();
-                    for at in good
-                        .into_iter()
-                        .chain([address])
-                        .chain(announced.iter().copied().take(ANNOUNCED_AT_ONCE))
-                    {
-                        if !addresses.contains(&at) {
-                            addresses.push(at);
-                        }
+                let addresses = match expect {
+                    Some(id) => {
+                        let good = shared.good.relock().get(&id).copied();
+                        let found = shared.found.relock();
+                        let announced = found.get(&id).map(|n| &n.addresses[..]).unwrap_or_default();
+                        manual_addresses(good, Some(address), announced)
                     }
-                }
+                    None => vec![address],
+                };
                 self.active = Some(AbortOnDrop(dial(&self.node, shared, addresses, side, expect, None)));
             }
             // Already in a session: the UI only offers Connect when idle, and
@@ -579,17 +570,9 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
                 // handshakes never make the controller busy.
                 let (shared, claims) = (ctl.shared.clone(), claims_tx.clone());
                 tokio::spawn(async move {
-                    // Inbound setup failures are never published: any LAN host can cause them.
-                    let link = match setup.await {
-                        Ok(link) => link,
-                        Err(e) => return log_sparse(|| format!("inbound setup failed: {e}")),
-                    };
-                    let pinned = shared.pins().contains(&link.peer_fingerprint());
-                    match shared.window.admit_or_turn_away(link, pinned) {
-                        Ok(link) => queue_claim(&claims, link),
-                        Err(Some(notice)) => shared.notify(notice),
-                        Err(None) => {}
-                    }
+                    let pinned = |fp: &Fingerprint| shared.pins().contains(fp);
+                    let notify = |notice| shared.notify(notice);
+                    admit_inbound(setup, pinned, &shared.window, &claims, |_| true, notify).await;
                 });
             }
             Some(link) = claims.recv() => ctl.claim(link, my_id),
@@ -605,6 +588,37 @@ async fn control(node: Arc<Node>, shared: Arc<Shared>, mut commands: mpsc::Unbou
 pub fn queue_claim(claims: &mpsc::Sender<Link>, link: Link) {
     if let Err(TrySendError::Full(link) | TrySendError::Closed(link)) = claims.try_send(link) {
         link.close(CloseReason::Busy);
+    }
+}
+
+/// Sees one inbound connection through its `setup` and queues it to be claimed. A link `allow` refuses is dropped
+/// without a word, before the single-use pairing admission is spent; a stranger that may not pair is turned away, and
+/// `notify` gets what the user should be told about that, if anything. `pinned` is asked once setup is over, so it
+/// sees the pins of that moment.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub async fn admit_inbound(
+    setup: impl Future<Output = Result<Link, NetError>>,
+    pinned: impl FnOnce(&Fingerprint) -> bool,
+    window: &trust::PairingWindow,
+    claims: &mpsc::Sender<Link>,
+    allow: impl FnOnce(&Link) -> bool,
+    notify: impl FnOnce(String),
+) {
+    // Inbound setup failures are never published: any LAN host can cause them.
+    let link = match setup.await {
+        Ok(link) => link,
+        Err(e) => return log_sparse(|| format!("inbound setup failed: {e}")),
+    };
+    if !allow(&link) {
+        return;
+    }
+    let pinned = pinned(&link.peer_fingerprint());
+    match window.admit_or_turn_away(link, pinned) {
+        Ok(link) => queue_claim(claims, link),
+        Err(Some(notice)) => notify(notice),
+        Err(None) => {}
     }
 }
 
@@ -759,6 +773,24 @@ fn dial(
 /// Extension API used by Overdesk Pro.
 #[doc(hidden)]
 pub const ANNOUNCED_AT_ONCE: usize = 8;
+
+/// Where the user's Connect to a paired computer goes, raced: the address that worked last (`good`), then the one
+/// `typed`, then the first batch of the other `announced` ones, each once. So a forged address announced first cannot
+/// make every press fail.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn manual_addresses<A: Copy + Eq>(good: Option<A>, typed: Option<A>, announced: &[A]) -> Vec<A> {
+    let mut addresses: Vec<A> = good.into_iter().chain(typed).collect();
+    addresses.dedup();
+    let limit = addresses.len() + ANNOUNCED_AT_ONCE;
+    for &at in announced {
+        if addresses.len() < limit && !addresses.contains(&at) {
+            addresses.push(at);
+        }
+    }
+    addresses
+}
 
 /// Whether the automatic dial after `strikes` failures in a row goes to the address that worked last (when
 /// there is one), as against a batch of the announced ones: every second turn, starting with the first.
