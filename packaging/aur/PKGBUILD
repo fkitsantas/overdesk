@@ -9,7 +9,7 @@ url='https://overdesk.org'
 license=('AGPL-3.0-only')
 # The window-system libraries are dlopen()ed at run time, so they are real dependencies even though ldd does not list them.
 depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'wayland')
-makedepends=('rust' 'cargo')
+makedepends=('rust' 'cargo' 'cargo-about')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/fkitsantas/overdesk/archive/refs/tags/v$pkgver.tar.gz")
 # Replace with the real sum before publishing: `updpkgsums`.
@@ -17,12 +17,14 @@ sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  # Every target's crates: the notices step reads the whole dependency graph, offline.
+  cargo fetch --locked
 }
 
 build() {
   cd "$pkgname-$pkgver"
   CARGO_TARGET_DIR=target cargo build --frozen --release -p overdesk-app
+  scripts/notices.sh . crates/overdesk-app target/THIRD-PARTY-NOTICES.txt --offline --target "$CARCH-unknown-linux-gnu"
 }
 
 package() {
@@ -33,4 +35,6 @@ package() {
     install -Dm644 "assets/brand/icons/app-icon-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/overdesk.png"
   done
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 assets/fonts/Inter-LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/Inter-LICENSE.txt"
+  install -Dm644 target/THIRD-PARTY-NOTICES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.txt"
 }

@@ -1595,12 +1595,12 @@ fn first_screen((listen, post): (bool, bool)) -> Screen {
     }
 }
 
-/// A key pressed where no field or focused control took it: Tab (or Shift+Tab) moves the keyboard
-/// focus; PageUp, PageDown, Home, End and Space (Shift+Space back) scroll the page, so text below
-/// the fold can be reached without a mouse; a press with Ctrl, Alt or Logo held is left alone. A focused control takes Space itself (repeats too), so it only scrolls
-/// when nothing is focused.
-fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
-    use iced::keyboard::key::Named;
+/// The named key `event` presses, with its modifiers, when no control took it and it is no shortcut: Ctrl, Alt and
+/// Logo make one (Alt+Space, Ctrl+Tab, Cmd+Tab) that belongs to the system or a control.
+fn plain_key(
+    event: iced::Event,
+    status: iced::event::Status,
+) -> Option<(iced::keyboard::key::Named, iced::keyboard::Modifiers)> {
     let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
         key: iced::keyboard::Key::Named(key),
         modifiers,
@@ -1609,10 +1609,17 @@ fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id)
     else {
         return None;
     };
-    // Ctrl, Alt and Logo make a shortcut (Alt+Space, Ctrl+Tab, Cmd+Tab) that belongs to the system or a control.
-    if status != iced::event::Status::Ignored || modifiers.control() || modifiers.alt() || modifiers.logo() {
-        return None;
-    }
+    let taken = status != iced::event::Status::Ignored || modifiers.control() || modifiers.alt() || modifiers.logo();
+    (!taken).then_some((key, modifiers))
+}
+
+/// A key pressed where no field or focused control took it: Tab (or Shift+Tab) moves the keyboard
+/// focus; PageUp, PageDown, Home, End and Space (Shift+Space back) scroll the page, so text below
+/// the fold can be reached without a mouse; a press with Ctrl, Alt or Logo held is left alone. A focused control takes Space itself (repeats too), so it only scrolls
+/// when nothing is focused.
+fn tab_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
+    use iced::keyboard::key::Named;
+    let (key, modifiers) = plain_key(event, status)?;
     let back = if modifiers.shift() { -1.0 } else { 1.0 };
     match key {
         Named::Tab => Some(Message::Tab(modifiers.shift())),
@@ -1664,17 +1671,7 @@ fn zoom_key(event: &iced::Event) -> Option<Zoom> {
 /// and Escape puts it back. Keys with Ctrl, Alt or Logo held, and keys a control took, are left alone.
 fn move_key(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
     use iced::keyboard::key::Named;
-    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-        key: iced::keyboard::Key::Named(key),
-        modifiers,
-        ..
-    }) = event
-    else {
-        return None;
-    };
-    if status != iced::event::Status::Ignored || modifiers.control() || modifiers.alt() || modifiers.logo() {
-        return None;
-    }
+    let (key, modifiers) = plain_key(event, status)?;
     let step = |side| Some(Message::Nudge(side, modifiers.shift()));
     match key {
         Named::ArrowLeft => step(Side::Left),

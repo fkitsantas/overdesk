@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Writes the third-party notices that ship in every package: the licences of the crates built into one app,
-# then the embedded Inter font's. Used by the packaging scripts of both repos.
+# Writes third-party notices: the licences of the crates built into one app, then the embedded Inter font's.
+# Used by the packaging scripts of both repos and the AUR recipe; the BSD ports install only the font's licence.
 # Usage: notices.sh <repo root with about.toml> <app crate dir> <output file> [more cargo-about arguments,
 # e.g. --target aarch64-apple-ios, which replaces about.toml's targets]
 set -euo pipefail

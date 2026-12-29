@@ -180,6 +180,12 @@ async fn strangers_that_stall_after_tls_do_not_hold_handshake_slots_from_a_pinne
         server.admission.in_flight.relock().counts.is_empty(),
         "no handshake slot is held"
     );
+    // A setup that timed out frees its slot too, so a stranger must still be stalling (those over the unpaired cap
+    // are refused at once).
+    assert!(
+        strangers.iter().any(|(setup, _)| !setup.is_finished()),
+        "slots freed only by the stall timing out"
+    );
     let (d, l) = tokio::time::timeout(Duration::from_millis(900), async {
         tokio::join!(paired.connect(addr), async {
             server.accept_with(move |f| *f == pin).await.unwrap().await

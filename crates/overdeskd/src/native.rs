@@ -683,15 +683,23 @@ fn wayland_png_key() -> Option<u64> {
     }
 }
 
-/// The most decoded bytes (`width * height * 4`) taken from the clipboard as one image: the same
-/// ceiling the hub puts on images it shares.
-#[cfg(feature = "pro-clipboard")]
-const MAX_IMAGE_BYTES: u64 = 64 << 20;
-
 /// Whether a clipboard image of this size may be copied out.
 #[cfg(feature = "pro-clipboard")]
 fn image_within_cap(width: usize, height: usize) -> bool {
-    (width as u64).saturating_mul(height as u64).saturating_mul(4) <= MAX_IMAGE_BYTES
+    (width as u64).saturating_mul(height as u64).saturating_mul(4) <= crate::MAX_IMAGE_BYTES
+}
+
+/// What `clipboard_image` returns for `img`: over the cap, the size alone (saturated to `u32`).
+#[cfg(feature = "pro-clipboard")]
+fn image_reading(img: arboard::ImageData<'_>) -> (u32, u32, Vec<u8>) {
+    let side = |n| u32::try_from(n).unwrap_or(u32::MAX);
+    // The decode has happened, but a huge image is not copied on top of it.
+    let rgba = if image_within_cap(img.width, img.height) {
+        img.bytes.into_owned()
+    } else {
+        Vec::new()
+    };
+    (side(img.width), side(img.height), rgba)
 }
 
 impl Clipboard for NativePlatform {
@@ -724,11 +732,7 @@ impl Clipboard for NativePlatform {
                 return None;
             }
         };
-        // The decode has happened, but a huge image is not copied on top of it.
-        if !image_within_cap(img.width, img.height) {
-            return None;
-        }
-        Some((img.width as u32, img.height as u32, img.bytes.into_owned()))
+        Some(image_reading(img))
     }
 
     #[cfg(all(feature = "pro-clipboard", free_unix))]

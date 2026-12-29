@@ -166,15 +166,13 @@ async fn spawn_dyn(
 /// Runs the controller's loop `control` until it ends, supervised like a session: a panic in it shows an
 /// error instead of a window that never answers. Then saves a change still waiting for its timer.
 async fn supervise_control(last: Arc<Shared>, control: impl Future<Output = ()> + Send + 'static) {
-    let mut inner = AbortOnDrop(tokio::spawn(control));
-    if let Err(e) = (&mut inner.0).await
-        && e.is_panic()
-    {
-        log::warn(format_args!("the controller task panicked: {e}"));
-        last.begin(Phase::Error(
+    let on_panic = last.clone();
+    let _ = supervise(control, move || {
+        on_panic.begin(Phase::Error(
             "Something went wrong inside Overdesk. Please restart it.".into(),
         ));
-    }
+    })
+    .await;
     last.flush_now().await;
 }
 
@@ -976,7 +974,7 @@ pub fn supervise(
         if let Err(e) = (&mut inner.0).await
             && e.is_panic()
         {
-            log::warn(format_args!("session task panicked: {e}"));
+            log::warn(format_args!("a supervised task panicked: {e}"));
             on_panic();
         }
     })

@@ -323,3 +323,16 @@ fn a_clipboard_image_over_the_cap_is_refused() {
         "no overflow wraps it under the cap"
     );
 }
+
+#[cfg(feature = "pro-clipboard")]
+#[test]
+fn an_image_over_the_cap_is_reported_by_its_size_alone() {
+    let img = |width, height| arboard::ImageData {
+        width,
+        height,
+        bytes: (&[7u8; 4][..]).into(),
+    };
+    assert_eq!(image_reading(img(1, 1)), (1, 1, vec![7; 4]));
+    assert_eq!(image_reading(img(6016, 3384)), (6016, 3384, Vec::new()));
+    assert_eq!(image_reading(img(usize::MAX, 1)), (u32::MAX, 1, Vec::new()));
+}

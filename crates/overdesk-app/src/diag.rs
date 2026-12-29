@@ -470,10 +470,13 @@ fn save(facts: &Facts, osv: &str, store: &Path, downloads: Option<PathBuf>) -> R
 }
 
 /// Saves the diagnostics file, then opens the support page (`report`) or shows the file in the
-/// file manager. Blocking: it reads the OS version, the displays, the network and the log.
+/// file manager. Blocking: it reads the OS version, the displays, the network and the log, and gives the opener a
+/// moment to fail.
 pub(crate) fn run(facts: Facts, store: &Path, report: bool) -> Result<Saved, String> {
-    let open = |url: &str| sys::open(url);
-    let reveal = |file: &Path| sys::spawn_reaped(sys::reveal_command(file));
+    // An opener with no handler exits with a failure at once; the window then comes forward to say so.
+    let patience = std::time::Duration::from_secs(2);
+    let open = |url: &str| sys::spawn_checked(sys::opener(url)?, patience);
+    let reveal = |file: &Path| sys::spawn_checked(sys::reveal_command(file), patience);
     run_with(facts, store, report, downloads(), &open, &reveal)
 }
 

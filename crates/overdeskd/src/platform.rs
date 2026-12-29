@@ -10,6 +10,9 @@ use overdesk_platform::input::Captured;
 use overdesk_platform::text::KeyChar;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+/// The most decoded bytes (`width * height * 4`) of one clipboard image that is copied out or shared.
+pub const MAX_IMAGE_BYTES: u64 = 64 << 20;
+
 /// The local clipboard. Every method has a default that touches nothing (tests, headless), so an
 /// implementation overrides only what its OS offers. [`Platform`] requires it, and code that only
 /// reads or writes the clipboard (the clipboard pump, `read_checked_unless`) asks for just this.
@@ -29,7 +32,8 @@ pub trait Clipboard: Send + Sync + 'static {
     /// Replaces the clipboard's contents with `text`. May block; same default as above.
     fn set_clipboard_text(&self, _text: &str) {}
     /// The clipboard's current image as `(width, height, RGBA bytes)`, or `None` if it
-    /// holds none. Open-core plumbing for Pro: `run` never calls it, so Free stays text-only.
+    /// holds none. An image over [`MAX_IMAGE_BYTES`] comes with its size and no bytes, so that the caller can
+    /// tell the user it is too big. Open-core plumbing for Pro: `run` never calls it, so Free stays text-only.
     fn clipboard_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         None
     }

@@ -533,12 +533,12 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		xkeysym-0.2.1 \
 		yasna-0.6.0 \
 		yazi-0.2.2 \
-		zbus-5.19.0 \
-		zbus-6.6.0 \
+		zbus-5.19.1 \
+		zbus-6.9.0 \
 		zbus-lockstep-0.5.2 \
 		zbus-lockstep-macros-0.5.2 \
-		zbus_macros-5.19.0 \
-		zbus_macros-6.6.0 \
+		zbus_macros-5.19.1 \
+		zbus_macros-6.9.0 \
 		zbus_names-4.3.5 \
 		zbus_utils-6.2.0 \
 		zbus_xml-5.2.1 \

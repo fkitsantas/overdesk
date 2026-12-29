@@ -37,7 +37,7 @@ pub use overdesk_net::session::Me;
 pub use overdesk_net::session::PeerHello;
 pub use overdesk_platform::os_version;
 pub use overdesk_platform::text::KeyChar;
-pub use platform::{Clipboard, Platform};
+pub use platform::{Clipboard, MAX_IMAGE_BYTES, Platform};
 pub use redact::redact_action;
 #[doc(hidden)]
 pub use run::Cleanup;

@@ -15,8 +15,11 @@ MAINTAINER=	support@overdesk.org
 COMMENT=	Share one keyboard and mouse across your computers
 WWW=		https://overdesk.org
 
-LICENSE=	AGPLv3
-LICENSE_FILE=	${WRKSRC}/LICENSE
+# OFL11 is the embedded Inter font's.
+LICENSE=	AGPLv3 OFL11
+LICENSE_COMB=	multi
+LICENSE_FILE_AGPLv3=	${WRKSRC}/LICENSE
+LICENSE_FILE_OFL11=	${WRKSRC}/assets/fonts/Inter-LICENSE.txt
 
 # The window-system libraries are dlopen()ed (winit, xkbcommon-dl, softbuffer), so ldd never lists them:
 # they are real run-time dependencies. libxkbcommon also provides libxkbcommon-x11.

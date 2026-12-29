@@ -159,7 +159,7 @@ pub(super) fn open(target: &str) -> std::io::Result<()> {
 }
 
 /// The command that opens `target` in the browser, if it is an `https://` address.
-fn opener(target: &str) -> std::io::Result<std::process::Command> {
+pub(super) fn opener(target: &str) -> std::io::Result<std::process::Command> {
     use std::process::Command;
     if !target.starts_with("https://") {
         return Err(std::io::Error::new(
@@ -210,10 +210,17 @@ pub(super) fn reveal_command(file: &std::path::Path) -> std::process::Command {
 /// An error also when the system refuses the thread (a spawn that panicked here would end the app from its window's
 /// loop): the child then keeps running, and is reaped when this process ends. On unix a failed exit is logged.
 pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Result<()> {
-    let mut child = command.spawn()?;
+    let child = command.spawn()?;
+    reap(child, &command)
+}
+
+/// Waits for `child`, started from `command`, on a thread of its own (see [`spawn_reaped`]).
+fn reap(mut child: std::process::Child, command: &std::process::Command) -> std::io::Result<()> {
     // The name alone is logged: the arguments may hold an address with diagnostic facts in it.
     #[cfg(unix)]
     let program = command.get_program().to_owned();
+    #[cfg(not(unix))]
+    let _ = command;
     std::thread::Builder::new().spawn(move || {
         #[cfg(unix)]
         if let Ok(status) = child.wait()
@@ -226,6 +233,32 @@ pub(super) fn spawn_reaped(mut command: std::process::Command) -> std::io::Resul
         let _ = child.wait();
     })?;
     Ok(())
+}
+
+/// [`spawn_reaped`] that first gives the command `patience` to fail, so that the user hears of it: an exit other than
+/// success within it is an error. One still running then (`xdg-open` can stay for as long as the browser it started)
+/// counts as started. Blocking: not for the window's thread.
+#[cfg(unix)]
+pub(super) fn spawn_checked(mut command: std::process::Command, patience: std::time::Duration) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < patience {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let program = command.get_program().display();
+            return Err(std::io::Error::other(format!("{program} failed: {status}")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    reap(child, &command)
+}
+
+/// Explorer exits 1 on success, so on Windows a started command is all there is to check.
+#[cfg(not(unix))]
+pub(super) fn spawn_checked(command: std::process::Command, _patience: std::time::Duration) -> std::io::Result<()> {
+    spawn_reaped(command)
 }
 
 /// How long a quit gets before a further request to end counts as "it is stuck": a few times the shutdown grace.

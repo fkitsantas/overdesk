@@ -35,6 +35,8 @@ post-install:
 	${INSTALL_DATA_DIR} ${PREFIX}/share/icons/hicolor/256x256/apps
 	${INSTALL_DATA} ${WRKSRC}/assets/brand/icons/app-icon-256.png \
 		${PREFIX}/share/icons/hicolor/256x256/apps/overdesk.png
+	${INSTALL_DATA_DIR} ${PREFIX}/share/doc/overdesk
+	${INSTALL_DATA} ${WRKSRC}/assets/fonts/Inter-LICENSE.txt ${PREFIX}/share/doc/overdesk/
 
 .include "crates.inc"
 .include <bsd.port.mk>

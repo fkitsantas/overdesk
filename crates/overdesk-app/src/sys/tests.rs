@@ -271,6 +271,22 @@ fn an_opener_that_started_is_reaped_and_one_that_did_not_is_an_error() {
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_command_that_fails_in_time_is_an_error_and_one_still_running_counts_as_started() {
+    use std::process::Command;
+    use std::time::Duration;
+    let long = Duration::from_secs(60);
+    spawn_checked(Command::new("true"), long).unwrap();
+    let mut failing = Command::new("false");
+    failing.arg("https://overdesk.org/support?secret");
+    let e = spawn_checked(failing, long).unwrap_err().to_string();
+    assert!(e.starts_with("false failed") && !e.contains("secret"), "{e}");
+    let mut slow = Command::new("sh");
+    slow.args(["-c", "sleep 1; exit 1"]);
+    spawn_checked(slow, Duration::from_millis(50)).unwrap();
+}
+
 #[test]
 fn an_https_address_is_opened_by_the_systems_opener_as_one_argument() {
     let url = "https://overdesk.org/support?a=1&b=2 3";
