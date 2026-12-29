@@ -126,6 +126,7 @@ fn an_old_or_new_or_unable_peer_is_named_with_the_computer_to_update() {
 }
 
 use crate::testing::{Display, Silent};
+use overdesk_core::Rect;
 use overdesk_net::pairing::peer_id;
 use overdesk_net::store::Store;
 use overdesk_net::transport::{Identity, Node};
@@ -734,6 +735,48 @@ async fn a_display_that_changes_is_announced_to_the_peer_and_the_session_stays_u
     }
     let state = rx.borrow().clone();
     assert!(matches!(state.phase, Phase::Connected { .. }) && state.notice.is_none());
+}
+
+#[tokio::test]
+async fn monitors_that_change_during_a_session_are_kept_for_the_idle_desk() {
+    let rig = Rig::default();
+    rig.width.store(1000, Ordering::SeqCst);
+    let (shared, _rx, _dir) = shared("monitors-kept", rig.clone());
+    let (link, far) = linked().await;
+    shared.book.pin_blocking(link.peer_fingerprint(), None).await.unwrap();
+    let generation = shared.begin(Phase::Connecting {
+        host: "x".into(),
+        inbound: false,
+    });
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), None);
+    let fp = far.peer_fingerprint();
+    let rect = |x, w, h| Rect { x, y: 0, w, h };
+    let theirs = vec![rect(0, 100, 100), rect(100, 100, 100)];
+    let driver = async {
+        let me = Me::new("far", Os::Windows, 100, 100);
+        let mut s = establish(far, move |f| *f == fp, &me, Side::Left, None, vec![])
+            .await
+            .unwrap();
+        let id = s.me;
+        rig.width.store(2000, Ordering::SeqCst);
+        // Once it has told of its new display, this computer writes the Desk around the far end's new ones.
+        while !matches!(s.rx.recv_control().await.unwrap(), Control::Monitors { .. }) {}
+        let list = theirs.clone();
+        s.tx.send_control(&Control::Monitors { list }).await.unwrap();
+        crate::testing::wait_for("both lists", || {
+            *shared.mine.relock() == [rect(0, 2000, 800)]
+                && shared
+                    .peers
+                    .relock()
+                    .get(&id)
+                    .is_some_and(|k| k.name == "far" && k.monitors == theirs)
+        })
+        .await;
+    };
+    tokio::select! {
+        () = dial.run(Ok(link), Side::Right, Direction::Outbound, None) => panic!("the session ended before both lists were kept"),
+        r = tokio::time::timeout(Duration::from_secs(20), driver) => r.expect("both lists are kept"),
+    }
 }
 
 #[tokio::test]

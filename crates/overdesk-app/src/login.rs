@@ -2,8 +2,9 @@
 //! "Open at login", per user and never admin: a LaunchAgent in `~/Library/LaunchAgents`
 //! on macOS, the `HKCU\...\Run` key on Windows (both through the `auto-launch` crate), an
 //! XDG autostart `.desktop` file in `~/.config/autostart` on Linux, FreeBSD and OpenBSD,
-//! written here because the crate leaves the `Exec` path unquoted. The login item passes `--background`, so the app
-//! starts hidden in the tray instead of opening its window at every login.
+//! written here because the crate ignores `XDG_CONFIG_HOME` and `Hidden=true` and does not support OpenBSD.
+//! The login item passes `--background`, so the app starts hidden in the tray instead of opening its window
+//! at every login.
 //!
 //! macOS uses the LaunchAgent mode on purpose: it only writes a plist the user owns and
 //! works for an ad-hoc-signed app. The AppleScript mode would trigger an Automation

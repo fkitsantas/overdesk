@@ -522,6 +522,7 @@ impl Dial {
         let saver = shared.clone();
         let (id, name, os) = (s.peer, s.peer_name.clone(), s.peer_os);
         let monitors = seen.map(|s| s.theirs.monitors().to_vec()).unwrap_or_default();
+        let mut theirs = monitors.clone();
         let fp = *peer_fp;
         // Not awaited: a stale generation makes the write a no-op, and Connected must not wait on fsync.
         drop(tokio::task::spawn_blocking(move || {
@@ -592,7 +593,21 @@ impl Dial {
         let mut on_desk = {
             let (shared, peer, my_name) = (shared.clone(), peer.clone(), my_name.to_owned());
             let (me, id, os) = (s.me, peer_id, s.peer_os);
-            move |desk: &overdesk_proto::Desk| shared.desk_changed(generation, desk, (me, &my_name), (id, &peer, os))
+            move |desk: &overdesk_proto::Desk| {
+                shared.desk_changed(generation, desk, (me, &my_name), (id, &peer, os));
+                // A display changed mid-session: the idle desk draws the lists this Desk was written from.
+                let Some(seen) = Seen::of(desk, me, id) else { return };
+                shared.set_mine(seen.mine.monitors().to_vec());
+                // Only a new list is written, so a drag stays on the batched placement write.
+                if seen.theirs.monitors() != theirs {
+                    theirs = seen.theirs.monitors().to_vec();
+                    let (saver, list) = (shared.clone(), theirs.clone());
+                    // No name: the saved one stays.
+                    drop(tokio::task::spawn_blocking(move || {
+                        saver.learn_peer_of(generation, &fp, id, ("", os), list);
+                    }));
+                }
+            }
         };
         let started = Instant::now();
         let ended = run_session(

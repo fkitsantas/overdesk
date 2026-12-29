@@ -201,7 +201,7 @@ pub(super) struct Shared {
     /// This device's id.
     id: PeerId,
     /// This device's monitors, box-relative, as last read; empty until read (then the whole screen).
-    mine: Mutex<Vec<Rect>>,
+    pub(super) mine: Mutex<Vec<Rect>>,
     /// The newest placement decided for each peer, by a session or by the user. It may not be on
     /// disk yet: a write takes the value from here when it runs, so saves that finish out of order
     /// cannot bring an older one back.

@@ -47,7 +47,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies.accesskit_unix]
 version = "0.24.2"
 
-# Linux and the BSDs write the XDG autostart file themselves (src/login.rs): the crate leaves its path unquoted.
+# Linux and the BSDs write the XDG autostart file themselves (src/login.rs): the crate ignores XDG_CONFIG_HOME and Hidden=true and has no OpenBSD support.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 # 0.6.1 or later: it makes the path XML text itself, and before that it could not register one with an & in it.
 auto-launch = "0.6.1"

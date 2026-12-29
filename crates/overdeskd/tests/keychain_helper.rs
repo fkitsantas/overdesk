@@ -48,8 +48,8 @@ fn helper(frame: &[u8]) -> (Vec<u8>, Option<i32>) {
     (out, child.wait().unwrap().code())
 }
 
-/// A process that is not the Overdesk executable gets nothing, even for a valid request on an
-/// item that exists. The success path is `overdesk-net`'s `tests/keychain_helper.rs`.
+/// A process that is not the Overdesk executable gets nothing, even for a valid request.
+/// The success path is `overdesk-net`'s `tests/keychain_helper.rs`.
 #[test]
 fn the_helper_refuses_a_parent_that_is_not_the_same_executable() {
     let account = format!(
