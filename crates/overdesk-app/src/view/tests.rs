@@ -961,7 +961,6 @@ impl ProUi for Words {
             Slot::Page => return None,
             Slot::Banner => "ext banner",
             Slot::Nearby => "ext nearby",
-            Slot::Address => "ext address",
             Slot::Settings => "ext settings",
             Slot::Phones => "ext phones",
             Slot::Desk => "ext desk",
@@ -991,14 +990,7 @@ fn an_extension_adds_to_the_slots_of_the_idle_page_and_its_nearby_row_keeps_the_
     app.ext = Some(Arc::new(Words));
     app.form.open = true;
     let mut ui = page(&app);
-    for word in [
-        "ext banner",
-        "ext nearby",
-        "ext address",
-        "ext phones",
-        "ext settings",
-        "ext desk",
-    ] {
+    for word in ["ext banner", "ext nearby", "ext phones", "ext settings", "ext desk"] {
         assert!(has(&mut ui, word), "{word}");
     }
     assert!(has(&mut ui, "Looking for computers on your network…"));
@@ -1023,7 +1015,7 @@ fn the_phones_and_the_licence_row_come_after_the_pairing_parts_and_before_the_se
     };
     let order = [
         at("ext nearby"),
-        at("ext address"),
+        at("Address of the other computer"),
         at("ext phones"),
         at("Activate Pro"),
         at("Open at login: Off"),

@@ -602,8 +602,6 @@ pub(crate) async fn run_session(
     // hop between them and the engine.
     let (events, queue) = channel::<Event>(EVENT_QUEUE);
     let (why, mut ended) = oneshot::channel();
-    // Why a send found the link down, in case the reader has not reported yet.
-    let mut from_send = None;
     let (display_tx, display_changed) = tokio::sync::mpsc::unbounded_channel();
     let sources = Sources {
         local,
@@ -645,7 +643,9 @@ pub(crate) async fn run_session(
         platform: &*platform,
     };
     let ms = || epoch.elapsed().as_millis() as u64;
-    loop {
+    // Every exit says why a send or the Desk ended the session (`None` if neither did), in case the reader has not
+    // reported yet.
+    let from_send = loop {
         lp.sources.desk_due = sync
             .as_ref()
             .and_then(|s| s.due().into_iter().chain(s.monitors_due()).chain(s.answer_due()).min())
@@ -656,8 +656,7 @@ pub(crate) async fn run_session(
                 match sync.as_mut().map(|s| s.local(placement)) {
                     Some(Ok(Some(desk))) => {
                         if let ended @ Some(_) = lp.lay_and_send(desk, on_desk).await {
-                            from_send = ended;
-                            break;
+                            break ended;
                         }
                     }
                     Some(Err(e)) => log::warn(format_args!("that arrangement does not fit: {e}")),
@@ -668,8 +667,7 @@ pub(crate) async fn run_session(
             Step::DeskDue => {
                 if sync.as_ref().is_some_and(|s| s.unanswered(ms())) {
                     log::warn("the peer did not lay out our new monitors, so the session ends");
-                    from_send = Some(Ended::Display);
-                    break;
+                    break Some(Ended::Display);
                 }
                 // A held monitor list goes on as if it had just arrived; a held Desk is due on the next turn.
                 if let Some(theirs) = sync.as_mut().and_then(|s| s.take_due_monitors(ms())) {
@@ -680,8 +678,7 @@ pub(crate) async fn run_session(
                     match sync.as_mut().map(|s| s.take_due(ms())) {
                         Some(Ok(Some(desk))) => {
                             if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                                from_send = ended;
-                                break;
+                                break ended;
                             }
                         }
                         Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
@@ -695,14 +692,13 @@ pub(crate) async fn run_session(
                     lp.actions.push_back(Action::Send(Control::Clipboard { text }));
                     // A failed send means the link is going down; the reader reports the loss.
                     if let Some(e) = lp.flush().await {
-                        from_send = Some(e);
-                        break;
+                        break Some(e);
                     }
                 }
                 continue;
             }
             Step::Skip => continue,
-            Step::Stop => break,
+            Step::Stop => break None,
             Step::Display(now) => {
                 match (sync.as_mut(), now.block()) {
                     (Some(sync), Some(mine)) => {
@@ -711,15 +707,13 @@ pub(crate) async fn run_session(
                             let list = mine.monitors().to_vec();
                             lp.actions.push_back(Action::Send(Control::Monitors { list }));
                             if let Some(e) = lp.flush().await {
-                                from_send = Some(e);
-                                break;
+                                break Some(e);
                             }
                         }
                     }
                     // Arranging is off for this session, or the new layout is unusable: the reconnect agrees afresh.
                     _ => {
-                        from_send = Some(Ended::Display);
-                        break;
+                        break Some(Ended::Display);
                     }
                 }
                 continue;
@@ -730,8 +724,7 @@ pub(crate) async fn run_session(
             match sync.as_mut().map(|s| s.incoming(desk, ms())) {
                 Some(Ok(Heard::Adopted(desk))) => {
                     if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                        from_send = ended;
-                        break;
+                        break ended;
                     }
                 }
                 Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
@@ -749,8 +742,7 @@ pub(crate) async fn run_session(
                 Some(Ok(None)) => {}
                 Some(Ok(Some(desk))) => {
                     if let ended @ Some(_) = lp.lay_and_send(desk, on_desk).await {
-                        from_send = ended;
-                        break;
+                        break ended;
                     }
                 }
                 other => {
@@ -758,8 +750,7 @@ pub(crate) async fn run_session(
                         "the peer's new monitors cannot be laid out ({}), so the session ends",
                         other.and_then(Result::err).unwrap_or_else(|| "arranging is off".into())
                     ));
-                    from_send = Some(Ended::Display);
-                    break;
+                    break Some(Ended::Display);
                 }
             }
             continue;
@@ -791,10 +782,9 @@ pub(crate) async fn run_session(
         // A failed send ends the session after the local actions finish.
         let down = lp.flush().await;
         if lost || down.is_some() {
-            from_send = from_send.or(down);
-            break;
+            break down;
         }
-    }
+    };
     // `_cleanup` leaves this device usable, whatever happened.
     // The reader's verdict wins; a send error is the fallback while it has not stored one.
     ended.try_recv().ok().or(from_send).unwrap_or(Ended::Lost)

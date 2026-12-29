@@ -407,6 +407,11 @@ impl<M> Widget<M, Theme, Renderer> for Fx<'_, M> {
         if self.unseen(tree) && matches!(event, Event::Mouse(_) | Event::Touch(_)) {
             return;
         }
+        // A field reads and writes the clipboard inside its update, on a command shortcut: hold the lock the
+        // daemon also takes around its own reads and writes. Only those presses, so typing never waits.
+        // `on_input` also keeps a wrapper around a field from locking twice.
+        let _one = matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) if modifiers.command() && self.on_input.is_some())
+            .then(overdesk_platform::clipboard_lock);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,

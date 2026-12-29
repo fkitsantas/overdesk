@@ -455,6 +455,28 @@ pub async fn is_private(p: &Arc<dyn Clipboard>) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a copy made after a start refused as private is now proven: the change counter has moved
+/// past `since`, which is then cleared. Ask before a read, so what is read is no older than the change
+/// seen. The Pro hub uses it too.
+#[doc(hidden)]
+pub async fn proven(p: &Arc<dyn Clipboard>, since: &mut Option<i64>) -> bool {
+    let Some(was) = *since else { return false };
+    let moved = change_count(p).await.is_some_and(|c| c != was);
+    if moved {
+        *since = None;
+    }
+    moved
+}
+
+/// Takes `since` again after a read: until a copy is proven, what the read moved itself (a delayed
+/// render) is not one. The Pro hub uses it too.
+#[doc(hidden)]
+pub async fn rebase(p: &Arc<dyn Clipboard>, since: &mut Option<i64>) {
+    if since.is_some() {
+        *since = change_count(p).await;
+    }
+}
+
 /// Publishes readings of the local clipboard to `readings`, a latest-wins slot. The first is the
 /// session's baseline (never sent, [`Reading::Unreadable`] if it could not be read cleanly; where it
 /// was refused as private, the flag of a later reading lifts that once the change counter moves); later
@@ -511,20 +533,13 @@ async fn watch_clipboard(
                 continue;
             }
         }
-        // Asked before the read, so what is read is no older than the change seen.
-        if let Some(was) = since
-            && change_count(&platform).await.is_some_and(|c| c != was)
-        {
+        if proven(&platform, &mut since).await {
             copied = true;
-            since = None;
         }
         // Not a clean read (private, changing, failed): nothing is published, so a clipboard that
         // was merely held for a moment is not taken for cleared and its old text for a new copy.
         let read = read_retrying(&platform, published).await;
-        // Until a copy is proven, what this read moved itself (a delayed render) is not one.
-        if since.is_some() {
-            since = change_count(&platform).await;
-        }
+        rebase(&platform, &mut since).await;
         let Some((reading, k)) = read else {
             pacer.observe(false);
             continue;

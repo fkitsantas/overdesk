@@ -605,7 +605,6 @@ impl App {
             if typed && self.form.target().is_none() && (self.ext_ui().is_none() || self.form.declined) {
                 fallback = fallback.push(live(aside("Type an IPv4 address like 192.168.1.50")));
             }
-            fallback = fallback.extend(self.ext_view(Slot::Address, state, None));
         }
         fallback.into()
     }

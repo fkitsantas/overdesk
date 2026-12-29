@@ -52,8 +52,7 @@ fn watching(guard: Option<Box<dyn Send>>) -> Option<ClipboardWatch> {
 /// Held around this crate's and the daemons' uses of the clipboard: macOS's pasteboard is not
 /// thread-safe (two threads reading types at once corrupt its cache and abort the process).
 ///
-/// shortcut: copy and paste in the app's window go through iced, on its main thread, without this lock,
-/// so one could still overlap a read here; closing that needs a lock inside iced's clipboard.
+/// The app's window holds it too: around a text field's command shortcuts, and for Copy link on macOS.
 pub fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
     use overdesk_proto::sync::Relock as _;
     static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());

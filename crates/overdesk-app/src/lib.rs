@@ -1122,6 +1122,15 @@ impl App {
             }
             Message::CopyLink(text) => {
                 self.licence.copied();
+                // On macOS the toolkit's write would skip the clipboard lock; elsewhere it is the window's own clipboard.
+                #[cfg(target_os = "macos")]
+                return Task::future(async move {
+                    if let Err(e) = overdeskd::native::copy_text(&text) {
+                        overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
+                    }
+                })
+                .discard();
+                #[cfg(not(target_os = "macos"))]
                 return iced::clipboard::write(text);
             }
             Message::CancelActivate => {

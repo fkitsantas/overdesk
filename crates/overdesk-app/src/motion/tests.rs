@@ -639,3 +639,60 @@ fn a_focus_only_control_shows_and_is_pressed_only_while_the_keyboard_has_it() {
     rig.send(key(keyboard::key::Named::Enter, false));
     assert_eq!(rig.msgs, [7], "and Enter presses it");
 }
+
+#[test]
+fn a_field_holds_the_clipboard_lock_for_a_command_shortcut_and_not_for_typing() {
+    // The pasteboard itself is not touched: the content only asks whether another thread could take the lock.
+    struct Probe(std::rc::Rc<std::cell::Cell<Option<bool>>>);
+    impl Widget<u8, Theme, Renderer> for Probe {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fixed(100.0), Length::Fixed(40.0))
+        }
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::new(100.0, 40.0))
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+        fn update(
+            &mut self,
+            _: &mut Tree,
+            _: &Event,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            _: &mut Shell<'_, u8>,
+            _: &Rectangle,
+        ) {
+            let (took, taken) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                drop(overdesk_platform::clipboard_lock());
+                let _ = took.send(());
+            });
+            self.0.set(Some(taken.recv_timeout(Duration::from_secs(1)).is_err()));
+        }
+    }
+    let held = std::rc::Rc::new(std::cell::Cell::new(None));
+    let fx = Fx::new(Element::new(Probe(held.clone()))).field(true, false, |_| 0);
+    let mut rig = Rig::new(fx, Size::new(100.0, 40.0));
+    for (modifiers, expect) in [
+        (keyboard::Modifiers::COMMAND, true),
+        (keyboard::Modifiers::empty(), false),
+    ] {
+        let mut event = key(keyboard::key::Named::Paste, false);
+        if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers: pressed, .. }) = &mut event {
+            *pressed = modifiers;
+        }
+        rig.send(event);
+        assert_eq!(held.get(), Some(expect), "{modifiers:?}");
+    }
+}

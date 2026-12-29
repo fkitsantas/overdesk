@@ -218,6 +218,8 @@ fn only_a_missing_permission_is_a_denial() {
     use overdesk_platform::mac::ffi::MacError;
     assert!(denied(&MacError::NoListenPermission));
     assert!(denied(&MacError::NoPostPermission));
+    assert!(!denied(&MacError::TapCreateFailed));
+    assert!(!denied(&MacError::SourceCreateFailed));
 }
 
 #[test]

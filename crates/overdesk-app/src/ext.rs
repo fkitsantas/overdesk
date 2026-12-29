@@ -230,9 +230,6 @@ pub enum Slot {
     Banner,
     /// Rows added to the list of nearby devices, after the app's own.
     Nearby,
-    /// Below the address field, when it is open. Typed text the app cannot read as an address goes
-    /// to [`ProUi::connect_text`].
-    Address,
     /// Rows under the app's own settings ("Open at login").
     Settings,
     /// Under the computer-pairing parts of the idle page (nearby, paired, the address), above the licence row: the way to

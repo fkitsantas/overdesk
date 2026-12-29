@@ -622,6 +622,18 @@ impl NativePlatform {
     }
 }
 
+/// Puts `text` on the pasteboard under [`overdesk_platform::clipboard_lock`], for the app's own copies: macOS's
+/// pasteboard is not thread-safe, and the toolkit's write takes no lock.
+///
+/// # Errors
+///
+/// When the pasteboard cannot be opened or written.
+#[cfg(target_os = "macos")]
+pub fn copy_text(text: &str) -> Result<(), arboard::Error> {
+    let _one = overdesk_platform::clipboard_lock();
+    overdesk_platform::autoreleased(|| arboard::Clipboard::new()?.set_text(text))
+}
+
 /// What a text read came to. Only "nothing there" is an empty clipboard, and text that is not UTF-8
 /// is too (it can never be converted, so reading it again would only wait): a clipboard held by
 /// another app is a failure (`None`). A read that timed out may look like "nothing there" on X11 and

@@ -555,41 +555,19 @@ pub async fn connect_paired_on(
     transfers: bool,
     setup_timeout: Duration,
 ) -> Result<Link, NetError> {
-    let to = Paired { addr, peer, name };
-    paired_on(endpoint, acceptor, to, transfers, setup_timeout).await
-}
-
-/// Where a paired dial goes: the address, the device's fingerprint, and the keyed server name, if the pin has a key.
-struct Paired {
-    /// The device's address.
-    addr: SocketAddr,
-    /// Its pinned certificate fingerprint.
-    peer: Fingerprint,
-    /// The keyed server name made for `addr`, if the pin has a key.
-    name: Option<String>,
-}
-
-/// A paired dial: the [`Expect`] verifier and the keyed server name.
-async fn paired_on(
-    endpoint: &Endpoint,
-    acceptor: &Acceptor,
-    to: Paired,
-    transfers: bool,
-    setup_timeout: Duration,
-) -> Result<Link, NetError> {
-    let verifier = Arc::new(Expect::new(acceptor.provider.clone(), to.peer));
+    let verifier = Arc::new(Expect::new(acceptor.provider.clone(), peer));
     let client = client_config(
         &acceptor.provider,
         verifier.clone(),
         &acceptor.gated.real,
         (transfers, acceptor.timers),
     )?;
-    let name = to.name.as_deref().unwrap_or(SERVER_NAME);
+    let name = name.as_deref().unwrap_or(SERVER_NAME);
     dial_on(
         endpoint,
         Some(client),
         name,
-        to.addr,
+        addr,
         acceptor.local,
         transfers,
         setup_timeout,
@@ -816,12 +794,17 @@ impl Node {
         key: Option<PairKey>,
         day: u32,
     ) -> Result<Link, NetError> {
-        let to = Paired {
-            addr: addr.into(),
+        let name = key.map(|key| dial_name(&key, &peer, &addr.ip().octets(), addr.port(), day));
+        connect_paired_on(
+            &self.endpoint,
+            &self.gate.1,
+            addr.into(),
             peer,
-            name: key.map(|key| dial_name(&key, &peer, &addr.ip().octets(), addr.port(), day)),
-        };
-        paired_on(&self.endpoint, &self.gate.1, to, self.transfers, self.setup_timeout).await
+            name,
+            self.transfers,
+            self.setup_timeout,
+        )
+        .await
     }
 
     /// Dials `addr` and opens the control stream.

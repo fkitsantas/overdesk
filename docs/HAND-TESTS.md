@@ -569,3 +569,7 @@ Setup: a paired phone with "Let this phone act as a touchpad and keyboard" on, i
 ## 49. Licence files in the packages (Windows, Linux, FreeBSD)
 
 - [ ] **49.1 Notices are installed.** Setup: packages built with `scripts/package.sh`. Steps: install the Windows installer, the .deb, the .rpm, the pacman package and run the AppImage with `--appimage-extract`. Expected: `LICENSE` and `THIRD-PARTY-NOTICES.txt` are in the Windows install folder, in `usr/lib/overdesk/` (.deb, pacman, AppImage) and in `/usr/share/licenses/overdesk/` (.rpm); uninstalling on Windows removes both. If it fails, record: the package and the folder's listing.
+
+## 50. The app's own clipboard use while sharing (Mac)
+
+- [ ] **50.1 Paste and Copy link while the other computer copies.** Setup: a Mac connected to a PC with clipboard sharing on, the Overdesk window open. Steps: on the PC copy new text many times a second (script); meanwhile on the Mac paste into the address field with Cmd+V, copy and cut from it, and on an activation press "Copy link" and paste it into a browser. Expected: every paste and copy works, the window does not stall and Overdesk does not quit. If it fails, record: the action and the crash report.

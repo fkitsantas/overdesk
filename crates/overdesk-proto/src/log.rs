@@ -157,7 +157,7 @@ impl Collapse {
     }
 }
 
-/// The open log file and its size, so a line costs one write and two stats, not an open and close.
+/// The open log file and its size, so a line costs one write and a few stats, not an open and close.
 /// A second process on the same folder (the app and its daemon) writes to the file too, so
 /// before each line [`append`] compares the handle's file with the one at the log's path (see
 /// [`same_file`]): if they differ, the other process has rotated, and the line goes to its fresh file instead

@@ -932,3 +932,10 @@ fn the_listener_buffers_little_for_connections_it_has_not_accepted() {
     assert!(built.contains("incoming_buffer_size: 65536,"), "{built}");
     assert!(built.contains("incoming_buffer_size_total: 1048576,"), "{built}");
 }
+
+#[test]
+fn the_listener_hands_out_no_resumption_tickets() {
+    // A resumed handshake sends no certificate, so it would pass by the gate's choice of one.
+    let (_, _, acceptor) = endpoint_configs_gated(&Identity::generate().unwrap(), false, Arc::default()).unwrap();
+    assert_eq!(acceptor.tls.send_tls13_tickets, 0);
+}
