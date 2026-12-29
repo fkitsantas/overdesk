@@ -359,7 +359,10 @@ fn write_first(dirs: &[(PathBuf, bool)], name: &str, text: &str) -> Result<(Path
             .and_then(|()| overdesk_net::store::write_private(&path, text.as_bytes()).map_err(|e| e.to_string()))
         {
             Ok(()) => return Ok((path, *downloads)),
-            Err(e) => last = e,
+            Err(e) => {
+                log::warn(format_args!("could not save in {}: {e}", dir.display()));
+                last = e;
+            }
         }
     }
     Err(last)

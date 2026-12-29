@@ -446,9 +446,8 @@ pub async fn change_count(p: &Arc<dyn Clipboard>) -> Option<i64> {
 }
 
 /// Whether the clipboard holds a private copy now, asked on the blocking pool like [`change_count`].
-/// A check that could not run says no. The Pro hub's baseline uses it too.
-#[doc(hidden)]
-pub async fn is_private(p: &Arc<dyn Clipboard>) -> bool {
+/// A check that could not run says no.
+async fn is_private(p: &Arc<dyn Clipboard>) -> bool {
     let p = p.clone();
     tokio::task::spawn_blocking(move || p.clipboard_is_private())
         .await

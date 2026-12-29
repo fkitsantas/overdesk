@@ -1348,6 +1348,7 @@ fn activating_with_an_edition_waits_for_the_licence_and_pro_follows_the_edition(
         assert!(matches!(app.licence, form::Activation::Waiting { copied: false, .. }));
         let _ = app.apply(Message::LinkCopied(Err("refused".into())));
         assert!(matches!(app.licence, form::Activation::Waiting { copied: false, .. }));
+        assert_eq!(app.notice.as_deref(), Some("Couldn't copy the link. Try again."));
         let _ = app.apply(Message::LinkCopied(Ok(())));
     }
     assert!(matches!(app.licence, form::Activation::Waiting { copied: true, .. }));

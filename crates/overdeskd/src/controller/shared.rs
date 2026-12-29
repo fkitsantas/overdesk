@@ -62,8 +62,7 @@ pub(super) fn backoff(strikes: u32, floor: Duration) -> Duration {
     .max(floor)
 }
 
-#[doc(hidden)] // Extension API used by Overdesk Pro.
-pub use overdesk_proto::STABLE_LINK;
+pub(super) use overdesk_proto::STABLE_LINK;
 
 /// What a session with `id` that ended with `ended` after `lived` does to the peer's failures in a row
 /// (`strikes`). A long one, or one the peer ended on purpose, wipes them and returns `None`; a link lost

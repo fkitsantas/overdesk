@@ -418,6 +418,10 @@ pub struct PairingWindow {
     /// before the code, saw it and never revealed, or hung up while it was shown; the first stall or
     /// drop is free), and when the last one ended. At most [`DANGLE_MAX_IPS`] sources; the one charged longest ago goes first.
     dangling: Mutex<Vec<(std::net::IpAddr, u32, Instant)>>,
+    /// Inbound exchanges from all sources together that failed without costing the user a prompt (or in
+    /// a way only a probe does), and when the last one did: `dangling` forgets a source once
+    /// [`DANGLE_MAX_IPS`] others came after it. From [`PROBE_BUDGET`] on, inbound pairings start late.
+    probes: Mutex<Option<(u32, Instant)>>,
     /// Maps an address to the source it is counted under; `None` counts each address by itself.
     key: Option<fn(std::net::IpAddr) -> std::net::IpAddr>,
     /// Set when the user answered "no" to a code, so the pairing that ends because of it is
@@ -433,6 +437,11 @@ const FREE_DANGLES: u32 = 3;
 const DANGLE_MEMORY: Duration = Duration::from_secs(600);
 /// How many addresses are remembered at once.
 const DANGLE_MAX_IPS: usize = 64;
+/// Probes (see [`PairingWindow`]'s `probes`) from all sources together before pairing slows down.
+const PROBE_BUDGET: u32 = 10;
+/// How late an inbound pairing then starts, holding the one slot: it limits how fast codes can be
+/// tried, locks nobody out and fits inside the dialer's 5 s limit for the exchange.
+const PROBE_DELAY: Duration = Duration::from_secs(2);
 
 /// How long a link let in stays recognised.
 const ADMIT_TTL: Duration = Duration::from_secs(10);
@@ -501,6 +510,16 @@ impl PairingWindow {
     /// [`PairingWindow::allowed`], and the address `ip` has not used up its dangling exchanges.
     fn allowed_from(&self, ip: std::net::IpAddr) -> bool {
         self.dangle_left(ip).is_none() && self.allowed()
+    }
+
+    /// How late the next inbound pairing starts, if probes from all sources have used up
+    /// [`PROBE_BUDGET`].
+    fn probe_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.probes
+            .relock()
+            .filter(|&(n, t)| n >= PROBE_BUDGET && now.duration_since(t) < DANGLE_MEMORY)
+            .map(|_| PROBE_DELAY)
     }
 
     /// How long `ip` stays refused for its failed exchanges, if it is.
@@ -587,10 +606,7 @@ impl PairingWindow {
     /// Who may come in: a pinned peer, or a stranger while pairing is open for its address, gets its `link` back.
     /// Anyone else is turned away, and the error is what [`PairingWindow::turn_away`] has to tell the user. A
     /// pinned peer is not admitted, so it uses up no admission.
-    ///
-    /// Extension API used by Overdesk Pro.
-    #[doc(hidden)]
-    pub fn admit_or_turn_away(&self, link: Link, pinned: bool) -> Result<Link, Option<String>> {
+    pub(super) fn admit_or_turn_away(&self, link: Link, pinned: bool) -> Result<Link, Option<String>> {
         let at = link.remote_address();
         if pinned || self.admit(at) {
             return Ok(link);
@@ -612,8 +628,8 @@ impl PairingWindow {
         notice
     }
 
-    /// Records how an inbound pairing from `from` ended. A success clears the backoff and that
-    /// source's charges. A stranger's own doing is charged to its source (a relay could otherwise
+    /// Records how an inbound pairing from `from` ended. A success clears the backoff, the probe
+    /// count and that source's charges. A stranger's own doing is charged to its source (a relay could otherwise
     /// lock the user out from anywhere): a code seen and then not revealed, revealed wrongly or
     /// answered out of order, or a deliberate hang-up with no verdict while the code was on screen,
     /// at once; a stall or drop before any code was shown (it holds the one pairing slot
@@ -623,7 +639,9 @@ impl PairingWindow {
     /// So one flaky drop or honest "no" costs nothing, and `FREE_DANGLES` more of them within ten
     /// minutes refuse the source as that many sure ones do. The backoff for every address counts what costs the
     /// user a prompt, however the stranger ended it: the user's own "doesn't match", a hang-up, or a
-    /// link that failed after the code was `prompted`.
+    /// link that failed after the code was `prompted`. Every sure failure, and every doubtful one before a
+    /// code was `prompted`, also counts towards `PROBE_BUDGET`, whatever its source, until none has
+    /// come for `DANGLE_MEMORY`.
     pub fn record<T>(&self, from: std::net::IpAddr, result: &Result<T, SessionError>, prompted: bool) {
         let (now, from) = (Instant::now(), self.source(from));
         let (sure, maybe) = match result {
@@ -653,6 +671,17 @@ impl PairingWindow {
             }
         }
         drop(seen);
+        let mut probes = self.probes.relock();
+        if result.is_ok() {
+            *probes = None;
+        } else if sure || (maybe && !prompted) {
+            // `!prompted` too: a probe that has read the code may hang up as a refusal, which is not `sure`.
+            let n = probes
+                .filter(|&(_, t)| now.duration_since(t) < DANGLE_MEMORY)
+                .map_or(0, |(n, _)| n);
+            *probes = Some((n.saturating_add(1), now));
+        }
+        drop(probes);
         let mut b = self.backoff.relock();
         match result {
             Ok(_) => *b = Backoff::default(),
@@ -695,6 +724,7 @@ const CHECK_DATE: &str = " If the two computers are already paired, check that t
 /// pair only while the window is open, and only one pairing runs at a time. `show` puts a phase on
 /// screen (the code) and says whether it got there; `on_paired` runs as soon as the pairing succeeded, before it is saved (the
 /// inbound window closes there, but only if this pairing used it, so the caller checks the direction).
+/// After many probes (see [`PairingWindow::record`]) an inbound exchange starts `PROBE_DELAY` late.
 ///
 /// # Errors
 ///
@@ -740,6 +770,9 @@ pub async fn pair_with_user(
         prompted.store(true, std::sync::atomic::Ordering::Relaxed);
         rx.await.unwrap_or(false)
     };
+    if inbound && let Some(delay) = window.probe_delay() {
+        tokio::time::sleep(delay).await;
+    }
     let paired = pair(link, confirm).await;
     if inbound {
         window.record(link.remote_address().ip(), &paired, prompted.into_inner());

@@ -4,6 +4,7 @@
 //! runs them; what a hook does with an event is in the parent module.
 
 use super::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostQuitMessage, WM_QUIT};
 
 /// A running capture thread. Dropping it unhooks and stops the thread.
 pub struct Capture {
@@ -209,12 +210,18 @@ fn sync_mouse_hook(mouse: &mut Option<HookGuard>, swallowing: bool) {
 /// Handles the Raw Input reports already queued while [`MOUSE_HOOK_ON`] is still false, so a press
 /// that came before the hook existed is sent from here: left in the queue it would be skipped once the
 /// hook is on, and its release (seen by the hook, unmatched locally) would be swallowed, sticking the button.
+/// `PeekMessageW` hands out `WM_QUIT` whatever the filter, so it is posted again for the pump.
 fn drain_raw_input() {
     // SAFETY: MSG is plain data for which all-zero bytes are valid.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     // SAFETY: `msg` is writable; a null window takes this thread's windows, and each message is
     // dispatched to the window it names, on the thread that owns it.
     while unsafe { PeekMessageW(&mut msg, null_mut(), WM_INPUT, WM_INPUT, PM_REMOVE) } != 0 {
+        if msg.message == WM_QUIT {
+            // SAFETY: only marks this thread's own queue to quit.
+            unsafe { PostQuitMessage(msg.wParam as i32) };
+            break;
+        }
         // SAFETY: `msg` was just filled in by `PeekMessageW`.
         unsafe { DispatchMessageW(&msg) };
     }

@@ -1140,7 +1140,10 @@ impl App {
             #[cfg(target_os = "macos")]
             Message::LinkCopied(result) => match result {
                 Ok(()) => self.licence.copied(),
-                Err(e) => overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}")),
+                Err(e) => {
+                    overdesk_proto::log::warn(format_args!("could not set the clipboard: {e}"));
+                    self.notice = Some("Couldn't copy the link. Try again.".into());
+                }
             },
             Message::CancelActivate => {
                 if self.ext.as_ref().is_none_or(|e| e.cancel_activation()) {

@@ -521,7 +521,6 @@ struct Rig {
 }
 
 impl Rig {
-    /// Copies `text`.
     /// Waits until the clipboard was read more than `before` times.
     async fn read_after(&self, before: usize) {
         for _ in 0..1000 {
@@ -532,6 +531,7 @@ impl Rig {
         }
         panic!("the clipboard was not read again");
     }
+    /// Copies `text`.
     fn copy(&self, text: &str) {
         *self.text.lock().unwrap() = Some(text.into());
         self.count.fetch_add(1, Ordering::SeqCst);
@@ -811,7 +811,6 @@ async fn a_mode_change_after_the_user_has_left_does_not_touch_the_screen() {
 /// their users agree on the code and reach `Connected`.
 struct Connected {
     a: Arc<Shared>,
-    a_rx: watch::Receiver<AppState>,
     a_task: tokio::task::JoinHandle<()>,
     b: Arc<Shared>,
     b_rx: watch::Receiver<AppState>,
@@ -851,13 +850,7 @@ async fn connected_dials(name: &str) -> Connected {
     let connected = |s: &AppState| matches!(s.phase, Phase::Connected { .. });
     until(&mut a_rx, "A connected", connected).await;
     until(&mut b_rx, "B connected", connected).await;
-    Connected {
-        a,
-        a_rx,
-        a_task,
-        b,
-        b_rx,
-    }
+    Connected { a, a_task, b, b_rx }
 }
 
 #[tokio::test]
@@ -924,10 +917,7 @@ async fn a_link_that_drops_without_a_goodbye_shows_the_peer_as_lost() {
     let mut s = connected_dials("lost").await;
     s.a_task.abort(); // the session ends under its closer: the link closes with no reason
     until(&mut s.b_rx, "B lost", |s| matches!(s.phase, Phase::Lost { .. })).await;
-    assert!(
-        s.a_rx.borrow().phase != Phase::Idle || s.b.left.relock().is_empty(),
-        "a loss is worth redialing"
-    );
+    assert!(s.b.left.relock().is_empty(), "a loss is worth redialing");
 }
 
 #[tokio::test]

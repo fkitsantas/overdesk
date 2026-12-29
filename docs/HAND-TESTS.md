@@ -573,3 +573,7 @@ Setup: a paired phone with "Let this phone act as a touchpad and keyboard" on, i
 ## 50. The app's own clipboard use while sharing (Mac)
 
 - [ ] **50.1 Paste and Copy link while the other computer copies.** Setup: a Mac connected to a PC with clipboard sharing on, the Overdesk window open. Steps: on the PC copy new text many times a second (script); meanwhile on the Mac paste into the address field with Cmd+V, copy and cut from it, and on an activation press "Copy link" and paste it into a browser. Expected: every paste and copy works, the window does not stall and Overdesk does not quit. If it fails, record: the action and the crash report.
+
+## 51. Quitting while control changes hands (Windows)
+
+- [ ] **51.1 `overdeskd` ends while control comes back (Windows).** Setup: a Windows PC paired with a Mac; on the PC close Overdesk and run `overdeskd connect <the Mac's address>` in a terminal. Steps: move the pointer to the Mac and straight back, and at once press Ctrl+C in the terminal; run it again and repeat ten times. Expected: each time the command ends within a second and Task Manager lists no `overdeskd` process. The hang this guards against needs exact timing, so a pass shows only that ending still works. If it fails, record: on which try, and the last lines of the log.

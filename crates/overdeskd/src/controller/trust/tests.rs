@@ -711,6 +711,69 @@ async fn pair_agreeing(link: &mut Link, book: &PinBook, window: &PairingWindow) 
     .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn many_sources_share_one_probe_budget_until_it_expires() {
+    let w = PairingWindow::default();
+    w.set(Some(Instant::now() + DANGLE_MEMORY * 2));
+    let source = |n: u32| std::net::IpAddr::from(std::net::Ipv4Addr::from(n));
+    let dangle = || Err::<(), _>(SessionError::Pairing(PairError::Dangling));
+    // A hang-up worded as a refusal, after the code was read but before this user saw one.
+    let refusal = || Err::<(), _>(SessionError::Net(NetError::Refused(CloseReason::PairingFailed)));
+    for n in 1..PROBE_BUDGET {
+        w.record(source(n), &dangle(), false);
+    }
+    assert_eq!(w.probe_delay(), None, "a few cost nothing");
+    w.record(source(PROBE_BUDGET), &refusal(), false);
+    assert_eq!(w.probe_delay(), Some(PROBE_DELAY));
+    for n in PROBE_BUDGET + 1..=DANGLE_MAX_IPS as u32 * 2 {
+        w.record(source(n), &dangle(), false);
+    }
+    assert!(w.allowed_from(source(1)), "no single source is refused");
+    assert_eq!(w.probe_delay(), Some(PROBE_DELAY));
+    tokio::time::advance(DANGLE_MEMORY).await;
+    assert_eq!(w.probe_delay(), None, "they fade");
+    w.record(LAN, &dangle(), false);
+    assert_eq!(w.probe_delay(), None, "and the count starts over");
+    for n in 1..PROBE_BUDGET {
+        w.record(source(n), &dangle(), false);
+    }
+    w.record(LAN, &Ok([1; 32]), true);
+    assert_eq!(w.probe_delay(), None, "a success clears them");
+}
+
+#[tokio::test]
+async fn an_honest_computer_still_pairs_after_many_probes_only_later() {
+    let (mut a, mut b) = linked().await;
+    let (book_a, dir_a) = book("probed-a");
+    let (book_b, dir_b) = book("probed-b");
+    let (wa, wb) = (PairingWindow::default(), PairingWindow::default());
+    wb.set(Some(Instant::now() + Duration::from_secs(60)));
+    for _ in 0..PROBE_BUDGET {
+        wb.record(LAN, &Err::<(), _>(SessionError::Pairing(PairError::Dangling)), false);
+    }
+    let started = Instant::now();
+    let (ra, rb) = tokio::join!(
+        pair_agreeing(&mut a, &book_a, &wa),
+        pair_with_user(
+            &mut b,
+            Direction::Inbound,
+            &book_b,
+            &wb,
+            |p| {
+                if let Phase::Pairing { code, .. } = p {
+                    wb.answer_by_user(code, true);
+                }
+                true
+            },
+            || {},
+        ),
+    );
+    assert_eq!((ra, rb), (Ok(()), Ok(())));
+    assert!(started.elapsed() >= PROBE_DELAY);
+    std::fs::remove_dir_all(dir_a).unwrap();
+    std::fs::remove_dir_all(dir_b).unwrap();
+}
+
 #[tokio::test]
 async fn a_second_pairing_while_one_runs_is_turned_away_without_a_prompt() {
     let (mut a, _b) = linked().await;
