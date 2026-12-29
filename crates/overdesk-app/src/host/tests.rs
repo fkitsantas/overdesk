@@ -346,6 +346,26 @@ fn an_extension_focus_on_the_failed_page_lands_on_try_again() {
 }
 
 #[test]
+fn a_focus_asked_with_no_window_lands_in_the_window_that_opens_next() {
+    use crate::view;
+    let (mut app, _rx) = running("host-focus-hidden");
+    let show = || HostMsg::Tray(tray::Action::Show);
+    assert!(run_in_window(host(&mut app, show()), None).focused.is_empty());
+    app.window = None; // closed to the tray
+    let _ = host(&mut app, HostMsg::Request(Request::Focus(view::MOVE_BUTTON.into())));
+    let ran = run_in_window(host(&mut app, show()), None);
+    assert_eq!(ran.window[0], "open");
+    assert!(
+        ran.focused.iter().any(|id| id == view::MOVE_BUTTON),
+        "{:?}",
+        ran.focused
+    );
+    // Asked for once: the window after that one starts fresh.
+    app.window = None;
+    assert!(run_in_window(host(&mut app, show()), None).focused.is_empty());
+}
+
+#[test]
 fn the_extension_can_bring_the_window_move_the_focus_and_restart_the_app() {
     let (mut app, mut rx) = running("host-requests");
     let ran = run(host(&mut app, HostMsg::Request(Request::ShowWindow)));
@@ -761,7 +781,7 @@ fn quick_focus_gains_cannot_use_up_the_tray_retries_before_a_late_panel_exists()
 fn a_focus_gain_asks_for_a_tray_again() {
     let (mut app, _rx) = running("host-focus");
     app.visible = true;
-    assert_eq!(app.apply(Message::Focus(true)).units(), 2);
+    assert_eq!(app.apply(Message::Focus(true)).units(), 2 + crate::testing::THEME_READS);
     assert!(app.probing, "a probe starts on every system");
     let _ = app.apply(Message::Focus(false));
     let again = app.apply(Message::Focus(true)).units();

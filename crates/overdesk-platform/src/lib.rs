@@ -19,6 +19,8 @@ mod version;
 pub mod win;
 
 pub use folders::downloads_dir;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub use motion::prefers_dark;
 pub use motion::reduce_motion;
 pub use version::os_version;
 

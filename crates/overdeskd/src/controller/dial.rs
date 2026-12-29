@@ -630,7 +630,7 @@ impl Dial {
         )
         .await;
         shared.session_ended(peer_id, ended, started.elapsed());
-        // Where the peer sat when the link went is on disk before anything else is decided.
+        // Write where the peer sat now, without waiting for it: reconnects read `placed` from memory.
         tokio::spawn(shared.clone().flush_now());
         // The link is gone: a later Disconnect must not "leave" a dead connection, or a newer one.
         if shared.generation.load(Ordering::SeqCst) == generation {

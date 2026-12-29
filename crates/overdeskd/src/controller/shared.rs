@@ -543,12 +543,7 @@ impl Shared {
     /// This computer's monitors as a block: as read, else its whole screen.
     fn my_block(&self) -> Option<Block> {
         let list = self.mine.relock().clone();
-        let list = if list.is_empty() {
-            vec![Rect::whole(self.me.width, self.me.height)]
-        } else {
-            list
-        };
-        Block::new(list).ok()
+        Block::new(crate::session::or_whole(list, Some((self.me.width, self.me.height)))).ok()
     }
 
     /// What the dialer authors the Desk from for `peer`: the newest placement decided, else what is saved.

@@ -123,13 +123,7 @@ impl Layout {
     /// The monitors as a block (the whole screen as one monitor when none are listed), as they are announced.
     /// `None` when there is nothing usable in it.
     fn block(&self) -> Option<Block> {
-        let list = if self.monitors.is_empty() {
-            let (w, h) = self.size?;
-            vec![Rect::whole(w, h)]
-        } else {
-            self.monitors.clone()
-        };
-        Block::new(list).ok()
+        Block::new(crate::session::or_whole(self.monitors.clone(), self.size)).ok()
     }
 
     /// Whether the platform had nothing to say yet (no size or a zero one, no monitors): Wayland

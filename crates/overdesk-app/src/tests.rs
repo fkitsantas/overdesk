@@ -576,7 +576,7 @@ fn a_window_that_loses_the_focus_asks_whether_it_was_minimised() {
     app.visible = false;
     assert_eq!(
         app.apply(Message::Focus(true)).units(),
-        2,
+        2 + crate::testing::THEME_READS,
         "no tray yet: probe again, and read the reduce-motion setting, never read yet"
     );
     assert!(app.focused && app.visible);
@@ -1977,7 +1977,7 @@ fn the_reduce_motion_setting_is_read_again_only_after_the_gap() {
     let t0 = Instant::now();
     assert_eq!(
         app.refresh_motion(t0, MOTION_READ_GAP).units(),
-        1,
+        1 + crate::testing::THEME_READS,
         "never read: read it"
     );
     assert_eq!(
@@ -1987,12 +1987,12 @@ fn the_reduce_motion_setting_is_read_again_only_after_the_gap() {
     );
     assert_eq!(
         app.refresh_motion(t0 + MOTION_READ_GAP, MOTION_READ_GAP).units(),
-        1,
+        1 + crate::testing::THEME_READS,
         "a full gap later"
     );
     assert_eq!(
         app.refresh_motion(t0 + MOTION_READ_GAP, Duration::ZERO).units(),
-        1,
+        1 + crate::testing::THEME_READS,
         "no gap: always"
     );
 }

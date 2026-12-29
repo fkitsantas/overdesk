@@ -18,6 +18,9 @@ pub(crate) struct Ran {
     pub(crate) focused: Vec<String>,
 }
 
+/// The tasks a re-read of the reduce-motion setting adds for the colour scheme, read with it on FreeBSD and OpenBSD.
+pub(crate) const THEME_READS: usize = cfg!(any(target_os = "freebsd", target_os = "openbsd")) as usize;
+
 /// The ids a focus task is offered: the fixed ones (the Move button, the address toggle and Try again too), the Forget Cancel of the test devices `[n; 16]`, and one decoy.
 fn probed() -> Vec<String> {
     let cancels = (0..10).map(|n| kit::forget_cancel_id(&PeerId([n; 16])));

@@ -63,6 +63,19 @@ fn empty_plain_file(path: &Path) -> bool {
         && file.set_len(0).is_ok()
 }
 
+/// Deletes the file of a secret the OS store now holds, which a load would take for a newer one. One
+/// that cannot go is emptied instead, with a warning; one that cannot be emptied either is the error.
+#[cfg(all(unix, any(free_unix, target_os = "ios")))]
+fn delete_or_empty(dir: &Path, name: Option<&str>, w: &mut Vec<StoreWarning>) -> Result<(), NetError> {
+    if let Err(e) = file::delete(dir, name) {
+        if !empty_plain_file(&file::path(dir, name)) {
+            return Err(e);
+        }
+        w.push(StoreWarning::StaleKeyFile(e.to_string()));
+    }
+    Ok(())
+}
+
 /// Ends the move of a key or secret `file` into the OS store. `read_back` is what reading the
 /// store after saving `key` gave: only the identical bytes let the file go, and in every other
 /// case the file stays and the reason is a warning, so the key is never lost.
@@ -1103,7 +1116,7 @@ fn secret_file_is_ours(dir: &Path, name: &str) -> bool {
 #[cfg(free_unix)]
 mod imp {
     use super::{
-        NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, empty_plain_file, file, file_may_replace,
+        NetError, Path, Plan, SECRETS, SERVICE, StoreWarning, Zeroizing, delete_or_empty, file, file_may_replace,
         finish_import, plan, remove_stale_key_file, secret_file_is_ours, settle_key_file, ss_cleared, within,
     };
     use crate::transport::io;
@@ -1280,16 +1293,9 @@ mod imp {
         w: &mut Vec<StoreWarning>,
     ) -> Result<(), NetError> {
         if ss_set(dir, name, secret) {
-            // The file would only hold a stale copy of the secret now, and a load would take it for
-            // a newer one. One that cannot go is emptied instead, which a load passes over.
+            // The file would only hold a stale copy of the secret now; a load passes over an emptied one.
             if name.is_some() {
-                if let Err(e) = file::delete(dir, name) {
-                    if !empty_plain_file(&file::path(dir, name)) {
-                        return Err(e);
-                    }
-                    w.push(StoreWarning::StaleKeyFile(e.to_string()));
-                }
-                return Ok(());
+                return delete_or_empty(dir, name, w);
             }
             // The keyring holds the key now; a key.der that cannot go is only a warning.
             remove_stale_key_file(dir, w);
@@ -1318,7 +1324,7 @@ mod imp {
 /// have in common, and reads search every group the process has.
 #[cfg(target_os = "ios")]
 mod imp {
-    use super::{NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing, empty_plain_file, file, finish_import};
+    use super::{NetError, Path, SECRETS, SERVICE, StoreWarning, Zeroizing, delete_or_empty, file, finish_import};
     use security_framework::access_control::{ProtectionMode, SecAccessControl};
     use security_framework::base::Error;
     use security_framework::passwords::{
@@ -1402,14 +1408,7 @@ mod imp {
         w: &mut Vec<StoreWarning>,
     ) -> Result<(), NetError> {
         put(dir, name, secret)?;
-        // A file left now would be taken for a newer secret: one that cannot go is emptied.
-        if let Err(e) = file::delete(dir, name) {
-            if !empty_plain_file(&file::path(dir, name)) {
-                return Err(e);
-            }
-            w.push(StoreWarning::StaleKeyFile(e.to_string()));
-        }
-        Ok(())
+        delete_or_empty(dir, name, w)
     }
 
     /// Backend of [`super::delete`]: the item and any file not yet moved in.

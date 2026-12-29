@@ -143,12 +143,16 @@ pub struct Session {
 
 /// This device's monitors as announced: `monitors` (box-relative), or the whole `me` screen when empty.
 fn own_block(me: &Me, monitors: Vec<Rect>) -> Result<Block, DaemonError> {
-    let list = if monitors.is_empty() {
-        vec![Rect::whole(me.width, me.height)]
-    } else {
-        monitors
-    };
-    Block::new(list).map_err(place_error)
+    Block::new(or_whole(monitors, Some((me.width, me.height)))).map_err(place_error)
+}
+
+/// `monitors`, or the whole screen of `size` as one monitor when none are listed. With neither, the list
+/// stays empty, which no [`Block`] takes.
+pub(crate) fn or_whole(mut monitors: Vec<Rect>, size: Option<(u32, u32)>) -> Vec<Rect> {
+    if monitors.is_empty() {
+        monitors.extend(size.map(|(w, h)| Rect::whole(w, h)));
+    }
+    monitors
 }
 
 /// Where a [`PlaceError`] is a [`DaemonError`]: a geometry fault as itself, a bad monitor list as [`DaemonError::BadMonitors`].

@@ -75,7 +75,7 @@ const INTER: Font = Font::with_name("Inter");
 
 /// How long the controller gets to say goodbye and release input before the process ends.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
-/// The least time between two reads of the reduce-motion setting on Linux, where each read is a D-Bus call.
+/// The least time between two reads of the reduce-motion setting on Linux and the BSDs, where each read is a D-Bus call.
 const MOTION_READ_GAP: Duration = Duration::from_secs(30);
 /// How often the ribbon animation redraws (15 frames a second; the phase follows elapsed time, so the speed does not depend on this).
 const FRAME_EVERY: Duration = Duration::from_millis(66);
@@ -480,7 +480,7 @@ struct App {
     /// changes at login cannot use the retries up before the panel exists.
     last_probe: Option<std::time::Instant>,
     /// When the reduce-motion setting was last read: on Linux a read is a D-Bus call, so a focus gain reads it
-    /// again only after [`MOTION_READ_GAP`].
+    /// again only after [`MOTION_READ_GAP`]. On FreeBSD and OpenBSD the colour scheme is read with it.
     motion_read: Option<std::time::Instant>,
     /// Starts the controller; absent only in a test that never starts one.
     spawn: Option<Spawn>,
@@ -532,6 +532,8 @@ struct App {
     /// Whether Try again was pressed and its start has not ended yet: the button went with its page, so the page
     /// that comes takes the focus.
     retried: bool,
+    /// The control the extension asked to focus while no window was open, for the next one.
+    pending_focus: Option<String>,
 }
 
 /// Everything that can change the app: controller events, system events and user input.
@@ -699,6 +701,7 @@ impl App {
             scroll: 0.0,
             store,
             retried: false,
+            pending_focus: None,
         }
         .settled()
     }
@@ -818,7 +821,7 @@ impl App {
         app.last_probe = Some(std::time::Instant::now());
         app.motion_read = app.last_probe;
         let theme = Task::batch([
-            iced::system::theme().map(Message::Theme),
+            system_theme(),
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
             Task::perform(read_reduce_motion(), Message::ReduceMotion),
             host::login_at_start(),
@@ -1236,8 +1239,8 @@ impl App {
         Task::batch([self.refresh_motion(now, gap), self.retry_tray(now)])
     }
 
-    /// Reads the reduce-motion setting again unless it was read less than `gap` before `now` (`now` is passed in so
-    /// tests need no clock).
+    /// Reads the reduce-motion setting (on FreeBSD and OpenBSD the colour scheme too) again unless it was read less
+    /// than `gap` before `now` (`now` is passed in so tests need no clock).
     fn refresh_motion(&mut self, now: std::time::Instant, gap: std::time::Duration) -> Task<Message> {
         if self
             .motion_read
@@ -1246,7 +1249,11 @@ impl App {
             return Task::none();
         }
         self.motion_read = Some(now);
-        Task::perform(read_reduce_motion(), Message::ReduceMotion)
+        let motion = Task::perform(read_reduce_motion(), Message::ReduceMotion);
+        // Nothing tells the app of a changed colour scheme here, so it is read again with the setting.
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        let motion = Task::batch([motion, system_theme()]);
+        motion
     }
 
     /// The user asked to connect to the typed address.
@@ -1509,6 +1516,8 @@ impl App {
             Subscription::run(sys::second_launches).map(|()| host::show()),
             #[cfg(unix)]
             Subscription::run(sys::end_requests).map(|()| Message::Host(HostMsg::Tray(tray::Action::Quit))),
+            // Not on FreeBSD or OpenBSD, where iced has no theme to report and would undo the portal's.
+            #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
             iced::system::theme_changes().map(Message::Theme),
             // Tab and Shift+Tab walk the controls; a field that wants the key has already taken it.
             iced::event::listen_with(tab_key),
@@ -1758,6 +1767,20 @@ fn save_newest(
     }
     *last = seq;
     settings.save(store).map(|()| true)
+}
+
+/// Reads the system's light or dark theme, as [`Message::Theme`].
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
+fn system_theme() -> Task<Message> {
+    iced::system::theme().map(Message::Theme)
+}
+
+/// Reads the desktop portal's colour scheme off the UI thread, as [`Message::Theme`]: iced detects none on
+/// these systems. No answer leaves the theme as it is.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+fn system_theme() -> Task<Message> {
+    Task::future(host::off_thread(overdesk_platform::prefers_dark, |_| None))
+        .and_then(|dark| Task::done(Message::Theme(if dark { ThemeMode::Dark } else { ThemeMode::Light })))
 }
 
 /// The OS's "reduce motion" setting, read off the UI thread (on Linux it asks the desktop portal).

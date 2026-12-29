@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Whether the user asked the operating system for less motion.
+//! What the operating system says about the look of the window: less motion, and on FreeBSD and OpenBSD
+//! the dark colour scheme.
 
 /// `true` when the OS says to cut animation (macOS "Reduce motion", Windows "Animation effects"
 /// off, the desktop portal's reduced-motion or GNOME's `enable-animations` off). `false` when it
@@ -33,13 +34,8 @@ fn windows() -> bool {
 /// GNOME's portal answers "no preference" to the first whatever the second says.
 #[cfg(free_unix)]
 fn portal() -> bool {
-    use ashpd::desktop::settings::{ReducedMotion, Settings};
-    use std::time::Duration;
-    let ask = async {
-        // Its own connection: `Settings::new` may create the one ashpd shares with the Wayland adapters for
-        // the life of the process, and that one would close with the runtime below.
-        let bus = ashpd::zbus::Connection::session().await.ok()?;
-        let settings = Settings::with_connection(bus).await.ok()?;
+    use ashpd::desktop::settings::ReducedMotion;
+    ask_portal(async |settings| {
         if matches!(settings.reduced_motion().await, Ok(ReducedMotion::ReducedMotion)) {
             return Some(true);
         }
@@ -48,14 +44,36 @@ fn portal() -> bool {
             .await
             .ok()?;
         Some(!animations)
+    })
+    .unwrap_or(false)
+}
+
+/// Whether the desktop portal's colour scheme is dark; `None` when it cannot be asked. Only FreeBSD and
+/// OpenBSD ask here (the window toolkit detects it elsewhere). Blocks as [`reduce_motion`] does.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub fn prefers_dark() -> Option<bool> {
+    use ashpd::desktop::settings::ColorScheme;
+    ask_portal(async |settings| Some(settings.color_scheme().await.ok()? == ColorScheme::PreferDark))
+}
+
+/// What `ask` reads from the desktop's Settings portal; `None` when it cannot be reached within a second.
+#[cfg(free_unix)]
+fn ask_portal<T>(ask: impl AsyncFnOnce(ashpd::desktop::settings::Settings) -> Option<T>) -> Option<T> {
+    use ashpd::desktop::settings::Settings;
+    use std::time::Duration;
+    let ask = async {
+        // Its own connection: `Settings::new` may create the one ashpd shares with the Wayland adapters for
+        // the life of the process, and that one would close with the runtime below.
+        let bus = ashpd::zbus::Connection::session().await.ok()?;
+        ask(Settings::with_connection(bus).await.ok()?).await
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-        return false;
-    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
     rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), ask).await })
         .ok()
         .flatten()
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

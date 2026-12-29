@@ -205,22 +205,16 @@ fn bad_placements_and_monitors_read_as_nothing() {
         "0,0,10,x",
         "0,0,10,10;5,5,10,10",
         "0,0,99999999999,10",
-        "-5,-5,10,10;;",
     ] {
         let k = &parse_peers(&line("", bad, "x"))[&a];
-        // A set that is not usable is dropped whole; one that only needs moving is moved to the origin.
-        assert!(
-            k.monitors.is_empty() || k.monitors == [rect(0, 0, 10, 10)],
-            "{bad:?}: {:?}",
-            k.monitors
-        );
+        // A set that is not usable is dropped whole.
+        assert!(k.monitors.is_empty(), "{bad:?}: {:?}", k.monitors);
         assert_eq!(k.last, 0);
     }
-    assert!(
-        parse_peers(&line("", "0,0,10,10;5,5,10,10", ""))[&a]
-            .monitors
-            .is_empty(),
-        "overlap"
+    // One that only needs moving is moved to the origin.
+    assert_eq!(
+        parse_peers(&line("", "-5,-5,10,10;;", ""))[&a].monitors,
+        [rect(0, 0, 10, 10)]
     );
     for bad in ["x", "1.2.3.4", "1.2.3.4:99999", "[::1]:5"] {
         assert_eq!(

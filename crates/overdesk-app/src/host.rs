@@ -110,7 +110,14 @@ impl App {
             }
             HostMsg::Tray(tray::Action::Show) => {
                 self.visible = true;
-                self.window.map_or_else(|| self.open_window(), bring_forward)
+                if let Some(id) = self.window {
+                    return bring_forward(id);
+                }
+                let open = self.open_window();
+                match self.pending_focus.take() {
+                    Some(id) => open.chain(crate::focus::to_or(id, self.main_action())),
+                    None => open,
+                }
             }
             HostMsg::Tray(tray::Action::Connect(key)) => {
                 // The device's address is the one it announces now; a paired one is held to its pinned identity.
@@ -324,6 +331,15 @@ impl App {
         Task::none()
     }
 
+    /// The page's main action, which takes a focus the page has no control for.
+    fn main_action(&self) -> &'static str {
+        // The page for a failed start has its own.
+        match self.screen {
+            Screen::Failed(_) => crate::view::RETRY_BUTTON,
+            _ => crate::view::STATUS_ACTION,
+        }
+    }
+
     /// Takes what the extension asked for.
     fn host_request(&mut self, request: Request) -> Task<Message> {
         match request {
@@ -332,12 +348,11 @@ impl App {
             Request::State(Opaque(state)) => self.ext_state = Some(state),
             Request::ShowWindow => return Task::done(show()),
             Request::Focus(id) => {
-                // The page for a failed start has its own main action.
-                let main = match self.screen {
-                    Screen::Failed(_) => crate::view::RETRY_BUTTON,
-                    _ => crate::view::STATUS_ACTION,
-                };
-                return crate::focus::to_or(id, main);
+                // With no window there are no controls yet: the one that opens next takes the focus.
+                if self.window.is_none() {
+                    self.pending_focus = Some(id.clone());
+                }
+                return crate::focus::to_or(id, self.main_action());
             }
             Request::Disconnect => self.leave(),
             Request::Exit => self.exit_now(),
