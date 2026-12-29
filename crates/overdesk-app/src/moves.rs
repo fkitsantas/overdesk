@@ -100,11 +100,6 @@ impl Moves {
         self.held.map(|h| h.peer)
     }
 
-    /// Where `other` sits against this computer of `desk`: as the controller says, else worked out from its monitors.
-    pub(super) fn placement_of(desk: &DeskView, other: &BlockView) -> Option<Placement> {
-        desk.placement(other.id)
-    }
-
     /// The line to show: the last thing said, else where the first other computer sits.
     pub fn line(&self, desk: &(impl Seats + ?Sized)) -> String {
         if !self.said.is_empty() {

@@ -842,6 +842,46 @@ async fn a_code_that_never_reached_the_screen_ends_the_pairing_without_a_backoff
 }
 
 #[tokio::test]
+async fn a_shown_code_abandoned_mid_pairing_counts_once_and_only_for_the_one_dialed_into() {
+    let ((mut a, mut b), (book_a, dir_a), (book_b, dir_b)) = (linked().await, book("dropped-a"), book("dropped-b"));
+    let (wa, wb) = (PairingWindow::default(), PairingWindow::default());
+    wb.set(Some(Instant::now() + Duration::from_secs(60)));
+    let shown = tokio::sync::Semaphore::new(0);
+    let show = |_| {
+        shown.add_permits(1);
+        true
+    };
+    // Neither user answers: once both codes are up, `select!` drops both pairings, as aborting their tasks does.
+    tokio::select! {
+        r = async {
+            tokio::join!(
+                pair_with_user(&mut a, Direction::Outbound, &book_a, &wa, show, || {}),
+                pair_with_user(&mut b, Direction::Inbound, &book_b, &wb, show, || {}),
+            )
+        } => panic!("ended with nobody answering: {r:?}"),
+        both = shown.acquire_many(2) => drop(both.unwrap()),
+    }
+    assert_eq!(wb.backoff.relock().declined, 1);
+    assert_eq!(wa.backoff.relock().declined, 0, "the user's own dial earns no backoff");
+    // One that ends is counted once, by `record` alone.
+    let (mut a, mut b) = linked().await;
+    let no = |p| {
+        if let Phase::Pairing { code, .. } = p {
+            wb.answer_by_user(code, false);
+        }
+        true
+    };
+    let _ = tokio::join!(
+        pair_agreeing(&mut a, &book_a, &wa),
+        pair_with_user(&mut b, Direction::Inbound, &book_b, &wb, no, || {}),
+    );
+    assert_eq!(wb.backoff.relock().declined, 2);
+    for d in [dir_a, dir_b] {
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_pin_or_unpin_whose_thread_panics_is_a_failure_not_a_crash() {
     let (book, dir) = book("blocking-panics");
     let pinned = book.pin_with(fp(1), None, |_, _, _| panic!("a bug in the store")).await;

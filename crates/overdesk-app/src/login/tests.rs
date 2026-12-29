@@ -67,8 +67,23 @@ fn the_autostart_entry_escapes_what_a_shell_would_expand_and_refuses_line_breaks
 }
 
 #[test]
-fn the_windows_run_value_is_quoted() {
-    assert_eq!(quoted(r"C:\Users\Ana Maria\o.exe"), r#""C:\Users\Ana Maria\o.exe""#);
+fn the_windows_run_value_is_quoted_and_refuses_what_quoting_cannot_hold() {
+    assert_eq!(
+        run_value(r"C:\Users\Ana Maria\o.exe").unwrap(),
+        r#""C:\Users\Ana Maria\o.exe" --background"#
+    );
+    for path in ["", "a\"b.exe", "\"a.exe\"", "a\0.exe"] {
+        assert!(run_value(path).is_err(), "{path:?}");
+    }
+}
+
+#[test]
+fn a_login_item_switched_off_in_task_manager_is_off() {
+    // What Task Manager writes: a flag, padding, then the time it was switched off.
+    assert!(!approved(&[3, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0x01]));
+    assert!(!approved(&[0, 0, 0, 0, 0, 0, 0, 1]));
+    assert!(approved(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(approved(&[3, 0, 0, 0, 0, 0, 0]), "too short to say");
 }
 
 #[test]
@@ -183,17 +198,6 @@ fn a_failed_registration_is_retried_on_the_next_start() {
     let _ = std::fs::remove_dir_all(&store);
 }
 
-#[cfg(windows)]
-#[test]
-fn the_login_item_starts_this_program_hidden_in_the_tray() {
-    let item = item().unwrap();
-    assert_eq!(item.get_app_name(), NAME);
-    assert_eq!(item.get_args(), [crate::BACKGROUND_ARG]);
-    let exe = std::env::current_exe().unwrap();
-    let shown = exe.to_string_lossy();
-    assert_eq!(item.get_app_path(), quoted(&shown));
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn open_at_login_reads_the_launch_agent() {
@@ -248,16 +252,6 @@ fn a_development_build_never_registers_itself_at_login() {
     let exe = std::env::current_exe().unwrap();
     let appimage = overdesk_proto::running_appimage(&exe);
     assert!(!is_packaged(&exe, local.as_deref(), appimage.as_deref()), "{exe:?}");
-}
-
-#[cfg(windows)]
-#[test]
-fn a_failure_shows_as_its_own_sentence() {
-    assert_eq!(text(std::io::Error::other("no such program")), "no such program");
-    // An item the builder cannot make says why.
-    let unnamed = AutoLaunchBuilder::new().build().unwrap_err();
-    assert_eq!(text(&unnamed), unnamed.to_string());
-    assert!(!text(unnamed).is_empty());
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -14,9 +14,6 @@ Used by:
 {{#if crate.authors}}
     Authors: {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{{this}}}{{/each}}
 {{/if}}
-{{#if (eq crate.name "option-ext")}}
-  Source code of option-ext: https://crates.io/crates/option-ext/{{crate.version}}
-{{/if}}
 {{/each}}
 
 {{{text}}}

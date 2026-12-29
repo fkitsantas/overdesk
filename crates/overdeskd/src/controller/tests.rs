@@ -654,6 +654,19 @@ async fn slow_path(listener: SocketAddrV4, late: Duration) -> (SocketAddrV4, Abo
 
 /// A real listener with its real limits: the computer at the typed address is one of many paired ones.
 #[tokio::test]
+async fn an_expected_computer_that_is_no_longer_paired_is_not_dialed_at_all() {
+    let end = link_to(
+        vec![0_u8],
+        Some(PeerId([1; 16])),
+        Arc::default,
+        |_, _, _| async { panic!("a paired dial") },
+        async |_| panic!("a plain dial"),
+    )
+    .await;
+    assert!(matches!(end, Err(NetError::Untrusted)));
+}
+
+#[tokio::test]
 async fn a_typed_address_reaches_one_of_many_paired_computers() {
     use overdesk_net::transport::Identity;
     let node = |id: &Identity| Arc::new(Node::bind(id, "127.0.0.1:0".parse().unwrap()).unwrap());

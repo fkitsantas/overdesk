@@ -309,6 +309,7 @@ impl Shared {
     }
 
     /// The pinned peer with permanent id `id` and its pairing key (none for a pin from before keys).
+    #[cfg(test)]
     pub(super) fn pin_of(&self, id: PeerId) -> Option<(Fingerprint, Option<overdesk_net::pairing::PairKey>)> {
         overdesk_net::pairing::pin_of(&self.pins_and_keys().1, id)
     }

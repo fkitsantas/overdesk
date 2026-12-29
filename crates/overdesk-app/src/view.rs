@@ -15,7 +15,7 @@ use overdeskd::gestures::GestureAction;
 use overdeskd::gestures::{self, Trigger};
 
 use super::form::Activation;
-use super::{App, Extension, Message, Permission, Screen, backdrop, moves::Moves, style};
+use super::{App, Extension, Message, Permission, Screen, backdrop, moves::Seats, style};
 use crate::ext::{Ctx, Msg, Request, Slot};
 use crate::kit::{
     Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, connected_who, device_card, digits, field,
@@ -861,7 +861,7 @@ impl App {
     /// Named by where it sits. Hidden until Tab reaches it or the computer is picked up: the pointer drags, or clicks the computer.
     fn move_button<'a>(&self, desk: &DeskView, o: &BlockView) -> Element<'a, Message> {
         let held = self.moves.held() == Some(o.id);
-        let movable = Moves::placement_of(desk, o).is_some();
+        let movable = desk.placement(o.id).is_some();
         let go = small(ticked(&format!("Move {}", o.name), held))
             .id(MOVE_BUTTON)
             .named(format!("Move {}", crate::arranger::sits(o, desk.me.monitors.len())))

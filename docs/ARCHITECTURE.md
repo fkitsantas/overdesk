@@ -206,7 +206,7 @@ managed corporate laptops.
 - **Start at login per-user:** a user-owned LaunchAgent in `~/Library/LaunchAgents` on macOS
   (a plist the app writes itself: it needs no signed bundle and no Automation prompt),
   the `HKCU\…\Run` key on Windows, and an XDG autostart file in `~/.config/autostart` on
-  Linux and the BSDs. Every one passes `--background`, so the app starts hidden in the tray.
+  Linux and the BSDs. Every one passes `--background`, so the app starts hidden in the tray (its window still opens when there is no tray, or on a Mac when a permission is missing).
 - **Input access without admin:**
   - On Windows, low-level hooks and `SendInput` work as a standard user. Windows won't let
     a standard process inject into elevated (admin) windows; we document that and don't

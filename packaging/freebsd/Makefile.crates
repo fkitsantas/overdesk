@@ -16,7 +16,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		android-activity-0.6.1 \
 		android-build-0.1.4 \
 		android-properties-0.2.2 \
-		android_system_properties-0.1.7 \
 		anes-0.1.6 \
 		anstyle-1.0.15 \
 		arboard-3.7.0 \
@@ -42,7 +41,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		atspi-0.29.0 \
 		atspi-common-0.13.0 \
 		atspi-proxies-0.13.0 \
-		auto-launch-0.6.1 \
 		autocfg-1.5.1 \
 		aws-lc-rs-1.20.0 \
 		aws-lc-sys-0.48.0 \
@@ -118,8 +116,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		deranged-0.5.9 \
 		digest-0.10.7 \
 		digest-0.11.3 \
-		dirs-6.0.0 \
-		dirs-sys-0.5.0 \
 		dispatch-0.2.0 \
 		dispatch2-0.3.1 \
 		displaydoc-0.2.7 \
@@ -253,7 +249,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		ndk-0.9.0 \
 		ndk-context-0.1.1 \
 		ndk-sys-0.6.0+11769913 \
-		nix-0.31.4 \
 		nom-7.1.3 \
 		nom-8.0.0 \
 		num-0.4.3 \
@@ -281,7 +276,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		objc2-core-image-0.2.2 \
 		objc2-core-image-0.3.2 \
 		objc2-core-location-0.2.2 \
-		objc2-core-location-0.3.2 \
 		objc2-core-text-0.3.2 \
 		objc2-core-video-0.3.2 \
 		objc2-encode-4.1.0 \
@@ -292,21 +286,16 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		objc2-metal-0.2.2 \
 		objc2-quartz-core-0.2.2 \
 		objc2-quartz-core-0.3.2 \
-		objc2-security-0.3.2 \
-		objc2-service-management-0.3.2 \
 		objc2-symbols-0.2.2 \
 		objc2-ui-kit-0.2.2 \
 		objc2-ui-kit-0.3.2 \
 		objc2-uniform-type-identifiers-0.2.2 \
 		objc2-user-notifications-0.2.2 \
-		objc2-user-notifications-0.3.2 \
 		oid-registry-0.8.1 \
 		once_cell-1.21.4 \
 		oorandom-11.1.5 \
-		option-ext-0.2.0 \
 		orbclient-0.3.55 \
 		ordered-stream-0.2.0 \
-		os_info-3.15.0 \
 		os_pipe-1.2.4 \
 		owned_ttf_parser-0.25.3 \
 		page_size-0.6.0 \
@@ -354,7 +343,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		redox_syscall-0.4.1 \
 		redox_syscall-0.5.18 \
 		redox_syscall-0.9.5 \
-		redox_users-0.5.3 \
 		regex-1.13.2 \
 		regex-automata-0.4.19 \
 		regex-syntax-0.8.12 \
@@ -400,7 +388,6 @@ CARGO_CRATES=	ab_glyph-0.2.33 \
 		slab-0.4.12 \
 		slotmap-1.1.1 \
 		smallvec-1.16.6 \
-		smappservice-rs-0.1.3 \
 		smithay-client-toolkit-0.19.2 \
 		smithay-client-toolkit-0.20.0 \
 		smithay-clipboard-0.7.3 \

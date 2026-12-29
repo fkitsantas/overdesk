@@ -9,7 +9,6 @@ allow = [
     "BSL-1.0", # Boost: permissive, used by iced's text stack
     "ISC",
     "MIT",
-    "MPL-2.0",
     "Zlib", # permissive, via iced/winit
     "Unicode-3.0",
     "Unlicense", # ksni (Linux tray): public-domain dedication, FSF-approved, AGPL-compatible

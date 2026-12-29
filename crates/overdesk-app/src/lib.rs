@@ -363,6 +363,12 @@ fn window_icon() -> Option<iced::window::Icon> {
 /// The argument the login item passes: start hidden in the tray instead of opening the window.
 pub(crate) use overdesk_proto::relaunch::BACKGROUND_ARG;
 
+/// Whether a start opens the window. One `at_login` waits for the user to ask, unless a permission is missing, which
+/// only the window says.
+fn opens_window(at_login: bool, screen: &Screen) -> bool {
+    !at_login || matches!(screen, Screen::Permissions { .. })
+}
+
 /// Whether this run was started at login, to sit in the tray.
 fn background() -> bool {
     background_in(std::env::args())
@@ -761,8 +767,8 @@ impl App {
     /// [`boot`](Self::boot) for a start `at_login` (`--background`) or not.
     fn boot_with(at_login: bool, launch: &Launch) -> (Self, Task<Message>) {
         let (mut app, task) = Self::boot_state(launch);
-        // Opened at login: no window until the user asks for one.
-        let open = if at_login { Task::none() } else { app.open_window() };
+        app.visible = opens_window(at_login, &app.screen);
+        let open = if app.visible { app.open_window() } else { Task::none() };
         (app, Task::batch([open, task]))
     }
 
@@ -943,6 +949,10 @@ impl App {
                     input_monitoring: true,
                     accessibility: true,
                 };
+                // The permissions window may have been closed to the tray.
+                if !self.visible {
+                    return Task::done(host::show());
+                }
             }
             Message::Started(Err(e)) => {
                 // No controller is left, so tell the extension nothing is running; a stale

@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use overdesk_net::discovery::rid::today;
 use overdesk_net::discovery::{Advertiser, Browser, Mdns};
-use overdesk_net::pairing::{Fingerprint, PairKey, peer_id};
-use overdesk_net::store::Store;
+use overdesk_net::pairing::{Fingerprint, PairKey, peer_id, pin_of};
+use overdesk_net::store::{PinMap, Store};
 use overdesk_net::transport::{CloseReason, Link, MAX_HANDSHAKES_PER_IP, NetError, Node, knows_v4};
 use overdesk_proto::PeerId;
 use overdesk_proto::log;
@@ -728,19 +728,17 @@ fn dial(
     let trust = shared.book.generation();
     let (node, task_shared) = (node.clone(), shared.clone());
     spawn_session(shared, generation, async move {
-        // A paired device's certificate is checked in the handshake, before ours is sent.
-        let link = match (expect, expect.and_then(|id| task_shared.pin_of(id))) {
-            (_, Some((peer, key))) => {
-                first_link(addresses.into_iter().map(|at| {
-                    let node = node.clone();
-                    async move { node.connect_paired(at, peer, key).await }
-                }))
-                .await
-            }
-            // Forgotten since it was picked. Not dialed as a stranger: whatever answers would get our certificate.
-            (Some(_), None) => Err(NetError::Untrusted),
-            (None, None) => typed(&node, &task_shared, address).await,
-        };
+        let link = link_to(
+            addresses,
+            expect,
+            || task_shared.pins_and_keys().1,
+            |at, peer, key| {
+                let node = node.clone();
+                async move { node.connect_paired(at, peer, key).await }
+            },
+            |at| node.connect(at),
+        )
+        .await;
         // `None`: what is saved for the peer (the right for one never connected). Read once the link is up, as
         // only then is it known which computer answers at a typed address.
         let peer = expect.or_else(|| link.as_ref().ok().map(|l| peer_id(&l.peer_fingerprint())));
@@ -843,12 +841,7 @@ const RACE_STAGGER: Duration = Duration::from_millis(250);
 /// when one fails, and run side by side; the rest are dropped, which aborts them. When none connects, the last
 /// error to come back, except that what a device answered ([`NetError::NotThePairedDevice`] or
 /// [`NetError::Refused`]) is not replaced by a later failure: it says more than a silent address does.
-///
-/// Not part of the stable API: Overdesk Pro's controller races its dials the same way.
-///
-/// Extension API used by Overdesk Pro.
-#[doc(hidden)]
-pub async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Link, NetError>
+async fn first_link<Fut>(dials: impl IntoIterator<Item = Fut>) -> Result<Link, NetError>
 where
     Fut: Future<Output = Result<Link, NetError>> + Send + 'static,
 {
@@ -878,20 +871,51 @@ where
     }
 }
 
-/// Dials an address with no device in mind (typed, or from the command line). A paired device only shows
-/// its certificate to a dial that carries its pairing's key, so every keyed pin is tried, a few at a time
-/// (a wrong one aborts at the first reply). A device that answers to none of them is dialed plainly, to pair;
-/// one that does not answer at all costs one timeout.
-async fn typed(node: &Arc<Node>, shared: &Shared, address: SocketAddrV4) -> Result<Link, NetError> {
-    let (_, keyed) = shared.pins_and_keys();
-    let keyed = keyed.iter().filter_map(|(fp, key)| Some((*fp, (*key)?)));
-    let paired = first_keyed(keyed, |peer, key| {
-        let node = node.clone();
-        async move { node.connect_paired(address, peer, Some(key)).await }
-    });
-    match paired.await? {
+/// Connects the dial of a controller to `addresses` (never empty), and decides whom it may reach.
+///
+/// A paired device `expect`ed is raced over all of them, its certificate checked in the handshake, before ours is
+/// sent. One forgotten since it was picked is not dialed at all: whatever answers would get our certificate.
+///
+/// With no device in mind (typed, or from the command line) only the first address is dialed. A paired device
+/// shows its certificate only to a dial that carries its pairing's key, so every keyed pin is tried, a few at a
+/// time (a wrong one aborts at the first reply). A device that answers to none of them is dialed plainly, to
+/// pair; one that does not answer at all costs one timeout.
+///
+/// `keyed` reads the pins, without the devices being forgotten. A Forget made after that reading is the caller's
+/// to act on.
+///
+/// Not part of the stable API: Overdesk Pro's controller dials through it too.
+///
+/// # Errors
+///
+/// [`NetError::Untrusted`] for an expected device that is no longer paired, else what the dials failed with.
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub async fn link_to<A: Copy, Paired, Plain>(
+    addresses: Vec<A>,
+    expect: Option<PeerId>,
+    keyed: impl FnOnce() -> Arc<PinMap>,
+    connect_paired: impl Fn(A, Fingerprint, Option<PairKey>) -> Paired,
+    connect: impl FnOnce(A) -> Plain,
+) -> Result<Link, NetError>
+where
+    Paired: Future<Output = Result<Link, NetError>> + Send + 'static,
+    Plain: Future<Output = Result<Link, NetError>>,
+{
+    let pins = keyed();
+    if let Some(id) = expect {
+        let Some((peer, key)) = pin_of(&pins, id) else {
+            return Err(NetError::Untrusted);
+        };
+        // Owned: a borrowing iterator lives across the race's awaits and is not `Send` for every lifetime.
+        return first_link(addresses.into_iter().map(|at| connect_paired(at, peer, key))).await;
+    }
+    let address = addresses[0];
+    let keyed = pins.iter().filter_map(|(fp, key)| Some((*fp, (*key)?)));
+    match first_keyed(keyed, |peer, key| connect_paired(address, peer, Some(key))).await? {
         Some(link) => Ok(link),
-        None => node.connect(address).await,
+        None => connect(address).await,
     }
 }
 
@@ -904,12 +928,12 @@ const KEYED_AT_ONCE: usize = MAX_HANDSHAKES_PER_IP - 1;
 /// time. More start only once a device has answered, so a dead address costs one timeout however many are
 /// paired. `None` when there are no keyed pins, or when a device answered that is none of them: worth a
 /// plain dial. Dropping the set aborts the dials still running.
-/// The free daemon's typed dial and the Pro one both use it.
+/// [`link_to`] uses it.
 ///
 /// # Errors
 ///
 /// The last dial's error when nothing answered as another device: a plain dial would only fail again.
-pub async fn first_keyed<F, Fut>(
+async fn first_keyed<F, Fut>(
     keyed: impl IntoIterator<Item = (Fingerprint, PairKey)>,
     connect: F,
 ) -> Result<Option<Link>, NetError>

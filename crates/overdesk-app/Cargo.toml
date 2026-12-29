@@ -44,7 +44,7 @@ accesskit_windows = "0.35.3"
 # The user's SID names the single-instance pipe (src/sys/os.rs); already in the build through the platform crates.
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 # "Open at login" in the registry (src/login.rs); the other systems' files are written there directly.
-auto-launch = "0.6.1"
+windows-registry = "0.6.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies.accesskit_unix]
 version = "0.24.2"

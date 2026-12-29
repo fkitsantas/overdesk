@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! "Open at login", per user and never admin: a LaunchAgent in `~/Library/LaunchAgents`
 //! on macOS and an XDG autostart `.desktop` file in `~/.config/autostart` on Linux, FreeBSD and OpenBSD,
-//! both written here; the `HKCU\...\Run` key on Windows, through the `auto-launch` crate.
+//! both written here; the `HKCU\...\Run` key on Windows.
 //! The login item passes `--background`, so the app starts hidden in the tray instead of opening its window
 //! at every login.
 //!
@@ -15,7 +15,7 @@ mod os;
 pub use os::{change, set};
 
 #[cfg(windows)]
-use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
+use windows_registry::CURRENT_USER;
 
 /// The login item's name: the app's bundle identifier, which is also the LaunchAgent label.
 const NAME: &str = "org.overdesk.Overdesk";
@@ -140,39 +140,38 @@ fn agent_file() -> Result<std::path::PathBuf, String> {
     Ok(home.join("Library/LaunchAgents").join(format!("{NAME}.plist")))
 }
 
-/// The Windows Run value's program: quoted, so a space in the path (a user name) cannot
-/// split it into another program.
+/// The key under `HKCU` whose values Windows runs at login.
+#[cfg(windows)]
+const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+/// The key under `HKCU` where Task Manager's "Startup apps" records what the user switched off.
+#[cfg(windows)]
+const APPROVED_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// The Run value for the program at `path`: quoted, so a space in the path (a user name) cannot split it into
+/// another program, and started hidden. A path that quoting cannot hold is refused. Byte for byte what earlier
+/// versions wrote through the `auto-launch` crate.
 #[cfg(any(test, windows))]
-fn quoted(path: &str) -> String {
-    format!("\"{path}\"")
+fn run_value(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.contains(['\0', '"']) {
+        return Err("the program's path is empty or has a quote in it".into());
+    }
+    Ok(format!("\"{path}\" {}", crate::BACKGROUND_ARG))
 }
 
-/// An error as the sentence the window shows.
-#[cfg(windows)]
-fn text(e: impl std::fmt::Display) -> String {
-    e.to_string()
+/// Whether a `StartupApproved` value leaves the login item on: its last eight bytes (when it was switched off)
+/// are zero. One too short to hold them says nothing.
+#[cfg(any(test, windows))]
+fn approved(value: &[u8]) -> bool {
+    value.last_chunk::<8>().is_none_or(|off_since| *off_since == [0; 8])
 }
 
-/// The login item for the running executable.
+/// Whether a registry call failed only because the key or value is not there.
 #[cfg(windows)]
-fn item() -> Result<AutoLaunch, String> {
-    overdesk_proto::current_exe()
-        .map_err(text)
-        .and_then(|exe| item_for(&exe))
-}
-
-/// The login item for the program at `exe`.
-#[cfg(windows)]
-fn item_for(exe: &Path) -> Result<AutoLaunch, String> {
-    let appimage = overdesk_proto::running_appimage(exe);
-    let path = quoted(&launch_path(exe, appimage.as_deref()).to_string_lossy());
-    AutoLaunchBuilder::new()
-        .set_app_name(NAME)
-        .set_app_path(&path)
-        .set_args(&[crate::BACKGROUND_ARG])
-        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
-        .build()
-        .map_err(text)
+fn not_found<T>(result: &windows_registry::Result<T>) -> bool {
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    result
+        .as_ref()
+        .is_err_and(|e| e.code().0 == 0x8007_0002_u32.cast_signed())
 }
 
 /// Whether the desktop starts the autostart `entry` at login: its settings may switch one off in place, with the
@@ -201,7 +200,10 @@ pub fn is_enabled() -> bool {
 #[cfg(windows)]
 pub fn is_enabled() -> bool {
     // A login item that cannot be read is not on.
-    item().ok().and_then(|i| i.is_enabled().ok()).unwrap_or(false)
+    CURRENT_USER.open(RUN_KEY).and_then(|k| k.get_string(NAME)).is_ok() && {
+        let value = CURRENT_USER.open(APPROVED_KEY).and_then(|k| k.get_value(NAME));
+        not_found(&value) || value.is_ok_and(|v| approved(&v))
+    }
 }
 
 /// Whether the LaunchAgent `plist` starts the program at `path`.

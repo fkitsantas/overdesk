@@ -717,6 +717,25 @@ pub enum Unpaired {
     Failed(String),
 }
 
+/// Counts a shown code as declined when its pairing is dropped before it ends (Disconnect aborts the task), so
+/// that way out earns the same backoff as "No".
+struct Abandoned<'a> {
+    /// Whose backoff a dropped pairing counts towards.
+    window: &'a PairingWindow,
+    /// Whether a code reached the screen.
+    prompted: &'a std::sync::atomic::AtomicBool,
+    /// An inbound pairing that has not ended yet.
+    armed: bool,
+}
+
+impl Drop for Abandoned<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.prompted.load(std::sync::atomic::Ordering::Relaxed) {
+            self.window.backoff.relock().decline(Instant::now());
+        }
+    }
+}
+
 /// What follows the advice for a computer that turned this one away, when this one has pairings.
 const CHECK_DATE: &str = " If the two computers are already paired, check that the date is right on both.";
 
@@ -755,6 +774,11 @@ pub async fn pair_with_user(
     // Whether a code reached the screen: from then on a failure costs the user a prompt, however
     // the stranger chose to end it (declining, or just dropping the link).
     let prompted = std::sync::atomic::AtomicBool::new(false);
+    let mut abandoned = Abandoned {
+        window,
+        prompted: &prompted,
+        armed: inbound,
+    };
     let confirm = async |code: u32| {
         // Ready before the code is on screen, so an answer as fast as the user can click is taken.
         let rx = window.prompt(code);
@@ -774,8 +798,10 @@ pub async fn pair_with_user(
         tokio::time::sleep(delay).await;
     }
     let paired = pair(link, confirm).await;
+    abandoned.armed = false; // ended: `record` books it
     if inbound {
-        window.record(link.remote_address().ip(), &paired, prompted.into_inner());
+        let prompted = prompted.load(std::sync::atomic::Ordering::Relaxed);
+        window.record(link.remote_address().ip(), &paired, prompted);
     }
     log::info(format_args!(
         "pairing {}",

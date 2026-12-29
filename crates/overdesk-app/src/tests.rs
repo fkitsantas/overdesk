@@ -11,7 +11,11 @@ fn a_failed_start_after_granting_permissions_asks_for_a_reopen_and_is_not_retrie
     let mut app = App::new(Screen::Starting, ThemeMode::Light);
     app.screen = Screen::Starting;
     app.late_start = true;
-    let _ = app.apply(Message::Started(Err("denied".into())));
+    app.visible = false;
+    let shown = app.apply(Message::Started(Err("denied".into())));
+    assert_eq!(shown.units(), 1, "a window closed to the tray comes back");
+    app.visible = true;
+    assert_eq!(app.apply(Message::Started(Err("denied".into()))).units(), 0);
     assert!(matches!(
         app.screen,
         Screen::Permissions {
@@ -432,11 +436,17 @@ fn booting_starts_the_controller_only_once_both_permissions_are_granted() {
 }
 
 #[test]
-fn a_background_start_opens_no_window_and_any_other_opens_exactly_one() {
+fn a_background_start_opens_a_window_only_to_ask_for_permissions_and_any_other_opens_exactly_one() {
     let (shown, with) = App::boot_with(false, &crate::testing::launch());
     let (hidden, without) = App::boot_with(true, &crate::testing::launch());
-    assert!(shown.window.is_some() && hidden.window.is_none());
-    assert_eq!(with.units(), without.units() + 2, "the window opened, then focused");
+    let granted = permissions() == (true, true);
+    // Whatever this machine has granted.
+    assert!(opens_window(true, &first_screen((false, true))) && !opens_window(true, &first_screen((true, true))));
+    assert!(opens_window(false, &first_screen((true, true))));
+    assert!(shown.window.is_some() && shown.visible);
+    assert_eq!((hidden.window.is_none(), !hidden.visible), (granted, granted));
+    // The window opened, then focused.
+    assert_eq!(with.units(), without.units() + if granted { 2 } else { 0 });
 }
 
 #[test]
