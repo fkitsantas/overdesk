@@ -125,6 +125,45 @@ fn a_failed_start_still_offers_the_extensions_status_line_and_its_button() {
 }
 
 #[test]
+fn a_start_stopped_at_the_permissions_screen_can_still_install_an_update() {
+    /// Counts the states the extension hears.
+    #[derive(Default)]
+    struct Heard(std::sync::atomic::AtomicUsize);
+    impl crate::Extension for Heard {
+        fn on_state(&self, state: &AppState) {
+            assert!(matches!(state.phase, Phase::Idle));
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let heard = Arc::new(Heard::default());
+    let states = || heard.0.load(std::sync::atomic::Ordering::SeqCst);
+    let launch = crate::Launch {
+        spawn: Arc::new(|_, _| Box::pin(std::future::pending())),
+        ext: Some(heard.clone()),
+        host: None,
+        inbox: None,
+    };
+    let screen = Screen::Permissions {
+        input_monitoring: false,
+        accessibility: false,
+    };
+    let (mut app, _) = App::begin(screen, &launch);
+    assert_eq!(states(), 1, "at boot");
+    app.status = Some(StatusLine {
+        text: "An update is ready.".into(),
+        button: Some(("Restart".into(), true)),
+    });
+    let mut ui = page(&app);
+    assert!(has(&mut ui, "Overdesk needs two permissions") && has(&mut ui, "An update is ready."));
+    ui.click("Restart").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(matches!(sent.as_slice(), [Message::Host(HostMsg::ExtensionButton)]));
+    app.late_start = true;
+    let _ = app.apply(Message::Started(Err("denied".into())));
+    assert_eq!(states(), 2, "after a start that failed on the way from this screen");
+}
+
+#[test]
 fn the_permissions_screen_asks_only_for_what_is_missing() {
     let mut ui = simulator(permissions_view(true, false, false));
     assert!(has(&mut ui, "Granted"));

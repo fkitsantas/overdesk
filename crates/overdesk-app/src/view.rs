@@ -45,7 +45,13 @@ impl App {
             Screen::Permissions {
                 input_monitoring,
                 accessibility,
-            } => permissions_view(*input_monitoring, *accessibility, self.late_start),
+            } => column![
+                permissions_view(*input_monitoring, *accessibility, self.late_start),
+                // A downloaded update may be what mends this, so its button is here too.
+                self.status_line(),
+            ]
+            .align_x(Alignment::Center)
+            .into(),
             Screen::Starting => live(Motion::new(text("Starting…").style(muted)).heading(1)),
             Screen::Failed(e) => column![
                 live(

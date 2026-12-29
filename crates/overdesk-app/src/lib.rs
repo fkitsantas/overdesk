@@ -826,6 +826,9 @@ impl App {
         app.probing = true; // the probe below is the first
         app.last_probe = Some(std::time::Instant::now());
         app.motion_read = app.last_probe;
+        if matches!(app.screen, Screen::Permissions { .. }) {
+            app.tell_no_controller();
+        }
         let theme = Task::batch([
             system_theme(),
             Task::perform(tray::probe(), HostMsg::CreateTray).map(Message::Host),
@@ -838,6 +841,14 @@ impl App {
             theme
         };
         (app, task)
+    }
+
+    /// Tells the extension that no controller is running, on a page that has none: until it has heard an idle
+    /// state (or after a stale connecting one) it holds back an update install.
+    fn tell_no_controller(&self) {
+        if let Some(ext) = &self.ext {
+            ext.on_state(&AppState::new(String::new(), overdeskd::this_os()));
+        }
     }
 
     /// Whether pairing should be open: only while the window is focused and the
@@ -949,17 +960,14 @@ impl App {
                     input_monitoring: true,
                     accessibility: true,
                 };
+                self.tell_no_controller();
                 // The permissions window may have been closed to the tray.
                 if !self.visible {
                     return Task::done(host::show());
                 }
             }
             Message::Started(Err(e)) => {
-                // No controller is left, so tell the extension nothing is running; a stale
-                // connecting phase would otherwise keep a deferred update install waiting.
-                if let Some(ext) = &self.ext {
-                    ext.on_state(&AppState::new(String::new(), overdeskd::this_os()));
-                }
+                self.tell_no_controller();
                 self.screen = Screen::Failed(e);
                 // A login start or a tray-only run has no window, and the tray reads "Not connected" as when idle.
                 if !self.visible {

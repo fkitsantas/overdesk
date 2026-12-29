@@ -221,6 +221,33 @@ async fn a_lasting_display_change_is_reported_by_the_watcher_task() {
     assert_eq!(back.unwrap().unwrap().size, Some((1920, 1080)));
 }
 
+#[tokio::test]
+async fn a_hung_display_reading_is_not_joined_by_the_next_sessions_watcher() {
+    let platform = Arc::new(Display {
+        delay: Duration::from_millis(600),
+        ..Display::new(1920, 1080)
+    });
+    let reads = || platform.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let watch = || {
+        let (tx, rx) = unbounded_channel();
+        let base = Layout::default();
+        let task = tokio::spawn(watch_display(platform.clone(), base, Duration::from_millis(10), tx));
+        (AbortOnDrop(task), rx)
+    };
+    let first = watch();
+    while reads() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(first); // the session ends; its reading is still stuck in the display server
+    let _second = watch();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        reads(),
+        1,
+        "the next watcher waits for the stuck reading instead of adding a thread"
+    );
+}
+
 #[test]
 fn a_display_change_counts_only_when_two_readings_in_a_row_agree() {
     let layout = |w| Layout {

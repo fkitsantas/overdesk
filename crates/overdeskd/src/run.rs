@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use overdesk_core::Rect;
@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, ch
 use tokio::sync::oneshot;
 
 use crate::clipboard::{ClipboardPump, Reading};
+use crate::controller::{READ_TIMEOUT, blocking_within};
 use crate::platform::DynPlatform;
 use crate::rearrange::{DeskSync, Heard};
 use crate::redact::{redact_action, redact_event};
@@ -389,13 +390,17 @@ enum Step {
 
 /// Compares the display layout with `layout` every `period` and sends each lasting difference down `changed`. Its own task: a slow display server (X11) stalls only this, never input.
 async fn watch_display(platform: DynPlatform, mut layout: Layout, period: Duration, changed: UnboundedSender<Layout>) {
+    // Held while a reading runs, across sessions: a hung display server keeps one thread, not one more per session.
+    static READING: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
     let mut seen = None;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         // A failed reading is empty, which `changed_twice` never counts.
-        let now = Layout::read_dyn(platform.clone()).await;
+        let p = platform.clone();
+        let read = move || Layout::read_now(&*p);
+        let now = blocking_within(&READING, READ_TIMEOUT, read, Layout::default()).await;
         if changed_twice(&mut seen, &mut layout, now.clone()) {
             // The new layout is the baseline from here on, so the next change is reported once more.
             layout = now.clone();
