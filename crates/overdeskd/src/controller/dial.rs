@@ -464,12 +464,17 @@ impl Dial {
             }
             // The embedder's hook turned the peer away: say why, whoever dialed.
             Err(DaemonError::Refused(why)) => {
-                if self.auto.is_some() {
+                if let Some(a) = &self.auto {
                     // The hook may say yes later (a lease renewed), so back off instead of redialing every
                     // few seconds. A notice still on screen is not posted twice.
                     log::warn(format_args!("automatic dial turned away by this device: {why:?}"));
                     shared.notify(turned_away(why, true).to_owned());
-                    self.fail(String::new(), RETRY_AFTER_UNEXPECTED);
+                    // Not `fail`, which tries the next address at once: the computer answered at this one. The
+                    // hold is set before the screen is restored, so no redial slips in between.
+                    let until = Instant::now() + RETRY_AFTER_UNEXPECTED;
+                    shared.retry_after.relock().insert(a.peer, until);
+                    self.set(a.restore.clone(), None);
+                    shared.backoff_set.notify_one();
                 } else {
                     self.set_noticing(Phase::Idle, turned_away(why, false).to_owned());
                 }

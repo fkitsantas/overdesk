@@ -153,14 +153,19 @@ fn render_peers(peers: &BTreeMap<PeerId, Known>) -> String {
         .collect()
 }
 
-/// What is remembered: empty if there is no file yet.
+/// What is remembered of each computer: empty if there is no file yet. Each `address` is where it was last
+/// reached, to dial first after a restart: an announcement may be forged, and a computer reached by a typed
+/// address is announced by nobody.
 ///
 /// # Errors
 ///
 /// [`NetError::Io`] if the file exists but cannot be read (a virus scanner holding it, no
 /// permission, too large). Never read that as empty and save: the next write would erase what is
 /// there.
-pub(super) fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError> {
+///
+/// Extension API used by Overdesk Pro.
+#[doc(hidden)]
+pub fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError> {
     let bytes = read_capped(&dir.join(PEERS_FILE), MAX_BYTES)?.unwrap_or_default();
     Ok(parse_peers(&String::from_utf8_lossy(&bytes)))
 }
@@ -172,42 +177,6 @@ pub(super) fn load_peers(dir: &Path) -> Result<BTreeMap<PeerId, Known>, NetError
 /// [`NetError::Io`] if it cannot be written.
 pub(super) fn write_peers(dir: &Path, peers: &BTreeMap<PeerId, Known>) -> Result<(), NetError> {
     write_private(&dir.join(PEERS_FILE), render_peers(peers).as_bytes())
-}
-
-/// The saved names and OSes, from one read of the file; empty if nothing is saved. For Overdesk Pro.
-///
-/// # Errors
-///
-/// As [`load_peers`]: a caller that goes on without them must not save over the file.
-///
-/// Extension API used by Overdesk Pro.
-#[doc(hidden)]
-#[expect(clippy::type_complexity, reason = "the two maps `write_names_oses` takes")]
-pub fn load_names_oses(dir: &Path) -> Result<(BTreeMap<PeerId, String>, BTreeMap<PeerId, Os>), NetError> {
-    let peers = load_peers(dir)?;
-    let oses = peers.iter().filter_map(|(id, k)| Some((*id, k.os?))).collect();
-    let names = peers
-        .into_iter()
-        .filter(|(_, k)| !k.name.is_empty())
-        .map(|(id, k)| (id, k.name))
-        .collect();
-    Ok((names, oses))
-}
-
-/// The address each computer was last reached at, for Overdesk Pro to dial first after a restart: an
-/// announcement may be forged, and a computer reached by a typed address is announced by nobody.
-///
-/// # Errors
-///
-/// As [`load_peers`].
-///
-/// Extension API used by Overdesk Pro.
-#[doc(hidden)]
-pub fn load_addresses(dir: &Path) -> Result<BTreeMap<PeerId, SocketAddrV4>, NetError> {
-    Ok(load_peers(dir)?
-        .into_iter()
-        .filter_map(|(id, k)| Some((id, k.address?)))
-        .collect())
 }
 
 /// Saves `address` as where `id` was last reached, keeping every other field and line. A computer

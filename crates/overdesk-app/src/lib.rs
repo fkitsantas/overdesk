@@ -948,6 +948,10 @@ impl App {
                     ext.on_state(&AppState::new(String::new(), overdeskd::this_os()));
                 }
                 self.screen = Screen::Failed(e);
+                // A login start or a tray-only run has no window, and the tray reads "Not connected" as when idle.
+                if !self.visible {
+                    return Task::done(host::show());
+                }
             }
             Message::Retry => {
                 self.screen = Screen::Starting;

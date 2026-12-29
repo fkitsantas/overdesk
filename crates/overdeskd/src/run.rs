@@ -22,7 +22,7 @@ use crate::platform::DynPlatform;
 use crate::rearrange::{DeskSync, Heard};
 use crate::redact::{redact_action, redact_event};
 use crate::task::AbortOnDrop;
-use crate::{Platform, Session};
+use crate::{DaemonError, Platform, Session};
 
 /// How long a control message may take to leave before the peer is treated as gone (also the Pro hub's).
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -284,6 +284,23 @@ impl SessionLoop<'_> {
         }
         self.actions.push_back(Action::Send(Control::Desk(desk)));
         self.flush().await
+    }
+
+    /// Lays the peer's Desk, if there is one to lay now ([`lay`]), or logs why it was refused. `Some` ends
+    /// the session, for that reason.
+    fn heard_desk(
+        &mut self,
+        heard: Result<Option<Desk>, DaemonError>,
+        on_desk: &mut dyn FnMut(&Desk),
+    ) -> Option<Ended> {
+        match heard {
+            Ok(Some(desk)) => lay(&mut self.engine, self.platform, &desk, on_desk),
+            Ok(None) => None,
+            Err(e) => {
+                crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}"));
+                None
+            }
+        }
     }
 
     /// Performs the queued `actions` in order, and the ones local input makes while a send waits.
@@ -675,14 +692,10 @@ pub(crate) async fn run_session(
                         list: theirs.monitors().to_vec(),
                     })
                 } else {
-                    match sync.as_mut().map(|s| s.take_due(ms())) {
-                        Some(Ok(Some(desk))) => {
-                            if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                                break ended;
-                            }
-                        }
-                        Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
-                        _ => {}
+                    if let Some(heard) = sync.as_mut().map(|s| s.take_due(ms()))
+                        && let ended @ Some(_) = lp.heard_desk(heard, on_desk)
+                    {
+                        break ended;
                     }
                     continue;
                 }
@@ -721,14 +734,15 @@ pub(crate) async fn run_session(
         };
         // What the peer sends is judged by the rules in `rearrange`, and never sent back.
         if let Event::Peer(Control::Desk(desk)) = event {
-            match sync.as_mut().map(|s| s.incoming(desk, ms())) {
-                Some(Ok(Heard::Adopted(desk))) => {
-                    if let ended @ Some(_) = lay(&mut lp.engine, &*platform, &desk, on_desk) {
-                        break ended;
-                    }
-                }
-                Some(Err(e)) => crate::controller::log_sparse(|| format!("refused a Desk from the peer: {e}")),
-                _ => {}
+            // A held or stale one is nothing to lay.
+            let adopted = |heard| match heard {
+                Heard::Adopted(desk) => Some(desk),
+                _ => None,
+            };
+            if let Some(heard) = sync.as_mut().map(|s| s.incoming(desk, ms()).map(adopted))
+                && let ended @ Some(_) = lp.heard_desk(heard, on_desk)
+            {
+                break ended;
             }
             continue;
         }

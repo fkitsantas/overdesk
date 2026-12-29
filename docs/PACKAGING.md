@@ -25,8 +25,9 @@ The file ships beside Overdesk's own `LICENSE`: through `resources` in `packager
 
 ## Downloaded packaging tools
 
-cargo-packager downloads some of its tools without checking them. `scripts/packaging-tools.sha256` names the files it may use (`scripts/packaging-tools.sh`, shared with the official build):
+cargo-packager downloads some of its tools without checking them. `scripts/packaging-tools.sha256` names the files it may use (`scripts/packaging-tools.sh`, shared with the official build). The names and URLs are those of cargo-packager 0.11.8, so the script refuses any other version.
 
+- macOS: before packaging, the script downloads `create-dmg` (the commit cargo-packager would fetch) into `~/Library/Caches/.cargo-packager/DMG/script/`, checks it before anything runs it, and checks it again afterwards.
 - Linux: before packaging, the script itself downloads `AppRun`, `linuxdeploy`, `linuxdeploy-plugin-appimage` and the AppImage runtime (a fixed `type2-runtime` release, given to the plugin as `LDAI_RUNTIME_FILE` so it fetches none) into `~/.cache/.cargo-packager/AppImage/`, checks them before anything runs them, and checks them again afterwards. It needs `curl`.
 - Windows: NSIS `ApplicationID.dll` is checked after packaging. It is packed into the installer; cargo-packager fetches it only while packaging.
 

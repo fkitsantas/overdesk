@@ -18,9 +18,9 @@ use super::form::Activation;
 use super::{App, Extension, Message, Permission, Screen, backdrop, moves::Moves, style};
 use crate::ext::{Ctx, Msg, Request, Slot};
 use crate::kit::{
-    Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, device_card, digits, dot, field, forget_row,
-    forgot_line, keyed_column, live, muted, named, named_quiet, nudges, os_word, row_fx, small, subtitle, ticked,
-    title, wide,
+    Arranger, Fade, Motion, aside, banner, big, bold, button, cancel, connected_who, device_card, digits, field,
+    forget_row, forgot_line, keyed_column, live, muted, named, named_quiet, nudges, os_word, row_fx, small, subtitle,
+    ticked, title, wide,
 };
 use crate::motion::Fx;
 use crate::rows::Listed;
@@ -280,16 +280,10 @@ impl App {
             self.gestures_section(mac),
             Space::new().height(6),
             row![
-                column![
+                connected_who(
                     named_quiet(Some(peer.os), text(name).font(bold())),
-                    row![
-                        dot::<Message>(),
-                        text(format!("{}, connected", os_word(peer.os))).style(muted)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(2)
+                    format!("{}, connected", os_word(peer.os)),
+                )
                 // What Disconnect leaves: a long name wraps instead of squeezing it.
                 .width(Fill),
                 cancel(big("Disconnect")),

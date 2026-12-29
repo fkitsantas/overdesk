@@ -1127,7 +1127,10 @@ async fn an_automatic_dial_the_admit_hook_refuses_backs_off_and_says_this_side_d
         inbound: false,
     });
     let lost = Phase::Lost { peer: "x".into() };
-    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), auto(lost.clone()));
+    // A turn through the announced addresses, where a failure to reach one retries at once.
+    let cycling = auto(lost.clone()).map(|a| Auto { cycling: true, ..a });
+    let dial = Dial::new(shared.clone(), generation, shared.book.generation(), cycling);
+    let began = Instant::now();
     tokio::join!(
         dial.run(Ok(link), Side::Right, Direction::Outbound, Some(peer_id(&their_fp))),
         far_end(far, Peer::Hello(Os::Windows))
@@ -1138,9 +1141,10 @@ async fn an_automatic_dial_the_admit_hook_refuses_backs_off_and_says_this_side_d
         state.notice.as_deref(),
         Some("That device needs Overdesk Pro to connect to this one.")
     );
+    let until = shared.retry_after.relock().get(&PeerId([5; 16])).copied();
     assert!(
-        shared.retry_after.relock().contains_key(&PeerId([5; 16])),
-        "held off for a while"
+        until.is_some_and(|until| until >= began + RETRY_AFTER_UNEXPECTED),
+        "held off for a while, though the turn was cycling"
     );
     assert!(
         !shared.left.relock().contains(&PeerId([5; 16])),

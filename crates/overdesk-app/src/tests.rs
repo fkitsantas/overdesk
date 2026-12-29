@@ -1939,6 +1939,15 @@ fn a_failed_start_tells_the_extension_nothing_is_running() {
 }
 
 #[test]
+fn a_failed_start_brings_the_window_forward_only_when_none_is_shown() {
+    let mut app = app("failed-start-hidden");
+    app.visible = true;
+    assert_eq!(app.apply(Message::Started(Err("port taken".into()))).units(), 0);
+    app.visible = false;
+    assert_eq!(app.apply(Message::Started(Err("port taken".into()))).units(), 1);
+}
+
+#[test]
 fn a_screen_reader_refresh_and_the_page_keys_are_handled_by_the_app() {
     let mut app = app("a11y-page");
     assert_eq!(app.apply(Message::A11y(a11y::Ask::Refresh)).units(), 0);

@@ -532,6 +532,14 @@ pub fn dot<'a, M: 'a>() -> Element<'a, M> {
     Fx::new(text("●").size(11).style(style::teal)).decorative().into()
 }
 
+/// Who is connected: `head` (the computer's mark and name) over [`dot`] and `words`, such as "Windows, connected".
+pub fn connected_who<'a, M: 'a>(head: impl Into<Element<'a, M>>, words: String) -> widget::Column<'a, M> {
+    let said = row![dot::<M>(), text(words).style(muted)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    column![head.into(), said].spacing(2)
+}
+
 /// The text field `input`, which holds `typed` and sends `on_input` as it changes, whether the user types or a
 /// screen reader sets it. A reader reads an empty field as empty (its placeholder is a hint, not a value).
 /// Make every field with it, and leave the input's own `on_input` to it.

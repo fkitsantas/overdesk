@@ -3,6 +3,9 @@
 # The tools cargo-packager downloads without checking them run on the build machine or end up in the package, so each
 # must be a file packaging-tools.sha256 names. Names are paths under cargo-packager's cache folder. linuxdeploy is
 # listed twice: as downloaded, and as packaging leaves it (three header bytes zeroed).
+# Those download names and URLs belong to one cargo-packager version; another could fetch a tool nothing here checks.
+[ "$(cargo packager --version)" = "cargo-packager 0.11.8" ] ||
+  { echo "Release refused: needs cargo-packager 0.11.8" >&2; exit 1; }
 TOOLS_LIST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/packaging-tools.sha256"
 APPIMAGE_RUNTIME=20251108 # a fixed release of github.com/AppImage/type2-runtime, not its rolling `continuous`
 
@@ -34,6 +37,14 @@ fetch_tool() { # <tools folder> <name> <url>
   fi
   # linuxdeploy passes over a plugin that is not executable and silently uses its own bundled one.
   chmod +x "$file" && check_tools "$1" "$2"
+}
+
+# Before `cargo packager` on macOS: the create-dmg script it would otherwise download unchecked and run. Sets
+# DMG_TOOLS_DIR for the second check_tools after packaging.
+dmg_tools() {
+  DMG_TOOLS_DIR=$HOME/Library/Caches/.cargo-packager
+  fetch_tool "$DMG_TOOLS_DIR" DMG/script/create-dmg \
+    https://raw.githubusercontent.com/create-dmg/create-dmg/28867ba3563ddef62f55dcf130677103b4296c42/create-dmg
 }
 
 # Before `cargo packager` on Linux: fetch and check all it would download. Sets APPIMAGE_TOOLS_DIR and APPIMAGE_TOOLS

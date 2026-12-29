@@ -65,13 +65,14 @@ cargo build --release --locked -p overdesk-app
 case "$(uname -s)" in Darwin|Linux) EXE="";; MINGW* | MSYS* | CYGWIN*) EXE=.exe;; *) echo "Unsupported host $(uname -s)" >&2; exit 1;; esac
 check_deps "$PWD/target/release/overdesk$EXE"
 [ "$(uname -s)" != Linux ] || appimage_tools "$(uname -m)"
+[ "$(uname -s)" != Darwin ] || dmg_tools
 cd crates/overdesk-app
 # Version comes from Cargo (workspace-inherited). Config is passed as raw JSON: cargo-packager 0.11.8 fails to load config *files* (it chdirs into the file path).
 case "$(uname -s)" in Darwin) FORMATS=app,dmg;; Linux) FORMATS=appimage,deb,pacman;; *) FORMATS=nsis;; esac
 cargo packager --release -f "$FORMATS" -c "$(sed "s/^{/{\"version\":\"$VERSION\",/" packager.json)"
 # The downloaded tools once more: they ran, and on Windows cargo-packager has only now fetched its own.
 case "$(uname -s)" in
-Darwin) ;;
+Darwin) check_tools "$DMG_TOOLS_DIR" DMG/script/create-dmg ;;
 Linux) check_tools "$APPIMAGE_TOOLS_DIR" "${APPIMAGE_TOOLS[@]}" ;;
 *) check_tools "$LOCALAPPDATA/.cargo-packager" NSIS/Plugins/x86-unicode/ApplicationID.dll ;; # packed into the installer
 esac
